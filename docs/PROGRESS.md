@@ -221,6 +221,20 @@ Phase 1の限界（次段階で解消）：
 未達（Phase 3 残）：
 - PPP LCP/IPCP 統合、`serve` 配線、SSTP 状態機械の結合、T12、T31（コンテナ）は BLOCKED。
 
+## 4g. Phase 3 追加（PPP フレーミング、T04）
+
+実装：
+- `src/ppp.rs`：PPP フレーム分割、LCP 解析/生成（Code/Id/Length/data 境界）、
+  IPCP Configure 解析（IP-Address オプション抽出・未知/不正オプションは Err）、
+  IPCP Ack 生成、CHAP 解析/生成（ValueSize/Value/Name 境界）、Success 生成。
+- 単体テスト7件（LCP往復/短文/長さ超過、IPCP Ack往復/不正オプション、CHAP+MS-CHAPv2検証、CHAP値超過）。
+
+実行結果：
+- `cargo test` 48 lib + 統合 ok、clippy -D warnings clean、fmt clean。
+
+未達（Phase 3 残）：
+- `serve` 配線、SSTP 状態機械と PPP の結合、T12、T31（コンテナ）は BLOCKED。
+
 ## 5. 未検証・BLOCKED
 
 - Docker/Podman/Kubernetes コンテナ試験（ランタイム未インストール）。

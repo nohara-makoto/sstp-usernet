@@ -42,3 +42,6 @@ pub mod init;
 
 /// SSTP framing: HTTPS request + control/data packets (MS-SSTP §5.2).
 pub mod sstp;
+
+/// PPP framing: LCP, IPCP, CHAP (RFC 1661/1332/2759).
+pub mod ppp;
