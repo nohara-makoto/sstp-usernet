@@ -5,7 +5,7 @@
 > 秘密鍵）は絶対に記録しない。
 
 - 最終更新：2026-12-04
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 進行中（config・check-config・TLSホットリロード完了、init・SSTP・PPP 未着手）**
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 進行中（config・check-config・TLS・init・SSTP・PPP・sessionゲート 完了、serve配線 未着手）**
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -234,6 +234,36 @@ Phase 1の限界（次段階で解消）：
 
 未達（Phase 3 残）：
 - `serve` 配線、SSTP 状態機械と PPP の結合、T12、T31（コンテナ）は BLOCKED。
+
+## 5. 未検証・BLOCKED
+
+### 4h. 独立レビュー R01 対応（2026-12-04）
+
+- **R01-01 SSTP wire（P0）**: `src/sstp.rs` を MS-SSTP §2.2.1〜2.2.4 準拠に全面修正。
+  4B共通ヘッダ（Version 0x10 / C=bit0 / 12bit Length）、制御8B固定部、データは4Bヘッダ+PPPフレーム、
+  属性=Reserved(1)+ID(1)+LengthPacket(2)。`Frame::Control/Data` 分離、`Incomplete/Invalid` 区別、
+  分割/結合受信、ビルダ側長さ超過エラー。**独立固定ベクタ**（MS-SSTP §3.2.5.2 の112B Call Connected SHA256）で
+  nonce/cert hash/MAC 抽出＋Compound MAC 検証を追加（自作roundtripのみに非依存）。
+- **R01-02 MS-CHAPv2（P0）**: `*_from_hash` API 追加（NTハッシュのみで Authenticator Response／検証完結）。
+  `mppe::asymmetric_start_key` を Result 化（不正lenでpanic防止）。`server_hlak`/`client_hlak` 追加。
+  `auth::random_peer_challenge/random_nonce`（OS乱数）。RFC2759 §9.2 で from_hash を直接検証。
+- **R01-03 PPP CHAP/LCP（P0）**: Success/Failure=4Bヘッダ+Message（ValueSizeを挿入しない）。`build_chap_success`
+  は生20Bを取り二重S=を防止。`Chap` を ChallengeResponse/Message に分離、Response ValueSize=49 検証。
+  LCP Code-Reject=7 / Protocol-Reject=8 に修正。`build_chap_failure`（E/R/C/V/M）。
+- **R01-04 IPCP（P0）**: オプションを順序保持で解析（型/長さ/重複検証）。Ack/Nak/Reject ビルダ追加。
+  DNS(0x81/0x83)・IP-Address(0x03) 対応。
+- **R01-05 HTTP/ゲート（P0）**: `parse_http_head` で HTTP/1.1・SSTP_DUPLEX_POST・標準URI・
+  Content-Length=u64::MAX・Transfer-Encoding矛盾・ヘッダ数/サイズ制限。残余バイト保持。
+  `src/session.rs` に `SessionGate`（認証∧CryptoBinding∧LCP∧IPCP∧IP予約∧!closing）追加。
+- **R01-06 TLS（P1）**: `std::sync::RwLock`（current()非panic）、ファイル内容SHA-256（cert+key両方）、
+  `read_bounded`（読込前サイズ制限）、単一スナップショット読込（TOCTOU回避）、reload直列化Mutex、
+  `shutdown()`、resumption無効（NoServerSessionStorage）・0-RTT無効、x509-parserで有効期間/SAN/EKU検証、
+  init CA を `BasicConstraints::Constrained(0)`＋明示的validity。
+- **R01-07 設定/ユーザー（P1）**: server_ip がプール内/ネットワーク/ブロードキャストを拒否、DNS IPv4限定、
+  固定IPのネットワーク/ブロードキャスト/プール内拒否、User の Debug で nt_hash 秘匿。
+
+試験: `cargo test` 68 lib + 統合（host/musl）ok、clippy -D warnings clean、fmt clean、
+musl release static（no DT_NEEDED）で phase0 11/11・phase1 3/3。
 
 ## 5. 未検証・BLOCKED
 

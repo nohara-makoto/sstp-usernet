@@ -5,6 +5,7 @@
 //! no MPPE data encryption is performed.
 
 use sha1::{Digest, Sha1};
+use zeroize::Zeroize;
 
 use crate::auth::{nt_password_hash, nt_password_hash_hash};
 
@@ -78,15 +79,17 @@ pub fn challenge_response(challenge: &[u8; 8], password_hash: &[u8; 16]) -> [u8;
 
 /// `GenerateAuthenticatorResponse` → 20-byte digest (RFC 2759 §8.7).
 /// The wire form is `"S=" + uppercase hex`.
-pub fn generate_authenticator_response(
-    password: &str,
+///
+/// This server stores only the NT hash, so the primary API takes the NT hash
+/// directly; the password variant is a convenience that derives the hash first.
+pub fn generate_authenticator_response_from_hash(
+    nt_hash: &[u8; 16],
     nt_response: &[u8; 24],
     peer_challenge: &[u8; 16],
     auth_challenge: &[u8; 16],
     username: &str,
 ) -> [u8; 20] {
-    let password_hash = nt_password_hash(password);
-    let password_hash_hash = nt_password_hash_hash(&password_hash);
+    let password_hash_hash = nt_password_hash_hash(nt_hash);
 
     let mut hasher = Sha1::new();
     hasher.update(password_hash_hash);
@@ -107,6 +110,26 @@ pub fn generate_authenticator_response(
     out
 }
 
+/// Password convenience wrapper around [`generate_authenticator_response_from_hash`].
+pub fn generate_authenticator_response(
+    password: &str,
+    nt_response: &[u8; 24],
+    peer_challenge: &[u8; 16],
+    auth_challenge: &[u8; 16],
+    username: &str,
+) -> [u8; 20] {
+    let mut nt_hash = nt_password_hash(password);
+    let out = generate_authenticator_response_from_hash(
+        &nt_hash,
+        nt_response,
+        peer_challenge,
+        auth_challenge,
+        username,
+    );
+    nt_hash.zeroize();
+    out
+}
+
 /// Format a 20-byte authenticator response as `"S=<40 uppercase hex>"`.
 pub fn format_authenticator_response(response: &[u8; 20]) -> String {
     let hex = response
@@ -116,9 +139,28 @@ pub fn format_authenticator_response(response: &[u8; 20]) -> String {
     format!("S={hex}")
 }
 
-/// Verify a received authenticator response in constant time (RFC 2759 §8.8).
-/// `received` is the 20 raw bytes (the `"S="` prefix and hex are decoded by the
-/// caller).
+/// Verify a received authenticator response in constant time (RFC 2759 §8.8),
+/// from a stored NT hash. `received` is the 20 raw bytes.
+pub fn verify_authenticator_response_from_hash(
+    nt_hash: &[u8; 16],
+    nt_response: &[u8; 24],
+    peer_challenge: &[u8; 16],
+    auth_challenge: &[u8; 16],
+    username: &str,
+    received: &[u8; 20],
+) -> bool {
+    use subtle::ConstantTimeEq;
+    let expected = generate_authenticator_response_from_hash(
+        nt_hash,
+        nt_response,
+        peer_challenge,
+        auth_challenge,
+        username,
+    );
+    bool::from(expected.ct_eq(received))
+}
+
+/// Password convenience wrapper around [`verify_authenticator_response_from_hash`].
 pub fn verify_authenticator_response(
     password: &str,
     nt_response: &[u8; 24],
@@ -127,15 +169,15 @@ pub fn verify_authenticator_response(
     username: &str,
     received: &[u8; 20],
 ) -> bool {
-    use subtle::ConstantTimeEq;
-    let expected = generate_authenticator_response(
-        password,
+    let nt_hash = nt_password_hash(password);
+    verify_authenticator_response_from_hash(
+        &nt_hash,
         nt_response,
         peer_challenge,
         auth_challenge,
         username,
-    );
-    bool::from(expected.ct_eq(received))
+        received,
+    )
 }
 
 /// Verify an NT response against a stored NT hash (server side).
@@ -218,6 +260,54 @@ mod tests {
         );
         assert!(verify_authenticator_response(
             password,
+            &nt_response,
+            &peer_challenge,
+            &auth_challenge,
+            username,
+            &auth
+        ));
+    }
+
+    #[test]
+    fn rfc2759_from_hash_only() {
+        // T01/T02 via the NT-hash-only API (no plaintext password).
+        let username = "User";
+        let auth_challenge: [u8; 16] = unhex("5B5D7C7D7B3F2F3E3C2C602132262628")
+            .try_into()
+            .unwrap();
+        let peer_challenge: [u8; 16] = unhex(
+            "214023242 55E262A28295F2B3A337C7E"
+                .replace(' ', "")
+                .as_str(),
+        )
+        .try_into()
+        .unwrap();
+        let nt_hash = nt_password_hash("clientPass");
+        let challenge = challenge_hash(&peer_challenge, &auth_challenge, username);
+        let nt_response = challenge_response(&challenge, &nt_hash);
+        let auth = generate_authenticator_response_from_hash(
+            &nt_hash,
+            &nt_response,
+            &peer_challenge,
+            &auth_challenge,
+            username,
+        );
+        assert_eq!(
+            format_authenticator_response(&auth),
+            "S=407A5589115FD0D6209F510FE9C04566932CDA56"
+        );
+        assert!(verify_authenticator_response_from_hash(
+            &nt_hash,
+            &nt_response,
+            &peer_challenge,
+            &auth_challenge,
+            username,
+            &auth
+        ));
+        // A wrong NT hash must fail.
+        let wrong = nt_password_hash("nope");
+        assert!(!verify_authenticator_response_from_hash(
+            &wrong,
             &nt_response,
             &peer_challenge,
             &auth_challenge,

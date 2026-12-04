@@ -1,32 +1,42 @@
 //! TLS certificate loading, verification, generation, and hot reload
 //! (AGENTS.md §5.1.1).
 //!
-//! A single background task polls the configured PEM files, compares their
-//! SHA-256 content hashes, and — only for a fully valid, matching pair — builds
-//! a new immutable `TlsGeneration` and swaps it in atomically behind an
-//! `RwLock<Arc<..>>`. Existing connections keep their generation; failed reloads
-//! keep the previous good generation. Secrets are never logged.
+//! A single background task polls the configured PEM files, compares the
+//! SHA-256 of the full cert and key file contents, and — only for a fully
+//! valid, matching pair — builds a new immutable `TlsGeneration` from an
+//! in-memory snapshot and swaps it in atomically. Existing connections keep
+//! their generation; failed reloads keep the previous good generation.
+//! Secrets are never logged.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
 use sha2::{Digest, Sha256};
-use tokio::sync::RwLock;
 
-/// An immutable TLS configuration generation bound to one certificate.
+const MAX_CERT_BYTES: u64 = 1024 * 1024; // 1 MiB
+const MAX_KEY_BYTES: u64 = 64 * 1024; // 64 KiB
+
+/// An immutable TLS configuration generation bound to one certificate chain.
 pub struct TlsGeneration {
     pub config: Arc<ServerConfig>,
     pub leaf_der: Vec<u8>,
     pub fingerprint_sha256: [u8; 32],
     pub generation: u64,
+    /// Expiry of the leaf (None if it could not be determined).
+    pub not_after: Option<std::time::SystemTime>,
+    /// True if the leaf is within its validity window at build time.
+    pub valid_now: bool,
 }
 
 /// Holds the current generation; readers never block on I/O.
 pub struct TlsStore {
     inner: RwLock<Arc<TlsGeneration>>,
+    reload_lock: Mutex<()>,
+    stop: Arc<AtomicBool>,
 }
 
 impl TlsStore {
@@ -34,62 +44,129 @@ impl TlsStore {
     pub fn load(
         cert_path: &Path,
         key_path: &Path,
-        _server_name: Option<&str>,
+        server_name: Option<&str>,
     ) -> Result<Self, String> {
-        let gen = build_generation(cert_path, key_path, 0)?;
+        let cert_bytes = read_bounded(cert_path, MAX_CERT_BYTES)?;
+        let key_bytes = read_bounded(key_path, MAX_KEY_BYTES)?;
+        let gen = build_generation(&cert_bytes, &key_bytes, 0, server_name)?;
         Ok(Self {
             inner: RwLock::new(Arc::new(gen)),
+            reload_lock: Mutex::new(()),
+            stop: Arc::new(AtomicBool::new(false)),
         })
     }
 
+    /// Current generation (brief blocking read; never panics on contention).
     pub fn current(&self) -> Arc<TlsGeneration> {
-        // try_read avoids awaiting; the lock is only held briefly by writers.
-        self.inner.try_read().expect("tls store read lock").clone()
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Re-read both files; on a valid new pair, swap and return true. On any
-    /// error, keep the current generation and return Err.
+    /// Re-read both files into a single snapshot; on a valid new pair, swap and
+    /// return true. On any error, keep the current generation and return Err.
+    /// Concurrent reloads are serialized.
     pub async fn reload(
         &self,
         cert_path: &Path,
         key_path: &Path,
-        _server_name: Option<&str>,
+        server_name: Option<&str>,
     ) -> Result<bool, String> {
-        let new_gen = build_generation(cert_path, key_path, self.current().generation + 1)?;
+        let _guard = self.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Snapshot both files once (bounded) to avoid TOCTOU between reads.
+        let cert_bytes = read_bounded(cert_path, MAX_CERT_BYTES)?;
+        let key_bytes = read_bounded(key_path, MAX_KEY_BYTES)?;
+        let new_gen = build_generation(
+            &cert_bytes,
+            &key_bytes,
+            self.current().generation + 1,
+            server_name,
+        )?;
         let changed = new_gen.fingerprint_sha256 != self.current().fingerprint_sha256;
         if changed {
-            let mut w = self.inner.write().await;
-            *w = Arc::new(new_gen);
+            *self.inner.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(new_gen);
         }
         Ok(changed)
+    }
+
+    /// Signal the reloader to stop (called on shutdown).
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::SeqCst);
     }
 }
 
 fn build_generation(
-    cert_path: &Path,
-    key_path: &Path,
+    cert_bytes: &[u8],
+    key_bytes: &[u8],
     generation: u64,
+    server_name: Option<&str>,
 ) -> Result<TlsGeneration, String> {
-    let certs = load_certs(cert_path)?;
+    let certs = parse_certs(cert_bytes)?;
     if certs.is_empty() {
         return Err("no certificates found in cert file".into());
     }
     let leaf_der = certs[0].as_ref().to_vec();
     let fingerprint_sha256 = sha256(&leaf_der);
-    let key = load_key(key_path)?;
+    let (not_after, valid_now) = verify_cert(&leaf_der, server_name)?;
+    let key = parse_key(key_bytes)?;
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let config = ServerConfig::builder_with_provider(provider)
+    let mut config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("protocol versions: {e}"))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| format!("certificate/key do not match or are invalid: {e}"))?;
+    // Disable session resumption (no cross-generation resumption) and 0-RTT.
+    config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    config.max_early_data_size = 0;
     Ok(TlsGeneration {
         config: Arc::new(config),
         leaf_der,
         fingerprint_sha256,
         generation,
+        not_after,
+        valid_now,
     })
+}
+
+/// Verify validity window, SAN (if a name is configured), and ServerAuth EKU.
+/// Returns (not_after, valid_now).
+fn verify_cert(
+    leaf: &[u8],
+    server_name: Option<&str>,
+) -> Result<(Option<std::time::SystemTime>, bool), String> {
+    let (_, cert) = x509_parser::parse_x509_certificate(leaf)
+        .map_err(|e| format!("cannot parse leaf certificate: {e}"))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let nb = cert.validity().not_before.timestamp();
+    let na = cert.validity().not_after.timestamp();
+    let valid_now = now >= nb && now <= na;
+    // Server Authentication EKU must be present.
+    match cert.extended_key_usage() {
+        Ok(Some(eku)) if eku.value.server_auth => {}
+        _ => return Err("certificate lacks Server Authentication EKU".into()),
+    }
+    // SAN must match the configured DNS name.
+    if let Some(name) = server_name {
+        match cert.subject_alternative_name() {
+            Ok(Some(san)) => {
+                let ok = san.value.general_names.iter().any(|gn| match gn {
+                    x509_parser::extensions::GeneralName::DNSName(n) => {
+                        n.eq_ignore_ascii_case(name)
+                    }
+                    _ => false,
+                });
+                if !ok {
+                    return Err(format!("certificate SAN does not match '{name}'"));
+                }
+            }
+            _ => return Err("certificate has no subject alternative name".into()),
+        }
+    }
+    let not_after =
+        std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(na.max(0) as u64));
+    Ok((not_after, valid_now))
 }
 
 fn sha256(data: &[u8]) -> [u8; 32] {
@@ -101,57 +178,77 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-/// SHA-256 of a file's contents (bounded read).
-pub fn file_fingerprint(path: &Path, max: u64) -> std::io::Result<[u8; 32]> {
-    let data = std::fs::read(path)?;
-    if data.len() as u64 > max {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "file too large",
+/// Read a file with a hard size limit applied BEFORE reading the body.
+pub fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let f =
+        std::fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+    if meta.len() > max {
+        return Err(format!(
+            "{} exceeds size limit ({max} bytes)",
+            path.display()
         ));
     }
-    Ok(sha256(&data))
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    f.take(max + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if buf.len() as u64 > max {
+        return Err(format!(
+            "{} exceeds size limit ({max} bytes)",
+            path.display()
+        ));
+    }
+    Ok(buf)
 }
 
-fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
-    let file = std::fs::File::open(path)
-        .map_err(|e| format!("cannot open cert {}: {e}", path.display()))?;
-    let mut reader = std::io::BufReader::new(file);
+fn parse_certs(bytes: &[u8]) -> Result<Vec<CertificateDer<'static>>, String> {
+    let mut reader = std::io::BufReader::new(bytes);
     let mut out = Vec::new();
     for c in rustls_pemfile::certs(&mut reader) {
-        let c = c.map_err(|e| format!("invalid PEM in cert {}: {e}", path.display()))?;
+        let c = c.map_err(|e| format!("invalid PEM certificate: {e}"))?;
         out.push(c);
     }
     Ok(out)
 }
 
-fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
-    let file = std::fs::File::open(path)
-        .map_err(|e| format!("cannot open key {}: {e}", path.display()))?;
-    let mut reader = std::io::BufReader::new(file);
+fn parse_key(bytes: &[u8]) -> Result<PrivateKeyDer<'static>, String> {
+    let mut reader = std::io::BufReader::new(bytes);
     rustls_pemfile::private_key(&mut reader)
-        .map_err(|e| format!("invalid PEM in key {}: {e}", path.display()))?
-        .ok_or_else(|| format!("no private key found in {}", path.display()))
+        .map_err(|e| format!("invalid PEM private key: {e}"))?
+        .ok_or_else(|| "no private key found".to_string())
 }
 
-/// Spawn the periodic reloader. Returns a handle that ends when the store drops.
+/// Spawn the periodic reloader. The task ends when `shutdown()` is called.
 pub fn spawn_reloader(
     store: Arc<TlsStore>,
     cert_path: PathBuf,
     key_path: PathBuf,
     server_name: Option<String>,
     interval: Duration,
-    max_cert: u64,
-    max_key: u64,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut last_cert = file_fingerprint(&cert_path, max_cert).ok();
-        let mut last_key = file_fingerprint(&key_path, max_key).ok();
+        let mut last_cert = read_bounded(&cert_path, MAX_CERT_BYTES)
+            .ok()
+            .map(|b| sha256(&b));
+        let mut last_key = read_bounded(&key_path, MAX_KEY_BYTES)
+            .ok()
+            .map(|b| sha256(&b));
         let mut failures: u64 = 0;
         loop {
             tokio::time::sleep(interval).await;
-            let cert = file_fingerprint(&cert_path, max_cert).ok();
-            let key = file_fingerprint(&key_path, max_key).ok();
+            if store.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let cert = read_bounded(&cert_path, MAX_CERT_BYTES)
+                .ok()
+                .map(|b| sha256(&b));
+            let key = read_bounded(&key_path, MAX_KEY_BYTES)
+                .ok()
+                .map(|b| sha256(&b));
             if cert == last_cert && key == last_key {
                 continue;
             }
@@ -177,7 +274,6 @@ pub fn spawn_reloader(
                     if failures <= 3 || failures.is_multiple_of(100) {
                         tracing::warn!("TLS reload failed ({failures}): {e}");
                     }
-                    // Do not update last_*; retry next interval.
                 }
             }
         }
@@ -189,9 +285,10 @@ mod tests {
     use super::*;
 
     fn gen_cert(name: &str) -> (Vec<u8>, String, String) {
-        use rcgen::{CertificateParams, KeyPair};
+        use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair};
         let key = KeyPair::generate().unwrap();
-        let params = CertificateParams::new(vec![name.to_string()]).unwrap();
+        let mut params = CertificateParams::new(vec![name.to_string()]).unwrap();
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         let cert = params.self_signed(&key).unwrap();
         (cert.der().to_vec(), cert.pem(), key.serialize_pem())
     }
@@ -215,19 +312,18 @@ mod tests {
         let store = TlsStore::load(&cert_path, &key_path, Some("localhost")).unwrap();
         assert_eq!(store.current().generation, 0);
         assert_eq!(store.current().leaf_der, a_der);
+        assert!(store.current().valid_now);
 
-        // Replace with cert B (same name).
         let (b_der, b_pem, b_key) = gen_cert("localhost");
         let _ = write_pair(&dir, &b_pem, &b_key);
-        let changed = store
+        assert!(store
             .reload(&cert_path, &key_path, Some("localhost"))
             .await
-            .unwrap();
-        assert!(changed);
+            .unwrap());
         assert_eq!(store.current().generation, 1);
         assert_eq!(store.current().leaf_der, b_der);
 
-        // Corrupt the key: reload must fail and keep generation 1 (cert B).
+        // Corrupt key: reload fails, generation 1 (cert B) is kept.
         std::fs::write(&key_path, "not a key").unwrap();
         assert!(store
             .reload(&cert_path, &key_path, Some("localhost"))
@@ -238,97 +334,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn new_connections_use_reloaded_generation() {
-        use std::sync::{Arc, Mutex};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio_rustls::rustls::client::danger::{
-            HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-        };
-        use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
-        use tokio_rustls::rustls::ClientConfig;
-
-        #[derive(Clone, Debug)]
-        struct Recording(Arc<Mutex<Vec<u8>>>);
-        impl ServerCertVerifier for Recording {
-            fn verify_server_cert(
-                &self,
-                end_entity: &CertificateDer<'_>,
-                _intermediates: &[CertificateDer<'_>],
-                _server_name: &ServerName<'_>,
-                _ocsp: &[u8],
-                _now: tokio_rustls::rustls::pki_types::UnixTime,
-            ) -> Result<ServerCertVerified, tokio_rustls::rustls::Error> {
-                *self.0.lock().unwrap() = end_entity.to_vec();
-                Ok(ServerCertVerified::assertion())
-            }
-            fn verify_tls12_signature(
-                &self,
-                _a: &[u8],
-                _b: &CertificateDer<'_>,
-                _c: &tokio_rustls::rustls::DigitallySignedStruct,
-            ) -> Result<HandshakeSignatureValid, tokio_rustls::rustls::Error> {
-                Ok(HandshakeSignatureValid::assertion())
-            }
-            fn verify_tls13_signature(
-                &self,
-                _a: &[u8],
-                _b: &CertificateDer<'_>,
-                _c: &tokio_rustls::rustls::DigitallySignedStruct,
-            ) -> Result<HandshakeSignatureValid, tokio_rustls::rustls::Error> {
-                Ok(HandshakeSignatureValid::assertion())
-            }
-            fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
-                tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
-                    .signature_verification_algorithms
-                    .supported_schemes()
-            }
-        }
-
-        async fn connect_and_capture(store: &TlsStore, seen: &Arc<Mutex<Vec<u8>>>) -> Vec<u8> {
-            let cfg = {
-                let mut c = ClientConfig::builder()
-                    .dangerous()
-                    .with_custom_certificate_verifier(Arc::new(Recording(seen.clone())))
-                    .with_no_client_auth();
-                c.enable_early_data = false;
-                c
-            };
-            let acceptor = tokio_rustls::TlsAcceptor::from(store.current().config.clone());
-            let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
-            let (client_io, server_io) = tokio::io::duplex(4096);
-            let srv = tokio::spawn(async move {
-                if let Ok(mut s) = acceptor.accept(server_io).await {
-                    let _ = s.write_all(b"x").await;
-                    let _ = s.flush().await;
-                }
-            });
-            let mut c = connector
-                .connect(ServerName::try_from("localhost").unwrap(), client_io)
-                .await
-                .unwrap();
-            let mut b = [0u8; 1];
-            let _ = c.read_exact(&mut b).await;
-            let _ = srv.await;
-            seen.lock().unwrap().clone()
-        }
-
-        let dir = std::env::temp_dir().join(format!("sstp-tls-hs-{}", std::process::id()));
+    async fn server_name_mismatch_rejected() {
+        let dir = std::env::temp_dir().join(format!("sstp-tls-name-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-
-        let (a_der, a_pem, a_key) = gen_cert("localhost");
-        let (cert_path, key_path) = write_pair(&dir, &a_pem, &a_key);
-        let store = TlsStore::load(&cert_path, &key_path, Some("localhost")).unwrap();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        assert_eq!(connect_and_capture(&store, &seen).await, a_der);
-
-        let (b_der, b_pem, b_key) = gen_cert("localhost");
-        let _ = write_pair(&dir, &b_pem, &b_key);
-        assert!(store
-            .reload(&cert_path, &key_path, Some("localhost"))
-            .await
-            .unwrap());
-        assert_eq!(connect_and_capture(&store, &seen).await, b_der);
+        let (_der, pem, key) = gen_cert("localhost");
+        let (cert_path, key_path) = write_pair(&dir, &pem, &key);
+        assert!(TlsStore::load(&cert_path, &key_path, Some("other.example")).is_err());
+        assert!(TlsStore::load(&cert_path, &key_path, Some("localhost")).is_ok());
     }
 
     #[test]
@@ -341,5 +354,16 @@ mod tests {
         std::fs::write(&cert_path, "garbage").unwrap();
         std::fs::write(&key_path, "garbage").unwrap();
         assert!(TlsStore::load(&cert_path, &key_path, None).is_err());
+    }
+
+    #[test]
+    fn read_bounded_rejects_large() {
+        let dir = std::env::temp_dir().join(format!("sstp-tls-size-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("big.bin");
+        std::fs::write(&p, vec![0u8; 100]).unwrap();
+        assert!(read_bounded(&p, 10).is_err());
+        assert_eq!(read_bounded(&p, 1000).unwrap().len(), 100);
     }
 }

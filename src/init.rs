@@ -211,8 +211,11 @@ fn build_tls(opts: &InitOptions) -> Result<(String, String, Option<Vec<u8>>), St
             let ca_key = KeyPair::generate().map_err(|e| format!("ca key: {e}"))?;
             let mut ca_params = CertificateParams::new(Vec::<String>::new())
                 .map_err(|e| format!("ca params: {e}"))?;
-            ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            // Forbid intermediate CA issuance (pathlen 0) and set an explicit window.
+            ca_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
             ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+            ca_params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+            ca_params.not_after = rcgen::date_time_ymd(2035, 1, 1);
             let ca_cert = ca_params
                 .self_signed(&ca_key)
                 .map_err(|e| format!("ca self-sign: {e}"))?;
@@ -226,6 +229,8 @@ fn build_tls(opts: &InitOptions) -> Result<(String, String, Option<Vec<u8>>), St
                 KeyUsagePurpose::KeyEncipherment,
             ];
             sp.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+            sp.not_before = rcgen::date_time_ymd(2020, 1, 1);
+            sp.not_after = rcgen::date_time_ymd(2035, 1, 1);
             let server_cert = sp
                 .signed_by(&server_key, &issuer)
                 .map_err(|e| format!("server sign: {e}"))?;
@@ -425,5 +430,48 @@ mod tests {
         let info = generate(&o).unwrap();
         assert!(info.test_ca_path.is_none());
         assert!(info.cert_path.exists());
+    }
+
+    #[tokio::test]
+    async fn test_cert_verifies_with_normal_client() {
+        // T24 evidence: a normal rustls client (full verification, no dangerous
+        // verifier) trusts test-ca.crt and validates the server name.
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
+        use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+        let d = tmp();
+        let info = generate(&opts(&d, CertMode::Test)).unwrap();
+
+        let ca_der = std::fs::read(info.test_ca_path.as_ref().unwrap()).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(ca_der))
+            .expect("test CA is a valid anchor");
+        let client_cfg = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+        let store =
+            crate::tls::TlsStore::load(&info.cert_path, &info.key_path, Some("localhost")).unwrap();
+        let acceptor = TlsAcceptor::from(store.current().config.clone());
+        let connector = TlsConnector::from(Arc::new(client_cfg));
+
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let srv = tokio::spawn(async move {
+            let mut s = acceptor.accept(server_io).await.unwrap();
+            s.write_all(b"ok").await.unwrap();
+            s.flush().await.unwrap();
+        });
+        let mut c = connector
+            .connect(ServerName::try_from("localhost").unwrap(), client_io)
+            .await
+            .expect("normal verification succeeds");
+        let mut b = [0u8; 2];
+        c.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"ok");
+        let _ = srv.await;
     }
 }

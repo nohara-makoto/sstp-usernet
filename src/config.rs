@@ -3,7 +3,7 @@
 //! Unknown keys, out-of-range values, duplicates, and unreadable files are hard
 //! errors. Relative paths are resolved against the config file's directory.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -227,8 +227,9 @@ impl ResolvedConfig {
             return Err("network.mru must be 576..=65535".into());
         }
         for d in &raw.network.dns {
-            d.parse::<IpAddr>()
-                .map_err(|_| format!("invalid DNS address '{d}'"))?;
+            // IPv4-only design (v0.1).
+            d.parse::<Ipv4Addr>()
+                .map_err(|_| format!("invalid IPv4 DNS address '{d}'"))?;
         }
         match raw.network.nat.icmp_echo.as_str() {
             "auto" | "enabled" | "disabled" => {}
@@ -282,17 +283,36 @@ fn validate_pool(
     start: Ipv4Addr,
     end: Ipv4Addr,
 ) -> Result<(), String> {
-    if u32::from(start) > u32::from(end) {
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    let network = u32::from(subnet) & mask;
+    let broadcast = network | !mask;
+    let server = u32::from(server_ip);
+    let s = u32::from(start);
+    let e = u32::from(end);
+
+    if s > e {
         return Err("network.pool_start must be <= pool_end".into());
     }
-    if start == server_ip || end == server_ip {
-        return Err("pool must not include server_ip".into());
-    }
+    // server_ip must be a unicast host address within the subnet, not the
+    // network or broadcast address, and not inside the dynamic pool.
     if !same_subnet(server_ip, subnet, prefix) {
         return Err("server_ip must be within subnet".into());
     }
+    if server == network || server == broadcast {
+        return Err("server_ip must not be the network or broadcast address".into());
+    }
+    if server >= s && server <= e {
+        return Err("server_ip must not fall within the dynamic pool range".into());
+    }
     if !same_subnet(start, subnet, prefix) || !same_subnet(end, subnet, prefix) {
         return Err("pool must be within subnet".into());
+    }
+    if s == network || s == broadcast || e == network || e == broadcast {
+        return Err("pool must not include the network or broadcast address".into());
     }
     Ok(())
 }
@@ -412,5 +432,30 @@ max_tcp_per_client = 128
         );
         let p = write_tmp("pool", &body);
         assert!(ResolvedConfig::load(&p).is_err());
+    }
+
+    #[test]
+    fn server_ip_in_pool_rejected() {
+        let body = GOOD.replace("server_ip = \"10.100.0.1\"", "server_ip = \"10.100.0.150\"");
+        let p = write_tmp("srvpool", &body);
+        assert!(ResolvedConfig::load(&p).is_err());
+    }
+
+    #[test]
+    fn dns_must_be_ipv4() {
+        let body = GOOD.replace(
+            "dns = [\"1.1.1.1\", \"8.8.8.8\"]",
+            "dns = [\"2606:4700:4700::1111\"]",
+        );
+        let p = write_tmp("dns6", &body);
+        assert!(ResolvedConfig::load(&p).is_err());
+    }
+
+    #[test]
+    fn server_ip_network_or_broadcast_rejected() {
+        let net = GOOD.replace("server_ip = \"10.100.0.1\"", "server_ip = \"10.100.0.0\"");
+        assert!(ResolvedConfig::load(&write_tmp("net", &net)).is_err());
+        let bcast = GOOD.replace("server_ip = \"10.100.0.1\"", "server_ip = \"10.100.0.255\"");
+        assert!(ResolvedConfig::load(&write_tmp("bcast", &bcast)).is_err());
     }
 }

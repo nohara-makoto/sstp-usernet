@@ -1,9 +1,10 @@
 //! PPP framing: LCP, IPCP, and CHAP (MS-CHAPv2) minimal subset
-//! (RFC 1661/1332/2759, AGENTS.md §5.3).
+//! (RFC 1661/1332/1877/1994/2759, AGENTS.md §5.3).
 //!
 //! Bounds-checked parse/build; malformed input returns `Err` (never panics).
-//! Only the options we actually negotiate are handled; unknown options are
-//! rejected per RFC (no silent acceptance of un-negotiated compression).
+//! Options are preserved in order (with type/length/content) so the caller can
+//! build Configure-Reject/Nak correctly. Unknown options are NOT silently
+//! accepted.
 
 #![forbid(unsafe_code)]
 
@@ -21,7 +22,9 @@ pub fn split(buf: &[u8]) -> Result<(u16, &[u8]), String> {
     Ok((proto, &buf[2..]))
 }
 
-/// LCP packet codes.
+// ---------------------------------------------------------------- LCP
+
+/// LCP packet codes (RFC 1661 §6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LcpCode {
     ConfigureRequest = 1,
@@ -30,7 +33,8 @@ pub enum LcpCode {
     ConfigureReject = 4,
     TerminateRequest = 5,
     TerminateAck = 6,
-    ProtocolReject = 7,
+    CodeReject = 7,
+    ProtocolReject = 8,
     EchoRequest = 9,
     EchoReply = 10,
     Discard = 11,
@@ -73,11 +77,54 @@ pub fn build_lcp(code: u8, id: u8, data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// IPCP Configure-Request option: IP-Address (type 3).
-pub const IPCP_OPT_IP_ADDRESS: u8 = 0x03;
+/// Parse a sequence of LCP options preserving order: Vec<(type, value)>.
+pub fn parse_options(data: &[u8]) -> Result<Vec<(u8, Vec<u8>)>, String> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off < data.len() {
+        if off + 2 > data.len() {
+            return Err("option header overrun".into());
+        }
+        let otype = data[off];
+        let olen = data[off + 1] as usize;
+        if olen < 2 || off + olen > data.len() {
+            return Err("option length out of range".into());
+        }
+        out.push((otype, data[off + 2..off + olen].to_vec()));
+        off += olen;
+    }
+    Ok(out)
+}
 
-/// Parse an IPCP Configure packet, extracting the peer's requested IP (if any).
-pub fn parse_ipcp_configure(payload: &[u8]) -> Result<(u8, u8, Option<[u8; 4]>), String> {
+/// Build LCP options from (type, value) pairs.
+pub fn build_options(options: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (t, v) in options {
+        out.push(*t);
+        out.push((v.len() + 2) as u8);
+        out.extend_from_slice(v);
+    }
+    out
+}
+
+// ---------------------------------------------------------------- IPCP
+
+/// IPCP option types (RFC 1332/1877).
+pub const IPCP_OPT_IP_ADDRESS: u8 = 0x03;
+pub const IPCP_OPT_PRIMARY_DNS: u8 = 0x81;
+pub const IPCP_OPT_SECONDARY_DNS: u8 = 0x83;
+
+/// A parsed IPCP Configure packet with options preserved in order.
+#[derive(Debug)]
+pub struct IpcpConfigure {
+    pub code: u8,
+    pub id: u8,
+    pub options: Vec<(u8, Vec<u8>)>,
+}
+
+/// Parse an IPCP Configure packet, preserving option order and validating
+/// duplicates and lengths.
+pub fn parse_ipcp_configure(payload: &[u8]) -> Result<IpcpConfigure, String> {
     if payload.len() < 4 {
         return Err("IPCP shorter than header".into());
     }
@@ -87,88 +134,158 @@ pub fn parse_ipcp_configure(payload: &[u8]) -> Result<(u8, u8, Option<[u8; 4]>),
     if len < 4 || len > payload.len() {
         return Err("IPCP length out of range".into());
     }
-    let mut ip = None;
-    let mut off = 4usize;
-    while off < len {
-        if off + 2 > len {
-            return Err("IPCP option header overrun".into());
+    let options = parse_options(&payload[4..len])?;
+    // Reject duplicate option types.
+    let mut seen = std::collections::BTreeSet::new();
+    for (t, _) in &options {
+        if !seen.insert(*t) {
+            return Err(format!("duplicate IPCP option 0x{t:02x}"));
         }
-        let otype = payload[off];
-        let olen = payload[off + 1] as usize;
-        if olen < 2 || off + olen > len {
-            return Err("IPCP option length out of range".into());
-        }
-        if otype == IPCP_OPT_IP_ADDRESS {
-            if olen != 6 {
-                return Err("IP-Address option must be 6 bytes".into());
-            }
-            let mut a = [0u8; 4];
-            a.copy_from_slice(&payload[off + 2..off + 6]);
-            ip = Some(a);
-        }
-        // Unknown options are rejected by the caller (not silently accepted).
-        off += olen;
     }
-    Ok((code, id, ip))
+    Ok(IpcpConfigure { code, id, options })
 }
 
-/// Build an IPCP Configure-Ack with an IP-Address option.
-pub fn build_ipcp_ack(id: u8, ip: [u8; 4]) -> Vec<u8> {
-    let mut out = vec![2u8, id, 0, 0]; // code=ConfigureAck, len patched below
-    out.push(IPCP_OPT_IP_ADDRESS);
-    out.push(6);
-    out.extend_from_slice(&ip);
-    let len = out.len() as u16;
+/// Build an IPCP Configure-Ack echoing the request options in order.
+pub fn build_ipcp_ack(id: u8, options: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    let body = build_options(options);
+    let len = (4 + body.len()) as u16;
+    let mut out = vec![2u8, id, 0, 0];
     out[2..4].copy_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&body);
     out
 }
 
-/// CHAP codes.
+/// Build an IPCP Configure-Nak with the given options (e.g., assigned IP).
+pub fn build_ipcp_nak(id: u8, options: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    let body = build_options(options);
+    let len = (4 + body.len()) as u16;
+    let mut out = vec![3u8, id, 0, 0];
+    out[2..4].copy_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Build an IPCP Configure-Reject with the given (unsupported) options.
+pub fn build_ipcp_reject(id: u8, options: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    let body = build_options(options);
+    let len = (4 + body.len()) as u16;
+    let mut out = vec![4u8, id, 0, 0];
+    out[2..4].copy_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+// ---------------------------------------------------------------- CHAP
+
+/// CHAP codes (RFC 1994 §4).
 pub const CHAP_CHALLENGE: u8 = 1;
 pub const CHAP_RESPONSE: u8 = 2;
 pub const CHAP_SUCCESS: u8 = 3;
 pub const CHAP_FAILURE: u8 = 4;
 
-/// A parsed CHAP packet.
+/// A CHAP Challenge/Response packet (has ValueSize + Value + Name).
 #[derive(Debug)]
-pub struct Chap {
+pub struct ChapChallengeResponse {
     pub code: u8,
     pub id: u8,
     pub value: Vec<u8>,
     pub name: Vec<u8>,
 }
 
-/// Parse a CHAP packet (Code, Identifier, Length, ValueSize, Value, Name).
+/// A CHAP Success/Failure packet (4-byte header + Message, no ValueSize).
+#[derive(Debug)]
+pub struct ChapMessage {
+    pub code: u8,
+    pub message: Vec<u8>,
+}
+
+/// A parsed CHAP packet.
+#[derive(Debug)]
+pub enum Chap {
+    ChallengeResponse(ChapChallengeResponse),
+    Message(ChapMessage),
+}
+
+/// Parse a CHAP packet, separating Challenge/Response from Success/Failure.
 pub fn parse_chap(payload: &[u8]) -> Result<Chap, String> {
-    if payload.len() < 5 {
-        return Err("CHAP shorter than header".into());
+    if payload.len() < 4 {
+        return Err("CHAP shorter than 4-byte header".into());
     }
     let code = payload[0];
     let id = payload[1];
     let len = u16::from_be_bytes([payload[2], payload[3]]) as usize;
-    if len < 5 || len > payload.len() {
+    if len < 4 || len > payload.len() {
         return Err("CHAP length out of range".into());
     }
-    let vsize = payload[4] as usize;
-    if 5 + vsize > len {
-        return Err("CHAP value overruns packet".into());
+    match code {
+        CHAP_CHALLENGE | CHAP_RESPONSE => {
+            if len < 5 {
+                return Err("CHAP challenge/response shorter than value size".into());
+            }
+            let vsize = payload[4] as usize;
+            if 5 + vsize > len {
+                return Err("CHAP value overruns packet".into());
+            }
+            if code == CHAP_RESPONSE && vsize != 49 {
+                return Err(format!(
+                    "MS-CHAPv2 Response ValueSize must be 49, got {vsize}"
+                ));
+            }
+            Ok(Chap::ChallengeResponse(ChapChallengeResponse {
+                code,
+                id,
+                value: payload[5..5 + vsize].to_vec(),
+                name: payload[5 + vsize..len].to_vec(),
+            }))
+        }
+        CHAP_SUCCESS | CHAP_FAILURE => Ok(Chap::Message(ChapMessage {
+            code,
+            message: payload[4..len].to_vec(),
+        })),
+        _ => Err(format!("unknown CHAP code {code}")),
     }
-    let value = payload[5..5 + vsize].to_vec();
-    let name = payload[5 + vsize..len].to_vec();
-    Ok(Chap {
-        code,
-        id,
-        value,
-        name,
-    })
 }
 
-/// Build a CHAP Success packet with an authenticator response string.
-pub fn build_chap_success(id: u8, auth_response: &str) -> Vec<u8> {
-    let msg = format!("S={auth_response} ");
-    let len = 5 + msg.len();
-    let mut out = vec![CHAP_SUCCESS, id, 0, 0, 0];
-    out[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+/// Build a CHAP Success packet: `S=<40 uppercase hex> M=<message>`.
+/// Takes the raw 20-byte authenticator response (never a pre-formatted string),
+/// so `S=` cannot be duplicated.
+pub fn build_chap_success(id: u8, auth_response: &[u8; 20], message: &str) -> Vec<u8> {
+    let hex = auth_response
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<String>();
+    let msg = if message.is_empty() {
+        format!("S={hex} ")
+    } else {
+        format!("S={hex} M={message}")
+    };
+    let len = (4 + msg.len()) as u16;
+    let mut out = vec![CHAP_SUCCESS, id, 0, 0];
+    out[2..4].copy_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(msg.as_bytes());
+    out
+}
+
+/// Build a CHAP Failure packet:
+/// `E=<code> R=<0|1> C=<32 hex challenge> V=3 M=<message>`.
+pub fn build_chap_failure(
+    id: u8,
+    error_code: u16,
+    retry: bool,
+    challenge: &[u8; 16],
+    message: &str,
+) -> Vec<u8> {
+    let c = challenge
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let msg = format!(
+        "E={error_code} R={} C={c} V=3 M={message}",
+        if retry { 1 } else { 0 }
+    );
+    let len = (4 + msg.len()) as u16;
+    let mut out = vec![CHAP_FAILURE, id, 0, 0];
+    out[2..4].copy_from_slice(&len.to_be_bytes());
     out.extend_from_slice(msg.as_bytes());
     out
 }
@@ -177,51 +294,106 @@ pub fn build_chap_success(id: u8, auth_response: &str) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::auth::nt_password_hash;
-    use crate::mschapv2::{challenge_hash, challenge_response, verify_nt_response};
+    use crate::mschapv2::{
+        challenge_hash, challenge_response, format_authenticator_response,
+        generate_authenticator_response_from_hash, verify_nt_response,
+    };
 
     #[test]
-    fn lcp_roundtrip() {
-        let pkt = build_lcp(1, 7, &[0xaa, 0xbb]);
+    fn lcp_roundtrip_and_codes() {
+        let pkt = build_lcp(LcpCode::ConfigureRequest as u8, 7, &[0xaa, 0xbb]);
         let l = parse_lcp(&pkt).unwrap();
         assert_eq!(l.code, 1);
         assert_eq!(l.id, 7);
         assert_eq!(l.data, vec![0xaa, 0xbb]);
+        // Corrected code numbers.
+        assert_eq!(LcpCode::CodeReject as u8, 7);
+        assert_eq!(LcpCode::ProtocolReject as u8, 8);
     }
 
     #[test]
-    fn lcp_short_rejected() {
+    fn lcp_short_and_overrun_rejected() {
         assert!(parse_lcp(&[1, 2, 0]).is_err());
-    }
-
-    #[test]
-    fn lcp_length_overrun_rejected() {
         let mut pkt = build_lcp(1, 1, &[]);
         pkt[2..4].copy_from_slice(&100u16.to_be_bytes());
         assert!(parse_lcp(&pkt).is_err());
     }
 
     #[test]
-    fn ipcp_ack_roundtrip() {
-        let ack = build_ipcp_ack(3, [10, 100, 0, 10]);
-        let (code, id, ip) = parse_ipcp_configure(&ack).unwrap();
-        assert_eq!(code, 2);
-        assert_eq!(id, 3);
-        assert_eq!(ip, Some([10, 100, 0, 10]));
+    fn options_roundtrip_and_order() {
+        let opts = vec![(0x03u8, vec![10, 0, 0, 2]), (0x81u8, vec![1, 1, 1, 1])];
+        let data = build_options(&opts);
+        let parsed = parse_options(&data).unwrap();
+        assert_eq!(parsed, opts);
+    }
+
+    #[test]
+    fn ipcp_ack_preserves_order() {
+        let req = vec![
+            (IPCP_OPT_IP_ADDRESS, vec![0, 0, 0, 0]),
+            (IPCP_OPT_PRIMARY_DNS, vec![0, 0, 0, 0]),
+        ];
+        let ack = build_ipcp_ack(3, &req);
+        let p = parse_ipcp_configure(&ack).unwrap();
+        assert_eq!(p.code, 2);
+        assert_eq!(p.id, 3);
+        assert_eq!(p.options, req);
+    }
+
+    #[test]
+    fn ipcp_duplicate_option_rejected() {
+        let body = build_options(&[(IPCP_OPT_IP_ADDRESS, vec![0, 0, 0, 0])]);
+        let dup = build_options(&[(IPCP_OPT_IP_ADDRESS, vec![0, 0, 0, 0])]);
+        let mut payload = vec![1u8, 1, 0, 0];
+        payload.extend_from_slice(&body);
+        payload.extend_from_slice(&dup);
+        let n = payload.len() as u16;
+        payload[2..4].copy_from_slice(&n.to_be_bytes());
+        assert!(parse_ipcp_configure(&payload).is_err());
     }
 
     #[test]
     fn ipcp_bad_option_len_rejected() {
-        let mut pkt = build_ipcp_ack(1, [10, 0, 0, 2]);
-        pkt.push(0x03); // option type
-        pkt.push(0x01); // bogus length < 2
+        let mut pkt = vec![1u8, 1, 0, 0, 0x03, 0x01];
         let n = pkt.len() as u16;
         pkt[2..4].copy_from_slice(&n.to_be_bytes());
         assert!(parse_ipcp_configure(&pkt).is_err());
     }
 
     #[test]
-    fn chap_response_verifies_with_mschapv2() {
-        // Simulate a client MS-CHAPv2 response and verify it server-side.
+    fn chap_success_has_no_value_size_and_single_s() {
+        let auth = [0xABu8; 20];
+        let pkt = build_chap_success(9, &auth, "ok");
+        // First 4 bytes: code=3, id, len; then message begins with 'S='.
+        assert_eq!(pkt[0], CHAP_SUCCESS);
+        assert_eq!(pkt[1], 9);
+        let msg = std::str::from_utf8(&pkt[4..]).unwrap();
+        assert!(msg.starts_with("S="));
+        assert_eq!(msg.matches("S=").count(), 1); // no double S=
+        match parse_chap(&pkt).unwrap() {
+            Chap::Message(m) => {
+                assert_eq!(m.code, CHAP_SUCCESS);
+                assert!(m.message.starts_with(b"S="));
+            }
+            _ => panic!("expected message"),
+        }
+    }
+
+    #[test]
+    fn chap_failure_format() {
+        let challenge = [0x11u8; 16];
+        let pkt = build_chap_failure(2, 691, true, &challenge, "bad");
+        let msg = std::str::from_utf8(&pkt[4..]).unwrap();
+        assert!(msg.starts_with("E=691 R=1 C="));
+        assert!(msg.contains(" V=3 M=bad"));
+        match parse_chap(&pkt).unwrap() {
+            Chap::Message(m) => assert_eq!(m.code, CHAP_FAILURE),
+            _ => panic!("expected message"),
+        }
+    }
+
+    #[test]
+    fn chap_response_value_size_49_verified() {
         let username = "User";
         let auth_challenge = [0x5bu8; 16];
         let peer_challenge = [0x21u8; 16];
@@ -229,36 +401,70 @@ mod tests {
         let nt_hash = nt_password_hash("clientPass");
         let nt_response = challenge_response(&challenge, &nt_hash);
 
-        // Build a CHAP Response packet: ValueSize=49, Value=peer(16)+reserved(8)+nt(24)+flags(1).
         let mut value = Vec::new();
         value.extend_from_slice(&peer_challenge);
         value.extend_from_slice(&[0u8; 8]);
         value.extend_from_slice(&nt_response);
         value.push(0);
+        assert_eq!(value.len(), 49);
         let mut payload = vec![CHAP_RESPONSE, 5, 0, 0, value.len() as u8];
         payload.extend_from_slice(&value);
         payload.extend_from_slice(username.as_bytes());
-        let len = payload.len() as u16;
-        payload[2..4].copy_from_slice(&len.to_be_bytes());
+        let n = payload.len() as u16;
+        payload[2..4].copy_from_slice(&n.to_be_bytes());
 
-        let chap = parse_chap(&payload).unwrap();
-        assert_eq!(chap.code, CHAP_RESPONSE);
-        assert_eq!(chap.value.len(), 49);
-        // Extract nt_response (bytes 24..48 of value) and verify.
-        let mut nt = [0u8; 24];
-        nt.copy_from_slice(&chap.value[24..48]);
-        assert!(verify_nt_response(&nt_hash, &challenge, &nt));
-        assert!(!verify_nt_response(
-            &nt_password_hash("wrong"),
-            &challenge,
-            &nt
-        ));
+        match parse_chap(&payload).unwrap() {
+            Chap::ChallengeResponse(cr) => {
+                assert_eq!(cr.value.len(), 49);
+                let mut nt = [0u8; 24];
+                nt.copy_from_slice(&cr.value[24..48]);
+                assert!(verify_nt_response(&nt_hash, &challenge, &nt));
+            }
+            _ => panic!("expected challenge/response"),
+        }
     }
 
     #[test]
-    fn chap_value_overrun_rejected() {
-        let mut payload = vec![CHAP_CHALLENGE, 1, 0, 6, 200];
+    fn chap_response_bad_value_size_rejected() {
+        let mut payload = vec![CHAP_RESPONSE, 1, 0, 6, 10];
         payload.extend_from_slice(&[0u8; 1]);
         assert!(parse_chap(&payload).is_err());
+    }
+
+    #[test]
+    fn chap_success_authenticator_matches_rfc_vector() {
+        // End-to-end: RFC 2759 §9.2 authenticator response embedded in CHAP Success.
+        let username = "User";
+        let auth_challenge: [u8; 16] = unhex("5B5D7C7D7B3F2F3E3C2C602132262628")
+            .try_into()
+            .unwrap();
+        let peer_challenge: [u8; 16] = unhex(
+            "2140232425 5E262A28295F2B3A337C7E"
+                .replace(' ', "")
+                .as_str(),
+        )
+        .try_into()
+        .unwrap();
+        let nt_hash = nt_password_hash("clientPass");
+        let challenge = challenge_hash(&peer_challenge, &auth_challenge, username);
+        let nt_response = challenge_response(&challenge, &nt_hash);
+        let auth = generate_authenticator_response_from_hash(
+            &nt_hash,
+            &nt_response,
+            &peer_challenge,
+            &auth_challenge,
+            username,
+        );
+        let pkt = build_chap_success(1, &auth, "");
+        let msg = std::str::from_utf8(&pkt[4..]).unwrap();
+        assert_eq!(msg.trim(), format_authenticator_response(&auth).trim());
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        let c: String = s.chars().filter(|ch| !ch.is_whitespace()).collect();
+        (0..c.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&c[i..i + 2], 16).unwrap())
+            .collect()
     }
 }

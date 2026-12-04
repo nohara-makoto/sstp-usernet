@@ -98,6 +98,23 @@ pub fn format_nt_hash(hash: &[u8; NT_HASH_LEN]) -> String {
     hex::encode(hash)
 }
 
+/// Fill a fixed-size buffer with OS cryptographic randomness.
+pub fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut out = [0u8; N];
+    getrandom::fill(&mut out).expect("OS cryptographic RNG");
+    out
+}
+
+/// A fresh 16-byte MS-CHAPv2 peer challenge.
+pub fn random_peer_challenge() -> [u8; 16] {
+    random_bytes::<16>()
+}
+
+/// A fresh 32-byte SSTP Crypto Binding nonce.
+pub fn random_nonce() -> [u8; 32] {
+    random_bytes::<32>()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

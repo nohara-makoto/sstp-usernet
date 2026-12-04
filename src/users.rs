@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::auth::{parse_nt_hash, validate_username};
 use crate::config::ResolvedConfig;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct User {
     pub nt_hash: String,
@@ -17,6 +17,17 @@ pub struct User {
     pub enabled: bool,
     #[serde(default)]
     pub ip: Option<String>,
+}
+
+/// Debug that never exposes the NT hash (password-equivalent material).
+impl std::fmt::Debug for User {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("User")
+            .field("nt_hash", &"<redacted>")
+            .field("enabled", &self.enabled)
+            .field("ip", &self.ip)
+            .finish()
+    }
 }
 
 fn default_enabled() -> bool {
@@ -51,7 +62,25 @@ impl UsersFile {
                     return Err(format!("user '{name}': fixed ip equals server_ip"));
                 }
                 if !same_subnet(addr, cfg.subnet, cfg.subnet_prefix) {
-                    return Err(format!("user '{name}': fixed ip {addr} not in subnet"));
+                    return Err(format!("user '{name}': fixed ip not in subnet"));
+                }
+                // Reject network/broadcast addresses.
+                let mask = if cfg.subnet_prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - cfg.subnet_prefix)
+                };
+                let network = u32::from(cfg.subnet) & mask;
+                let broadcast = network | !mask;
+                let a = u32::from(addr);
+                if a == network || a == broadcast {
+                    return Err(format!("user '{name}': fixed ip is network/broadcast"));
+                }
+                // Fixed IPs must be excluded from the dynamic pool.
+                if a >= u32::from(cfg.pool_start) && a <= u32::from(cfg.pool_end) {
+                    return Err(format!(
+                        "user '{name}': fixed ip {addr} falls within the dynamic pool"
+                    ));
                 }
                 if let Some(prev) = used_ips.get(&addr) {
                     return Err(format!(
@@ -179,5 +208,42 @@ extra = 1
     #[test]
     fn pathbuf_typecheck() {
         let _ = PathBuf::new();
+    }
+
+    #[test]
+    fn fixed_ip_in_pool_rejected() {
+        let u = users(
+            r#"
+[users.alice]
+nt_hash = "44ebba8d5312b8d611474411f56989ae"
+ip = "10.100.0.150"
+"#,
+        );
+        assert!(u.validate(&cfg()).is_err());
+    }
+
+    #[test]
+    fn fixed_ip_network_rejected() {
+        let u = users(
+            r#"
+[users.alice]
+nt_hash = "44ebba8d5312b8d611474411f56989ae"
+ip = "10.100.0.0"
+"#,
+        );
+        assert!(u.validate(&cfg()).is_err());
+    }
+
+    #[test]
+    fn debug_redacts_nt_hash() {
+        let u = users(
+            r#"
+[users.alice]
+nt_hash = "44ebba8d5312b8d611474411f56989ae"
+"#,
+        );
+        let dbg = format!("{:?}", u);
+        assert!(!dbg.contains("44ebba8d"));
+        assert!(dbg.contains("redacted"));
     }
 }

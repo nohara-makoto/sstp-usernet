@@ -12,7 +12,7 @@
 | フェーズ | 条件 | 状態 | 根拠 |
 | --- | --- | --- | --- |
 | Phase 0 | rustls標準暗号＋smoltcp系＋Ping Socket＋認証情報生成＋証明書生成を同一バイナリにリンクしmuslで実行。実APIを呼ぶ。 | **PASS** | `phase0-selftest` 11/11 PASS。static-pie, no PT_INTERP/DT_NEEDED, ldd=statically linked（2026-12-04） |
-| Phase 1 | TUNなしで生IP TCP/UDP中継、Ping可/不可の縮退 | **PASS** | `phase1-poc` 3/3 PASS（UDP往復・TCPハンドシェイク+中継・ICMP環境縮退）。static muslで実行（2026-12-04）。実ICMP Echoは BLOCKED |
+| Phase 1 | TUNなしで生IP TCP/UDP中継、Ping可/不可の縮退 | **PASS**（PoC） | `phase1-poc` 3/3。ただしTCPはOS→仮想方向のみ実証。**双方向・half-close・timeout・複数フロー・ACL・リソース回収は別途未達（PENDING）** |
 | Phase 2 | RFC2759/3079 テストベクトル、hash-password | **PASS** | 13 lib + phase2 統合テスト PASS（musl target でも実行）。PTYで hash-password の TOML と T18 ハッシュ一致を確認（2026-12-04） |
 | Phase 3 | 制御フレーム正常/異常、分割入力、再送、init、証明書世代 | **進行中** | config/check-config/TLS世代入替/init 完了。SSTP/PPP/serve は PENDING |
 | Phase 4 | 内部IP転送、分岐、詐称/重複拒否、切断時クリーンアップ | PENDING | 未着手 |
@@ -27,7 +27,7 @@
 | T01 | RFC2759 ChallengeHash/NTResponse/Authenticator Response | **PASS** | `mschapv2::tests::rfc2759_9_2_*` が §9.2 の値と一致（Challenge D02E4386..., NT-Response 82309ECD..., Auth S=407A5589...） |
 | T02 | RFC3079 鍵導出、MS-SSTP Compound MAC | **PASS** | `mppe` が RFC3079 §3.5.3（MasterKey/SendStartKey）一致。`crypto_binding` が MS-SSTP 例の SHA256/SHA1 Compound MAC 一致 |
 | T03 | 誤パスワード/無効ユーザー/認証前IPv4/誤Nonce・証明書・MAC拒否 | **PASS**（認証部分） | `verify_nt_response`/`verify_authenticator_response`/`verify_compound_mac_*` の改竄・誤鍵拒否を確認。認証前IPv4拒否は Phase 3/4 |
-| T04 | HTTP/SSTP/PPP 分割・結合・短文・長さ矛盾・状態違反でpanicなし | **PASS** | `sstp`/`ppp` テスト：短文・長さ超過・属性/オプション異常・重複CL・誤method・CHAP値超過を Err で拒否。状態順序は serve 配線後 |
+| T04 | HTTP/SSTP/PPP 分割・結合・短文・長さ矛盾・状態違反でpanicなし | **PASS** | `sstp`/`ppp` テスト：4Bヘッダ/12bit長/属性境界・HTTP(1.1/method/URI/CL/TE)・CHAP/LCP/IPCP異常を Err で拒否。**独立固定ベクタ**（MS-SSTP 112B Call Connected）で解析＋MAC検証。状態順序は serve 配線後 |
 | T05 | 仮想IP重複/詐称/未割当/TTL/フラグメント/MTU/内部無効化 | PENDING | Phase 4 |
 | T06 | 内部TCP/UDP/ICMP Echoが外部ソケット非生成で目的端末へ | PENDING | Phase 1/4 |
 | T07 | 外部TCP connect/転送/half-close/拒否/timeout、UDP複数フロー/期限 | PENDING | Phase 1 |
@@ -47,10 +47,10 @@
 | T21 | Windows標準SSTPでCLI生成認証、誤パスワード拒否、変更後失効 | BLOCKED | Windows実機なし |
 | T22 | init 全既定+必須のみで完全生成、既定一致、秘密非表示 | **PASS** | PTY で既定＋alice/clientPass → 5ファイル生成・check-config OK・秘密非表示・ネットワーク非使用 |
 | T23 | init 出力先既存/空/リンク/書込不可/途中失敗/取消で安全終了 | **PASS** | 既存dir拒否・既存ファイル不変（単体）。書込不可/取消/中断は PENDING 一部 |
-| T24 | testモードCA/サーバー証明書 別鍵・SAN・EKU・期間・連鎖 | **PASS** | 別鍵・鍵一致・連鎖を `TlsStore::load` で検証。CA秘密鍵非出力 |
+| T24 | testモードCA/サーバー証明書 別鍵・SAN・EKU・期間・連鎖 | **PASS** | 別鍵・鍵一致・連鎖＋x509-parserで SAN/ServerAuth EKU/有効期間を検証。CA秘密鍵非出力、CAは Constrained(0) |
 | T25 | existingモード 有効PEM読込/コピー/元不変/秘密最小権限 | **PASS** | `existing_mode_copies_pair`。元不変・0600 |
 | T26 | 生成構成でWindows接続、既存信頼CA必須、テストCA結果記録 | BLOCKED | Windows実機なし |
-| T27 | 証明書A→B更新で新規=B, 既存=A継続, Crypto Binding分離, 再開拒否 | **PASS**（証明書世代） | `tls::tests::new_connections_use_reloaded_generation` が LIVE ハンドシェイクで A→B を確認。Crypto Binding 分離は SSTP 実装後 |
+| T27 | 証明書A→B更新で新規=B, 既存=A継続, Crypto Binding分離, 再開拒否 | **PASS**（証明書世代＋再開無効） | `new_connections_use_reloaded_generation` が A→B を確認。resumption 無効（NoServerSessionStorage）で再開拒否。通常検証クライアント試験（T24）追加。A/B Crypto Binding 分離は serve 配線後 |
 | T28 | 証明書のみ/鍵のみ/不一致/破損/消失/サイズ/期限/名前/途中 で旧世代維持 | **PASS**（主要部） | 鍵破損で reload Err・旧世代維持。他ケースは Phase 3 残 |
 | T29 | 同一mtime/サイズ変更, 上書き, rename, リンク切替, 重複監視なし | **PASS**（内容比較） | SHA-256 内容比較（mtime非依存）。rename/リンク切替は Phase 3 残 |
 | T30 | 有効組なし初回拒否, 期限切れで新規拒否, 更新後再接続, init/checkは監視非起動 | **PASS**（初期拒否） | `no_valid_pair_fails_initial_load`。期限切れ新規拒否は Phase 3 残 |

@@ -45,3 +45,6 @@ pub mod sstp;
 
 /// PPP framing: LCP, IPCP, CHAP (RFC 1661/1332/2759).
 pub mod ppp;
+
+/// Session network-ready gate (AGENTS.md §5.4).
+pub mod session;
