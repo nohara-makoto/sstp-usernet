@@ -72,12 +72,26 @@ impl Drop for Usernet {
 }
 
 /// Spawn a NAT for one session. `tx` delivers outbound PPP frames (0x0021+IPv4).
+///
+/// `local_recv_mru` is the largest IPv4 packet the server can receive (its
+/// advertised receive MRU); `peer_recv_mru` is the largest IPv4 packet the
+/// client can receive (the MRU it advertised). The netstack interface MTU is
+/// the smaller of the two (both already capped to
+/// [`crate::router::SSTP_MAX_IPV4`]) so neither direction can emit a packet the
+/// peer cannot receive. The maximum UDP payload is the MTU minus the IPv4 (20)
+/// and UDP (8) headers.
 pub fn spawn(
     cfg: &ResolvedConfig,
     acl: Arc<Acl>,
     tx: mpsc::Sender<Vec<u8>>,
+    local_recv_mru: usize,
+    peer_recv_mru: usize,
 ) -> Result<Usernet, String> {
-    let mtu = cfg.raw.network.mru.min(1400);
+    let mtu = local_recv_mru
+        .min(peer_recv_mru)
+        .min(crate::router::SSTP_MAX_IPV4);
+    // IPv4 (20) + UDP (8) headers are part of the MTU.
+    let udp_payload_max = mtu.saturating_sub(28);
     let (stack, runner, udp, tcp) = StackBuilder::default()
         .enable_tcp(true)
         .enable_udp(true)
@@ -159,7 +173,7 @@ pub fn spawn(
         let grace = Duration::from_secs(2);
         let rx = stop_rx.clone();
         managers.spawn(async move {
-            udp_relay(udp, acl2, max_udp, idle, mtu, grace, rx).await;
+            udp_relay(udp, acl2, max_udp, idle, udp_payload_max, grace, rx).await;
         });
     }
     Ok(Usernet {
@@ -325,7 +339,7 @@ async fn udp_relay(
     acl: Arc<Acl>,
     max: usize,
     idle: Duration,
-    mtu: usize,
+    payload_max: usize,
     grace: Duration,
     mut stop: watch::Receiver<bool>,
 ) {
@@ -362,7 +376,7 @@ async fn udp_relay(
             let wtx2 = wtx.clone();
             let stop2 = stop.clone();
             children.spawn(async move {
-                udp_flow_task(key, gen, sock, rx, wtx2, idle, mtu, stop2).await
+                udp_flow_task(key, gen, sock, rx, wtx2, idle, payload_max, stop2).await
             });
         }
         // Reap finished flows (non-blocking).
@@ -385,17 +399,29 @@ async fn udp_relay(
                     }
                     let key = (src, dst);
                     if let Some(e) = flows.get(&key) {
-                        // Existing flow: enqueue (drop if the bound is full).
+                        // Existing flow: enqueue. A full per-flow queue drops
+                        // only this datagram (try_send), never the flow itself,
+                        // so an existing flow is not destroyed by queue pressure.
                         let _ = e.tx.try_send(payload);
                     } else {
                         if flows.len() >= max {
                             continue; // at capacity: reject the new flow
+                        }
+                        // Re-confirm stop right before creating the OS socket,
+                        // after the last .await point (R08b §5).
+                        if *stop.borrow() {
+                            continue;
                         }
                         let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
                         let sock = match OsUdp::bind("0.0.0.0:0").await {
                             Ok(s) => s,
                             Err(_) => continue,
                         };
+                        // Re-check stop after bind, before connect, so a stop
+                        // that arrived during bind does not leak a socket.
+                        if *stop.borrow() {
+                            continue;
+                        }
                         if sock.connect(dst).await.is_err() {
                             continue;
                         }
@@ -428,12 +454,14 @@ async fn udp_flow_task(
     mut wrx: mpsc::Receiver<Vec<u8>>,
     wtx: mpsc::Sender<(Vec<u8>, SocketAddr, SocketAddr)>,
     idle: Duration,
-    mtu: usize,
+    payload_max: usize,
     mut stop: watch::Receiver<bool>,
 ) -> FlowEnd {
     let (src, dst) = key;
-    // One byte larger than the max valid reply so truncation is detectable.
-    let mut buf = vec![0u8; mtu + 1];
+    // One byte larger than the max valid UDP payload so truncation is
+    // detectable. `payload_max` already excludes the IPv4 (20) and UDP (8)
+    // headers, which are part of the interface MTU.
+    let mut buf = vec![0u8; payload_max + 1];
     let mut last = Instant::now();
     loop {
         let idle_dur = idle.saturating_sub(last.elapsed());
@@ -449,8 +477,9 @@ async fn udp_flow_task(
                 None => break,
             },
             r = sock.recv(&mut buf) => match r {
-                // Deliver only datagrams that fit (not truncated).
-                Ok(n) if n <= mtu => {
+                // Deliver only datagrams that fit (not truncated). A larger
+                // reply is dropped, never forwarded as a truncated datagram.
+                Ok(n) if n <= payload_max => {
                     if wtx.try_send((buf[..n].to_vec(), dst, src)).is_err() {
                         break;
                     }

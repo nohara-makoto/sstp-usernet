@@ -166,6 +166,30 @@ pub async fn setup_udp(
     .await
 }
 
+/// Override `server.max_clients`, `limits.max_udp_per_client`,
+/// `limits.udp_idle_timeout_sec`, and `network.mru`.
+#[allow(clippy::too_many_arguments)]
+pub async fn setup_mru_udp(
+    max_clients: usize,
+    max_udp_per_client: usize,
+    udp_idle_timeout_sec: usize,
+    mru: usize,
+    external_access: bool,
+    allow_cidrs: &[&str],
+) -> (Env, ServerHandle) {
+    setup_patch(
+        &[
+            ("max_clients", max_clients),
+            ("max_udp_per_client", max_udp_per_client),
+            ("udp_idle_timeout_sec", udp_idle_timeout_sec),
+            ("mru", mru),
+        ],
+        external_access,
+        allow_cidrs,
+    )
+    .await
+}
+
 async fn setup_patch(
     overrides: &[(&str, usize)],
     external_access: bool,
@@ -232,6 +256,18 @@ async fn setup_patch(
 }
 
 pub async fn handshake(env: &Env, username: &str, password: &str) -> (Client, Ipv4Addr) {
+    handshake_with_mru(env, username, password, None).await
+}
+
+/// Like [`handshake`], but advertises a specific PPP LCP receive MRU (option
+/// type 1) in the client's Configure-Request. `None` sends no MRU option (the
+/// server then applies its RFC 1661 default of 1500 for the peer receive MRU).
+pub async fn handshake_with_mru(
+    env: &Env,
+    username: &str,
+    password: &str,
+    mru: Option<u16>,
+) -> (Client, Ipv4Addr) {
     let ca = std::fs::read(&env.ca).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(ca)).unwrap();
@@ -278,11 +314,20 @@ pub async fn handshake(env: &Env, username: &str, password: &str) -> (Client, Ip
 
     let (_p1, lcp1d) = read_ppp(&mut tls).await;
     let lcp1 = p::parse_lcp(&lcp1d).unwrap();
+    // Advertise our receive MRU (option type 1) when requested.
+    let lcp_opts: Vec<u8> = match mru {
+        Some(m) => {
+            let mut o = vec![1u8, 4u8];
+            o.extend_from_slice(&m.to_be_bytes());
+            o
+        }
+        None => Vec::new(),
+    };
     send_data(
         &mut tls,
         &ppp(
             p::PROTO_LCP,
-            &p::build_lcp(p::LcpCode::ConfigureRequest as u8, 9, &[]).unwrap(),
+            &p::build_lcp(p::LcpCode::ConfigureRequest as u8, 9, &lcp_opts).unwrap(),
         ),
     )
     .await;

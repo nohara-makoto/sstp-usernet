@@ -413,13 +413,13 @@ async fn connection(
 
     // ---- PPP LCP / MS-CHAPv2 / Crypto Binding / IPCP (R03-05) ----
     state = State::Ppp;
-    let (gate, reservation) = ppp_negotiate(
+    let (gate, reservation, mru) = ppp_negotiate(
         &mut tls, &mut buf, deadline, users, cfg, &gen, &nonce, &reg, &alloc, closing,
     )
     .await?;
     state = State::Open;
     let _ = state;
-    run_session(tls, buf, router, reservation, gate, cfg, notify).await
+    run_session(tls, buf, router, reservation, gate, mru, cfg, notify).await
 }
 
 /// Established session: register with the router and forward IPv4 frames.
@@ -437,6 +437,7 @@ async fn run_session(
     router: Arc<crate::router::Router>,
     reservation: crate::session::Reservation,
     mut gate: crate::session::SessionGate,
+    mru: MruSet,
     cfg: &ResolvedConfig,
     notify: Arc<Notify>,
 ) -> Result<(), String> {
@@ -450,11 +451,19 @@ async fn run_session(
     // External relay is only available when `external_access` is enabled. When
     // disabled, no NAT (and therefore no external OS socket) is ever created.
     let mut nat = if cfg.raw.network.external_access {
-        Some(crate::usernet::spawn(cfg, acl.clone(), tx.clone())?)
+        Some(crate::usernet::spawn(
+            cfg,
+            acl.clone(),
+            tx.clone(),
+            mru.local_recv_mru,
+            mru.peer_recv_mru,
+        )?)
     } else {
         None
     };
-    let reg = router.register(sid, ip, tx)?;
+    // The router enforces this session's advertised receive MRU (peer_recv_mru)
+    // on every packet delivered to it.
+    let reg = router.register(sid, ip, mru.peer_recv_mru, tx)?;
     let (mut rh, mut wh) = tokio::io::split(tls);
     let mut writer = AbortOnDrop(tokio::spawn(async move {
         while let Some(ppp) = rx.recv().await {
@@ -636,8 +645,30 @@ fn ppp(proto: u16, payload: &[u8]) -> Vec<u8> {
     f
 }
 
+/// The per-session MRU values negotiated during LCP (AGENTS.md §5.3/§6.2).
+///
+/// - `local_recv_mru`: the largest IPv4 packet the **server** can receive (the
+///   receive MRU it advertised to the client).
+/// - `peer_recv_mru`: the largest IPv4 packet the **client** can receive (the
+///   receive MRU the client advertised).
+///
+/// Both are capped to [`crate::router::SSTP_MAX_IPV4`]. The receive direction
+/// of each side is bounded by its own advertised MRU; a packet is only
+/// forwarded to a session if it fits that session's advertised MRU.
+#[derive(Debug, Clone, Copy)]
+struct MruSet {
+    local_recv_mru: usize,
+    peer_recv_mru: usize,
+}
+
+/// LCP option type 1 = Maximum-Receive-Unit (RFC 1661 §4.2).
+const LCP_OPT_MRU: u8 = 1;
+/// RFC 1661 default MRU when the peer does not advertise one.
+const DEFAULT_PEER_MRU: usize = 1500;
+
 /// LCP + MS-CHAPv2 + Call Connected (Crypto Binding) + IPCP.
-/// Returns the (fully-gated) session gate and the reservation.
+/// Returns the (fully-gated) session gate, the reservation, and the negotiated
+/// per-session MRU set.
 #[allow(clippy::too_many_arguments)]
 async fn ppp_negotiate(
     tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
@@ -650,14 +681,23 @@ async fn ppp_negotiate(
     reg: &Arc<crate::session::SessionRegistry>,
     alloc: &crate::session::IpAllocator,
     closing: Arc<AtomicBool>,
-) -> Result<(crate::session::SessionGate, crate::session::Reservation), String> {
+) -> Result<
+    (
+        crate::session::SessionGate,
+        crate::session::Reservation,
+        MruSet,
+    ),
+    String,
+> {
     use crate::ppp as p;
 
     // ---- LCP: both-side Configure ----
-    // Server Configure-Request (MRU option type 1).
-    let mru = cfg.raw.network.mru as u16;
+    // Server Configure-Request (MRU option type 1). The advertised receive MRU
+    // is capped to the SSTP frame capacity so we never promise more than we can
+    // receive.
+    let local_recv_mru = cfg.raw.network.mru.min(crate::router::SSTP_MAX_IPV4);
     let mut lcp_opts = vec![1u8, 4u8];
-    lcp_opts.extend_from_slice(&mru.to_be_bytes());
+    lcp_opts.extend_from_slice(&(local_recv_mru as u16).to_be_bytes());
     // Authentication-Protocol: CHAP (0xC223), algorithm MS-CHAPv2 (0x81).
     lcp_opts.extend_from_slice(&[0x03, 0x05, 0xC2, 0x23, 0x81]);
     write_data(
@@ -675,7 +715,26 @@ async fn ppp_negotiate(
     if client_lcp.code != p::LcpCode::ConfigureRequest as u8 {
         return Err("expected LCP Configure-Request".into());
     }
-    let _ = p::parse_options(&client_lcp.data)?;
+    let client_opts = p::parse_options(&client_lcp.data)?;
+    // Peer receive MRU: the largest IPv4 packet the client can receive. Default
+    // to the RFC 1661 value if the client did not advertise one, and cap to the
+    // SSTP frame capacity.
+    let peer_recv_mru = client_opts
+        .iter()
+        .find(|(t, _)| *t == LCP_OPT_MRU)
+        .and_then(|(_, v)| {
+            if v.len() >= 2 {
+                Some(u16::from_be_bytes([v[0], v[1]]) as usize)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(DEFAULT_PEER_MRU)
+        .min(crate::router::SSTP_MAX_IPV4);
+    let mru = MruSet {
+        local_recv_mru,
+        peer_recv_mru,
+    };
     write_data(
         tls,
         &ppp(
@@ -926,7 +985,7 @@ async fn ppp_negotiate(
         .with_ipcp_opened()
         .with_unique_ip_reserved(reservation.alive_flag())
         .with_closing(closing);
-    Ok((gate, reservation))
+    Ok((gate, reservation, mru))
 }
 
 fn zero_mac_112(raw: &[u8]) -> Result<Vec<u8>, String> {

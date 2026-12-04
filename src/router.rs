@@ -15,11 +15,23 @@ use std::sync::{Arc, Mutex};
 use netstack_smoltcp::smoltcp::wire::{Icmpv4Message, Icmpv4Packet, Ipv4Packet};
 use tokio::sync::mpsc;
 
-/// Per-session endpoint: the session id, its assigned IP, and a channel to
-/// deliver outbound PPP frames to that session's SSTP stream.
+/// Maximum IPv4 packet size that can be carried in one SSTP data frame.
+///
+/// An SSTP data packet is a 4-byte SSTP header + a PPP frame, and a PPP frame
+/// is a 2-byte Protocol Field + the IPv4 packet (AGENTS.md §5.2, MS-SSTP
+/// §2.2.1). With the 12-bit SSTP length field (max 4095) this leaves
+/// 4095 - 4 - 2 = 4089 bytes for the IPv4 packet. No session may send or
+/// receive a larger IPv4 packet regardless of the configured MRU.
+pub const SSTP_MAX_IPV4: usize = 4089;
+
+/// Per-session endpoint: the session id, its assigned IP, the MRU it advertised
+/// (the largest IPv4 packet it can receive, already capped to
+/// [`SSTP_MAX_IPV4`]), and a channel to deliver outbound PPP frames to that
+/// session's SSTP stream.
 struct Endpoint {
     ip: Ipv4Addr,
     tx: mpsc::Sender<Vec<u8>>,
+    recv_mru: usize,
 }
 
 struct Inner {
@@ -35,7 +47,10 @@ pub struct Router {
     /// (assigned or not) and must never be relayed externally.
     subnet: (u32, u32),
     client_to_client: bool,
-    mru: usize,
+    /// The largest IPv4 packet the server itself can receive (the receive MRU
+    /// advertised to every client), capped to [`SSTP_MAX_IPV4`]. Inbound frames
+    /// from any session are validated against this.
+    local_recv_mru: usize,
 }
 
 /// Outcome of routing one inbound PPP frame (AGENTS.md §6.2, R07a).
@@ -74,7 +89,7 @@ impl Router {
         subnet: Ipv4Addr,
         subnet_prefix: u8,
         client_to_client: bool,
-        mru: usize,
+        local_recv_mru: usize,
     ) -> Arc<Self> {
         let mask = if subnet_prefix == 0 {
             0
@@ -89,7 +104,7 @@ impl Router {
             server_ip,
             subnet: (u32::from(subnet) & mask, mask),
             client_to_client,
-            mru,
+            local_recv_mru: local_recv_mru.min(SSTP_MAX_IPV4),
         })
     }
 
@@ -97,11 +112,16 @@ impl Router {
         self.server_ip
     }
 
-    /// Register a session endpoint. Errors on duplicate IP.
+    /// Register a session endpoint.
+    ///
+    /// `recv_mru` is the largest IPv4 packet this session can receive (the MRU
+    /// it advertised during LCP), capped to [`SSTP_MAX_IPV4`]. Errors on
+    /// duplicate IP.
     pub fn register(
         self: &Arc<Self>,
         sid: u64,
         ip: Ipv4Addr,
+        recv_mru: usize,
         tx: mpsc::Sender<Vec<u8>>,
     ) -> Result<Registration, String> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -112,7 +132,14 @@ impl Router {
             return Err("session id already registered".into());
         }
         g.by_ip.insert(ip, sid);
-        g.eps.insert(sid, Endpoint { ip, tx });
+        g.eps.insert(
+            sid,
+            Endpoint {
+                ip,
+                tx,
+                recv_mru: recv_mru.min(SSTP_MAX_IPV4),
+            },
+        );
         Ok(Registration {
             router: Arc::clone(self),
             session_id: sid,
@@ -154,7 +181,9 @@ impl Router {
         if ip.total_len() as usize != ipbuf.len() {
             return Route::Dropped;
         }
-        if ip.total_len() as usize > self.mru {
+        // Inbound limit: the source must obey the server's advertised receive
+        // MRU (and never exceed the SSTP frame capacity).
+        if ip.total_len() as usize > self.local_recv_mru {
             return Route::Dropped;
         }
         if ip.more_frags() || ip.frag_offset() != 0 {
@@ -233,13 +262,19 @@ impl Router {
         }
     }
 
+    /// Deliver an IPv4 packet to a session, enforcing that session's advertised
+    /// receive MRU. The packet is wrapped in a PPP Protocol Field (0x0021).
     fn deliver(&self, sid: u64, ip_packet: &[u8]) -> Result<(), String> {
         let tx = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.eps.get(&sid).map(|e| e.tx.clone())
+            g.eps.get(&sid).map(|e| (e.tx.clone(), e.recv_mru))
         };
         match tx {
-            Some(tx) => {
+            Some((tx, recv_mru)) => {
+                // The destination must be able to receive this packet.
+                if ip_packet.len() > recv_mru {
+                    return Err("packet exceeds session recv mru".into());
+                }
                 let mut ppp = 0x0021u16.to_be_bytes().to_vec();
                 ppp.extend_from_slice(ip_packet);
                 tx.try_send(ppp).map_err(|_| "queue full".to_string())
@@ -363,10 +398,10 @@ mod tests {
         let (txa, rxa) = mpsc::channel(8);
         let (txb, mut rxb) = mpsc::channel(8);
         let _ga = router
-            .register(1, Ipv4Addr::new(10, 100, 0, 10), txa)
+            .register(1, Ipv4Addr::new(10, 100, 0, 10), 1400, txa)
             .unwrap();
         let _gb = router
-            .register(2, Ipv4Addr::new(10, 100, 0, 11), txb)
+            .register(2, Ipv4Addr::new(10, 100, 0, 11), 1400, txb)
             .unwrap();
         let sid_a = 1u64;
         // Alice -> Bob UDP, TTL 64.
@@ -391,7 +426,7 @@ mod tests {
         let router = router(true);
         let (txa, mut rxa) = mpsc::channel(8);
         let _ga = router
-            .register(1, Ipv4Addr::new(10, 100, 0, 10), txa)
+            .register(1, Ipv4Addr::new(10, 100, 0, 10), 1400, txa)
             .unwrap();
         let req = ipv4_icmp_echo(Ipv4Addr::new(10, 100, 0, 10), SERVER, 64);
         assert!(matches!(router.route(1u64, &ppp(&req)), Route::Internal));
@@ -409,10 +444,10 @@ mod tests {
         let (txa, _rxa) = mpsc::channel(8);
         let (txb, mut rxb) = mpsc::channel(8);
         let _ga = router
-            .register(1, Ipv4Addr::new(10, 100, 0, 10), txa)
+            .register(1, Ipv4Addr::new(10, 100, 0, 10), 1400, txa)
             .unwrap();
         let _gb = router
-            .register(2, Ipv4Addr::new(10, 100, 0, 11), txb)
+            .register(2, Ipv4Addr::new(10, 100, 0, 11), 1400, txb)
             .unwrap();
         // Alice sends with a spoofed source 10.100.0.99.
         let pkt = ipv4_udp(
@@ -431,10 +466,10 @@ mod tests {
         let (txa, _rxa) = mpsc::channel(8);
         let (txb, mut rxb) = mpsc::channel(8);
         let _ga = router
-            .register(1, Ipv4Addr::new(10, 100, 0, 10), txa)
+            .register(1, Ipv4Addr::new(10, 100, 0, 10), 1400, txa)
             .unwrap();
         let _gb = router
-            .register(2, Ipv4Addr::new(10, 100, 0, 11), txb)
+            .register(2, Ipv4Addr::new(10, 100, 0, 11), 1400, txb)
             .unwrap();
         let pkt = ipv4_udp(
             Ipv4Addr::new(10, 100, 0, 10),
@@ -453,7 +488,7 @@ mod tests {
         let router = router(true);
         let (txa, _rxa) = mpsc::channel(8);
         let _ga = router
-            .register(1, Ipv4Addr::new(10, 100, 0, 10), txa)
+            .register(1, Ipv4Addr::new(10, 100, 0, 10), 1400, txa)
             .unwrap();
         // 10.100.0.200 is inside the virtual subnet but unassigned.
         let pkt = ipv4_udp(
@@ -470,7 +505,7 @@ mod tests {
         let router = router(true);
         let (txa, _rxa) = mpsc::channel(8);
         let _ga = router
-            .register(1, Ipv4Addr::new(10, 100, 0, 10), txa)
+            .register(1, Ipv4Addr::new(10, 100, 0, 10), 1400, txa)
             .unwrap();
         let pkt = ipv4_udp(
             Ipv4Addr::new(10, 100, 0, 10),
@@ -495,7 +530,7 @@ mod tests {
         let router = router(true);
         let (txa, _rxa) = mpsc::channel(8);
         let _ga = router
-            .register(1, Ipv4Addr::new(10, 100, 0, 10), txa)
+            .register(1, Ipv4Addr::new(10, 100, 0, 10), 1400, txa)
             .unwrap();
         let ext = Ipv4Addr::new(8, 8, 8, 8);
         let src = Ipv4Addr::new(10, 100, 0, 10);
@@ -542,7 +577,7 @@ mod tests {
         let router = router(true);
         let (txa, _rxa) = mpsc::channel(8);
         let _ga = router
-            .register(1, Ipv4Addr::new(10, 100, 0, 10), txa)
+            .register(1, Ipv4Addr::new(10, 100, 0, 10), 1400, txa)
             .unwrap();
         let sid = 1u64;
         drop(_ga);
@@ -557,7 +592,83 @@ mod tests {
         // IP can be re-registered by a new session.
         let (txb, _rxb) = mpsc::channel(8);
         assert!(router
-            .register(2, Ipv4Addr::new(10, 100, 0, 10), txb)
+            .register(2, Ipv4Addr::new(10, 100, 0, 10), 1400, txb)
             .is_ok());
+    }
+
+    #[tokio::test]
+    async fn per_session_recv_mru_forward() {
+        // Alice can receive 1400, Bob only 200. A 150-byte packet fits Bob; a
+        // 250-byte packet exceeds Bob's advertised MRU and must be dropped.
+        let router = router(true);
+        let (txa, _rxa) = mpsc::channel(8);
+        let (txb, mut rxb) = mpsc::channel(8);
+        let _ga = router
+            .register(1, Ipv4Addr::new(10, 100, 0, 10), 1400, txa)
+            .unwrap();
+        let _gb = router
+            .register(2, Ipv4Addr::new(10, 100, 0, 11), 200, txb)
+            .unwrap();
+        let a = Ipv4Addr::new(10, 100, 0, 10);
+        let b = Ipv4Addr::new(10, 100, 0, 11);
+
+        // 150-byte IPv4 packet (payload 122) -> forwarded.
+        let small = ipv4_udp(a, b, 64, &[0u8; 122]);
+        assert_eq!(small.len(), 150);
+        assert!(matches!(router.route(1u64, &ppp(&small)), Route::Internal));
+        assert!(rxb.try_recv().is_ok(), "small packet delivered");
+
+        // 250-byte IPv4 packet (payload 222) -> dropped for Bob.
+        let big = ipv4_udp(a, b, 64, &[0u8; 222]);
+        assert_eq!(big.len(), 250);
+        assert!(matches!(router.route(1u64, &ppp(&big)), Route::Dropped));
+        assert!(rxb.try_recv().is_err(), "oversized packet not delivered");
+    }
+
+    #[tokio::test]
+    async fn local_recv_mru_inbound_boundary() {
+        // local receive MRU = 1400: total 1400 accepted, 1401 dropped.
+        let router = Router::new(SERVER, SUBNET, 24, true, 1400);
+        let (txa, _rxa) = mpsc::channel(8);
+        let _ga = router
+            .register(1, Ipv4Addr::new(10, 100, 0, 10), 1400, txa)
+            .unwrap();
+        let ext = Ipv4Addr::new(8, 8, 8, 8);
+        let src = Ipv4Addr::new(10, 100, 0, 10);
+
+        let at = ipv4_udp(src, ext, 64, &[0u8; 1400 - 28]);
+        assert_eq!(at.len(), 1400);
+        assert!(matches!(
+            router.route(1u64, &ppp(&at)),
+            Route::External { .. }
+        ));
+
+        let over = ipv4_udp(src, ext, 64, &[0u8; 1401 - 28]);
+        assert_eq!(over.len(), 1401);
+        assert!(matches!(router.route(1u64, &ppp(&over)), Route::Dropped));
+    }
+
+    #[tokio::test]
+    async fn sstp_max_ipv4_boundary() {
+        // Config MRU 4095 is capped to SSTP_MAX_IPV4 (4089): total 4089 accepted,
+        // 4090 dropped (would not fit an SSTP data frame).
+        let router = Router::new(SERVER, SUBNET, 24, true, 4095);
+        let (txa, _rxa) = mpsc::channel(8);
+        let _ga = router
+            .register(1, Ipv4Addr::new(10, 100, 0, 10), 4089, txa)
+            .unwrap();
+        let ext = Ipv4Addr::new(8, 8, 8, 8);
+        let src = Ipv4Addr::new(10, 100, 0, 10);
+
+        let at = ipv4_udp(src, ext, 64, &[0u8; SSTP_MAX_IPV4 - 28]);
+        assert_eq!(at.len(), SSTP_MAX_IPV4);
+        assert!(matches!(
+            router.route(1u64, &ppp(&at)),
+            Route::External { .. }
+        ));
+
+        let over = ipv4_udp(src, ext, 64, &[0u8; SSTP_MAX_IPV4 + 1 - 28]);
+        assert_eq!(over.len(), SSTP_MAX_IPV4 + 1);
+        assert!(matches!(router.route(1u64, &ppp(&over)), Route::Dropped));
     }
 }

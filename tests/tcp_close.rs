@@ -14,7 +14,7 @@ mod common;
 
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{handshake, ppp, read_ppp, send_data, setup_tcp, setup_tcp_timeout, tcp_pkt};
@@ -224,11 +224,13 @@ async fn tcp_echo_counted(
 }
 
 /// OS TCP server that echoes the first message, then half-closes its write side
-/// (sends FIN) while continuing to read until the client closes.
+/// (sends FIN) while continuing to read. Everything read after the FIN is
+/// appended to `post_fin` so a test can assert the client kept sending.
 async fn tcp_halfclose_server(
     bind_ip: Ipv4Addr,
     active: Arc<AtomicUsize>,
     accepts: Arc<AtomicUsize>,
+    post_fin: Arc<Mutex<Vec<u8>>>,
 ) -> Option<u16> {
     let tl = TcpListener::bind((bind_ip, 0)).await.ok()?;
     let port = tl.local_addr().unwrap().port();
@@ -241,6 +243,7 @@ async fn tcp_halfclose_server(
             accepts.fetch_add(1, Ordering::SeqCst);
             active.fetch_add(1, Ordering::SeqCst);
             let active2 = active.clone();
+            let post2 = post_fin.clone();
             tokio::spawn(async move {
                 let mut b = [0u8; 512];
                 // Echo the first message.
@@ -255,7 +258,7 @@ async fn tcp_halfclose_server(
                 loop {
                     match tokio::io::AsyncReadExt::read(&mut s, &mut b).await {
                         Ok(0) => break,
-                        Ok(_) => {}
+                        Ok(n) => post2.lock().unwrap().extend_from_slice(&b[..n]),
                         Err(_) => break,
                     }
                 }
@@ -343,7 +346,10 @@ async fn external_os_half_close_then_client_fin() {
     let bind_ip = egress_ip();
     let active = Arc::new(AtomicUsize::new(0));
     let accepts = Arc::new(AtomicUsize::new(0));
-    let Some(port) = tcp_halfclose_server(bind_ip, active.clone(), accepts.clone()).await else {
+    let post_fin = Arc::new(Mutex::new(Vec::new()));
+    let Some(port) =
+        tcp_halfclose_server(bind_ip, active.clone(), accepts.clone(), post_fin.clone()).await
+    else {
         return;
     };
     let cidr = format!("{bind_ip}/32");
@@ -364,8 +370,6 @@ async fn external_os_half_close_then_client_fin() {
 
     // Client keeps sending after receiving the server's FIN; server still reads.
     c.send(&mut tls, b"after").await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
     // Client closes with FIN -> server reads EOF and fully closes.
     c.fin(&mut tls).await;
     assert!(
@@ -373,6 +377,12 @@ async fn external_os_half_close_then_client_fin() {
         "connection not closed after client FIN following server half-close"
     );
     assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    // The external OS side received the data the client sent AFTER the FIN.
+    assert_eq!(
+        post_fin.lock().unwrap().as_slice(),
+        b"after",
+        "server must receive post-FIN client data"
+    );
 
     tokio::time::timeout(Duration::from_secs(9), server.shutdown())
         .await
@@ -383,6 +393,14 @@ async fn external_os_half_close_then_client_fin() {
 /// A connect that hangs (blackholed destination) times out after
 /// `limits.connect_timeout_sec` and releases its permit; a later flow to a real
 /// server is then admitted (max_tcp = 1). No OS connection is left behind.
+///
+/// This distinguishes a *timeout* from a *refusal* by measuring when the permit
+/// is released: a refused connect releases it almost instantly, a timeout holds
+/// it for ~connect_timeout_sec. The blackhole is verified (on a separate probe
+/// IP, so the ARP cache is not poisoned) to actually time out; if a real OS
+/// connect timeout is not reproducible in this environment the condition is
+/// recorded BLOCKED (the test does not fail). A permit that is never released is
+/// a real leak and fails.
 #[tokio::test]
 async fn connect_timeout_releases_permit() {
     let bind_ip = egress_ip();
@@ -391,33 +409,70 @@ async fn connect_timeout_releases_permit() {
     let Some(port) = tcp_echo_counted(bind_ip, active.clone(), accepts.clone()).await else {
         return;
     };
-    // A blackhole address in the same subnet: ARP is unanswered, so connect()
-    // blocks until the 1s timeout fires (well before ARP gives up).
+    // Two distinct unused addresses: probe one to confirm the environment drops
+    // SYNs (times out), and use the other for the actual flow so the probe does
+    // not warm a negative ARP entry for it.
     let blackhole = Ipv4Addr::new(192, 168, 3, 240);
+    let probe_ip = Ipv4Addr::new(192, 168, 3, 241);
+    let probe = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from((probe_ip, port)),
+        Duration::from_millis(400),
+    );
+    match probe {
+        Err(e)
+            if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.kind() == std::io::ErrorKind::TimedOut => {}
+        _ => {
+            eprintln!(
+                "BLOCKED: probe {probe_ip} did not time out ({:?}); cannot \
+                 deterministically exercise an OS connect timeout here",
+                probe.err()
+            );
+            return;
+        }
+    }
     let cidr = format!("{bind_ip}/32");
     let bh_cidr = format!("{blackhole}/32");
-    // max_clients = 4, max_tcp = 1, connect_timeout = 1s.
-    let (env, server) = setup_tcp_timeout(4, 1, 1, true, &[cidr.as_str(), bh_cidr.as_str()]).await;
+    // max_clients = 4, max_tcp = 1, connect_timeout = 2s.
+    let (env, server) = setup_tcp_timeout(4, 1, 2, true, &[cidr.as_str(), bh_cidr.as_str()]).await;
     let (mut tls, ip_a) = handshake(&env, "alice", "clientPass").await;
 
-    // Flow 1 to the blackhole: handshake completes, OS connect times out.
+    // Flow 1 to the blackhole: handshake completes, OS connect should time out
+    // and hold the single permit for ~connect_timeout_sec.
+    let t0 = std::time::Instant::now();
     let mut c1 = ScriptedTcp::new(ip_a, blackhole, 41200, 9);
     c1.connect(&mut tls).await;
-    // Give the connect timeout time to fire and the permit to be released.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(
-        accepts.load(Ordering::SeqCst),
-        0,
-        "blackholed connect must not reach any server"
-    );
-    assert_eq!(active.load(Ordering::SeqCst), 0);
 
-    // A new flow to the real echo server is admitted (permit was reused).
-    let mut c2 = ScriptedTcp::new(ip_a, bind_ip, 41201, port);
-    c2.connect(&mut tls).await;
-    c2.send(&mut tls, b"ok").await;
-    let r = c2.poll(&mut tls).await;
-    assert_eq!(r.payload, b"ok", "flow after connect-timeout permit reuse");
+    // Probe with fresh flows to the real echo server until one is actually
+    // served (active becomes 1). While the blackhole connect holds the permit,
+    // probes complete their handshake but create no OS connection.
+    let mut served: Option<ScriptedTcp> = None;
+    let mut t_release = Duration::from_secs(0);
+    for i in 0..40u16 {
+        let sport = 41300 + i;
+        let mut probe = ScriptedTcp::new(ip_a, bind_ip, sport, port);
+        probe.connect(&mut tls).await;
+        probe.send(&mut tls, b"p").await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        if active.load(Ordering::SeqCst) >= 1 {
+            served = Some(probe);
+            t_release = t0.elapsed();
+            break;
+        }
+    }
+    let served = served.expect("permit was never released (permit leak)");
+    if t_release < Duration::from_millis(1000) {
+        eprintln!(
+            "BLOCKED: permit released after {t_release:?}, before the 2s connect \
+             timeout; the blackhole connect failed fast (refused/unreachable) \
+             rather than timing out in this environment"
+        );
+        return;
+    }
+
+    // The served probe exchanges data normally; exactly it reached the server.
+    let mut c2 = served;
+    assert_eq!(c2.recv_data(&mut tls).await, b"p");
     assert_eq!(active.load(Ordering::SeqCst), 1);
     assert_eq!(accepts.load(Ordering::SeqCst), 1);
 

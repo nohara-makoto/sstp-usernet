@@ -5,8 +5,8 @@
 > 秘密鍵）は絶対に記録しない。
 
 - 最終更新：2026-12-04
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a 完了、残: UDP MTU整合・認証試行制限・外部ICMP・T09/T10 全条件）**
-- 第3セッション（2026-12-04）R08a 完了（TCP FIN/half-close・connect timeout・上限超過の完全ハンドシェイク）。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R08a コミット。
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1 完了、残: R08b-2・認証試行制限・外部ICMP・T09/T10 全条件）**
+- 第3セッション（2026-12-04）R08a・R08b-1 完了。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R08b-1 コミット。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -408,6 +408,18 @@ Phase 1の限界（次段階で解消）：
 - **共通ヘルパ**: `tests/common/mod.rs` に `setup_tcp_timeout`（`limits.connect_timeout_sec` 上書き）を追加。
 - 実測: host/musl `cargo test` ok（lib 95 + tcp_close 5 + tcp_flow_limit 2 + udp_flow_limit 5 + session_teardown 9 + usernet 4 他）、clippy -D warnings clean、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、sha256 b19c0349…e5da（ライブラリ無変更のため同一）、phase0 11/11・phase1 3/3。
 - **PENDING（次工程）**: UDP payload 上限と MTU 整合、全タスク終了の厳密検証、未認証/キュー/認証試行制限、双方向/宛先 MRU、SSTP/PPP 制御、TLS 世代分離の完全版、外部ICMP、T09/T10 全条件。
+
+### 4aa. R08b-1 双方向MRU・MTU・UDPパケット境界の整合（2026-12-04）
+
+- **RFC/AGENTS確認**: RFC 1661(LCP MRU), RFC 1332/1877(IPCP), MS-SSTP §2.2.1(SSTP 4Bヘッダ+PPP), AGENTS §5.3/§6.2/§6.3。SSTP 12bit長さ上限4095 → IPv4実効上限 = 4095-4(SSTP)-2(PPP) = **4089** (`router::SSTP_MAX_IPV4`)。
+- **双方向MRU管理**: `serve::ppp_negotiate` がクライアント LCP ConfigReq の MRU オプション(type 1)を解析し `peer_recv_mru`(既定1500, 上限4089)を算出。サーバ広告は `local_recv_mru = min(config mru, 4089)`。`MruSet{local_recv_mru, peer_recv_mru}` を gate/reservation と共に返す。設定値だけで全セッションの送受信上限を決めない。
+- **Router**: セッション毎に `recv_mru`(=peer広告値)を保持。入方向は `local_recv_mru` で検証、転送先は `deliver()` で宛先 `recv_mru` を検証(超過は破棄)。自前フラグメント再構成なし。TTL/DF/frag/checksum は従来どおり破棄(ICMPエラー生成はv0.1対象外として記録)。
+- **usernet/netstack MTU**: `spawn(local_recv_mru, peer_recv_mru)` で `mtu = min(local, peer, 4089)`。UDP payload上限 = `mtu - 20(IPv4) - 8(UDP)`。受信バッファ = payload上限+1 で切り詰め検出、超過応答は配送しない。netstack-smoltcp 0.2.5 の `max_transmission_unit`(Medium::Ip=IP MTU)を確認済。
+- **UDP残課題**: idle期限延長を `udp_idle_extension` で独立試験(600ms間隔×3で同一OSソケット、1.3s空きで回収→新ソケット)。OSソケット生成直前に stop 再確認(bind前後)。キュー満杯は当該データグラムのみ破棄(フロー維持)を明示。
+- **R08a証拠補強**: `external_os_half_close_then_client_fin` で FIN後にクライアントが送ったデータをサーバ側で assert。`connect_timeout_releases_permit` で別IPの probe により実timeoutを検証、拒否/timeoutを時刻で区別、再現不可なら BLOCKED 記録(非失敗)、permit leak は失敗。
+- **試験**: router単体+3(`per_session_recv_mru_forward`, `local_recv_mru_inbound_boundary`, `sstp_max_ipv4_boundary`)。`tests/mru_mtu.rs` 6件(`udp_max_payload_boundary`, `udp_over_max_reply_not_truncated`, `udp_idle_extension`, `internal_forward_respects_dest_mru`, `external_reply_respects_client_mru`, `sstp_max_ipv4_roundtrip`)。共通 `handshake_with_mru`・`setup_mru_udp` 追加。
+- 実測: host/musl `cargo test` ok（lib 98 + mru_mtu 6 + tcp_close 5 + 他）、clippy -D warnings clean、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,232,672 bytes sha256 90e82850…ef28、phase0 11/11・phase1 3/3。
+- **PENDING（次工程 R08b-2）**: JoinSet異常終了・panic時のフロー情報回収、stack runner致命的異常のセッション伝播、強制終了時の全タスク回収の厳密検証、SSTP/PPP制御、認証試行制限、TLS世代分離の完全版、外部ICMP、T09/T10 全条件。
 
 ## 5. 未検証・BLOCKED
 
