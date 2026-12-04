@@ -306,6 +306,14 @@ Phase 1の限界（次段階で解消）：
 - 実測: host/musl test ok（acl 5 + 統合1含む）、clippy/fmt clean、musl static-pie 6,982,784B sha256 3d385704…0ca9、no PT_INTERP/DT_NEEDED。
 - **PENDING**: セッション単位netstack-smoltcp（usernet.rs）、外部TCP/UDP中継、実通信統合試験（usernet_integration.rs）、外部ICMP Echo、T07/T08/T09/T10。ループバック禁止の本番ACLを緩めない。試験環境に非ループバックIPv4が無ければBLOCKED記録。
 
+### 4q. R06b usernet結合（2026-12-04）
+
+- **環境**: 非ループバックIPv4 `192.168.3.230/24`（eth0）を確認。実OSソケット試験に使用可能。
+- **usernet.rs**: セッション単位 netstack-smoltcp（StackBuilder tcp/udp）。stack出力→PPP tx、外部ACL通過IPv4→stack、TCP中継（TcpListener→OS connect→copy_bidirectional）、UDP中継（ReadHalf/WriteHalf→OS UDP→応答）。bounded mpsc、runner所有権、Dropでabort。
+- **serve結合**: run_sessionで`Acl`＋`Usernet`生成。router.routeがErrの外部宛先を`external_dst`で判定しACL通過分のみnat.inject。
+- 実測: host/musl test ok、clippy/fmt clean、musl static-pie 7,122,048B sha256 24976067…616e、no PT_INTERP/DT_NEEDED、phase0 11/11。
+- **PENDING**: 外部TCP/UDPの実通信統合試験（`usernet_integration.rs`は作成したが外部中継がタイムアウト→未達のため未コミット）。usernet単体はコンパイル・リンク済み、ACL単体PASS。外部実通信のデバッグが必要。
+
 ## 5. 未検証・BLOCKED
 
 ### 4h. 独立レビュー R01 対応（2026-12-04）

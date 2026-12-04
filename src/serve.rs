@@ -9,6 +9,7 @@
 //! absolute handshake deadline bounds each connection, and accept errors back
 //! off to avoid a busy loop.
 
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -276,7 +277,7 @@ async fn connection(
     .await?;
     state = State::Open;
     let _ = state;
-    run_session(tls, buf, router, reservation, gate).await
+    run_session(tls, buf, router, reservation, gate, cfg).await
 }
 
 /// Established session: register with the router and forward IPv4 frames.
@@ -286,6 +287,7 @@ async fn run_session(
     router: Arc<crate::router::Router>,
     reservation: crate::session::Reservation,
     gate: crate::session::SessionGate,
+    cfg: &ResolvedConfig,
 ) -> Result<(), String> {
     if !gate.network_ready() {
         return Err("network not ready".into());
@@ -293,6 +295,8 @@ async fn run_session(
     let sid = reservation.session_id();
     let ip = reservation.ip;
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
+    let acl = Arc::new(crate::acl::Acl::new(cfg)?);
+    let nat = crate::usernet::spawn(cfg, acl.clone(), tx.clone())?;
     let reg = router.register(sid, ip, tx)?;
     let (mut rh, mut wh) = tokio::io::split(tls);
     let writer = tokio::spawn(async move {
@@ -314,7 +318,14 @@ async fn run_session(
         buf.drain(..consumed);
         match frame {
             Frame::Data(ppp) => {
-                let _ = router.route(sid, &ppp);
+                if router.route(sid, &ppp).is_err() {
+                    // Not internal/local; try external NAT if ACL allows.
+                    if let Some(dst) = external_dst(&ppp, ip) {
+                        if acl.is_external_allowed(dst) {
+                            let _ = nat.inject(ppp).await;
+                        }
+                    }
+                }
             }
             Frame::Control(c) => match c.msg_type {
                 MessageType::CallAbort | MessageType::CallDisconnect => break Ok(()),
@@ -325,6 +336,18 @@ async fn run_session(
     drop(reg);
     let _ = writer.await;
     res
+}
+
+fn external_dst(frame: &[u8], src_ip: Ipv4Addr) -> Option<Ipv4Addr> {
+    use netstack_smoltcp::smoltcp::wire::Ipv4Packet;
+    if frame.len() < 2 || u16::from_be_bytes([frame[0], frame[1]]) != 0x0021 {
+        return None;
+    }
+    let ip = Ipv4Packet::new_checked(&frame[2..]).ok()?;
+    if ip.src_addr() != src_ip {
+        return None;
+    }
+    Some(ip.dst_addr())
 }
 
 async fn read_frame_async<R: tokio::io::AsyncRead + Unpin>(

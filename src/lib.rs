@@ -57,3 +57,6 @@ pub mod router;
 
 /// External destination ACL (Phase 4b, AGENTS.md §7.1).
 pub mod acl;
+
+/// Per-session user-mode NAT (Phase 4b, AGENTS.md §6.3).
+pub mod usernet;
