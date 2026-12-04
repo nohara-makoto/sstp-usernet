@@ -179,11 +179,6 @@ impl SessionRegistry {
                 if g.by_ip.contains_key(&ip) {
                     return Err(format!("ip {ip} already in use"));
                 }
-                if (u32::from(ip) < allocator.start || u32::from(ip) > allocator.end)
-                    && !allocator.fixed.contains(&u32::from(ip))
-                {
-                    // fixed IPs outside the pool are allowed only if configured
-                }
                 ip
             }
             None => allocator
@@ -367,13 +362,38 @@ ip = "10.100.0.100"
 
     #[test]
     fn large_pool_does_not_expand() {
-        // A /8-sized pool must not allocate per-address memory.
-        let cfg = cfg("10.100.0.254");
+        // A /8-sized pool (~16M addresses) must not allocate per-address memory.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static M: AtomicU64 = AtomicU64::new(0);
+        let id = M.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("sstp-bigpool-{}-{}", std::process::id(), id));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("config.toml");
+        std::fs::write(
+            &p,
+            r#"
+[server]
+listen = "127.0.0.1:8443"
+max_clients = 4
+[tls]
+cert_file = "c.pem"
+key_file = "k.pem"
+[auth]
+users_file = "users.toml"
+[network]
+subnet = "10.0.0.0/8"
+server_ip = "10.0.0.1"
+pool_start = "10.0.0.100"
+pool_end = "10.255.255.254"
+"#,
+        )
+        .unwrap();
+        let cfg = ResolvedConfig::load(&p).unwrap();
         let users = users("");
         let alloc = IpAllocator::new(&cfg, &users).unwrap();
         assert_eq!(
             alloc.allocate_dynamic(&BTreeSet::new()),
-            Some(Ipv4Addr::new(10, 100, 0, 100))
+            Some(Ipv4Addr::new(10, 0, 0, 100))
         );
     }
 }

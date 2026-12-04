@@ -504,15 +504,18 @@ async fn ppp_negotiate(
     let assigned = reservation.ip;
 
     // ---- IPCP: both-side Configure, finite retries, absolute deadline ----
-    let mut ipcp_opts = vec![(p::IPCP_OPT_IP_ADDRESS, cfg.server_ip.octets().to_vec())];
-    for (i, d) in cfg.raw.network.dns.iter().enumerate() {
+    // Server Configure-Request carries only the server IP-Address; DNS is
+    // provided via Configure-Nak when the peer requests it (RFC 1877).
+    let ipcp_opts = vec![(p::IPCP_OPT_IP_ADDRESS, cfg.server_ip.octets().to_vec())];
+    let mut dns_opts: Vec<(u8, Vec<u8>)> = Vec::new();
+    for (i, d) in cfg.raw.network.dns.iter().take(2).enumerate() {
         if let Ok(ip) = d.parse::<std::net::Ipv4Addr>() {
             let t = if i == 0 {
                 p::IPCP_OPT_PRIMARY_DNS
             } else {
                 p::IPCP_OPT_SECONDARY_DNS
             };
-            ipcp_opts.push((t, ip.octets().to_vec()));
+            dns_opts.push((t, ip.octets().to_vec()));
         }
     }
     write_data(
@@ -551,17 +554,46 @@ async fn ppp_negotiate(
                             None
                         }
                     });
-                let reply = if req_ip == Some(assigned) {
+                let unknown = r.options.iter().any(|(t, _)| {
+                    *t != p::IPCP_OPT_IP_ADDRESS
+                        && *t != p::IPCP_OPT_PRIMARY_DNS
+                        && *t != p::IPCP_OPT_SECONDARY_DNS
+                });
+                let dns_req = r
+                    .options
+                    .iter()
+                    .filter(|(t, _)| {
+                        *t == p::IPCP_OPT_PRIMARY_DNS || *t == p::IPCP_OPT_SECONDARY_DNS
+                    })
+                    .count();
+                let dns_ok = dns_req == 0 || dns_req == dns_opts.len();
+                if unknown {
+                    let rej: Vec<(u8, Vec<u8>)> = r
+                        .options
+                        .iter()
+                        .filter(|(t, _)| {
+                            *t != p::IPCP_OPT_IP_ADDRESS
+                                && *t != p::IPCP_OPT_PRIMARY_DNS
+                                && *t != p::IPCP_OPT_SECONDARY_DNS
+                        })
+                        .cloned()
+                        .collect();
+                    client_ack_ok = false;
+                    write_data(tls, &ppp(p::PROTO_IPCP, &p::build_ipcp_reject(r.id, &rej)?))
+                        .await?;
+                } else if req_ip == Some(assigned) && dns_ok {
                     client_ack_ok = true;
-                    p::build_ipcp_ack(r.id, &r.options)?
+                    write_data(
+                        tls,
+                        &ppp(p::PROTO_IPCP, &p::build_ipcp_ack(r.id, &r.options)?),
+                    )
+                    .await?;
                 } else {
                     client_ack_ok = false;
-                    p::build_ipcp_nak(
-                        r.id,
-                        &[(p::IPCP_OPT_IP_ADDRESS, assigned.octets().to_vec())],
-                    )?
-                };
-                write_data(tls, &ppp(p::PROTO_IPCP, &reply)).await?;
+                    let mut nak = vec![(p::IPCP_OPT_IP_ADDRESS, assigned.octets().to_vec())];
+                    nak.extend(dns_opts.iter().cloned());
+                    write_data(tls, &ppp(p::PROTO_IPCP, &p::build_ipcp_nak(r.id, &nak)?)).await?;
+                }
             }
             _ => {}
         }
