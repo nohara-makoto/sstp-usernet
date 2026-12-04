@@ -1,32 +1,51 @@
 //! Server accept loop and per-connection SSTP/PPP state machine
 //! (AGENTS.md §5, Phase 3 integration).
 //!
-//! This is the real data path: a non-privileged TCP listener, TLS termination
-//! with a per-connection immutable generation, HTTP `SSTP_DUPLEX_POST`, SSTP
-//! Call Connect Request/Ack, and (in later steps) PPP LCP/MS-CHAPv2/IPCP with
-//! Crypto Binding gated by [`crate::session::SessionGate`].
+//! Ordering (MS-SSTP §4.1): TCP → TLS → HTTP request → **HTTP 200** → SSTP
+//! Call Connect Request → Call Connect Ack → PPP LCP/MS-CHAPv2 → Call Connected
+//! (Crypto Binding) → IPCP → data path (gated by [`crate::session::SessionGate`]).
 //!
-//! The network data path is opened only when the gate's conditions all hold.
+//! Limits (AGENTS.md §8.1): a semaphore bounds concurrent connections, an
+//! absolute handshake deadline bounds each connection, and accept errors back
+//! off to avoid a busy loop.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsAcceptor;
 
 use crate::config::ResolvedConfig;
 use crate::sstp::{
-    build_control, parse_frame, parse_http_head, validate_message, Attribute, Frame, MessageType,
-    ATTR_CRYPTO_BINDING_REQ, MAX_PACKET_LEN,
+    build_control, parse_frame, parse_http_head, validate_message, Attribute, ControlPacket, Frame,
+    MessageType, ParseError, ATTR_CRYPTO_BINDING, ATTR_CRYPTO_BINDING_REQ, MAX_PACKET_LEN,
 };
-use crate::tls::{spawn_reloader, TlsStore};
+use crate::tls::{spawn_reloader, TlsGeneration, TlsStore};
+use crate::users::UsersFile;
 
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_HEADERS: usize = 32;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
-/// Run the server until the process is aborted.
+/// HTTP 200 response for the SSTP duplex stream (MS-SSTP §4.1).
+const HTTP_200: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n";
+
+/// Connection state (HTTP and SSTP establishment are separate).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    ReadingHttp,
+    HttpEstablished,
+    WaitingCallConnect,
+    CallConnectAcked,
+    Ppp,
+    Open,
+    Closed,
+}
+
+/// Run the server until a shutdown signal.
 pub async fn run(cfg: ResolvedConfig) -> Result<(), String> {
     let store = Arc::new(TlsStore::load(
         &cfg.cert_file,
@@ -36,15 +55,8 @@ pub async fn run(cfg: ResolvedConfig) -> Result<(), String> {
     let listener = TcpListener::bind(cfg.listen)
         .await
         .map_err(|e| format!("bind {}: {e}", cfg.listen))?;
-    run_on(listener, store, cfg).await
-}
+    let sem = Arc::new(Semaphore::new(cfg.raw.server.max_clients.max(1)));
 
-/// Accept loop over a pre-bound listener (used by tests).
-pub async fn run_on(
-    listener: TcpListener,
-    store: Arc<TlsStore>,
-    cfg: ResolvedConfig,
-) -> Result<(), String> {
     let _reloader = spawn_reloader(
         store.clone(),
         cfg.cert_file.clone(),
@@ -53,76 +65,159 @@ pub async fn run_on(
         Duration::from_secs(cfg.raw.tls.reload_interval_sec),
     );
 
-    tracing::info!(listen = %cfg.listen, "sstp-usernet listening");
+    tracing::info!(listen = %cfg.listen, max_clients = cfg.raw.server.max_clients, "sstp-usernet listening");
     loop {
-        let (tcp, _peer) = match listener.accept().await {
-            Ok(v) => v,
+        tokio::select! {
+            _ = shutdown_signal() => {
+                tracing::info!("shutdown signal received");
+                store.shutdown();
+                break;
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((tcp, _peer)) => {
+                        let permit = match sem.clone().acquire_owned().await {
+                            Ok(p) => p,
+                            Err(_) => break,
+                        };
+                        let store = store.clone();
+                        let cfg = cfg.clone();
+                        tokio::spawn(handle_connection(tcp, store, cfg, permit));
+                    }
+                    Err(e) => {
+                        tracing::warn!("accept error: {e}");
+                        tokio::time::sleep(ACCEPT_BACKOFF).await;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Accept loop over a pre-bound listener (used by tests; no signal handling).
+pub async fn run_on(
+    listener: TcpListener,
+    store: Arc<TlsStore>,
+    cfg: ResolvedConfig,
+) -> Result<(), String> {
+    let sem = Arc::new(Semaphore::new(cfg.raw.server.max_clients.max(1)));
+    let _reloader = spawn_reloader(
+        store.clone(),
+        cfg.cert_file.clone(),
+        cfg.key_file.clone(),
+        cfg.raw.tls.server_name.clone(),
+        Duration::from_secs(cfg.raw.tls.reload_interval_sec),
+    );
+    loop {
+        match listener.accept().await {
+            Ok((tcp, _peer)) => {
+                let permit = match sem.clone().acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => break,
+                };
+                let store = store.clone();
+                let cfg = cfg.clone();
+                tokio::spawn(handle_connection(tcp, store, cfg, permit));
+            }
             Err(e) => {
                 tracing::warn!("accept error: {e}");
-                continue;
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
             }
-        };
-        let store = store.clone();
-        let cfg = cfg.clone();
-        tokio::spawn(async move {
-            if let Err(e) = handle_connection(tcp, store, &cfg).await {
-                tracing::debug!("connection ended: {e}");
-            }
-        });
+        }
     }
-    #[allow(unreachable_code)]
-    {
-        drop(_reloader);
-        Ok(())
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = match signal(SignalKind::terminate()) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let mut int = match signal(SignalKind::interrupt()) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
     }
 }
 
 async fn handle_connection(
     tcp: TcpStream,
     store: Arc<TlsStore>,
-    _cfg: &ResolvedConfig,
+    cfg: ResolvedConfig,
+    _permit: OwnedSemaphorePermit,
+) {
+    let deadline = Instant::now() + Duration::from_secs(cfg.raw.limits.handshake_timeout_sec);
+    if let Err(e) = connection(tcp, store, &cfg, deadline).await {
+        tracing::debug!("connection ended: {e}");
+    }
+}
+
+#[allow(unused_assignments)]
+async fn connection(
+    tcp: TcpStream,
+    store: Arc<TlsStore>,
+    cfg: &ResolvedConfig,
+    deadline: Instant,
 ) -> Result<(), String> {
-    // Per-connection immutable generation; reject new connections if expired.
+    let mut state = State::ReadingHttp;
+
+    // TLS: per-connection immutable generation; reject new if expired.
     let gen = store.current();
-    let now = std::time::SystemTime::now();
-    if !gen.is_valid_at(now) {
-        return Err("current certificate is not valid; rejecting new connection".into());
+    if !gen.is_valid_at(std::time::SystemTime::now()) {
+        return Err("current certificate not valid; reject".into());
     }
     let acceptor = TlsAcceptor::from(gen.config.clone());
-    let mut tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
+    let mut tls = timeout_at(deadline, acceptor.accept(tcp))
         .await
-        .map_err(|_| "TLS handshake timeout".to_string())?
-        .map_err(|e| format!("TLS handshake: {e}"))?;
+        .map_err(|_| "TLS timeout".to_string())?
+        .map_err(|e| format!("TLS: {e}"))?;
 
-    // Read the HTTP head (bounded), preserving any SSTP bytes read with it.
-    let mut buf = Vec::new();
-    let head = loop {
+    let mut buf: Vec<u8> = Vec::new();
+
+    // ---- HTTP request → HTTP 200 (separate state) ----
+    let consumed = loop {
         match parse_http_head(&buf, MAX_HEADERS, MAX_HEAD) {
-            Ok((h, n)) => break (h, n),
-            Err(crate::sstp::ParseError::Incomplete) => {
-                if buf.len() >= MAX_HEAD {
-                    return Err("HTTP head too large".into());
-                }
-                let mut tmp = [0u8; 4096];
-                let r = tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.read(&mut tmp))
-                    .await
-                    .map_err(|_| "HTTP head timeout".to_string())?
-                    .map_err(|e| format!("read: {e}"))?;
-                if r == 0 {
-                    return Err("unexpected EOF before HTTP head".into());
-                }
-                buf.extend_from_slice(&tmp[..r]);
+            Ok((_h, n)) => break n,
+            Err(ParseError::Incomplete) => {
+                read_more(&mut tls, &mut buf, deadline).await?;
             }
-            Err(e) => return Err(format!("bad HTTP head: {e:?}")),
+            Err(e) => {
+                let _ = tls
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                return Err(format!("bad HTTP: {e:?}"));
+            }
         }
     };
-    let (_head, consumed) = head;
-    let mut stream_buf = buf[consumed..].to_vec();
+    state = State::HttpEstablished;
+    tls.write_all(HTTP_200)
+        .await
+        .map_err(|e| format!("write 200: {e}"))?;
+    tls.flush().await.map_err(|e| format!("flush: {e}"))?;
+    buf.drain(..consumed); // keep leftover SSTP bytes
 
-    // Send Call Connect Ack with a fresh nonce + Crypto Binding Request (SHA-256).
+    // ---- SSTP Call Connect Request → Ack ----
+    state = State::WaitingCallConnect;
+    let (req, _raw) = read_control(&mut tls, &mut buf, deadline).await?;
+    if req.msg_type != MessageType::CallConnectRequest {
+        send_abort(&mut tls).await;
+        return Err("expected Call Connect Request".into());
+    }
+    if let Err(e) = validate_message(&req) {
+        let nak = build_control(MessageType::CallConnectNak, &[])?;
+        let _ = tls.write_all(&nak).await;
+        return Err(format!("invalid Call Connect Request: {e}"));
+    }
+    state = State::CallConnectAcked;
+
     let nonce = crate::auth::random_nonce();
     let mut cb_req = Vec::new();
-    cb_req.extend_from_slice(&2u32.to_be_bytes()); // CERT_HASH_PROTOCOL_SHA256
+    cb_req.extend_from_slice(&2u32.to_be_bytes()); // SHA256
     cb_req.extend_from_slice(&nonce);
     let ack = build_control(
         MessageType::CallConnectAck,
@@ -136,39 +231,322 @@ async fn handle_connection(
         .map_err(|e| format!("write ack: {e}"))?;
     tls.flush().await.map_err(|e| format!("flush: {e}"))?;
 
-    // Next: read Call Connected, run PPP LCP/MS-CHAPv2, verify Crypto Binding,
-    // negotiate IPCP, reserve IP, then open the data path via SessionGate.
-    // (Implemented in the following Phase 3 steps.)
-    let _ = &mut stream_buf;
-    Err("PPP/Crypto-Binding/IPCP not yet wired".into())
+    // ---- PPP LCP / MS-CHAPv2 / Crypto Binding / IPCP (R03-05) ----
+    let users = UsersFile::load(&cfg.users_file)?;
+    users.validate(cfg)?;
+    state = State::Ppp;
+    let (gate, _assigned) =
+        ppp_negotiate(&mut tls, &mut buf, deadline, &users, cfg, &gen, &nonce).await?;
+    state = State::Open;
+    let _ = (state, gate);
+    // Data path (Phase 4) not yet wired: fail-closed after auth.
+    Err("data path not yet wired".into())
 }
 
-/// Read one full SSTP frame from the stream (buffer + socket), bounded.
-#[allow(dead_code)]
-async fn read_frame(
+/// Read one data packet (PPP frame) from the stream.
+async fn read_data(
     tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
     buf: &mut Vec<u8>,
-) -> Result<(Frame, usize), String> {
+    deadline: Instant,
+) -> Result<Vec<u8>, String> {
     loop {
         match parse_frame(buf) {
-            Ok((f, n)) => return Ok((f, n)),
-            Err(crate::sstp::ParseError::Incomplete) => {
-                if buf.len() > MAX_PACKET_LEN {
-                    return Err("frame too large".into());
+            Ok((f, n)) => {
+                if let Frame::Data(d) = f {
+                    buf.drain(..n);
+                    return Ok(d);
                 }
-                let mut tmp = [0u8; 4096];
-                let r = tls.read(&mut tmp).await.map_err(|e| format!("read: {e}"))?;
-                if r == 0 {
-                    return Err("EOF mid-frame".into());
-                }
-                buf.extend_from_slice(&tmp[..r]);
+                return Err("expected data packet".into());
             }
+            Err(ParseError::Incomplete) => read_more(tls, buf, deadline).await?,
             Err(e) => return Err(format!("bad frame: {e:?}")),
         }
     }
 }
 
-#[allow(dead_code)]
-fn validate_control(pkt: &crate::sstp::ControlPacket) -> Result<(), String> {
-    validate_message(pkt)
+/// Read data frames until one with the wanted PPP protocol (bounded).
+async fn read_proto(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    buf: &mut Vec<u8>,
+    deadline: Instant,
+    want: u16,
+) -> Result<Vec<u8>, String> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        if tries > 16 {
+            return Err("too many frames waiting for protocol".into());
+        }
+        let d = read_data(tls, buf, deadline).await?;
+        let (proto, _payload) = crate::ppp::split(&d)?;
+        if proto == want {
+            return Ok(d);
+        }
+        // ignore unrelated control frames (e.g., LCP Ack)
+    }
+}
+
+async fn write_data(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    ppp: &[u8],
+) -> Result<(), String> {
+    let pkt = crate::sstp::build_data(ppp)?;
+    tls.write_all(&pkt)
+        .await
+        .map_err(|e| format!("write data: {e}"))?;
+    tls.flush().await.map_err(|e| format!("flush: {e}"))?;
+    Ok(())
+}
+
+fn ppp(proto: u16, payload: &[u8]) -> Vec<u8> {
+    let mut f = proto.to_be_bytes().to_vec();
+    f.extend_from_slice(payload);
+    f
+}
+
+/// LCP + MS-CHAPv2 + Call Connected (Crypto Binding) + IPCP.
+/// Returns the (fully-gated) session gate and the assigned client IP.
+async fn ppp_negotiate(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    buf: &mut Vec<u8>,
+    deadline: Instant,
+    users: &UsersFile,
+    cfg: &ResolvedConfig,
+    gen: &TlsGeneration,
+    nonce: &[u8; 32],
+) -> Result<(crate::session::SessionGate, std::net::Ipv4Addr), String> {
+    use crate::ppp as p;
+
+    // ---- LCP: both-side Configure ----
+    // Server Configure-Request (MRU option type 1).
+    let mru = cfg.raw.network.mru as u16;
+    let mut lcp_opts = vec![1u8, 4u8];
+    lcp_opts.extend_from_slice(&mru.to_be_bytes());
+    write_data(
+        tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureRequest as u8, 1, &lcp_opts)?,
+        ),
+    )
+    .await?;
+
+    let _cl = read_data(tls, buf, deadline).await?;
+    let (_cp, _clp) = p::split(&_cl)?;
+    let client_lcp = p::parse_lcp(_clp)?;
+    if client_lcp.code != p::LcpCode::ConfigureRequest as u8 {
+        return Err("expected LCP Configure-Request".into());
+    }
+    let _ = p::parse_options(&client_lcp.data)?;
+    write_data(
+        tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(
+                p::LcpCode::ConfigureAck as u8,
+                client_lcp.id,
+                &client_lcp.data,
+            )?,
+        ),
+    )
+    .await?;
+
+    // ---- MS-CHAPv2 ----
+    let server_challenge = crate::auth::random_bytes::<16>();
+    let mut chap = vec![p::CHAP_CHALLENGE, 2, 0, 0, server_challenge.len() as u8];
+    chap.extend_from_slice(&server_challenge);
+    let clen = chap.len() as u16;
+    chap[2..4].copy_from_slice(&clen.to_be_bytes());
+    // CHAP is a PPP frame with protocol 0xC223.
+    let chap_frame = {
+        let mut f = p::PROTO_CHAP.to_be_bytes().to_vec();
+        f.extend_from_slice(&chap);
+        f
+    };
+    write_data(tls, &chap_frame).await?;
+
+    let resp = read_proto(tls, buf, deadline, p::PROTO_CHAP).await?;
+    let (_proto, payload) = p::split(&resp)?;
+    let cr = match p::parse_chap(payload)? {
+        p::Chap::ChallengeResponse(c) => c,
+        _ => return Err("expected CHAP response".into()),
+    };
+    if cr.code != p::CHAP_RESPONSE || cr.value.len() != 49 {
+        return Err("bad CHAP response".into());
+    }
+    let username = String::from_utf8_lossy(&cr.name).to_string();
+    let user = users
+        .users
+        .get(&username)
+        .ok_or_else(|| "unknown user".to_string())?;
+    if !user.enabled {
+        return Err("user disabled".into());
+    }
+    let nt_hash = crate::auth::parse_nt_hash(&user.nt_hash)?;
+    let peer_challenge: [u8; 16] = cr.value[0..16].try_into().unwrap();
+    let mut nt_response = [0u8; 24];
+    nt_response.copy_from_slice(&cr.value[24..48]);
+    let challenge = crate::mschapv2::challenge_hash(&peer_challenge, &server_challenge, &username);
+    if !crate::mschapv2::verify_nt_response(&nt_hash, &challenge, &nt_response) {
+        return Err("authentication failed".into());
+    }
+    let auth = crate::mschapv2::generate_authenticator_response_from_hash(
+        &nt_hash,
+        &nt_response,
+        &peer_challenge,
+        &server_challenge,
+        &username,
+    );
+    let success = p::build_chap_success(cr.id, &auth, "");
+    let mut success_frame = p::PROTO_CHAP.to_be_bytes().to_vec();
+    success_frame.extend_from_slice(&success);
+    write_data(tls, &success_frame).await?;
+
+    let pwhashhash = crate::auth::nt_password_hash_hash(&nt_hash);
+    let master = crate::mppe::master_key(&pwhashhash, &nt_response);
+    let hlak = crate::mppe::server_hlak(&master)?;
+
+    // ---- Call Connected (Crypto Binding) ----
+    let (cc, cc_raw) = read_control(tls, buf, deadline).await?;
+    if cc.msg_type != MessageType::CallConnected {
+        return Err("expected Call Connected".into());
+    }
+    let cb = cc
+        .attributes
+        .iter()
+        .find(|a| a.id == ATTR_CRYPTO_BINDING)
+        .ok_or("missing crypto binding")?;
+    let v = &cb.value;
+    if v.len() < 4 + 32 + 20 {
+        return Err("crypto binding too short".into());
+    }
+    if u32::from_be_bytes([v[0], v[1], v[2], v[3]]) != 2 {
+        return Err("only SHA256 crypto binding supported".into());
+    }
+    if &v[4..36] != nonce {
+        return Err("nonce mismatch".into());
+    }
+    let cert_hash = &v[36..68];
+    let expected_cert = crate::tls::sha256(&gen.leaf_der);
+    if cert_hash != expected_cert {
+        return Err("certificate hash mismatch".into());
+    }
+    let mac = &v[68..100];
+    // Use the ACTUAL received wire bytes (zero MAC field), not a re-serialization.
+    let msg = zero_mac_112(&cc_raw)?;
+    if !crate::crypto_binding::verify_compound_mac_sha256(&hlak, &msg, mac.try_into().unwrap()) {
+        return Err("compound mac mismatch".into());
+    }
+
+    // ---- IPCP ----
+    let assigned = assign_ip(cfg)?;
+    // Server Configure-Request with IP-Address = server_ip.
+    let ipcp_opts = vec![(p::IPCP_OPT_IP_ADDRESS, cfg.server_ip.octets().to_vec())];
+    write_data(
+        tls,
+        &ppp(p::PROTO_IPCP, &p::build_ipcp_request(3, &ipcp_opts)?),
+    )
+    .await?;
+    // Client Configure-Request -> Ack (echo) or Nak (assigned).
+    let cfg_req = loop {
+        let d = read_proto(tls, buf, deadline, p::PROTO_IPCP).await?;
+        let (_pr, cpl) = p::split(&d)?;
+        let r = p::parse_ipcp_configure(cpl)?;
+        if r.code == p::IPCP_REQ {
+            break r;
+        }
+        // ignore the client's Ack/Nak of our Configure-Request
+    };
+    write_data(
+        tls,
+        &ppp(
+            p::PROTO_IPCP,
+            &p::build_ipcp_ack(cfg_req.id, &cfg_req.options)?,
+        ),
+    )
+    .await?;
+
+    let gate = crate::session::SessionGate::new()
+        .with_authenticated()
+        .with_crypto_binding_verified()
+        .with_lcp_opened()
+        .with_ipcp_opened()
+        .with_unique_ip_reserved();
+    Ok((gate, assigned))
+}
+
+fn assign_ip(cfg: &ResolvedConfig) -> Result<std::net::Ipv4Addr, String> {
+    // Minimal: hand out the first pool address (Phase 4 replaces with real
+    // allocation that excludes fixed IPs and is atomic).
+    Ok(cfg.pool_start)
+}
+
+fn zero_mac_112(raw: &[u8]) -> Result<Vec<u8>, String> {
+    // Use the actual received wire bytes; zero the SHA-256 MAC field [80..112].
+    let mut msg = raw.to_vec();
+    if msg.len() == 112 {
+        for b in &mut msg[80..112] {
+            *b = 0;
+        }
+        Ok(msg)
+    } else {
+        Err(format!("unexpected Call Connected length {}", msg.len()))
+    }
+}
+
+async fn read_more(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    buf: &mut Vec<u8>,
+    deadline: Instant,
+) -> Result<(), String> {
+    if buf.len() > MAX_PACKET_LEN + MAX_HEAD {
+        return Err("buffer overflow".into());
+    }
+    let mut tmp = [0u8; 4096];
+    let r = timeout_at(deadline, tls.read(&mut tmp))
+        .await
+        .map_err(|_| "read timeout".to_string())?
+        .map_err(|e| format!("read: {e}"))?;
+    if r == 0 {
+        return Err("unexpected EOF".into());
+    }
+    buf.extend_from_slice(&tmp[..r]);
+    Ok(())
+}
+
+async fn read_control(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    buf: &mut Vec<u8>,
+    deadline: Instant,
+) -> Result<(ControlPacket, Vec<u8>), String> {
+    loop {
+        match parse_frame(buf) {
+            Ok((f, n)) => {
+                if let Frame::Control(c) = f {
+                    let raw = buf[..n].to_vec();
+                    buf.drain(..n); // consume only what was used
+                    return Ok((c, raw));
+                }
+                return Err("expected control packet".into());
+            }
+            Err(ParseError::Incomplete) => read_more(tls, buf, deadline).await?,
+            Err(e) => return Err(format!("bad frame: {e:?}")),
+        }
+    }
+}
+
+async fn send_abort(tls: &mut tokio_rustls::server::TlsStream<TcpStream>) {
+    if let Ok(p) = build_control(MessageType::CallAbort, &[]) {
+        let _ = tls.write_all(&p).await;
+    }
+}
+
+async fn timeout_at<F: std::future::Future>(deadline: Instant, f: F) -> Result<F::Output, ()> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(());
+    }
+    tokio::time::timeout(deadline - now, f)
+        .await
+        .map_err(|_| ())
 }

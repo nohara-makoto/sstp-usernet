@@ -203,7 +203,7 @@ fn verify_cert(
     Ok((not_before, not_after, valid_now))
 }
 
-fn sha256(data: &[u8]) -> [u8; 32] {
+pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(data);
     let d = h.finalize();

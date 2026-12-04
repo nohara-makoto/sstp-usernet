@@ -123,6 +123,12 @@ pub const IPCP_OPT_IP_ADDRESS: u8 = 0x03;
 pub const IPCP_OPT_PRIMARY_DNS: u8 = 0x81;
 pub const IPCP_OPT_SECONDARY_DNS: u8 = 0x83;
 
+/// IPCP packet codes (RFC 1332).
+pub const IPCP_REQ: u8 = 1;
+pub const IPCP_ACK: u8 = 2;
+pub const IPCP_NAK: u8 = 3;
+pub const IPCP_REJECT: u8 = 4;
+
 /// A parsed IPCP Configure packet with options preserved in order.
 #[derive(Debug)]
 pub struct IpcpConfigure {
@@ -192,12 +198,21 @@ pub fn build_ipcp_nak(id: u8, options: &[(u8, Vec<u8>)]) -> Result<Vec<u8>, Stri
 
 /// Build an IPCP Configure-Reject with the given (unsupported) options.
 pub fn build_ipcp_reject(id: u8, options: &[(u8, Vec<u8>)]) -> Result<Vec<u8>, String> {
+    build_ipcp(IPCP_REJECT, id, options)
+}
+
+/// Build an IPCP Configure-Request with the given options.
+pub fn build_ipcp_request(id: u8, options: &[(u8, Vec<u8>)]) -> Result<Vec<u8>, String> {
+    build_ipcp(IPCP_REQ, id, options)
+}
+
+fn build_ipcp(code: u8, id: u8, options: &[(u8, Vec<u8>)]) -> Result<Vec<u8>, String> {
     let body = build_options(options)?;
     let len = 4usize.checked_add(body.len()).ok_or("IPCP overflow")?;
     if len > u16::MAX as usize {
         return Err("IPCP packet too long".into());
     }
-    let mut out = vec![4u8, id, 0, 0];
+    let mut out = vec![code, id, 0, 0];
     out[2..4].copy_from_slice(&(len as u16).to_be_bytes());
     out.extend_from_slice(&body);
     Ok(out)

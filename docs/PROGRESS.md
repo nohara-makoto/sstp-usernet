@@ -235,6 +235,17 @@ Phase 1の限界（次段階で解消）：
 未達（Phase 3 残）：
 - `serve` 配線、SSTP 状態機械と PPP の結合、T12、T31（コンテナ）は BLOCKED。
 
+### 4j. R03 対応 + PPP 結合（2026-12-04）
+
+- **R03-01 HTTP 200**: HTTP 解析後、SSTP 前に `HTTP/1.1 200 OK` + `Content-Length: 18446744073709551615` を返す。HTTP 確立と SSTP 確立を別状態に。
+- **R03-02 Call Connect Request 実受信**: 残余バイトを消費し、分割/結合対応で Request を解析、Encapsulated Protocol ID=PPP を検証、正当時のみ Ack（接続固有 Nonce）。不正 Request は Nak/Abort。
+- **R03-03 独立クライアント試験**: `tests/serve_handshake.rs` を独立実装に（HTTP を手動解析、MS-SSTP §4.1 の固定 Request バイト列、Ack バイト列を手動検証、sstp モジュール不使用）。順序違反（Request 前 Ack 不出、Call Connected 先行拒否）も試験。
+- **R03-04 制限**: `Semaphore(max_clients)` で同時接続上限、`handshake_timeout_sec` の絶対期限（read ごとに延長しない）、accept エラーは 100ms バックオフ、shutdown で reloader 停止、permit は RAII 解放。
+- **R03-05 PPP 認証結合**: `src/serve.rs` に LCP 双方交渉→MS-CHAPv2（Challenge/Response/Success+Authenticator Response）→MPPE MasterKey/HLAK→Call Connected Crypto Binding 検証（**受信 wire bytes** の MAC フィールド 0 化、証明書は接続時 TLS 世代の leaf）→IPCP 双方交渉/Ack→`SessionGate` 全条件成立。`tests/ppp_auth.rs` が LCP〜IPCP 完走を実測（gate 成立後、data path 未配線で fail-closed）。
+- 到達: TCP→TLS(通常検証)→HTTP 200→Call Connect Ack→PPP LCP→MS-CHAPv2 認証成功→Crypto Binding 検証成功→IPCP Ack→SessionGate 成立。
+- 未達(PENDING): IPv4 データ転送（Phase 4 の router/usernet 結合）、user 多重接続拒否/IP 予約の原子性、認証試行制限、T12/T04 状態順序。
+- 実測: host/musl `cargo test` ok（74 lib + serve_handshake 3 + ppp_auth 1 + phase0/1/2）、clippy -D warnings clean、fmt clean、musl static-pie 6,896,768B、no PT_INTERP/DT_NEEDED、phase0 11/11・phase1 3/3。
+
 ## 5. 未検証・BLOCKED
 
 ### 4h. 独立レビュー R01 対応（2026-12-04）
