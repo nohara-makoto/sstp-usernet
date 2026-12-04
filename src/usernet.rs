@@ -35,23 +35,39 @@ use tokio::time::Instant;
 use crate::acl::Acl;
 use crate::config::ResolvedConfig;
 
-/// Abort every task in `set` and reap them, bounded by `grace`. Never waits
+/// Abort every task in `set` and reap them, bounded by `grace`. Returns `true`
+/// only if **every** task was reaped within the grace period. Never waits
 /// indefinitely: if the grace period elapses, the remaining tasks are aborted
-/// again and the set is left for `Drop` to abort.
-async fn abort_and_join<T: 'static>(set: &mut JoinSet<T>, grace: Duration) {
+/// again and the set is left for `Drop` to abort (reported as `false`, never as
+/// a clean reclamation).
+async fn abort_and_join<T: 'static>(set: &mut JoinSet<T>, grace: Duration) -> bool {
     set.abort_all();
     let deadline = Instant::now() + grace;
     loop {
         match tokio::time::timeout_at(deadline, set.join_next()).await {
-            Ok(Some(_)) => {}  // a task finished (normally or aborted)
-            Ok(None) => break, // set drained
+            Ok(Some(_)) => {}        // a task finished (normally or aborted)
+            Ok(None) => return true, // set fully drained within grace
             Err(_) => {
-                // grace elapsed
+                // grace elapsed: not fully reclaimed.
                 set.abort_all();
-                break;
+                return false;
             }
         }
     }
+}
+
+/// Spawn a base NAT task that reports an unexpected end as fatal. The future
+/// returns `Err(())` for a fatal (non-stop) termination; the wrapper then
+/// signals the session via the shared `fatal` channel.
+fn spawn_base<F>(managers: &mut JoinSet<()>, fatal: watch::Sender<bool>, fut: F)
+where
+    F: std::future::Future<Output = Result<(), ()>> + Send + 'static,
+{
+    managers.spawn(async move {
+        if fut.await.is_err() {
+            let _ = fatal.send(true);
+        }
+    });
 }
 
 /// A running per-session NAT. All tasks are owned; [`Usernet::shutdown`] reaps
@@ -62,6 +78,11 @@ pub struct Usernet {
     stop: watch::Sender<bool>,
     managers: JoinSet<()>,
     stopped: bool,
+    /// Kept alive so the `fatal` channel stays open while managers run; never
+    /// read directly (the receiver is cloned out via `fatal_receiver`).
+    #[allow(dead_code)]
+    fatal: watch::Sender<bool>,
+    fatal_rx: watch::Receiver<bool>,
 }
 
 impl Drop for Usernet {
@@ -86,6 +107,7 @@ pub fn spawn(
     tx: mpsc::Sender<Vec<u8>>,
     local_recv_mru: usize,
     peer_recv_mru: usize,
+    kill_runner: bool,
 ) -> Result<Usernet, String> {
     let mtu = local_recv_mru
         .min(peer_recv_mru)
@@ -101,14 +123,20 @@ pub fn spawn(
         .build()
         .map_err(|e| format!("stack build: {e}"))?;
     let (stop_tx, stop_rx) = watch::channel(false);
+    let (fatal_tx, fatal_rx) = watch::channel(false);
     let mut managers: JoinSet<()> = JoinSet::new();
 
-    if let Some(runner) = runner {
+    // Test-only fault injection (the caller only sets this under the feature):
+    // simulate the stack runner ending unexpectedly to exercise fatal
+    // propagation for this session alone.
+    if kill_runner {
+        spawn_base(&mut managers, fatal_tx.clone(), async { Err(()) });
+    } else if let Some(runner) = runner {
         let mut rx = stop_rx.clone();
-        managers.spawn(async move {
+        spawn_base(&mut managers, fatal_tx.clone(), async move {
             tokio::select! {
-                _ = rx.changed() => {}
-                r = runner => { let _ = r; }
+                _ = rx.changed() => Ok(()),
+                r = runner => { let _ = r; Err(()) }
             }
         });
     }
@@ -117,19 +145,19 @@ pub fn spawn(
     // stack output -> session PPP queue
     {
         let mut rx = stop_rx.clone();
-        managers.spawn(async move {
+        spawn_base(&mut managers, fatal_tx.clone(), async move {
             loop {
                 tokio::select! {
-                    _ = rx.changed() => break,
+                    _ = rx.changed() => return Ok(()),
                     pkt = stack_stream.next() => match pkt {
                         Some(Ok(pkt)) => {
                             let mut ppp = 0x0021u16.to_be_bytes().to_vec();
                             ppp.extend_from_slice(&pkt);
                             if tx.send(ppp).await.is_err() {
-                                break;
+                                return Err(());
                             }
                         }
-                        _ => break,
+                        _ => return Err(()),
                     }
                 }
             }
@@ -138,17 +166,17 @@ pub fn spawn(
     // inject channel -> stack
     {
         let mut rx = stop_rx.clone();
-        managers.spawn(async move {
+        spawn_base(&mut managers, fatal_tx.clone(), async move {
             loop {
                 tokio::select! {
-                    _ = rx.changed() => break,
+                    _ = rx.changed() => return Ok(()),
                     pkt = inject_rx.recv() => match pkt {
                         Some(pkt) => {
                             if stack_sink.send(pkt).await.is_err() {
-                                break;
+                                return Err(());
                             }
                         }
-                        None => break,
+                        None => return Err(()),
                     }
                 }
             }
@@ -161,8 +189,8 @@ pub fn spawn(
         let connect_timeout = Duration::from_secs(cfg.raw.limits.connect_timeout_sec);
         let grace = Duration::from_secs(2);
         let rx = stop_rx.clone();
-        managers.spawn(async move {
-            tcp_relay(tcp, acl2, max_tcp, connect_timeout, grace, rx).await;
+        spawn_base(&mut managers, fatal_tx.clone(), async move {
+            tcp_relay(tcp, acl2, max_tcp, connect_timeout, grace, rx).await
         });
     }
     // UDP manager (owns its own child set: writer + per-flow tasks)
@@ -172,8 +200,8 @@ pub fn spawn(
         let idle = Duration::from_secs(cfg.raw.limits.udp_idle_timeout_sec);
         let grace = Duration::from_secs(2);
         let rx = stop_rx.clone();
-        managers.spawn(async move {
-            udp_relay(udp, acl2, max_udp, idle, udp_payload_max, grace, rx).await;
+        spawn_base(&mut managers, fatal_tx.clone(), async move {
+            udp_relay(udp, acl2, max_udp, idle, udp_payload_max, grace, rx).await
         });
     }
     Ok(Usernet {
@@ -181,6 +209,8 @@ pub fn spawn(
         stop: stop_tx,
         managers,
         stopped: false,
+        fatal: fatal_tx,
+        fatal_rx,
     })
 }
 
@@ -193,11 +223,19 @@ impl Usernet {
             .map_err(|_| "nat closed/full".to_string())
     }
 
+    /// A receiver that resolves when a base NAT task ends unexpectedly (fatal).
+    /// The session owner should treat this as a fatal session error.
+    pub fn fatal_receiver(&self) -> watch::Receiver<bool> {
+        self.fatal_rx.clone()
+    }
+
     /// Stop the NAT: signal cooperative stop, await every manager (each drains
-    /// its children) within `grace`, then abort+reap any survivor. Idempotent.
-    pub async fn shutdown(&mut self, grace: Duration) {
+    /// its children) within `grace`, then abort+reap any survivor. Returns
+    /// `true` only if all managers were reaped within `grace` (never reports an
+    /// unconfirmed reclamation as success). Idempotent.
+    pub async fn shutdown(&mut self, grace: Duration) -> bool {
         if self.stopped {
-            return;
+            return true;
         }
         self.stopped = true;
         let _ = self.stop.send(true);
@@ -210,14 +248,7 @@ impl Usernet {
             }
         }
         self.managers.abort_all();
-        let deadline = Instant::now() + grace;
-        loop {
-            match tokio::time::timeout_at(deadline, self.managers.join_next()).await {
-                Ok(Some(_)) => {}
-                Ok(None) => break,
-                Err(_) => break,
-            }
-        }
+        abort_and_join(&mut self.managers, grace).await
     }
 }
 
@@ -230,7 +261,7 @@ async fn tcp_relay(
     connect_timeout: Duration,
     grace: Duration,
     mut stop: watch::Receiver<bool>,
-) {
+) -> Result<(), ()> {
     use futures_util::StreamExt;
     let sem = Arc::new(Semaphore::new(max.max(1)));
     let mut tcp = tcp;
@@ -240,6 +271,7 @@ async fn tcp_relay(
         SocketAddr,
         OwnedSemaphorePermit,
     )> = Vec::new();
+    let mut fatal = false;
     loop {
         if *stop.borrow() {
             break;
@@ -274,12 +306,21 @@ async fn tcp_relay(
                         Err(_) => drop(stream),
                     }
                 }
-                None => break,
+                None => { fatal = true; break; }
             },
             Some(_) = children.join_next(), if has_children => {}
         }
     }
-    abort_and_join(&mut children, grace).await;
+    let drained = abort_and_join(&mut children, grace).await;
+    if fatal {
+        Err(())
+    } else if !drained {
+        // Could not confirm child reclamation; report as fatal so the session
+        // tears down rather than silently continuing.
+        Err(())
+    } else {
+        Ok(())
+    }
 }
 
 async fn tcp_conn(
@@ -319,6 +360,10 @@ struct FlowEntry {
 struct FlowEnd {
     key: Option<FlowKey>,
     generation: u64,
+    /// True when this end is an unexpected (fatal) termination — currently only
+    /// the UDP writer sets this (its `send` failed). A key-less, non-fatal end
+    /// (writer closed because all flows ended) is normal.
+    fatal: bool,
 }
 
 /// Remove `end`'s flow from the table only if its generation still matches
@@ -342,26 +387,32 @@ async fn udp_relay(
     payload_max: usize,
     grace: Duration,
     mut stop: watch::Receiver<bool>,
-) {
+) -> Result<(), ()> {
     let (mut r, w) = udp.split();
     let (wtx, mut wrx) = mpsc::channel::<(Vec<u8>, SocketAddr, SocketAddr)>(64);
     let mut children: JoinSet<FlowEnd> = JoinSet::new();
-    // UDP writer (owns the stack write half). Returns a key-less FlowEnd.
+    // UDP writer (owns the stack write half). A key-less FlowEnd; `fatal` is set
+    // only if the stack write half fails (an unexpected end), not when the write
+    // half simply closes because every flow has ended.
     children.spawn(async move {
         let mut w = w;
+        let mut fatal = false;
         while let Some((pl, dst, src)) = wrx.recv().await {
             if w.send((pl, dst, src)).await.is_err() {
+                fatal = true;
                 break;
             }
         }
         FlowEnd {
             key: None,
             generation: 0,
+            fatal,
         }
     });
 
     let mut flows: HashMap<FlowKey, FlowEntry> = HashMap::new();
     let mut next_gen: u64 = 0;
+    let mut fatal = false;
     // New flows are staged and spawned at the loop top (borrow-conflict free).
     let mut pending: Vec<(FlowKey, u64, OsUdp, mpsc::Receiver<Vec<u8>>)> = Vec::new();
 
@@ -379,10 +430,14 @@ async fn udp_relay(
                 udp_flow_task(key, gen, sock, rx, wtx2, idle, payload_max, stop2).await
             });
         }
-        // Reap finished flows (non-blocking).
+        // Reap finished flows (non-blocking), recovering any writer-fatal end.
         while let Some(res) = children.try_join_next() {
             if let Ok(end) = res {
+                let writer_fatal = end.key.is_none() && end.fatal;
                 retire(end, &mut flows);
+                if writer_fatal {
+                    fatal = true;
+                }
             }
         }
         let has_children = !children.is_empty();
@@ -399,10 +454,16 @@ async fn udp_relay(
                     }
                     let key = (src, dst);
                     if let Some(e) = flows.get(&key) {
-                        // Existing flow: enqueue. A full per-flow queue drops
-                        // only this datagram (try_send), never the flow itself,
-                        // so an existing flow is not destroyed by queue pressure.
-                        let _ = e.tx.try_send(payload);
+                        // Existing flow: enqueue. Distinguish a full queue (drop
+                        // only this datagram, keep the flow) from a closed one
+                        // (the flow task is gone -> retire it and continue).
+                        match e.tx.try_send(payload) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                flows.remove(&key);
+                            }
+                        }
                     } else {
                         if flows.len() >= max {
                             continue; // at capacity: reject the new flow
@@ -433,16 +494,25 @@ async fn udp_relay(
                         pending.push((key, gen, sock, rx));
                     }
                 }
-                None => break,
+                None => { fatal = true; break; }
             },
             Some(res) = children.join_next(), if has_children => {
                 if let Ok(end) = res {
+                    let writer_fatal = end.key.is_none() && end.fatal;
                     retire(end, &mut flows);
+                    if writer_fatal {
+                        fatal = true;
+                    }
                 }
             }
         }
     }
-    abort_and_join(&mut children, grace).await;
+    let drained = abort_and_join(&mut children, grace).await;
+    if fatal || !drained {
+        Err(())
+    } else {
+        Ok(())
+    }
 }
 
 /// One OS UDP socket, one owner task. Serialises send/recv (no parallel recv).
@@ -494,6 +564,7 @@ async fn udp_flow_task(
     FlowEnd {
         key: Some(key),
         generation,
+        fatal: false,
     }
 }
 

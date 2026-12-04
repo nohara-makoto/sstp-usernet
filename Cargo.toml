@@ -10,6 +10,11 @@ license = "MIT OR Apache-2.0"
 name = "sstp_usernet"
 path = "src/lib.rs"
 
+[features]
+# Test-only fault injection hooks (never enabled in release builds). Used by
+# tests/fault_injection.rs to exercise abnormal-termination recovery.
+fault-injection = []
+
 [[bin]]
 name = "sstp-usernet"
 path = "src/main.rs"

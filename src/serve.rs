@@ -86,6 +86,7 @@ struct SessionMeta {
 async fn supervisor(
     mut set: JoinSet<u64>,
     mut metas: HashMap<u64, SessionMeta>,
+    mut task_to_session: HashMap<tokio::task::Id, u64>,
     mut next_id: u64,
     sem: Arc<Semaphore>,
     mut stop: watch::Receiver<bool>,
@@ -99,14 +100,26 @@ async fn supervisor(
 ) {
     tracing::info!(listen = %cfg.listen, max_clients = cfg.raw.server.max_clients, "sstp-usernet listening");
     loop {
-        // Reap finished connections without blocking (prevents handle buildup).
-        while let Some(res) = set.try_join_next() {
-            if let Ok(id) = res {
-                metas.remove(&id);
-            }
-        }
         tokio::select! {
             _ = stop.changed() => break,
+            // Continuously reap finished connections (normal, panic, or abort),
+            // so completed tasks never accumulate while idle. The `if` guard
+            // avoids a busy loop when the set is empty.
+            res = set.join_next_with_id(), if !set.is_empty() => match res {
+                Some(Ok((task_id, session_id))) => {
+                    metas.remove(&session_id);
+                    task_to_session.remove(&task_id);
+                }
+                Some(Err(join_err)) => {
+                    // Panic or cancellation: recover the session meta via the
+                    // task-id mapping so it is not leaked.
+                    let task_id = join_err.id();
+                    if let Some(sid) = task_to_session.remove(&task_id) {
+                        metas.remove(&sid);
+                    }
+                }
+                None => {}
+            },
             accepted = listener.accept() => match accepted {
                 Ok((tcp, _peer)) => {
                     // Non-blocking permit: never blocks shutdown at capacity.
@@ -125,13 +138,14 @@ async fn supervisor(
                     let alloc = alloc.clone();
                     let users = users.clone();
                     let router = router.clone();
-                    set.spawn(async move {
+                    let abort = set.spawn(async move {
                         handle_connection(
                             tcp, store, cfg, permit, reg, alloc, users, router, closing, notify,
                         )
                         .await;
                         id
                     });
+                    task_to_session.insert(abort.id(), id);
                 }
                 Err(e) => {
                     tracing::warn!("accept error: {e}");
@@ -193,22 +207,31 @@ impl ServerHandle {
     pub async fn shutdown(mut self) {
         self.store.shutdown();
         let _ = self.stop.send(true);
-        if let Some(mut h) = self.supervisor.take() {
-            if tokio::time::timeout(SUPERVISOR_HARD, &mut h).await.is_err() {
-                h.abort();
-                let _ = (&mut h).await;
+        if let Some(h) = self.supervisor.take() {
+            // Abort-on-drop: if this future is cancelled mid-await, the
+            // supervisor is aborted rather than detached.
+            let mut h = AbortOnDrop(h);
+            if tokio::time::timeout(SUPERVISOR_HARD, &mut h.0)
+                .await
+                .is_err()
+            {
+                h.0.abort();
+                let _ = (&mut h.0).await;
             }
         }
-        if let Some(mut h) = self.reloader.take() {
-            h.abort();
-            let _ = (&mut h).await;
+        if let Some(h) = self.reloader.take() {
+            let mut h = AbortOnDrop(h);
+            h.0.abort();
+            let _ = (&mut h.0).await;
         }
     }
 
     /// Await the supervisor (runs until the server is signalled to stop).
     pub async fn wait(mut self) {
-        if let Some(mut h) = self.supervisor.take() {
-            let _ = (&mut h).await;
+        if let Some(h) = self.supervisor.take() {
+            // Abort-on-drop: a cancelled `wait` aborts the supervisor.
+            let mut h = AbortOnDrop(h);
+            let _ = (&mut h.0).await;
         }
     }
 }
@@ -271,6 +294,7 @@ pub async fn run_on_managed(
     let (stop_tx, stop_rx) = watch::channel(false);
     let supervisor = tokio::spawn(supervisor(
         JoinSet::new(),
+        HashMap::new(),
         HashMap::new(),
         1,
         sem,
@@ -444,12 +468,29 @@ async fn run_session(
     if !gate.network_ready() {
         return Err("network not ready".into());
     }
+    // Test-only fault injection (never compiled without the feature): panic for
+    // a chosen user to exercise supervisor JoinError recovery.
+    #[cfg(feature = "fault-injection")]
+    {
+        if let Ok(u) = std::env::var("SSTP_FAULT_PANIC_USER") {
+            if u == reservation.username {
+                panic!("fault-injection: panic for user {u}");
+            }
+        }
+    }
     let sid = reservation.session_id();
     let ip = reservation.ip;
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
     let acl = Arc::new(crate::acl::Acl::new(cfg)?);
     // External relay is only available when `external_access` is enabled. When
     // disabled, no NAT (and therefore no external OS socket) is ever created.
+    // Test-only fault injection (never enabled without the feature): simulate
+    // the stack runner ending for this user alone.
+    #[cfg(feature = "fault-injection")]
+    let kill_runner = std::env::var("SSTP_FAULT_KILL_RUNNER").ok().as_deref()
+        == Some(reservation.username.as_str());
+    #[cfg(not(feature = "fault-injection"))]
+    let kill_runner = false;
     let mut nat = if cfg.raw.network.external_access {
         Some(crate::usernet::spawn(
             cfg,
@@ -457,10 +498,14 @@ async fn run_session(
             tx.clone(),
             mru.local_recv_mru,
             mru.peer_recv_mru,
+            kill_runner,
         )?)
     } else {
         None
     };
+    // A base NAT task ending unexpectedly is a fatal session error. Clone the
+    // receiver so the select below can await it without borrowing `nat`.
+    let mut nat_fatal = nat.as_ref().map(|n| n.fatal_receiver());
     // The router enforces this session's advertised receive MRU (peer_recv_mru)
     // on every packet delivered to it.
     let reg = router.register(sid, ip, mru.peer_recv_mru, tx)?;
@@ -496,6 +541,16 @@ async fn run_session(
             _ = &mut writer.0 => {
                 writer_finished = true;
                 break Err("writer ended".into());
+            }
+            // A base NAT task (stack runner, bridge, TCP/UDP manager, UDP
+            // writer) ended unexpectedly: treat as a fatal session error.
+            _ = async {
+                match nat_fatal.as_mut() {
+                    Some(rx) => { let _ = rx.changed().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                break Err("nat fatal".into());
             }
             r = read_frame_async(&mut rh, &mut buf) => {
                 let (frame, consumed) = match r {
@@ -542,7 +597,11 @@ async fn run_session(
     drop(reg); // 2. unregister: stop router delivery, drop router's PPP sender
     if let Some(mut nat) = nat.take() {
         // 3. stop NAT: abort+reap runner, TCP/UDP children and OS sockets.
-        nat.shutdown(SESSION_TEARDOWN_GRACE).await;
+        // Returns false if some task could not be confirmed within the grace
+        // period; never treat an unconfirmed reclamation as success.
+        if !nat.shutdown(SESSION_TEARDOWN_GRACE).await {
+            tracing::debug!("nat teardown did not confirm all tasks within grace");
+        }
     }
     // 4. stop+reap the PPP writer (rx closes once all senders are gone). If the
     // writer already finished in the select loop, do not poll it again.
@@ -716,19 +775,30 @@ async fn ppp_negotiate(
         return Err("expected LCP Configure-Request".into());
     }
     let client_opts = p::parse_options(&client_lcp.data)?;
-    // Peer receive MRU: the largest IPv4 packet the client can receive. Default
-    // to the RFC 1661 value if the client did not advertise one, and cap to the
-    // SSTP frame capacity.
-    let peer_recv_mru = client_opts
-        .iter()
-        .find(|(t, _)| *t == LCP_OPT_MRU)
-        .and_then(|(_, v)| {
-            if v.len() >= 2 {
-                Some(u16::from_be_bytes([v[0], v[1]]) as usize)
-            } else {
-                None
+    // Validate the peer receive MRU option (type 1): at most one, exactly 2
+    // bytes, nonzero. Reject malformed values so an abnormal MTU never reaches
+    // the stack. (Full LCP state-machine hardening is R08c.)
+    let mut mru_seen = false;
+    let mut peer_mru: Option<usize> = None;
+    for (t, v) in &client_opts {
+        if *t == LCP_OPT_MRU {
+            if mru_seen {
+                return Err("duplicate LCP MRU option".into());
             }
-        })
+            mru_seen = true;
+            if v.len() != 2 {
+                return Err("LCP MRU option must be 2 bytes".into());
+            }
+            let m = u16::from_be_bytes([v[0], v[1]]) as usize;
+            if m == 0 {
+                return Err("LCP MRU must be nonzero".into());
+            }
+            peer_mru = Some(m);
+        }
+    }
+    // Default to the RFC 1661 value if the client did not advertise one, and cap
+    // to the SSTP frame capacity.
+    let peer_recv_mru = peer_mru
         .unwrap_or(DEFAULT_PEER_MRU)
         .min(crate::router::SSTP_MAX_IPV4);
     let mru = MruSet {

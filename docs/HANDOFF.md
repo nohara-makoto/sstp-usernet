@@ -1,8 +1,8 @@
 # sstp-usernet — 開発引き継ぎ文書 (HANDOFF)
 
 - 作成: 2026-12-04（第1開発セッション終了時）
-- 更新: 2026-12-04（第3セッション R08a・R08b-1 完了）
-- 対象: v0.1（`AGENTS.md`）。**v0.1 は未完了**。第3セッション継続で R08b-2（JoinSet異常回収・stack runner伝播・強制終了の厳密回収）から再開する。
+- 更新: 2026-12-04（第3セッション R08a・R08b-1・R08b-2 完了）
+- 対象: v0.1（`AGENTS.md`）。**v0.1 は未完了**。第3セッション継続で R08c（SSTP/PPP制御・認証試行制限・TLS世代分離の完全版）から再開する。
 - 状態: 第3セッションは R08b-1 で一旦区切り。TCP FIN/half-close/timeout（R08a）と双方向MRU/MTU/UDP境界（R08b-1）を実証。本書は継続向けに整理済み。
 
 ## 1. プロジェクトの目的と設計原則
@@ -70,7 +70,7 @@ Windows SSTP client
 - 仮想ルーター（内部 L3）: **PASS**（単体6＋2セッション実転送 `two_sessions_internal_ipv4`）。
 - 外部 TCP 中継: **PASS（基本通信＋フロー上限・枠再利用＋FIN/half-close/timeout）**（`external_tcp_via_sstp`, `tcp_flow_limit_and_reuse`, `tcp_connect_refused_reuses_permit`, `tests/tcp_close.rs` 5件: `client_half_close_graceful_fin_reuses_permit`, `external_os_half_close_then_client_fin`, `connect_timeout_releases_permit`, `limit_blocks_full_handshake_third_flow`, `graceful_fin_isolated_and_reclaimed_on_disconnect`）。
 - 外部 UDP 中継: **PASS（基本通信＋フローテーブル・再利用・idle）**（`external_udp_and_tcp_via_sstp`, `udp_same_flow_socket_reuse`, `udp_multiple_responses`, `udp_independent_flows`, `udp_flow_limit_and_idle_reuse`, `udp_alice_bob_same_port_isolated`）。
-- セッション終了・全タスク所有権: **PASS（部分）** — 終了・回収は `tests/session_teardown.rs` 9件で実証。ただし全タスクの厳密回収・親単体キャンセル・ライタ停止の直接試験は **PENDING**（§9）。
+- セッション終了・全タスク所有権: **PASS（部分）** — 終了・回収は `tests/session_teardown.rs` 9件で実証。R08b-2: supervisor 常時回収・JoinError メタ回収、base タスク異常終了の run_session 伝播、`ServerHandle` キャンセル安全（`tests/teardown_cancel.rs` 2件）、fault-injection（`tests/fault_injection.rs` 2件）。ただしトキオタスク数の直接計測・ライタ書込停止の直接試験は **PENDING**（§9）。
 - TCP FIN/half-close・connect timeout: **PASS**（R08a。`tests/tcp_close.rs` 5件で client/server 両方向 half-close・graceful FIN・connect timeout・上限超過の完全ハンドシェイク・permit 再利用を実証。本番中継は `copy_bidirectional` で変更不要）。
 - 双方向 MRU・宛先 MRU・SSTP 最大フレーム長整合: **PASS**（R08b-1。`serve::ppp_negotiate` がクライアント LCP MRU を解析し `MruSet` を算出、Router がセッション毎 `recv_mru` を入/出で検証、usernet が `min(local,peer,4089)` を MTU に、UDP payload 上限 = MTU-28。`tests/mru_mtu.rs` 6件＋router 単体3件）。
 - SSTP/PPP 制御（Echo/Disconnect/Abort/LCP Terminate の完全版）: **PENDING（一部のみ）**。
@@ -85,12 +85,12 @@ Windows SSTP client
 
 R07a〜R07d で解決済みの項目（Router Err フォールバック / IPv4 検証一元化 / external_access 未反映 / ACL 特殊用途 / TCP count 非解放 / UDP データグラム毎ソケット / UDP フローテーブル回帰 / 子タスク detach / 終了待ち / Gate 失効・終了順序 / サーバ側 detach）は本書 §2・§3 に反映済みで、ここには残課題のみを記す。
 
-- **write/flush 期限・異常終了通知**: 部分。`WRITE_TIMEOUT`（10s）と writer 完了監視は実装済。個別の write/flush タイムアウト種別と異常終了の明示通知は未整備。
+- **write/flush 期限・異常終了通知**: 部分。`WRITE_TIMEOUT`（10s）と writer 完了監視（`AbortOnDrop`）は実装済。個別の write/flush タイムアウト種別と異常終了の明示通知は未整備。
 - **SSTP/PPP 制御**: Echo/Disconnect/Abort/LCP Terminate 等の一部のみ。
 - **認証試行制限**: 未実装（送信元IP依存の SNI プロキシ経由でも機能する方式が必要）。
 - **TLS 世代管理残**: 期限切れ新規拒否の接続毎評価・セッション再開分離の完全版が残。
 - **外部 ICMP Echo**: 未実装。
-- **全タスク終了の厳密検証**: トキオタスク数の直接計測・親タスク単体キャンセル・ライタ書込停止の直接試験が未（§9、R08b-2）。
+- **全タスク終了の厳密検証**: R08b-2 で supervisor 常時回収・JoinError メタ回収・base タスク異常伝播・`ServerHandle` キャンセル安全を実装・試験済。残：トキオタスク数の直接計測・ライタ書込停止の直接試験（§9、R08c 以降）。
 - **ICMP エラー生成（TTL/MTU/DF）**: v0.1 は破棄のみ。規格準拠の ICMP エラー返送は未実装（対象外として記録）。
 
 ## 5. 失敗した実装と教訓（UDP フローテーブル）
@@ -124,12 +124,12 @@ R07a〜R07d で解決済みの項目（Router Err フォールバック / IPv4 �
 
 ### 最新ビルド実測（基準コミット `4014e19`）
 - release バイナリ: `target/x86_64-unknown-linux-musl/release/sstp-usernet`
-- サイズ: **7,232,672 bytes**
-- SHA-256: **`90e82850b50251b651e75e2cd3012a12b2dfa7aa20c3c0fa9077b99da077ef28`**（R08b-1）
+- サイズ: **7,244,992 bytes**
+- SHA-256: **`b9efdb08ecc2272ac63af72bad110042ae380722b0966a754a2af2d6456b4969`**（R08b-2）
 - 形式: ELF 64-bit LSB pie executable, x86-64, static-pie linked, stripped
 - PT_INTERP: なし / DT_NEEDED: なし
 - `phase0-selftest` 11/11 PASS, `phase1-poc` 3/3 PASS
-- 直近の基準 SHA（R08a）: `b19c0349…e5da`（ライブラリ無変更のため R08a まで同一）
+- 直近の基準 SHA: R08b-1 `90e82850…ef28` / R08a `b19c0349…e5da`
 
 ## 7. 参照先
 
@@ -138,7 +138,7 @@ R07a〜R07d で解決済みの項目（Router Err フォールバック / IPv4 �
 - netstack-smoltcp upstream `examples/forward.rs`（`handle_inbound_stream`）
 - `Cargo.lock` 固定依存（rustls 0.23.48, netstack-smoltcp 0.2.5, smoltcp 0.14.0, socket2 0.6.5, rcgen 0.14.10, tokio 1.54.1 等）
 - 主要コミット: `7304579`(P0) `1d1669f`(P1) `2eda83c`(P2) `80d5485`(R04c) `fb234ca`(P4a) `af393a4`(R06c) `5124cd8`(R06e) `f191144`(docs) `32bb390`(R07a) `6439f1d`(R07b) `7c4591b`(R07b2) `7a72589`(R07c) `4014e19`(R07d)
-- 試験ファイル: `tests/phase0_link.rs`, `tests/phase1_poc.rs`, `tests/phase2_auth.rs`, `tests/ppp_neg.rs`, `tests/serve_handshake.rs`, `tests/router_integration.rs`, `tests/usernet_integration.rs`, `tests/session_teardown.rs`, `tests/tcp_flow_limit.rs`, `tests/tcp_close.rs`, `tests/mru_mtu.rs`, `tests/udp_flow_limit.rs`（共通ヘルパ `tests/common/mod.rs`）
+- 試験ファイル: `tests/phase0_link.rs`, `tests/phase1_poc.rs`, `tests/phase2_auth.rs`, `tests/ppp_neg.rs`, `tests/serve_handshake.rs`, `tests/router_integration.rs`, `tests/usernet_integration.rs`, `tests/session_teardown.rs`, `tests/tcp_flow_limit.rs`, `tests/tcp_close.rs`, `tests/mru_mtu.rs`, `tests/teardown_cancel.rs`, `tests/fault_injection.rs`(feature), `tests/udp_flow_limit.rs`（共通ヘルパ `tests/common/mod.rs`）
 
 ## 8. 次回の作業順序（第3セッション）
 
@@ -146,11 +146,9 @@ R07a〜R07d で解決済みの項目（Router Err フォールバック / IPv4 �
 
 - **R08a: TCP FIN/half-close・connect timeout・上限超過試験の完成** — **完了（第3セッション）**。`tests/tcp_close.rs` 5件で client/server half-close・graceful FIN・connect timeout・3本目完全ハンドシェイク時の OS 接続非発生・permit 再利用を実証。T07 の TCP 全条件が充足し T07 は **PASS**。
 - **R08b-1: 双方向MRU・MTU・UDPパケット境界の整合** — **完了（第3セッション）**。`serve::ppp_negotiate` がクライアント LCP MRU(type 1)を解析し `MruSet{local_recv_mru, peer_recv_mru}` を算出（peer既定1500, 上限4089）。Router がセッション毎 `recv_mru` を入方向(`local_recv_mru`)・出方向(宛先`recv_mru`)で検証。usernet の MTU = `min(local,peer,4089)`、UDP payload 上限 = `MTU-28`、受信バッファ = 上限+1 で切り詰め検出・超過配送防止。`tests/mru_mtu.rs` 6件＋router 単体3件。T05 は **PASS**。R08a 証拠補強（half-close 後のデータ assert、connect timeout の拒否/timeout 区別・BLOCKED 記録）も完了。
-- **R08b-2: UDP/JoinSet/stack runner/強制終了の資源回収**（次工程）
-  - JoinSet 異常終了・panic 時のフロー情報回収（§9-5）。stack runner 致命的異常のセッション伝播（§9-6）。強制終了時の全タスク回収の厳密検証（§9-7）。
-  - 合格: T09 の残条件。
-- **R08c: SSTP/PPP制御・認証試行制限・TLS残課題**
-  - Echo/Disconnect/Abort/LCP Terminate の完全版、認証試行制限（ユーザー名＋全体制限）、TLS 世代分離の完全版（接続毎期限評価・再開分離）。
+- **R08b-2: UDP/JoinSet/stack runner/強制終了の資源回収** — **完了（第3セッション）**。supervisor の `join_next_with_id` 常時回収・JoinError 時 SessionMeta 回収、base タスク（runner/bridge/manager/writer）異常終了の `fatal` 伝播→run_session で gate 閉鎖・NAT/writer 回収・IP 予約解放（他セッション継続）、`ServerHandle::shutdown/wait` の AbortOnDrop キャンセル安全（`tests/teardown_cancel.rs` 2件）、fault-injection（`--features fault-injection`）で panic ユーザ回収＋IP再利用・runner 異常で該当セッションのみ終了（`tests/fault_injection.rs` 2件）。`abort_and_join` は回収未確認を成功と報告しない。UDP Full/Closed 区別、LCP MRU 検証も追加。
+- **R08c: SSTP/PPP制御・認証試行制限・TLS残課題**（次工程）
+  - Echo/Disconnect/Abort/LCP Terminate の完全版、認証試行制限（ユーザー名＋全体制限）、TLS 世代分離の完全版（接続毎期限評価・再開分離）。T09 のタスク数直接計測・ライタ書込停止の直接試験もここで扱う。
 - **R08d: 外部ICMP Echoと利用不可環境での縮退**
   - 非特権 Ping Socket、auto/enabled/disabled、擬似成功禁止、非許可環境で TCP/UDP・内部ping 継続。
 - **Phase 5: 独立SSTPクライアントによる結合試験**（既存の独立クライアントで実接続）。
@@ -165,9 +163,9 @@ R07a〜R07d で解決済みの項目（Router Err フォールバック / IPv4 �
 2. **TCP 上限超過試験の ACK 送信**: ~~3本目の SYN のみでなく、SYN-ACK に対する ACK まで送信して上限超過時の OS 接続非発生を検証する~~ → **R08a 完了**（`limit_blocks_full_handshake_third_flow`）。
 3. **UDP idle 期限延長の独立試験**: ~~通信継続により `last` が更新され idle が延長されることを独立に試験する~~ → **R08b-1 完了**（`mru_mtu::udp_idle_extension`）。
 4. **UDP ソケット生成直前の停止状態確認**: ~~OS ソケット生成直前で stop 状態を再確認する~~ → **R08b-1 完了**（bind 前後で stop 再確認を追加、既存 teardown 試験で回帰確認）。
-5. **JoinSet 異常終了・panic 時のフロー情報回収**: フロータスクが panic/異常終了した場合に JoinSet からフロー情報（世代ID・キー）を回収しテーブルから除去できることを試験する。
-6. **stack runner 等の致命的異常終了のセッションへの伝播**: netstack runner が致命的終了した場合にセッションへ伝播しデータパスを閉じることを試験する。
-7. **強制終了時の全タスク回収の厳密な検証**: 強制停止（abort）時に全子タスク・OS ソケットが確実に回収されることを厳密に試験する（現状は構造的担保＋外部ソケット閉鎖で確認、タスク数の直接計測は未）。
+5. **JoinSet 異常終了・panic 時のフロー情報回収**: ~~フロータスクが panic/異常終了した場合に JoinSet からフロー情報（世代ID・キー）を回収しテーブルから除去できることを試験する~~ → **R08b-2 完了**（supervisor の JoinError→SessionMeta 回収、fault-injection `panic_user_is_reaped_and_server_survives`）。
+6. **stack runner 等の致命的異常終了のセッションへの伝播**: ~~netstack runner が致命的終了した場合にセッションへ伝播しデータパスを閉じることを試験する~~ → **R08b-2 完了**（`fatal` 伝播、`runner_death_closes_only_that_session`）。
+7. **強制終了時の全タスク回収の厳密な検証**: 部分。R08b-2 で `ServerHandle` キャンセル安全・`abort_and_join` の成否区別を実装・試験済。残：トキオタスク数の直接計測（R08c 以降）。
 8. **TCP FIN/half-close と connect timeout**: ~~FIN による graceful close、half-close、connect timeout の実証（R08a）~~ → **R08a 完了**（`tests/tcp_close.rs` 5件）。
 9. **双方向 MRU と SSTP 最大フレーム長の整合**: ~~双方向 MRU・宛先 MRU・SSTP 4095 上限（4089）の整合を試験する~~ → **R08b-1 完了**（`MruSet`・`per_session_recv_mru_forward`・`sstp_max_ipv4_roundtrip`）。
 10. **SSTP/PPP制御・認証試行制限・TLS世代分離・外部ICMP**: Echo/Disconnect/Abort/LCP Terminate、認証試行制限、TLS 世代分離の完全版、外部 ICMP Echo（R08c/R08d）。

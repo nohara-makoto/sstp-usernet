@@ -5,7 +5,7 @@
 状態: **PASS**（実行して合格）/ **FAIL**（実行して不合格）/ **PENDING**（未実装・未実行）/
 **BLOCKED**（環境・外部条件で実行不可）。PASS には試験方法と根拠を残す。
 
-- 最終更新：2026-12-04（第3セッション R08b-1：双方向MRU・MTU・UDPパケット境界の整合。引き継ぎは docs/HANDOFF.md）
+- 最終更新：2026-12-04（第3セッション R08b-2：異常終了伝播・タスク所有権・資源回収。引き継ぎは docs/HANDOFF.md）
 
 ## フェーズ合格条件
 
@@ -15,7 +15,7 @@
 | Phase 1 | TUNなしで生IP TCP/UDP中継、Ping可/不可の縮退 | **PASS**（PoC） | `phase1-poc` 3/3。ただしTCPはOS→仮想方向のみ実証。**双方向・half-close・timeout・複数フロー・ACL・リソース回収は別途未達（PENDING）** |
 | Phase 2 | RFC2759/3079 テストベクトル、hash-password | **PASS** | 13 lib + phase2 統合テスト PASS（musl target でも実行）。PTYで hash-password の TOML と T18 ハッシュ一致を確認（2026-12-04） |
 | Phase 3 | 制御フレーム正常/異常、分割入力、再送、init、証明書世代 | **進行中** | config/check-config/TLS世代入替/init 完了。SSTP/PPP/serve は PENDING |
-| Phase 4 | 内部IP転送、分岐、詐称/重複拒否、切断時クリーンアップ | **進行中**（R07a〜R07d・R08a・R08b-1 完了） | 内部L3転送・2セッション実転送・外部TCP/UDP実通信・ACL・資源回収・TCP FIN/half-close/timeout・**双方向MRU/MTU/UDP境界** は PASS。残：R08b-2（JoinSet異常回収・stack runner伝播・強制終了の厳密回収）、T10 の未認証/キュー/認証試行、T09 全条件 |
+| Phase 4 | 内部IP転送、分岐、詐称/重複拒否、切断時クリーンアップ | **進行中**（R07a〜R07d・R08a・R08b-1・R08b-2 完了） | 内部L3転送・2セッション実転送・外部TCP/UDP実通信・ACL・資源回収・TCP FIN/half-close/timeout・双方向MRU/MTU/UDP境界・**異常終了伝播/タスク所有権/キャンセル安全** は PASS。残：T10 の未認証/キュー/認証試行、T09 のタスク数直接計測、SSTP/PPP制御（R08c） |
 | Phase 5 | 独立SSTPクライアントでIP割当・内外通信 | PENDING | 未着手 |
 | Phase 6 | Windows標準クライアント2台、直接/SNI、相互/外部通信 | BLOCKED | Windows実機なし |
 | Phase 7 | 非特権musl、scratch、fuzzing、資源制限、依存監査、README | PENDING | 未着手 |
@@ -32,7 +32,7 @@
 | T06 | 内部TCP/UDP/ICMP Echoが外部ソケット非生成で目的端末へ | **PENDING**（R07a部分PASS） | 内部転送で外部ソケット非生成は router 単体・`router_integration` で確認。残：アプリ実転送の隔離試験。 |
 | T07 | 外部TCP connect/転送/half-close/拒否/timeout、UDP複数フロー/期限 | **PASS**（R07c＋R07d＋R08a＋R08b-1） | TCP: connect/転送/拒否/枠再利用（`external_tcp_via_sstp`, `tcp_flow_limit_and_reuse`, `tcp_connect_refused_reuses_permit`）。**half-close（client/server両方向）・graceful FIN・connect timeout・上限超過の完全ハンドシェイク**は `tests/tcp_close.rs`（`client_half_close_graceful_fin_reuses_permit`, `external_os_half_close_then_client_fin`, `connect_timeout_releases_permit`, `limit_blocks_full_handshake_third_flow`, `graceful_fin_isolated_and_reclaimed_on_disconnect`）で実証。UDP: 同一フロー複数データグラム・ソケット再利用・複数応答・独立フロー・idle回収（`udp_flow_limit_and_reuse`, `udp_same_flow_socket_reuse`, `udp_multiple_responses`, `udp_independent_flows`, `external_udp_and_tcp_via_sstp`）・**idle期限延長**（`mru_mtu::udp_idle_extension`）。 |
 | T08 | 許可通信のみ外部ソケット生成、禁止宛先へconnect/sendしない | **PASS**（R07a） | 許可時ソケット生成は外部TCP/UDP実通信で確認。禁止宛先は `denied_invalid_and_disabled_external_create_no_socket` と `loopback_destination_creates_no_socket` で「サーバ受信カウンタ=0」を確認。特殊用途拒否は `acl::tests::iana_special_purpose_denied`。**注意：サーバ受信ゼロは「通信が到達しない」証拠であり、ソケット非生成の直接証拠とは区別する**（ソケット非生成は external_access=false で `Usernet` 非生成＝OSソケット非生成の構造と ACL 単体で担保）。 |
-| T09 | 切断/異常/再接続/IP再利用でタスク・ソケット・割当漏れなし | **部分PASS**（R07b2＋R07c＋R07d） | 実証済（`tests/session_teardown.rs` 9件, host/musl, ランタイム生存下）: CallDisconnect/CallAbort/TLS EOF/複数セッション/server 正常終了で外部OSソケット閉鎖・同一ユーザー再接続・**同一仮想IP再利用（ip_a==ip_b）**・同一UDP5タプルで旧応答非混入・接続上限時 shutdown・connect と shutdown 競合・SessionGate Clone 間失効・NAT停止後ソケット非生成。R07c: TCPフロー終了・枠再利用・SSTP切断で全TCPフロー回収。R07d: `udp_alice_bob_same_port_isolated` でSSTP切断後、BobのUDPフローを維持しつつAliceを回収。**未検証（PENDING）**: トキオタスク数の直接計測、親タスク単体キャンセル・ライタ停止の直接試験。 |
+| T09 | 切断/異常/再接続/IP再利用でタスク・ソケット・割当漏れなし | **部分PASS**（R07b2＋R07c＋R07d＋R08b-2） | 実証済（`tests/session_teardown.rs` 9件, host/musl, ランタイム生存下）: CallDisconnect/CallAbort/TLS EOF/複数セッション/server 正常終了で外部OSソケット閉鎖・同一ユーザー再接続・**同一仮想IP再利用（ip_a==ip_b）**・同一UDP5タプルで旧応答非混入・接続上限時 shutdown・connect と shutdown 競合・SessionGate Clone 間失効・NAT停止後ソケット非生成。R07c: TCPフロー終了・枠再利用・SSTP切断で全TCPフロー回収。R07d: `udp_alice_bob_same_port_isolated` でSSTP切断後、BobのUDPフローを維持しつつAliceを回収。**R08b-2**: supervisor の `join_next_with_id` 常時回収・JoinError 時 SessionMeta 回収、base タスク（runner/bridge/manager/writer）異常終了を該当セッションの致命的異常として run_session へ伝播（他セッション・supervisor 継続）、`ServerHandle::shutdown/wait` の AbortOnDrop キャンセル安全（`tests/teardown_cancel.rs` 2件）、fault-injection（`--features fault-injection`）で panic ユーザ回収＋IP再利用・runner 異常で該当セッションのみ終了（`tests/fault_injection.rs` 2件）。**未検証（PENDING）**: トキオタスク数の直接計測、ライタ書込停止の直接試験。 |
 | T10 | 最大クライアント/未認証/フロー/キュー/認証試行超過で全体停止なし | **部分PASS**（R07c: TCP, R07d: UDP） | TCP: `tcp_flow_limit_and_reuse`/`tcp_connect_refused_reuses_permit`（`max_tcp_per_client`）。UDP: `udp_flow_limit_and_idle_reuse`（`max_udp_per_client=2` で3本目拒否・既存フロー継続・idle回収・枠再利用）。`shutdown_at_max_clients` で接続上限時 shutdown。**未検証（PENDING）**: 未認証接続数・キュー上限・認証試行制限。 |
 | T11 | fuzzing（HTTPヘッダ/SSTP/PPP/IPパーサ） | PENDING | Phase 7 |
 | T12 | TLS終端・直接とTCPパススルーで同じ結果 | **PENDING** | サーバTLS終端は実装。直接 vs SNIパススルーの比較試験は未（要2経路） |

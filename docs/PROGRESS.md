@@ -5,8 +5,8 @@
 > 秘密鍵）は絶対に記録しない。
 
 - 最終更新：2026-12-04
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1 完了、残: R08b-2・認証試行制限・外部ICMP・T09/T10 全条件）**
-- 第3セッション（2026-12-04）R08a・R08b-1 完了。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R08b-1 コミット。
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2 完了、残: R08c・認証試行制限・外部ICMP・T09/T10 全条件）**
+- 第3セッション（2026-12-04）R08a・R08b-1・R08b-2 完了。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R08b-2 コミット。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -420,6 +420,18 @@ Phase 1の限界（次段階で解消）：
 - **試験**: router単体+3(`per_session_recv_mru_forward`, `local_recv_mru_inbound_boundary`, `sstp_max_ipv4_boundary`)。`tests/mru_mtu.rs` 6件(`udp_max_payload_boundary`, `udp_over_max_reply_not_truncated`, `udp_idle_extension`, `internal_forward_respects_dest_mru`, `external_reply_respects_client_mru`, `sstp_max_ipv4_roundtrip`)。共通 `handshake_with_mru`・`setup_mru_udp` 追加。
 - 実測: host/musl `cargo test` ok（lib 98 + mru_mtu 6 + tcp_close 5 + 他）、clippy -D warnings clean、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,232,672 bytes sha256 90e82850…ef28、phase0 11/11・phase1 3/3。
 - **PENDING（次工程 R08b-2）**: JoinSet異常終了・panic時のフロー情報回収、stack runner致命的異常のセッション伝播、強制終了時の全タスク回収の厳密検証、SSTP/PPP制御、認証試行制限、TLS世代分離の完全版、外部ICMP、T09/T10 全条件。
+
+### 4ab. R08b-2 異常終了伝播・タスク所有権・資源回収（2026-12-04）
+
+- **Supervisor 常時回収**: `supervisor()` の select に `join_next_with_id()`（`if !set.is_empty()` で busy loop 回避）を追加。正常終了は `Ok((task_id, session_id))` で meta を除去、panic/abort は `Err(JoinError)` の `id()` と `task_to_session: HashMap<Id,u64>` から SessionMeta を回収（リーク防止）。accept が来なくても完了タスクが残らない。
+- **ServerHandle キャンセル安全**: `shutdown`/`wait` で take した `JoinHandle` を `AbortOnDrop` で包み、await 中に future が drop されても supervisor を abort（detach 防止）。`tests/teardown_cancel.rs` 2件で「shutdown/wait 途中キャンセル→listener 破棄→新規接続不可」を実証。
+- **NAT 致命的異常の伝播**: `usernet::spawn` に `fatal: watch::Sender<bool>` を導入。runner / stack 入出力 bridge / TCP manager / UDP manager / UDP writer の予期せぬ終了を `spawn_base` が `Err(())` として集約し `fatal.send(true)`。`run_session` は `nat.fatal_receiver()` を select で監視し、発火で gate 閉鎖→Router 解除→NAT・writer 回収→IP 予約解放。他セッション・supervisor は継続。fault-injection（`--features fault-injection` の `SSTP_FAULT_KILL_RUNNER`）で runner 異常終了→該当セッションのみ終了を実証。
+- **panic/abort 後の JoinSet メタ回収**: fault-injection（`SSTP_FAULT_PANIC_USER`）でユーザのセッションタスクを panic させ、supervisor が JoinError から SessionMeta を回収→サーバ継続→同一仮想IP再利用を実証（`tests/fault_injection.rs`）。
+- **abort_and_join の成否区別**: 期限超過後は `false` を返し「回収未確認」を成功として報告しない。`Usernet::shutdown` は `bool` を返し、未確認時は debug ログ。子（grace 2s）と親（SESSION_TEARDOWN_GRACE 2s/supervisor 3s）の期限を整合。
+- **UDP Full/Closed 区別**: 既存フローへの enqueue は `TrySendError::Full`＝当該データグラムのみ破棄（フロー維持）、`Closed`＝フロー終了（テーブル除去）。writer の `send` 失敗は `FlowEnd{fatal:true}` で manager に伝播。
+- **MRU 検証**: クライアント LCP MRU オプション(type 1)の重複・長さ≠2・0 を拒否し、異常 MTU が stack へ渡らないようにする（LCP 全体の状態機械は R08c）。
+- 実測: host/musl `cargo test` ok（lib 98 + teardown_cancel 2 + fault_injection 2(feature) + 他）、clippy -D warnings clean、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,244,992 bytes sha256 b9efdb08…4969、phase0 11/11・phase1 3/3。
+- **PENDING（次工程 R08c）**: SSTP/PPP制御（Echo/Disconnect/Abort/LCP Terminate）、認証試行制限、TLS世代分離の完全版、外部ICMP、T09 のタスク数直接計測・ライタ書込停止の直接試験、T10 全条件。
 
 ## 5. 未検証・BLOCKED
 
