@@ -219,34 +219,63 @@ pub fn build_data(ppp: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Validate message-specific required attributes (MS-SSTP §2.2.6/2.2.7/2.2.11).
+/// Validate message-specific required attributes (MS-SSTP §2.2.6/2.2.7/2.2.9-2.2.16).
+/// Enforces exact attribute sets, rejects duplicates and unknown attributes, and
+/// checks the Encapsulated Protocol ID value is PPP.
 pub fn validate_message(pkt: &ControlPacket) -> Result<(), String> {
     use MessageType::*;
-    match pkt.msg_type {
-        CallConnectRequest => require_single(
-            &pkt.attributes,
-            ATTR_ENCAPSULATED_PROTOCOL_ID,
-            "CallConnectRequest",
-        ),
-        CallConnectAck | CallConnectNak => require_single(
-            &pkt.attributes,
-            ATTR_CRYPTO_BINDING_REQ,
-            "CallConnectAck/Nak",
-        ),
-        CallConnected => require_single(&pkt.attributes, ATTR_CRYPTO_BINDING, "CallConnected"),
-        CallAbort | CallDisconnect | CallDisconnectAck | EchoRequest | EchoResponse => Ok(()),
+    let (required, what): (u8, &str) = match pkt.msg_type {
+        CallConnectRequest => (ATTR_ENCAPSULATED_PROTOCOL_ID, "CallConnectRequest"),
+        CallConnectAck => (ATTR_CRYPTO_BINDING_REQ, "CallConnectAck"),
+        CallConnectNak => (ATTR_STATUS_INFO, "CallConnectNak"),
+        CallConnected => (ATTR_CRYPTO_BINDING, "CallConnected"),
+        CallAbort | CallDisconnect | CallDisconnectAck | EchoRequest | EchoResponse => {
+            return Ok(())
+        }
+    };
+    let mut seen_required = 0usize;
+    for a in &pkt.attributes {
+        if a.id == required {
+            seen_required += 1;
+        } else if !is_known_attribute(a.id) {
+            return Err(format!("{what}: unknown attribute 0x{:02x}", a.id));
+        }
     }
-}
-
-fn require_single(attrs: &[Attribute], id: u8, what: &str) -> Result<(), String> {
-    let n = attrs.iter().filter(|a| a.id == id).count();
-    if n != 1 {
+    if seen_required != 1 {
         return Err(format!(
-            "{what} must have exactly one attribute 0x{id:02x} (found {n})"
+            "{what} must have exactly one attribute 0x{required:02x}"
         ));
+    }
+    if pkt.msg_type == CallConnectRequest {
+        let a = pkt
+            .attributes
+            .iter()
+            .find(|a| a.id == ATTR_ENCAPSULATED_PROTOCOL_ID)
+            .unwrap();
+        if a.value.len() != 2 {
+            return Err("Encapsulated Protocol ID must be 2 bytes".into());
+        }
+        let proto = u16::from_be_bytes([a.value[0], a.value[1]]);
+        if proto != ENCAPSULATED_PROTOCOL_PPP {
+            return Err(format!("unsupported encapsulated protocol 0x{proto:04x}"));
+        }
     }
     Ok(())
 }
+
+fn is_known_attribute(id: u8) -> bool {
+    matches!(
+        id,
+        ATTR_ENCAPSULATED_PROTOCOL_ID
+            | ATTR_STATUS_INFO
+            | ATTR_CRYPTO_BINDING
+            | ATTR_CRYPTO_BINDING_REQ
+    )
+}
+
+/// Finite retry limits for NAK/Abort handling (AGENTS.md §8.1).
+pub const MAX_NAK_RETRY: u8 = 3;
+pub const MAX_ABORT_RETRY: u8 = 3;
 
 /// A parsed SSTP HTTP request head.
 #[derive(Debug)]
@@ -266,8 +295,8 @@ pub fn parse_http_head(
     max_headers: usize,
     max_header_bytes: usize,
 ) -> Result<(HttpRequest, usize), ParseError> {
-    if buf.len() > max_header_bytes {
-        return Err(ParseError::Invalid("HTTP head exceeds size limit".into()));
+    if buf.is_empty() {
+        return Err(ParseError::Incomplete);
     }
     // httparse needs a fixed header array; cap at max_headers (bounded).
     let cap = max_headers.min(64);
@@ -275,6 +304,11 @@ pub fn parse_http_head(
     let mut req = httparse::Request::new(&mut headers);
     match req.parse(buf) {
         Ok(httparse::Status::Complete(n)) => {
+            // Apply the header-size limit to the header region only, so a large
+            // SSTP payload following the head is not rejected.
+            if n > max_header_bytes {
+                return Err(ParseError::Invalid("HTTP head exceeds size limit".into()));
+            }
             let method = req.method.unwrap_or("").to_string();
             let path = req.path.unwrap_or("").to_string();
             let version = req.version.unwrap_or(0);
@@ -335,9 +369,11 @@ pub fn parse_http_head(
     }
 }
 
+/// The standard SSTP URI (MS-SSTP §4.1).
+pub const STANDARD_SSTP_URI: &str = "/sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/";
+
 fn is_standard_sstp_uri(uri: &str) -> bool {
-    // Standard SSTP URI: /sra_{...}/ (MS-SSTP §2.2.8).
-    uri.len() > 6 && uri.starts_with("/sra_") && uri.ends_with('/')
+    uri == STANDARD_SSTP_URI
 }
 
 #[cfg(test)]
@@ -494,7 +530,7 @@ mod tests {
 
     #[test]
     fn http_head_valid() {
-        let req = b"SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0FEBAFE}/ HTTP/1.1\r\nHost: localhost\r\nContent-Length: 18446744073709551615\r\n\r\n";
+        let req = b"SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1\r\nHost: localhost\r\nContent-Length: 18446744073709551615\r\n\r\n";
         let (head, n) = parse_http_head(req, 32, 65536).unwrap();
         assert_eq!(head.method, "SSTP_DUPLEX_POST");
         assert_eq!(head.content_length, Some(u64::MAX));
@@ -504,20 +540,21 @@ mod tests {
     #[test]
     fn http_wrong_method_version_uri_rejected() {
         let base =
-            b"SSTP_DUPLEX_POST /sra_{X}/ HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n";
+            b"SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n";
         assert!(parse_http_head(base, 32, 65536).is_ok());
-        let m = b"GET /sra_{X}/ HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n";
+        let m = b"GET /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n";
         assert!(matches!(
             parse_http_head(m, 32, 65536),
             Err(ParseError::Invalid(_))
         ));
         let v =
-            b"SSTP_DUPLEX_POST /sra_{X}/ HTTP/1.0\r\nContent-Length: 18446744073709551615\r\n\r\n";
+            b"SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.0\r\nContent-Length: 18446744073709551615\r\n\r\n";
         assert!(matches!(
             parse_http_head(v, 32, 65536),
             Err(ParseError::Invalid(_))
         ));
-        let u = b"SSTP_DUPLEX_POST /wrong HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n";
+        // A different GUID is not the standard SSTP URI.
+        let u = b"SSTP_DUPLEX_POST /sra_{11111111-2222-3333-4444-555555555555}/ HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n";
         assert!(matches!(
             parse_http_head(u, 32, 65536),
             Err(ParseError::Invalid(_))
@@ -525,27 +562,66 @@ mod tests {
     }
 
     #[test]
+    fn message_attribute_requirements() {
+        // ACK requires Crypto Binding Request.
+        let ack = ControlPacket {
+            msg_type: MessageType::CallConnectAck,
+            attributes: vec![attr(ATTR_CRYPTO_BINDING_REQ, vec![0; 40])],
+        };
+        assert!(validate_message(&ack).is_ok());
+        // NAK requires Status Info, not Crypto Binding Request.
+        let nak_bad = ControlPacket {
+            msg_type: MessageType::CallConnectNak,
+            attributes: vec![attr(ATTR_CRYPTO_BINDING_REQ, vec![0; 40])],
+        };
+        assert!(validate_message(&nak_bad).is_err());
+        let nak_ok = ControlPacket {
+            msg_type: MessageType::CallConnectNak,
+            attributes: vec![attr(ATTR_STATUS_INFO, vec![0; 4])],
+        };
+        assert!(validate_message(&nak_ok).is_ok());
+        // Call Connect Request requires Encapsulated Protocol ID == PPP.
+        let req_bad = ControlPacket {
+            msg_type: MessageType::CallConnectRequest,
+            attributes: vec![attr(ATTR_ENCAPSULATED_PROTOCOL_ID, vec![0x00, 0x02])],
+        };
+        assert!(validate_message(&req_bad).is_err());
+        // Unknown attribute rejected.
+        let req_unknown = ControlPacket {
+            msg_type: MessageType::CallConnectRequest,
+            attributes: vec![
+                attr(
+                    ATTR_ENCAPSULATED_PROTOCOL_ID,
+                    ENCAPSULATED_PROTOCOL_PPP.to_be_bytes().to_vec(),
+                ),
+                attr(0x7f, vec![]),
+            ],
+        };
+        assert!(validate_message(&req_unknown).is_err());
+    }
+
+    #[test]
     fn http_bad_framing_rejected() {
         // Missing content-length.
-        let a = b"SSTP_DUPLEX_POST /sra_{X}/ HTTP/1.1\r\nHost: x\r\n\r\n";
+        let a = b"SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1\r\nHost: x\r\n\r\n";
         assert!(matches!(
             parse_http_head(a, 32, 65536),
             Err(ParseError::Invalid(_))
         ));
         // Wrong content-length.
-        let b = b"SSTP_DUPLEX_POST /sra_{X}/ HTTP/1.1\r\nContent-Length: 5\r\n\r\n";
+        let b = b"SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1\r\nContent-Length: 5\r\n\r\n";
         assert!(matches!(
             parse_http_head(b, 32, 65536),
             Err(ParseError::Invalid(_))
         ));
         // Transfer-encoding conflict.
-        let c = b"SSTP_DUPLEX_POST /sra_{X}/ HTTP/1.1\r\nContent-Length: 18446744073709551615\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let c = b"SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1\r\nContent-Length: 18446744073709551615\r\nTransfer-Encoding: chunked\r\n\r\n";
         assert!(matches!(
             parse_http_head(c, 32, 65536),
             Err(ParseError::Invalid(_))
         ));
         // Duplicate content-length.
-        let d = b"SSTP_DUPLEX_POST /sra_{X}/ HTTP/1.1\r\nContent-Length: 18446744073709551615\r\nContent-Length: 18446744073709551615\r\n\r\n";
+        let d = b"SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1\r\nContent-Length: 18446744073709551615\r\nContent-Length: 18446744073709551615\r\n\r\n";
         assert!(matches!(
             parse_http_head(d, 32, 65536),
             Err(ParseError::Invalid(_))
@@ -554,7 +630,7 @@ mod tests {
 
     #[test]
     fn http_partial_is_incomplete() {
-        let p = b"SSTP_DUPLEX_POST /sra_{X}/ HTTP/1.1\r\nHost: x\r\n";
+        let p = b"SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1\r\nHost: x\r\n";
         assert!(matches!(
             parse_http_head(p, 32, 65536),
             Err(ParseError::Incomplete)
@@ -566,7 +642,7 @@ mod tests {
         // Header + a partial SSTP frame in the same read.
         let frame = build_data(&[0xaa, 0xbb]).unwrap();
         let mut buf =
-            b"SSTP_DUPLEX_POST /sra_{X}/ HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n"
+            b"SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n"
                 .to_vec();
         buf.extend_from_slice(&frame);
         let (_, n) = parse_http_head(&buf, 32, 65536).unwrap();

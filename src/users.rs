@@ -45,7 +45,7 @@ impl UsersFile {
     pub fn load(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read users {}: {e}", path.display()))?;
-        toml::from_str(&text).map_err(|e| format!("invalid users {}: {e}", path.display()))
+        toml::from_str(&text).map_err(|_| format!("invalid users {}: parse error", path.display()))
     }
 
     /// Validate names, hashes, and fixed-IP consistency against the config.
@@ -76,12 +76,8 @@ impl UsersFile {
                 if a == network || a == broadcast {
                     return Err(format!("user '{name}': fixed ip is network/broadcast"));
                 }
-                // Fixed IPs must be excluded from the dynamic pool.
-                if a >= u32::from(cfg.pool_start) && a <= u32::from(cfg.pool_end) {
-                    return Err(format!(
-                        "user '{name}': fixed ip {addr} falls within the dynamic pool"
-                    ));
-                }
+                // A fixed IP inside the dynamic pool is allowed here; the dynamic
+                // allocator must exclude fixed IPs (AGENTS.md §6.1). Not a config error.
                 if let Some(prev) = used_ips.get(&addr) {
                     return Err(format!(
                         "user '{name}': duplicate fixed ip {addr} (also used by '{prev}')"
@@ -211,7 +207,8 @@ extra = 1
     }
 
     #[test]
-    fn fixed_ip_in_pool_rejected() {
+    fn fixed_ip_in_pool_allowed() {
+        // Fixed IPs in the pool are allowed; the allocator excludes them.
         let u = users(
             r#"
 [users.alice]
@@ -219,7 +216,23 @@ nt_hash = "44ebba8d5312b8d611474411f56989ae"
 ip = "10.100.0.150"
 "#,
         );
-        assert!(u.validate(&cfg()).is_err());
+        assert!(u.validate(&cfg()).is_ok());
+    }
+
+    #[test]
+    fn toml_error_does_not_leak_secret() {
+        let dir = std::env::temp_dir().join(format!("sstp-users-secret-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("users.toml");
+        // Malformed TOML containing a secret-looking hash.
+        std::fs::write(
+            &p,
+            "[users.alice]\nnt_hash = \"44ebba8d5312b8d611474411f56989ae\"\nbad = \n",
+        )
+        .unwrap();
+        let err = UsersFile::load(&p).unwrap_err();
+        assert!(!err.contains("44ebba8d"), "error leaked secret: {err}");
     }
 
     #[test]

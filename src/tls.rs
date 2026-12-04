@@ -25,11 +25,22 @@ pub struct TlsGeneration {
     pub config: Arc<ServerConfig>,
     pub leaf_der: Vec<u8>,
     pub fingerprint_sha256: [u8; 32],
+    /// Hash of the full cert+key snapshot that produced this generation.
+    pub content_sha256: [u8; 32],
     pub generation: u64,
-    /// Expiry of the leaf (None if it could not be determined).
+    pub not_before: Option<std::time::SystemTime>,
     pub not_after: Option<std::time::SystemTime>,
-    /// True if the leaf is within its validity window at build time.
+    /// True if the leaf was within its validity window at build time.
     pub valid_now: bool,
+}
+
+impl TlsGeneration {
+    /// Whether this generation's certificate is valid at `now` (per-connection).
+    pub fn is_valid_at(&self, now: std::time::SystemTime) -> bool {
+        let before_ok = self.not_before.map(|nb| now >= nb).unwrap_or(true);
+        let after_ok = self.not_after.map(|na| now <= na).unwrap_or(true);
+        before_ok && after_ok
+    }
 }
 
 /// Holds the current generation; readers never block on I/O.
@@ -80,7 +91,7 @@ impl TlsStore {
             self.current().generation + 1,
             server_name,
         )?;
-        let changed = new_gen.fingerprint_sha256 != self.current().fingerprint_sha256;
+        let changed = new_gen.content_sha256 != self.current().content_sha256;
         if changed {
             *self.inner.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(new_gen);
         }
@@ -105,7 +116,19 @@ fn build_generation(
     }
     let leaf_der = certs[0].as_ref().to_vec();
     let fingerprint_sha256 = sha256(&leaf_der);
-    let (not_after, valid_now) = verify_cert(&leaf_der, server_name)?;
+    let mut content = Sha256::new();
+    content.update(cert_bytes);
+    content.update(key_bytes);
+    let content_sha256 = {
+        let d = content.finalize();
+        let mut o = [0u8; 32];
+        o.copy_from_slice(&d);
+        o
+    };
+    let (not_before, not_after, valid_now) = verify_cert(&leaf_der, server_name)?;
+    if !valid_now {
+        return Err("certificate is expired or not yet valid".into());
+    }
     let key = parse_key(key_bytes)?;
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = ServerConfig::builder_with_provider(provider)
@@ -121,18 +144,27 @@ fn build_generation(
         config: Arc::new(config),
         leaf_der,
         fingerprint_sha256,
+        content_sha256,
         generation,
+        not_before,
         not_after,
         valid_now,
     })
 }
 
 /// Verify validity window, SAN (if a name is configured), and ServerAuth EKU.
-/// Returns (not_after, valid_now).
+/// Returns (not_before, not_after, valid_now).
 fn verify_cert(
     leaf: &[u8],
     server_name: Option<&str>,
-) -> Result<(Option<std::time::SystemTime>, bool), String> {
+) -> Result<
+    (
+        Option<std::time::SystemTime>,
+        Option<std::time::SystemTime>,
+        bool,
+    ),
+    String,
+> {
     let (_, cert) = x509_parser::parse_x509_certificate(leaf)
         .map_err(|e| format!("cannot parse leaf certificate: {e}"))?;
     let now = std::time::SystemTime::now()
@@ -164,9 +196,11 @@ fn verify_cert(
             _ => return Err("certificate has no subject alternative name".into()),
         }
     }
+    let not_before =
+        std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(nb.max(0) as u64));
     let not_after =
         std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(na.max(0) as u64));
-    Ok((not_after, valid_now))
+    Ok((not_before, not_after, valid_now))
 }
 
 fn sha256(data: &[u8]) -> [u8; 32] {
@@ -231,43 +265,44 @@ pub fn spawn_reloader(
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut last_cert = read_bounded(&cert_path, MAX_CERT_BYTES)
-            .ok()
-            .map(|b| sha256(&b));
-        let mut last_key = read_bounded(&key_path, MAX_KEY_BYTES)
-            .ok()
-            .map(|b| sha256(&b));
+        // Track what was actually loaded/applied, not a separate re-read.
+        let mut last = store.current().content_sha256;
         let mut failures: u64 = 0;
         loop {
             tokio::time::sleep(interval).await;
             if store.stop.load(Ordering::SeqCst) {
                 break;
             }
-            let cert = read_bounded(&cert_path, MAX_CERT_BYTES)
-                .ok()
-                .map(|b| sha256(&b));
-            let key = read_bounded(&key_path, MAX_KEY_BYTES)
-                .ok()
-                .map(|b| sha256(&b));
-            if cert == last_cert && key == last_key {
+            let cert = read_bounded(&cert_path, MAX_CERT_BYTES).ok();
+            let key = read_bounded(&key_path, MAX_KEY_BYTES).ok();
+            let (cert, key) = match (cert, key) {
+                (Some(c), Some(k)) => (c, k),
+                _ => continue,
+            };
+            let mut h = Sha256::new();
+            h.update(&cert);
+            h.update(&key);
+            let content = {
+                let d = h.finalize();
+                let mut o = [0u8; 32];
+                o.copy_from_slice(&d);
+                o
+            };
+            if content == last {
                 continue;
             }
             match store
                 .reload(&cert_path, &key_path, server_name.as_deref())
                 .await
             {
-                Ok(true) => {
+                Ok(_) => {
                     failures = 0;
-                    last_cert = cert;
-                    last_key = key;
+                    // Update from the generation actually applied.
+                    last = store.current().content_sha256;
                     tracing::info!(
                         generation = store.current().generation,
                         "TLS certificate reloaded"
                     );
-                }
-                Ok(false) => {
-                    last_cert = cert;
-                    last_key = key;
                 }
                 Err(e) => {
                     failures += 1;
@@ -365,5 +400,68 @@ mod tests {
         std::fs::write(&p, vec![0u8; 100]).unwrap();
         assert!(read_bounded(&p, 10).is_err());
         assert_eq!(read_bounded(&p, 1000).unwrap().len(), 100);
+    }
+
+    fn gen_cert_window(
+        name: &str,
+        not_before: (i32, u8, u8),
+        not_after: (i32, u8, u8),
+    ) -> (String, String) {
+        use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair};
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec![name.to_string()]).unwrap();
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.not_before = rcgen::date_time_ymd(not_before.0, not_before.1, not_before.2);
+        params.not_after = rcgen::date_time_ymd(not_after.0, not_after.1, not_after.2);
+        let cert = params.self_signed(&key).unwrap();
+        (cert.pem(), key.serialize_pem())
+    }
+
+    #[tokio::test]
+    async fn expired_and_not_yet_valid_rejected() {
+        let dir = std::env::temp_dir().join(format!("sstp-tls-exp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Expired (not_after in the past).
+        let (pem, key) = gen_cert_window("localhost", (2010, 1, 1), (2011, 1, 1));
+        let (cert_path, key_path) = write_pair(&dir, &pem, &key);
+        assert!(TlsStore::load(&cert_path, &key_path, Some("localhost")).is_err());
+
+        // Not yet valid (not_before in the future).
+        let (pem2, key2) = gen_cert_window("localhost", (2999, 1, 1), (3000, 1, 1));
+        let (cert_path2, key_path2) = write_pair(&dir, &pem2, &key2);
+        assert!(TlsStore::load(&cert_path2, &key_path2, Some("localhost")).is_err());
+    }
+
+    #[tokio::test]
+    async fn reload_keeps_old_on_expired_candidate() {
+        let dir = std::env::temp_dir().join(format!("sstp-tls-relexp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (a_der, a_pem, a_key) = gen_cert("localhost");
+        let (cert_path, key_path) = write_pair(&dir, &a_pem, &a_key);
+        let store = TlsStore::load(&cert_path, &key_path, Some("localhost")).unwrap();
+        let gen0 = store.current().generation;
+
+        // Replace with an expired cert: reload fails, generation kept.
+        let (exp_pem, exp_key) = gen_cert_window("localhost", (2010, 1, 1), (2011, 1, 1));
+        let _ = write_pair(&dir, &exp_pem, &exp_key);
+        assert!(store
+            .reload(&cert_path, &key_path, Some("localhost"))
+            .await
+            .is_err());
+        assert_eq!(store.current().generation, gen0);
+        assert_eq!(store.current().leaf_der, a_der);
+
+        // Replace with a valid cert: reload succeeds.
+        let (_c_der, c_pem, c_key) = gen_cert("localhost");
+        let _ = write_pair(&dir, &c_pem, &c_key);
+        assert!(store
+            .reload(&cert_path, &key_path, Some("localhost"))
+            .await
+            .unwrap());
+        assert_eq!(store.current().generation, gen0 + 1);
     }
 }

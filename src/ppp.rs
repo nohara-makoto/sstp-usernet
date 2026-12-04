@@ -66,15 +66,20 @@ pub fn parse_lcp(payload: &[u8]) -> Result<Lcp, String> {
     })
 }
 
-/// Build an LCP packet.
-pub fn build_lcp(code: u8, id: u8, data: &[u8]) -> Vec<u8> {
-    let len = (4 + data.len()) as u16;
-    let mut out = Vec::with_capacity(4 + data.len());
+/// Build an LCP packet. Errors if the length overflows the 16-bit field.
+pub fn build_lcp(code: u8, id: u8, data: &[u8]) -> Result<Vec<u8>, String> {
+    let len = 4usize
+        .checked_add(data.len())
+        .ok_or("LCP length overflow")?;
+    if len > u16::MAX as usize {
+        return Err("LCP packet too long".into());
+    }
+    let mut out = Vec::with_capacity(len);
     out.push(code);
     out.push(id);
-    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&(len as u16).to_be_bytes());
     out.extend_from_slice(data);
-    out
+    Ok(out)
 }
 
 /// Parse a sequence of LCP options preserving order: Vec<(type, value)>.
@@ -96,15 +101,19 @@ pub fn parse_options(data: &[u8]) -> Result<Vec<(u8, Vec<u8>)>, String> {
     Ok(out)
 }
 
-/// Build LCP options from (type, value) pairs.
-pub fn build_options(options: &[(u8, Vec<u8>)]) -> Vec<u8> {
+/// Build LCP options from (type, value) pairs. Errors on length overflow.
+pub fn build_options(options: &[(u8, Vec<u8>)]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     for (t, v) in options {
+        let olen = v.len().checked_add(2).ok_or("option length overflow")?;
+        if olen > u8::MAX as usize {
+            return Err(format!("option 0x{t:02x} too long"));
+        }
         out.push(*t);
-        out.push((v.len() + 2) as u8);
+        out.push(olen as u8);
         out.extend_from_slice(v);
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- IPCP
@@ -137,42 +146,61 @@ pub fn parse_ipcp_configure(payload: &[u8]) -> Result<IpcpConfigure, String> {
     let options = parse_options(&payload[4..len])?;
     // Reject duplicate option types.
     let mut seen = std::collections::BTreeSet::new();
-    for (t, _) in &options {
+    for (t, v) in &options {
         if !seen.insert(*t) {
             return Err(format!("duplicate IPCP option 0x{t:02x}"));
+        }
+        // Known options have a fixed value length (RFC 1332/1877).
+        let expected = match *t {
+            IPCP_OPT_IP_ADDRESS | IPCP_OPT_PRIMARY_DNS | IPCP_OPT_SECONDARY_DNS => Some(4usize),
+            _ => None,
+        };
+        if let Some(n) = expected {
+            if v.len() != n {
+                return Err(format!("IPCP option 0x{t:02x} must be {n} bytes"));
+            }
         }
     }
     Ok(IpcpConfigure { code, id, options })
 }
 
 /// Build an IPCP Configure-Ack echoing the request options in order.
-pub fn build_ipcp_ack(id: u8, options: &[(u8, Vec<u8>)]) -> Vec<u8> {
-    let body = build_options(options);
-    let len = (4 + body.len()) as u16;
+pub fn build_ipcp_ack(id: u8, options: &[(u8, Vec<u8>)]) -> Result<Vec<u8>, String> {
+    let body = build_options(options)?;
+    let len = 4usize.checked_add(body.len()).ok_or("IPCP overflow")?;
+    if len > u16::MAX as usize {
+        return Err("IPCP packet too long".into());
+    }
     let mut out = vec![2u8, id, 0, 0];
-    out[2..4].copy_from_slice(&len.to_be_bytes());
+    out[2..4].copy_from_slice(&(len as u16).to_be_bytes());
     out.extend_from_slice(&body);
-    out
+    Ok(out)
 }
 
 /// Build an IPCP Configure-Nak with the given options (e.g., assigned IP).
-pub fn build_ipcp_nak(id: u8, options: &[(u8, Vec<u8>)]) -> Vec<u8> {
-    let body = build_options(options);
-    let len = (4 + body.len()) as u16;
+pub fn build_ipcp_nak(id: u8, options: &[(u8, Vec<u8>)]) -> Result<Vec<u8>, String> {
+    let body = build_options(options)?;
+    let len = 4usize.checked_add(body.len()).ok_or("IPCP overflow")?;
+    if len > u16::MAX as usize {
+        return Err("IPCP packet too long".into());
+    }
     let mut out = vec![3u8, id, 0, 0];
-    out[2..4].copy_from_slice(&len.to_be_bytes());
+    out[2..4].copy_from_slice(&(len as u16).to_be_bytes());
     out.extend_from_slice(&body);
-    out
+    Ok(out)
 }
 
 /// Build an IPCP Configure-Reject with the given (unsupported) options.
-pub fn build_ipcp_reject(id: u8, options: &[(u8, Vec<u8>)]) -> Vec<u8> {
-    let body = build_options(options);
-    let len = (4 + body.len()) as u16;
+pub fn build_ipcp_reject(id: u8, options: &[(u8, Vec<u8>)]) -> Result<Vec<u8>, String> {
+    let body = build_options(options)?;
+    let len = 4usize.checked_add(body.len()).ok_or("IPCP overflow")?;
+    if len > u16::MAX as usize {
+        return Err("IPCP packet too long".into());
+    }
     let mut out = vec![4u8, id, 0, 0];
-    out[2..4].copy_from_slice(&len.to_be_bytes());
+    out[2..4].copy_from_slice(&(len as u16).to_be_bytes());
     out.extend_from_slice(&body);
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- CHAP
@@ -196,6 +224,7 @@ pub struct ChapChallengeResponse {
 #[derive(Debug)]
 pub struct ChapMessage {
     pub code: u8,
+    pub id: u8,
     pub message: Vec<u8>,
 }
 
@@ -240,6 +269,7 @@ pub fn parse_chap(payload: &[u8]) -> Result<Chap, String> {
         }
         CHAP_SUCCESS | CHAP_FAILURE => Ok(Chap::Message(ChapMessage {
             code,
+            id,
             message: payload[4..len].to_vec(),
         })),
         _ => Err(format!("unknown CHAP code {code}")),
@@ -301,7 +331,7 @@ mod tests {
 
     #[test]
     fn lcp_roundtrip_and_codes() {
-        let pkt = build_lcp(LcpCode::ConfigureRequest as u8, 7, &[0xaa, 0xbb]);
+        let pkt = build_lcp(LcpCode::ConfigureRequest as u8, 7, &[0xaa, 0xbb]).unwrap();
         let l = parse_lcp(&pkt).unwrap();
         assert_eq!(l.code, 1);
         assert_eq!(l.id, 7);
@@ -314,7 +344,7 @@ mod tests {
     #[test]
     fn lcp_short_and_overrun_rejected() {
         assert!(parse_lcp(&[1, 2, 0]).is_err());
-        let mut pkt = build_lcp(1, 1, &[]);
+        let mut pkt = build_lcp(1, 1, &[]).unwrap();
         pkt[2..4].copy_from_slice(&100u16.to_be_bytes());
         assert!(parse_lcp(&pkt).is_err());
     }
@@ -322,7 +352,7 @@ mod tests {
     #[test]
     fn options_roundtrip_and_order() {
         let opts = vec![(0x03u8, vec![10, 0, 0, 2]), (0x81u8, vec![1, 1, 1, 1])];
-        let data = build_options(&opts);
+        let data = build_options(&opts).unwrap();
         let parsed = parse_options(&data).unwrap();
         assert_eq!(parsed, opts);
     }
@@ -333,7 +363,7 @@ mod tests {
             (IPCP_OPT_IP_ADDRESS, vec![0, 0, 0, 0]),
             (IPCP_OPT_PRIMARY_DNS, vec![0, 0, 0, 0]),
         ];
-        let ack = build_ipcp_ack(3, &req);
+        let ack = build_ipcp_ack(3, &req).unwrap();
         let p = parse_ipcp_configure(&ack).unwrap();
         assert_eq!(p.code, 2);
         assert_eq!(p.id, 3);
@@ -342,8 +372,8 @@ mod tests {
 
     #[test]
     fn ipcp_duplicate_option_rejected() {
-        let body = build_options(&[(IPCP_OPT_IP_ADDRESS, vec![0, 0, 0, 0])]);
-        let dup = build_options(&[(IPCP_OPT_IP_ADDRESS, vec![0, 0, 0, 0])]);
+        let body = build_options(&[(IPCP_OPT_IP_ADDRESS, vec![0, 0, 0, 0])]).unwrap();
+        let dup = build_options(&[(IPCP_OPT_IP_ADDRESS, vec![0, 0, 0, 0])]).unwrap();
         let mut payload = vec![1u8, 1, 0, 0];
         payload.extend_from_slice(&body);
         payload.extend_from_slice(&dup);

@@ -54,7 +54,7 @@ pub fn asymmetric_start_key(
 }
 
 /// 16-byte master send key (server perspective).
-pub fn master_send_key(master_key: &[u8; 16]) -> Result<[u8; 16], String> {
+pub fn server_send_key(master_key: &[u8; 16]) -> Result<[u8; 16], String> {
     let v = asymmetric_start_key(master_key, 16, true, true)?;
     let mut out = [0u8; 16];
     out.copy_from_slice(&v);
@@ -62,27 +62,37 @@ pub fn master_send_key(master_key: &[u8; 16]) -> Result<[u8; 16], String> {
 }
 
 /// 16-byte master receive key (server perspective).
-pub fn master_receive_key(master_key: &[u8; 16]) -> Result<[u8; 16], String> {
+pub fn server_receive_key(master_key: &[u8; 16]) -> Result<[u8; 16], String> {
     let v = asymmetric_start_key(master_key, 16, false, true)?;
     let mut out = [0u8; 16];
     out.copy_from_slice(&v);
     Ok(out)
 }
 
-/// SSTP server HLAK = MasterReceiveKey | MasterSendKey (MS-SSTP §3.2.5.2.2/4).
+/// Client send key == server receive key (MS-SSTP §3.2.5.2.2/4, RFC 3079 §3).
+pub fn client_send_key(master_key: &[u8; 16]) -> Result<[u8; 16], String> {
+    server_receive_key(master_key)
+}
+
+/// Client receive key == server send key.
+pub fn client_receive_key(master_key: &[u8; 16]) -> Result<[u8; 16], String> {
+    server_send_key(master_key)
+}
+
+/// SSTP server HLAK = MasterReceiveKey | MasterSendKey.
 pub fn server_hlak(master_key: &[u8; 16]) -> Result<[u8; 32], String> {
-    let recv = master_receive_key(master_key)?;
-    let send = master_send_key(master_key)?;
+    let recv = server_receive_key(master_key)?;
+    let send = server_send_key(master_key)?;
     let mut out = [0u8; 32];
     out[..16].copy_from_slice(&recv);
     out[16..].copy_from_slice(&send);
     Ok(out)
 }
 
-/// SSTP client HLAK = MasterSendKey | MasterReceiveKey.
+/// SSTP client HLAK = ClientSendKey | ClientReceiveKey == server HLAK.
 pub fn client_hlak(master_key: &[u8; 16]) -> Result<[u8; 32], String> {
-    let send = master_send_key(master_key)?;
-    let recv = master_receive_key(master_key)?;
+    let send = client_send_key(master_key)?;
+    let recv = client_receive_key(master_key)?;
     let mut out = [0u8; 32];
     out[..16].copy_from_slice(&send);
     out[16..].copy_from_slice(&recv);
@@ -130,5 +140,44 @@ mod tests {
     fn bad_length_is_error_not_panic() {
         let mk = [0u8; 16];
         assert!(asymmetric_start_key(&mk, 21, true, true).is_err());
+    }
+
+    #[test]
+    fn hlak_directions_and_cross_verification() {
+        // RFC 3079 §3.5.3 master key (independent expected value).
+        let mk: [u8; 16] = [
+            0xFD, 0xEC, 0xE3, 0x71, 0x7A, 0x8C, 0x83, 0x8C, 0xB3, 0x88, 0xE5, 0x27, 0xAE, 0x3C,
+            0xDD, 0x31,
+        ];
+        // Independent expected server send key from RFC 3079 §3.5.3.
+        let server_send = server_send_key(&mk).unwrap();
+        assert_eq!(hex(&server_send), "8b7cdc149b993a1ba118cb153f56dccb");
+        let server_recv = server_receive_key(&mk).unwrap();
+
+        // Cross-direction identities (R02-01).
+        assert_eq!(client_send_key(&mk).unwrap(), server_recv);
+        assert_eq!(client_receive_key(&mk).unwrap(), server_send);
+        // Same authentication result -> identical HLAK.
+        assert_eq!(client_hlak(&mk).unwrap(), server_hlak(&mk).unwrap());
+
+        // A client-generated Compound MAC verifies with the server HLAK.
+        let hlak = client_hlak(&mk).unwrap();
+        let cmk = crate::crypto_binding::cmk_sha256(&hlak);
+        let msg = [0u8; 112];
+        let mac = crate::crypto_binding::compound_mac_sha256(&cmk, &msg);
+        assert!(crate::crypto_binding::verify_compound_mac_sha256(
+            &server_hlak(&mk).unwrap(),
+            &msg,
+            &mac
+        ));
+
+        // Reversing the key order must NOT verify.
+        let mut reversed = [0u8; 32];
+        reversed[..16].copy_from_slice(&server_send);
+        reversed[16..].copy_from_slice(&server_recv);
+        assert_ne!(reversed, server_hlak(&mk).unwrap());
+        assert!(!crate::crypto_binding::verify_compound_mac_sha256(
+            &reversed, &msg, &mac
+        ));
     }
 }

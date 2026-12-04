@@ -223,8 +223,8 @@ impl ResolvedConfig {
         let pool_end = parse_ipv4(&raw.network.pool_end, "network.pool_end")?;
         validate_pool(subnet, subnet_prefix, server_ip, pool_start, pool_end)?;
 
-        if raw.network.mru < 576 || raw.network.mru > 65535 {
-            return Err("network.mru must be 576..=65535".into());
+        if raw.network.mru < 576 || raw.network.mru > 4095 {
+            return Err("network.mru must be 576..=4095 (SSTP 12-bit length limit)".into());
         }
         for d in &raw.network.dns {
             // IPv4-only design (v0.1).
