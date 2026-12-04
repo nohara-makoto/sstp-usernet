@@ -26,7 +26,7 @@
 | --- | --- | --- | --- |
 | T01 | RFC2759 ChallengeHash/NTResponse/Authenticator Response | **PASS** | `mschapv2::tests::rfc2759_9_2_*` が §9.2 の値と一致（Challenge D02E4386..., NT-Response 82309ECD..., Auth S=407A5589...） |
 | T02 | RFC3079 鍵導出、MS-SSTP Compound MAC | **PASS** | `mppe` が RFC3079 §3.5.3（MasterKey/SendStartKey）一致。`crypto_binding` が MS-SSTP 例の SHA256/SHA1 Compound MAC 一致 |
-| T03 | 誤パスワード/無効ユーザー/認証前IPv4/誤Nonce・証明書・MAC拒否 | **PASS**（認証部分） | `verify_nt_response`/`verify_authenticator_response`/`verify_compound_mac_*` の改竄・誤鍵拒否を確認。認証前IPv4拒否は Phase 3/4 |
+| T03 | 誤パスワード/無効ユーザー/認証前IPv4/誤Nonce・証明書・MAC拒否 | **PENDING**（認証部分PASS） | `verify_nt_response`/`verify_authenticator_response_from_hash`/`verify_compound_mac_*` の改竄・誤鍵拒否は PASS。残：認証前IPv4拒否・状態順序（serve 配線後） |
 | T04 | HTTP/SSTP/PPP 分割・結合・短文・長さ矛盾・状態違反でpanicなし | **PASS** | `sstp`/`ppp` テスト：4Bヘッダ/12bit長/属性境界・HTTP(1.1/method/URI/CL/TE)・CHAP/LCP/IPCP異常を Err で拒否。**独立固定ベクタ**（MS-SSTP 112B Call Connected）で解析＋MAC検証。状態順序は serve 配線後 |
 | T05 | 仮想IP重複/詐称/未割当/TTL/フラグメント/MTU/内部無効化 | PENDING | Phase 4 |
 | T06 | 内部TCP/UDP/ICMP Echoが外部ソケット非生成で目的端末へ | PENDING | Phase 1/4 |
@@ -46,14 +46,14 @@
 | T20 | check-config 正常受理/重複・無効拒否、秘密非出力 | **PASS** | config/users 単体テスト＋check-config CLI（欠損/引数不足で非ゼロ）。ソケット非生成・秘密非出力 |
 | T21 | Windows標準SSTPでCLI生成認証、誤パスワード拒否、変更後失効 | BLOCKED | Windows実機なし |
 | T22 | init 全既定+必須のみで完全生成、既定一致、秘密非表示 | **PASS** | PTY で既定＋alice/clientPass → 5ファイル生成・check-config OK・秘密非表示・ネットワーク非使用 |
-| T23 | init 出力先既存/空/リンク/書込不可/途中失敗/取消で安全終了 | **PASS** | 既存dir拒否・既存ファイル不変（単体）。書込不可/取消/中断は PENDING 一部 |
+| T23 | init 出力先既存/空/リンク/書込不可/途中失敗/取消で安全終了 | **PENDING**（部分PASS） | 既存dir拒否・既存ファイル不変・最小権限は PASS。残：書込不可/取消/中断/途中I/O失敗 |
 | T24 | testモードCA/サーバー証明書 別鍵・SAN・EKU・期間・連鎖 | **PASS** | 別鍵・鍵一致・連鎖＋x509-parserで SAN/ServerAuth EKU/有効期間を検証。CA秘密鍵非出力、CAは Constrained(0) |
 | T25 | existingモード 有効PEM読込/コピー/元不変/秘密最小権限 | **PASS** | `existing_mode_copies_pair`。元不変・0600 |
 | T26 | 生成構成でWindows接続、既存信頼CA必須、テストCA結果記録 | BLOCKED | Windows実機なし |
-| T27 | 証明書A→B更新で新規=B, 既存=A継続, Crypto Binding分離, 再開拒否 | **PASS**（証明書世代＋再開無効） | `new_connections_use_reloaded_generation` が A→B を確認。resumption 無効（NoServerSessionStorage）で再開拒否。通常検証クライアント試験（T24）追加。A/B Crypto Binding 分離は serve 配線後 |
-| T28 | 証明書のみ/鍵のみ/不一致/破損/消失/サイズ/期限/名前/途中 で旧世代維持 | **PASS**（主要部） | 鍵破損で reload Err・旧世代維持。他ケースは Phase 3 残 |
-| T29 | 同一mtime/サイズ変更, 上書き, rename, リンク切替, 重複監視なし | **PASS**（内容比較） | SHA-256 内容比較（mtime非依存）。rename/リンク切替は Phase 3 残 |
-| T30 | 有効組なし初回拒否, 期限切れで新規拒否, 更新後再接続, init/checkは監視非起動 | **PASS**（初期拒否） | `no_valid_pair_fails_initial_load`。期限切れ新規拒否は Phase 3 残 |
+| T27 | 証明書A→B更新で新規=B, 既存=A継続, Crypto Binding分離, 再開拒否 | **PENDING**（世代＋再開無効PASS） | A→B 新規=B・resumption無効は PASS。残：A/B Crypto Binding 分離・既存接続維持の実測（serve 配線後） |
+| T28 | 証明書のみ/鍵のみ/不一致/破損/消失/サイズ/期限/名前/途中 で旧世代維持 | **PENDING**（主要部PASS） | 鍵破損・名前不一致・サイズ・初期無効は PASS。残：証明書のみ/消失/期限切れ/読込途中 |
+| T29 | 同一mtime/サイズ変更, 上書き, rename, リンク切替, 重複監視なし | **PENDING**（内容比較PASS） | SHA-256 内容比較（mtime非依存）は PASS。残：rename/シンボリックリンク切替/重複監視 |
+| T30 | 有効組なし初回拒否, 期限切れで新規拒否, 更新後再接続, init/checkは監視非起動 | **PENDING**（初期拒否PASS） | 初期無効拒否は PASS。残：期限切れ新規拒否・更新後再接続・監視非起動 |
 | T31 | scratch非root・全Cap剥奪・読取専用で外部PEM置換→新規接続反映 | BLOCKED | コンテナランタイムなし |
 
 ## 環境起因で恒常的に BLOCKED な項目
