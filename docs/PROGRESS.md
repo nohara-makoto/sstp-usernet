@@ -5,8 +5,8 @@
 > 秘密鍵）は絶対に記録しない。
 
 - 最終更新：2026-12-04
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a: Router/NAT境界・ACL安全性 完了、NAT資源管理 未着手）**
-- 第2セッション（2026-12-04）R07a 完了。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R07a コミット。
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a 境界・ACL / R07b セッション終了・全タスク所有権 完了、NAT資源管理 未着手）**
+- 第2セッション（2026-12-04）R07a・R07b 完了。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R07b コミット。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -349,6 +349,18 @@ Phase 1の限界（次段階で解消）：
   - 統合 `usernet_integration.rs` 4件: `denied_invalid_and_disabled_external_create_no_socket`（external_access=false/ACL拒否/不正checksum の3ケースでサーバ受信カウンタ=0）、`loopback_destination_creates_no_socket`（明示allowでもループバック非中継）。既存の外部TCP/UDP実通信2件は**回帰なしで維持**。
 - 実測: host/musl `cargo test` ok（lib 94 + 統合 usernet 4 含む）、clippy -D warnings clean、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、sha256 d2091d9d…dedaf、phase0 11/11・phase1 3/3。
 - **PENDING（R07a対象外）**: UDPフローテーブル、TCP Semaphore、JoinSet回収、双方向MRU、SSTP/PPP制御、認証試行制限、TLS世代分離、外部ICMP Echo、T09/T10。ループバック禁止の本番ACLを緩めない。
+
+### 4v. R07b セッション終了処理・全子タスク所有権（2026-12-04）
+
+- **SessionGate 共有終了状態**: `closing: Arc<AtomicBool>` を導入。`close()` を呼ぶと全 Clone で `network_ready()=false`。`with_closing()` でサーバの終了フラグと共有。Session ID/Reservation 有効性は維持。
+- **Usernet 全タスク所有権**: トップ `JoinSet`（runner / stack入出力 / TCP・UDPマネージャ）＋各マネージャの `JoinSet`（TCP中継子 / UDP writer・フロー子）。`Usernet::shutdown(grace)` は `abort_all` 後 `join_next` で期限付き回収（無期限待機なし）。`Drop` は best-effort abort。netstack-smoltcp は内部タスクを spawn しない（Runner は Future、TCP/UDP は stack 駆動）ことを確認。
+- **PPP writer**: `AbortOnDrop<JoinHandle>` で、セッション親タスクのキャンセル・panic 時も writer を abort（残存防止）。正常終了時は期限付き await 後、必要なら abort。
+- **終了順序（run_session）**: ① `gate.close()` → ② `drop(reg)`（Router 登録解除・配送停止・router の tx 破棄）→ ③ `nat.shutdown(2s)`（NAT 全タスク・外部OSソケット回収）→ ④ writer を 2s 期限で停止・回収 → ⑤ `drop(reservation)`（仮想IP・session id 解放）。各段は有界。
+- **サーバ側タスク管理**: `ServerShared`（Semaphore＋`HashMap<id,SessionEntry{handle,closing,notify}>`）＋`ServerHandle`。`run_on_managed` が accept ループを spawn して handle を返す。`ServerHandle::shutdown()` は `store.shutdown()`（reloader 停止）→ `shared.shutdown()`（各 session へ closing+notify、3s 期限で回収、残りは abort）→ accept/reloader を abort・await。`run`/`run_on` は `run_on_managed` の薄いラッパ。接続タスクは detach せず server が所有。
+- **異常終了の伝播**: TLS EOF / CallDisconnect / CallAbort / write 失敗は read ループから Err/Ok で離脱→共通 teardown。サーバ終了は closing+notify で read ループを即離脱（`notify.notified()` を select）。個別フロー失敗（接続拒否等）はセッション全体を終了させない（`tcp_conn`/`udp_flow` の Err は握り潰し）。確立セッションにハンドシェイク期限を適用しない（期限は `connection` のみ）。
+- **試験 `tests/session_teardown.rs`（5件, host/musl PASS）**: `tcp_open_then_disconnect_reclaims_all`（外部TCP保持→CallDisconnect→外部socket閉鎖 active=0→ランタイム生存→同一ユーザー再接続→server shutdown await）、`call_abort_reclaims_all`、`tls_eof_reclaims_all`、`udp_pending_then_disconnect_no_stale_reply`（応答待ち切断→新セッションが同一IP/同一5タプルで旧応答非混入）、`server_shutdown_reclaims_session`（セッション保持中の server 正常終了・回収・ランタイム生存）。共通ヘルパは `tests/common/mod.rs`。
+- 実測: host/musl `cargo test` ok（lib 94 + session_teardown 5 + usernet 4 他）、clippy -D warnings clean、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、sha256 f078bada…7896、phase0 11/11・phase1 3/3。
+- **PENDING（R07b対象外）**: TCP Semaphore（`max_tcp_per_client` は count のみ・非解放）、UDPフローテーブル、双方向MRU、SSTP/PPP制御、認証試行制限、TLS世代分離、外部ICMP Echo、T10。R07b の T09 は「全条件成立時 PASS」とし、TCP Semaphore/UDPフローテーブル導入後の再検証を残す。
 
 ## 5. 未検証・BLOCKED
 

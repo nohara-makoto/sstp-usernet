@@ -1,8 +1,8 @@
 # sstp-usernet — 開発引き継ぎ文書 (HANDOFF)
 
 - 作成: 2026-12-04（第1開発セッション終了時）
-- 更新: 2026-12-04（第2セッション R07a 完了。基準コミットは R07a コミット）
-- 対象: v0.1（`AGENTS.md`）。**v0.1 は未完了**。次セッションは Phase 4 残（NAT 資源管理・セッション終了処理）から再開する。
+- 更新: 2026-12-04（第2セッション R07a・R07b 完了。基準コミットは R07b コミット）
+- 対象: v0.1（`AGENTS.md`）。**v0.1 は未完了**。次セッションは Phase 4 残（NAT 資源管理：TCP Semaphore・UDP フローテーブル）から再開する。
 
 ## 1. プロジェクトの目的と設計原則
 
@@ -63,7 +63,7 @@ Windows SSTP client
 - 仮想ルーター（内部 L3）: 実装済・単体試験済・**2セッション実転送試験済**（ICMP/UDP/TCP raw, TTL/checksum, 詐称拒否）。
 - 外部 UDP 中継: 実装済・**実通信試験済**（`external_udp_and_tcp_via_sstp`, SSTP_TEST_EGRESS_IP）。
 - 外部 TCP 中継: 実装済・**実通信試験済**（`external_tcp_via_sstp`, 生 TCP ハンドシェイク）。
-- NAT 資源管理（TCP Semaphore/UDP フローテーブル/JoinSet）: **未実装**（現状 TCP count 増加のみ、UDP データグラム毎ソケット）。
+- NAT 資源管理（TCP Semaphore/UDP フローテーブル）: **未実装**（現状 TCP count 増加のみ、UDP データグラム毎ソケット）。※JoinSet による全タスク所有権は R07b で実装済。
 - 外部 ICMP Echo: **未実装**。
 - Windows 標準クライアント相互運用: **BLOCKED**（Windows 実機なし）。
 - コンテナ試験: **BLOCKED**（ランタイムなし）。
@@ -78,10 +78,14 @@ Windows SSTP client
 - **TCP count 非解放**: `usernet.rs` の `count` は増加のみ。接続終了で減らない。Semaphore 未導入。
 - **UDP データグラム毎ソケット**: `udp_flow` で毎回 `OsUdp::bind`。フローテーブル未実装。
 - **UDP フローテーブル回帰**: 同一フロー再利用を試みたが単一データグラム試験を回帰させ revert（詳細 §5）。
-- **子タスク detach**: `usernet` の TCP/UDP 子タスクは `tokio::spawn` で detach。JoinSet 未導入。NAT Drop は親タスクのみ abort。
-- **終了待ち**: `run_session` は `drop(reg)` 後 `writer.await`。NAT が Sender を保持するため rx が閉じず writer が終了しない可能性。
-- **Gate 失効/終了順序**: Gate 失効→Router 解除→NAT 停止→writer 停止→Reservation 解放の順序が未整備。
-- **write/flush 期限・異常終了通知**: 未実装。
+- ~~**子タスク detach**~~ → **R07b で解決**: `usernet.rs` はトップ `JoinSet`＋各マネージャの `JoinSet` で全タスクを所有。`Usernet::shutdown(grace)` が `abort_all`＋`join_next` で期限付き回収。`Drop` は best-effort abort。
+- ~~**終了待ち**~~ → **R07b で解決**: `run_session` は `nat.shutdown(2s)` で NAT と tx を確実に落としてから writer を 2s 期限で停止・回収（`AbortOnDrop` でキャンセル時も abort）。無期限待機なし。
+- ~~**Gate 失効/終了順序**~~ → **R07b で解決**: `SessionGate.closing` を `Arc<AtomicBool>` で共有。終了順序 ①gate.close ②Router 解除 ③NAT 停止 ④writer 停止 ⑤Reservation 解放を実装。
+- **write/flush 期限・異常終了通知**: 部分（R07b）。writer は `AbortOnDrop`＋teardown 期限で回収。個別の write/flush タイムアウトと異常終了の明示通知は未実装。
+- **サーバ側 detach**: R07b で `ServerShared`/`ServerHandle` により接続タスクを server が所有（`run_on_managed`）。`ServerHandle::shutdown()` で sessions を期限付き回収。
+- **TCP count 非解放**: `usernet.rs` の `count` は増加のみ。接続終了で減らない。Semaphore 未導入。
+- **UDP データグラム毎ソケット**: `udp_flow` で毎回 `OsUdp::bind`。フローテーブル未実装。
+- **UDP フローテーブル回帰**: 同一フロー再利用を試みたが単一データグラム試験を回帰させ revert（詳細 §5）。
 - **SSTP/PPP 制御**: Echo/Disconnect/Abort/LCP Terminate 等の一部のみ。
 - **MRU 交渉**: 双方向 MRU・宛先 MRU 未実装。設定 MRU と SSTP 4095 上限の整合（4089）未整備。
 - **認証試行制限**: 未実装。
@@ -121,12 +125,12 @@ Windows SSTP client
 - netstack-smoltcp upstream `examples/forward.rs`（`handle_inbound_stream`）
 - `Cargo.lock` 固定依存（rustls 0.23.48, netstack-smoltcp 0.2.5, smoltcp 0.14.0, socket2 0.6.5, rcgen 0.14.10, tokio 1.54.1 等）
 - 主要コミット: `7304579`(P0) `1d1669f`(P1) `2eda83c`(P2) `80d5485`(R04c) `fb234ca`(P4a) `af393a4`(R06c) `5124cd8`(R06e)
-- 試験: `tests/phase0_link.rs`, `tests/phase1_poc.rs`, `tests/phase2_auth.rs`, `tests/ppp_neg.rs`, `tests/serve_handshake.rs`, `tests/router_integration.rs`, `tests/usernet_integration.rs`
+- 試験: `tests/phase0_link.rs`, `tests/phase1_poc.rs`, `tests/phase2_auth.rs`, `tests/ppp_neg.rs`, `tests/serve_handshake.rs`, `tests/router_integration.rs`, `tests/usernet_integration.rs`, `tests/session_teardown.rs`（共通ヘルパ `tests/common/mod.rs`）
 
 ## 8. 次回の作業順序（優先度・依存・合格条件）
 
 1. ~~**Router/NAT 境界・ACL 安全性**~~ → **R07a 完了（2026-12-04）**: IPv4 検証一元化（`router.route` 単一経路）・3値分類・不正パケットのNAT非フォールバック・external_access=false で Usernet 非生成・ACL特殊用途（NEVER_RELAY/PRIVATE）確立。試験: router 単体8・acl 単体7・統合4（`denied_invalid_and_disabled_external_create_no_socket`, `loopback_destination_creates_no_socket`）。既存の外部TCP/UDP実通信は回帰なし。
-2. **セッション終了処理・全子タスク所有権**: JoinSet。Gate失効→Router解除→NAT停止→全フロー/stack/runner停止→writer停止→Reservation解放。write/flush期限・異常通知。合格: 正常/異常切断で全タスク回収・ソケット生成停止。
+2. ~~**セッション終了処理・全子タスク所有権**~~ → **R07b 完了（2026-12-04）**: `Usernet` を JoinSet で全タスク所有＋`shutdown(grace)` で期限付き回収。`SessionGate.closing` 共有。終了順序 ①gate.close ②Router 解除 ③NAT 停止 ④writer 停止（`AbortOnDrop`）⑤Reservation 解放。`ServerShared`/`ServerHandle` で接続タスクを server 所有・`shutdown()` で期限付き回収。試験: `tests/session_teardown.rs` 5件（CallDisconnect/CallAbort/TLS EOF/UDP応答待ち切断/server 正常終了, host/musl PASS, ランタイム生存下で外部socket閉鎖・再接続・IP再利用・旧応答非混入を確認）。**残**: 個別 write/flush タイムアウトと異常終了の明示通知、親タスク単体キャンセル・ライタ書込停止の直接試験。
 3. **TCP Semaphore**: `max_tcp_per_client`をOwnedSemaphorePermitで。接続失敗/正常/異常で解放。connect_timeout_sec使用。合格: 上限到達→枠解放で新規接続可。
 4. **UDP フローテーブル**: (src,dst)キー、ソケット再利用、idle timeout、max_udp_per_client、応答元検証、境界維持。合格: 同一フロー複数データグラム往復、idle回収、枠再利用。
 5. **異常系・隔離試験**: half-close、接続拒否、timeout、Alice/Bob外部通信隔離、切断回収。合格: T07/T08/T09/T10の全条件。

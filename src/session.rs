@@ -17,6 +17,11 @@ use crate::config::ResolvedConfig;
 use crate::users::UsersFile;
 
 /// Tracks the independent conditions that must all hold before data flows.
+///
+/// The `closing` flag is shared across all clones (via `Arc<AtomicBool>`), so
+/// calling [`SessionGate::close`] on one clone immediately makes every existing
+/// clone report `network_ready() == false`. This lets the server signal a
+/// session to stop forwarding without needing exclusive ownership of the gate.
 #[derive(Debug, Clone, Default)]
 pub struct SessionGate {
     authenticated: bool,
@@ -24,7 +29,7 @@ pub struct SessionGate {
     lcp_opened: bool,
     ipcp_opened: bool,
     unique_ip_reserved: bool,
-    closing: bool,
+    closing: Arc<AtomicBool>,
     reservation_alive: Option<Arc<AtomicBool>>,
 }
 
@@ -54,8 +59,15 @@ impl SessionGate {
         self.reservation_alive = Some(alive);
         self
     }
+    /// Share the session's closing flag (set by the server on shutdown). The
+    /// same flag is observed by every clone of this gate.
+    pub(crate) fn with_closing(mut self, closing: Arc<AtomicBool>) -> Self {
+        self.closing = closing;
+        self
+    }
+    /// Mark this session as closing. Shared across clones.
     pub fn close(&mut self) {
-        self.closing = true;
+        self.closing.store(true, Ordering::SeqCst);
     }
 
     /// The single source of truth for whether the data path may be used.
@@ -71,7 +83,7 @@ impl SessionGate {
             && self.ipcp_opened
             && self.unique_ip_reserved
             && reserved_ok
-            && !self.closing
+            && !self.closing.load(Ordering::SeqCst)
     }
 }
 

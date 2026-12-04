@@ -4,6 +4,15 @@
 //! (ACL-approved) IPv4 is fed in; TCP streams / UDP datagrams are relayed to
 //! ordinary OS sockets; replies are emitted as IPv4 to the session's PPP queue.
 //! Internal traffic is handled by the Router and never reaches here.
+//!
+//! Task ownership (R07b): every asynchronous task started here is owned by a
+//! [`JoinSet`]. The top-level set owns the stack runner, the stack <-> channel
+//! pumps, and the TCP/UDP accept loops; each accept loop owns its own child set
+//! (TCP connections / UDP flows + the UDP writer). [`Usernet::shutdown`] aborts
+//! everything and reaps it within a bounded time, so no task or OS socket
+//! outlives the session. `netstack-smoltcp` itself spawns no OS tasks: its
+//! `Runner` is a plain future we await, and the TCP/UDP handles are driven by
+//! the stack, so aborting our wrapper tasks is sufficient to close them.
 
 #![forbid(unsafe_code)]
 
@@ -15,22 +24,45 @@ use futures_util::{SinkExt, StreamExt};
 use netstack_smoltcp::{IpFilters, StackBuilder};
 use tokio::net::UdpSocket as OsUdp;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use crate::acl::Acl;
 use crate::config::ResolvedConfig;
 
-/// A running per-session NAT. Drop aborts all tasks.
+/// Abort every task in `set` and reap them, bounded by `grace`. Never waits
+/// indefinitely: if the grace period elapses, the remaining tasks are aborted
+/// again and the set is left for `Drop` to abort.
+async fn abort_and_join(set: &mut JoinSet<()>, grace: Duration) {
+    set.abort_all();
+    let deadline = Instant::now() + grace;
+    loop {
+        match tokio::time::timeout_at(deadline, set.join_next()).await {
+            Ok(Some(_)) => {}  // a task finished (normally or aborted)
+            Ok(None) => break, // set drained
+            Err(_) => {
+                // grace elapsed
+                set.abort_all();
+                break;
+            }
+        }
+    }
+}
+
+/// A running per-session NAT. All tasks are owned; [`Usernet::shutdown`] reaps
+/// them within a bounded time. `Drop` is a best-effort abort for the case where
+/// the owner is cancelled without calling `shutdown`.
 pub struct Usernet {
     inject: mpsc::Sender<Vec<u8>>,
-    tasks: Vec<JoinHandle<()>>,
+    tasks: JoinSet<()>,
 }
 
 impl Drop for Usernet {
     fn drop(&mut self) {
-        for t in &self.tasks {
-            t.abort();
-        }
+        // Best effort: abort everything. We cannot await here, but aborting
+        // drops each task's future (closing its OS sockets) and the JoinSet
+        // itself aborts on drop.
+        self.tasks.abort_all();
     }
 }
 
@@ -48,16 +80,16 @@ pub fn spawn(
         .set_ip_filters(IpFilters::new())
         .build()
         .map_err(|e| format!("stack build: {e}"))?;
-    let mut tasks = Vec::new();
+    let mut tasks: JoinSet<()> = JoinSet::new();
     if let Some(runner) = runner {
-        tasks.push(tokio::spawn(async move {
+        tasks.spawn(async move {
             let _ = runner.await;
-        }));
+        });
     }
     let (mut stack_sink, mut stack_stream) = stack.split();
     let (inject_tx, mut inject_rx) = mpsc::channel::<Vec<u8>>(64);
     // stack output -> session PPP queue
-    tasks.push(tokio::spawn(async move {
+    tasks.spawn(async move {
         while let Some(pkt) = stack_stream.next().await {
             if let Ok(pkt) = pkt {
                 let mut ppp = 0x0021u16.to_be_bytes().to_vec();
@@ -67,31 +99,33 @@ pub fn spawn(
                 }
             }
         }
-    }));
+    });
     // inject channel -> stack
-    tasks.push(tokio::spawn(async move {
+    tasks.spawn(async move {
         while let Some(pkt) = inject_rx.recv().await {
             if stack_sink.send(pkt).await.is_err() {
                 break;
             }
         }
-    }));
-    // TCP
+    });
+    // TCP accept loop (owns its own child set)
     if let Some(tcp) = tcp {
         let acl2 = acl.clone();
         let max_tcp = cfg.raw.limits.max_tcp_per_client;
-        tasks.push(tokio::spawn(async move {
-            tcp_relay(tcp, acl2, max_tcp).await;
-        }));
+        let grace = Duration::from_secs(2);
+        tasks.spawn(async move {
+            tcp_relay(tcp, acl2, max_tcp, grace).await;
+        });
     }
-    // UDP
+    // UDP accept loop (owns its own child set + writer)
     if let Some(udp) = udp {
         let acl2 = acl.clone();
         let max_udp = cfg.raw.limits.max_udp_per_client;
         let idle = cfg.raw.limits.udp_idle_timeout_sec;
-        tasks.push(tokio::spawn(async move {
-            udp_relay(udp, acl2, max_udp, idle).await;
-        }));
+        let grace = Duration::from_secs(2);
+        tasks.spawn(async move {
+            udp_relay(udp, acl2, max_udp, idle, grace).await;
+        });
     }
     Ok(Usernet {
         inject: inject_tx,
@@ -107,11 +141,24 @@ impl Usernet {
             .await
             .map_err(|_| "nat closed".to_string())
     }
+
+    /// Stop the NAT: abort and reap every task (including nested TCP/UDP child
+    /// tasks) within `grace`. Idempotent. After this returns, no NAT task or OS
+    /// socket owned by this NAT remains (subject only to the grace bound).
+    pub async fn shutdown(&mut self, grace: Duration) {
+        abort_and_join(&mut self.tasks, grace).await;
+    }
 }
 
-async fn tcp_relay(tcp: netstack_smoltcp::tcp::TcpListener, acl: Arc<Acl>, max: usize) {
+async fn tcp_relay(
+    tcp: netstack_smoltcp::tcp::TcpListener,
+    acl: Arc<Acl>,
+    max: usize,
+    grace: Duration,
+) {
     use futures_util::StreamExt;
     let mut tcp = tcp;
+    let mut children: JoinSet<()> = JoinSet::new();
     let mut count = 0usize;
     while let Some((stream, _local, remote)) = tcp.next().await {
         if count >= max {
@@ -126,10 +173,12 @@ async fn tcp_relay(tcp: netstack_smoltcp::tcp::TcpListener, acl: Arc<Acl>, max: 
         }
         count += 1;
         let acl2 = acl.clone();
-        tokio::spawn(async move {
+        children.spawn(async move {
             let _ = tcp_conn(stream, remote, acl2).await;
         });
     }
+    // Listener closed: stop all connection children.
+    abort_and_join(&mut children, grace).await;
 }
 
 async fn tcp_conn(
@@ -155,13 +204,23 @@ async fn tcp_conn(
     Ok(())
 }
 
-async fn udp_relay(udp: netstack_smoltcp::udp::UdpSocket, acl: Arc<Acl>, max: usize, idle: u64) {
+async fn udp_relay(
+    udp: netstack_smoltcp::udp::UdpSocket,
+    acl: Arc<Acl>,
+    max: usize,
+    idle: u64,
+    grace: Duration,
+) {
     let (mut r, w) = udp.split();
     let (wtx, mut wrx) = mpsc::channel::<(Vec<u8>, SocketAddr, SocketAddr)>(64);
-    tokio::spawn(async move {
+    let mut children: JoinSet<()> = JoinSet::new();
+    // UDP writer (owns the stack write half)
+    children.spawn(async move {
         let mut w = w;
         while let Some((pl, dst, src)) = wrx.recv().await {
-            let _ = w.send((pl, dst, src)).await;
+            if w.send((pl, dst, src)).await.is_err() {
+                break;
+            }
         }
     });
     let mut flows = 0usize;
@@ -176,10 +235,12 @@ async fn udp_relay(udp: netstack_smoltcp::udp::UdpSocket, acl: Arc<Acl>, max: us
         flows += 1;
         let wtx = wtx.clone();
         let acl2 = acl.clone();
-        tokio::spawn(async move {
+        children.spawn(async move {
             let _ = udp_flow(payload, src, dst, &acl2, wtx, idle).await;
         });
     }
+    // Socket closed: stop the writer and all flows.
+    abort_and_join(&mut children, grace).await;
 }
 
 async fn udp_flow(
