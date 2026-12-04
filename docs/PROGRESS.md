@@ -5,8 +5,8 @@
 > 秘密鍵）は絶対に記録しない。
 
 - 最終更新：2026-12-04
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 進行中（config・check-config・TLS・init・SSTP・PPP・session・router・外部TCP/UDP実通信 完了、NAT資源管理 未着手）**
-- 第1セッション終了（2026-12-04）。次セッションは新規コンテキストで再開。引き継ぎは `docs/HANDOFF.md` を参照。基準コミット `5124cd8`。
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a: Router/NAT境界・ACL安全性 完了、NAT資源管理 未着手）**
+- 第2セッション（2026-12-04）R07a 完了。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R07a コミット。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -335,6 +335,20 @@ Phase 1の限界（次段階で解消）：
 - 外部UDP試験も維持（2試験ともPASS）。
 - 実測: host/musl test ok（外部TCP+UDP統合2）、clippy/fmt clean、musl static-pie 7,122,048B sha256 27b0340b…6b79、no PT_INTERP/DT_NEEDED。
 - **PENDING**: UDPフローテーブル、TCP Semaphore、JoinSet回収、双方向MRU、SSTP/PPP制御、認証試行制限、TLS世代分離、外部ICMP Echo、T07/T08/T09/T10（全条件充足時）。
+
+### 4u. R07a Router/NAT境界・ACL安全性（2026-12-04）
+
+- **IPv4検証の一元化**: `router.rs` の `route()` を唯一の IPv4 検証経路に。`serve.rs` の重複検証 `external_dst()` を廃止。全検査（長さ/checksum/frag/TTL/送信元詐称）を `route()` に集約。
+- **3値分類**: `enum Route { Internal, External{dst,ipv4}, Dropped }`。`External` は**全検査通過後**のみ返す。virtual subnet 宛（未割当含む）・spoof・frag・TTL=1・checksum 不正・c2c無効は `Dropped`。`Router` に subnet を保持し in-subnet を内部判定。
+- **不正パケットのNATフォールバック禁止**: `serve.rs` の `if route().is_err(){ external_dst... }` フォールバックを廃止。`Route::External` の時のみ `external_access && acl.is_external_allowed(dst)` を満たせば NAT へ inject。
+- **external_access=false の適用**: `run_session` で `external_access` が false のとき `Usernet` を生成せず `nat=None`（外部OSソケット非生成）。
+- **ACL特殊用途アドレス**: `acl.rs` を IANA 特殊用途の明示レンジに。`NEVER_RELAY_RANGES`（0.0.0.0/8, 192.0.0.0/24, TEST-NET, 6to4 relay, 198.18/15, 240/4）は allow_cidr でも**常に拒否**。`PRIVATE_RANGES`（10/8, 172.16/12, 192.168/16, 100.64/10）は明示 allow で許可。std の unstable API に依存しない。
+- **試験**:
+  - router 単体8件（`external_valid_destination_classified`, `invalid_external_packets_dropped_before_nat`=不正checksum/frag/TTL=1/長さ不一致/非IPv4で Dropped, 既存6件維持）。
+  - acl 単体7件（`iana_special_purpose_denied`, `special_purpose_still_denied_even_if_allow_cidr_matches` 追加）。
+  - 統合 `usernet_integration.rs` 4件: `denied_invalid_and_disabled_external_create_no_socket`（external_access=false/ACL拒否/不正checksum の3ケースでサーバ受信カウンタ=0）、`loopback_destination_creates_no_socket`（明示allowでもループバック非中継）。既存の外部TCP/UDP実通信2件は**回帰なしで維持**。
+- 実測: host/musl `cargo test` ok（lib 94 + 統合 usernet 4 含む）、clippy -D warnings clean、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、sha256 d2091d9d…dedaf、phase0 11/11・phase1 3/3。
+- **PENDING（R07a対象外）**: UDPフローテーブル、TCP Semaphore、JoinSet回収、双方向MRU、SSTP/PPP制御、認証試行制限、TLS世代分離、外部ICMP Echo、T09/T10。ループバック禁止の本番ACLを緩めない。
 
 ## 5. 未検証・BLOCKED
 

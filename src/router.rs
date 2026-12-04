@@ -31,8 +31,29 @@ struct Inner {
 pub struct Router {
     inner: Mutex<Inner>,
     server_ip: Ipv4Addr,
+    /// Virtual subnet as (network, mask); destinations inside it are internal
+    /// (assigned or not) and must never be relayed externally.
+    subnet: (u32, u32),
     client_to_client: bool,
     mru: usize,
+}
+
+/// Outcome of routing one inbound PPP frame (AGENTS.md §6.2, R07a).
+///
+/// The three cases are deliberately distinct so that an invalid packet can
+/// never fall through to the external NAT:
+/// - [`Route::Internal`]: handled inside the virtual network (router itself or
+///   a peer session). No external socket is created.
+/// - [`Route::External`]: a **fully validated** IPv4 packet whose destination is
+///   outside the virtual network. The caller must still apply `external_access`
+///   and the egress ACL before relaying it.
+/// - [`Route::Dropped`]: bad IPv4, bad checksum, fragment, TTL, source spoof,
+///   unassigned/reserved destination, or client-to-client disabled.
+#[derive(Debug)]
+pub enum Route {
+    Internal,
+    External { dst: Ipv4Addr, ipv4: Vec<u8> },
+    Dropped,
 }
 
 /// RAII guard that unregisters the session on drop.
@@ -48,13 +69,25 @@ impl Drop for Registration {
 }
 
 impl Router {
-    pub fn new(server_ip: Ipv4Addr, client_to_client: bool, mru: usize) -> Arc<Self> {
+    pub fn new(
+        server_ip: Ipv4Addr,
+        subnet: Ipv4Addr,
+        subnet_prefix: u8,
+        client_to_client: bool,
+        mru: usize,
+    ) -> Arc<Self> {
+        let mask = if subnet_prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - subnet_prefix)
+        };
         Arc::new(Self {
             inner: Mutex::new(Inner {
                 by_ip: BTreeMap::new(),
                 eps: BTreeMap::new(),
             }),
             server_ip,
+            subnet: (u32::from(subnet) & mask, mask),
             client_to_client,
             mru,
         })
@@ -86,15 +119,6 @@ impl Router {
         })
     }
 
-    /// Whether `dst` is the router itself or a registered internal session.
-    pub fn is_internal(&self, dst: Ipv4Addr) -> bool {
-        if dst == self.server_ip {
-            return true;
-        }
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.by_ip.contains_key(&dst)
-    }
-
     fn unregister(&self, sid: u64) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = g.eps.remove(&sid) {
@@ -102,36 +126,50 @@ impl Router {
         }
     }
 
+    fn in_subnet(&self, ip: Ipv4Addr) -> bool {
+        let (net, mask) = self.subnet;
+        u32::from(ip) & mask == net
+    }
+
     /// Route one PPP frame (must carry IPv4) from `from_sid`.
-    /// Returns Ok(()) if delivered/handled, Err on validation failure (dropped).
-    pub fn route(&self, from_sid: u64, frame: &[u8]) -> Result<(), String> {
+    ///
+    /// This is the single IPv4 validation path for the data plane. Every check
+    /// (length, checksum, fragment, TTL, source anti-spoof) happens here, and
+    /// only a packet that passes all of them can be classified as
+    /// [`Route::External`]. Invalid packets are [`Route::Dropped`] and are never
+    /// offered to the external NAT.
+    pub fn route(&self, from_sid: u64, frame: &[u8]) -> Route {
         // PPP protocol must be IPv4 (0x0021).
         if frame.len() < 2 || u16::from_be_bytes([frame[0], frame[1]]) != 0x0021 {
-            return Err("not IPv4".into());
+            return Route::Dropped;
         }
         let ipbuf = &frame[2..];
-        let ip = Ipv4Packet::new_checked(ipbuf).map_err(|_| "bad IPv4")?;
+        let ip = match Ipv4Packet::new_checked(ipbuf) {
+            Ok(p) => p,
+            Err(_) => return Route::Dropped,
+        };
         if ip.version() != 4 || ip.header_len() < 20 {
-            return Err("bad IPv4 header".into());
+            return Route::Dropped;
         }
         if ip.total_len() as usize != ipbuf.len() {
-            return Err("ipv4 total_len mismatch".into());
+            return Route::Dropped;
         }
         if ip.total_len() as usize > self.mru {
-            return Err("mru exceeded".into());
+            return Route::Dropped;
         }
         if ip.more_frags() || ip.frag_offset() != 0 {
-            return Err("fragment dropped".into());
+            return Route::Dropped;
         }
         if !ip.verify_checksum() {
-            return Err("bad checksum".into());
+            return Route::Dropped;
         }
         let hop = ip.hop_limit();
         if hop <= 1 {
-            return Err("ttl expired".into());
+            return Route::Dropped;
         }
         let src = ip.src_addr();
         let dst = ip.dst_addr();
+        let next_header = ip.next_header();
 
         // Source anti-spoof: must match the registering session's IP.
         let from_ip = {
@@ -140,43 +178,58 @@ impl Router {
         };
         match from_ip {
             Some(ip) if ip == src => {}
-            _ => return Err("source spoof".into()),
+            _ => return Route::Dropped,
         }
 
         // Local router address: handle ICMP Echo Request locally.
         if dst == self.server_ip {
-            if ip.next_header() == netstack_smoltcp::smoltcp::wire::IpProtocol::Icmp {
+            if next_header == netstack_smoltcp::smoltcp::wire::IpProtocol::Icmp {
                 let body = ip.payload();
                 if let Ok(ic) = Icmpv4Packet::new_checked(body) {
                     if ic.msg_type() == Icmpv4Message::EchoRequest && ic.verify_checksum() {
                         let reply = build_icmp_echo_reply(src, dst, body);
-                        return self.deliver(from_sid, &reply);
+                        return match self.deliver(from_sid, &reply) {
+                            Ok(()) => Route::Internal,
+                            Err(_) => Route::Dropped,
+                        };
                     }
                 }
             }
-            return Err("local unsupported".into());
+            return Route::Dropped;
         }
 
-        // Inter-client forwarding.
-        if !self.client_to_client {
-            return Err("client_to_client disabled".into());
-        }
+        // Inter-client forwarding (only for registered peers).
         let target = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.by_ip.get(&dst).copied()
         };
-        match target {
-            Some(t) => {
-                let mut out = frame[2..].to_vec();
-                {
-                    let mut p = Ipv4Packet::new_unchecked(&mut out);
-                    p.set_hop_limit(hop - 1);
-                    p.set_checksum(0);
-                    p.fill_checksum();
-                }
-                self.deliver(t, &out)
+        if let Some(t) = target {
+            if !self.client_to_client {
+                return Route::Dropped;
             }
-            None => Err("unassigned/reserved dst".into()),
+            let mut out = ipbuf.to_vec();
+            {
+                let mut p = Ipv4Packet::new_unchecked(&mut out);
+                p.set_hop_limit(hop - 1);
+                p.set_checksum(0);
+                p.fill_checksum();
+            }
+            return match self.deliver(t, &out) {
+                Ok(()) => Route::Internal,
+                Err(_) => Route::Dropped,
+            };
+        }
+
+        // Inside the virtual subnet but not the router and not a registered
+        // peer: unassigned/reserved address. Never leak it externally.
+        if self.in_subnet(dst) {
+            return Route::Dropped;
+        }
+
+        // Validated external destination.
+        Route::External {
+            dst,
+            ipv4: ipbuf.to_vec(),
         }
     }
 
@@ -230,6 +283,13 @@ mod tests {
     use super::*;
     use netstack_smoltcp::smoltcp::wire::IpAddress;
     use std::net::Ipv4Addr;
+
+    const SERVER: Ipv4Addr = Ipv4Addr::new(10, 100, 0, 1);
+    const SUBNET: Ipv4Addr = Ipv4Addr::new(10, 100, 0, 0);
+
+    fn router(client_to_client: bool) -> Arc<Router> {
+        Router::new(SERVER, SUBNET, 24, client_to_client, 1400)
+    }
 
     fn ipv4_udp(src: Ipv4Addr, dst: Ipv4Addr, ttl: u8, payload: &[u8]) -> Vec<u8> {
         let total = 20 + 8 + payload.len();
@@ -299,7 +359,7 @@ mod tests {
 
     #[tokio::test]
     async fn forward_between_sessions_with_ttl_and_checksum() {
-        let router = Router::new(Ipv4Addr::new(10, 100, 0, 1), true, 1400);
+        let router = router(true);
         let (txa, rxa) = mpsc::channel(8);
         let (txb, mut rxb) = mpsc::channel(8);
         let _ga = router
@@ -316,7 +376,7 @@ mod tests {
             64,
             b"hi",
         );
-        router.route(sid_a, &ppp(&pkt)).unwrap();
+        assert!(matches!(router.route(sid_a, &ppp(&pkt)), Route::Internal));
         let out = rxb.recv().await.unwrap();
         let ip = Ipv4Packet::new_checked(&out[2..]).unwrap();
         assert_eq!(ip.src_addr(), Ipv4Addr::new(10, 100, 0, 10));
@@ -328,20 +388,16 @@ mod tests {
 
     #[tokio::test]
     async fn router_local_icmp_echo() {
-        let router = Router::new(Ipv4Addr::new(10, 100, 0, 1), true, 1400);
+        let router = router(true);
         let (txa, mut rxa) = mpsc::channel(8);
         let _ga = router
             .register(1, Ipv4Addr::new(10, 100, 0, 10), txa)
             .unwrap();
-        let req = ipv4_icmp_echo(
-            Ipv4Addr::new(10, 100, 0, 10),
-            Ipv4Addr::new(10, 100, 0, 1),
-            64,
-        );
-        router.route(1u64, &ppp(&req)).unwrap();
+        let req = ipv4_icmp_echo(Ipv4Addr::new(10, 100, 0, 10), SERVER, 64);
+        assert!(matches!(router.route(1u64, &ppp(&req)), Route::Internal));
         let out = rxa.recv().await.unwrap();
         let ip = Ipv4Packet::new_checked(&out[2..]).unwrap();
-        assert_eq!(ip.src_addr(), Ipv4Addr::new(10, 100, 0, 1));
+        assert_eq!(ip.src_addr(), SERVER);
         assert_eq!(ip.dst_addr(), Ipv4Addr::new(10, 100, 0, 10));
         let ic = Icmpv4Packet::new_checked(ip.payload()).unwrap();
         assert_eq!(ic.msg_type(), Icmpv4Message::EchoReply);
@@ -349,7 +405,7 @@ mod tests {
 
     #[tokio::test]
     async fn spoofed_source_rejected() {
-        let router = Router::new(Ipv4Addr::new(10, 100, 0, 1), true, 1400);
+        let router = router(true);
         let (txa, _rxa) = mpsc::channel(8);
         let (txb, mut rxb) = mpsc::channel(8);
         let _ga = router
@@ -365,13 +421,13 @@ mod tests {
             64,
             b"x",
         );
-        assert!(router.route(1u64, &ppp(&pkt)).is_err());
+        assert!(matches!(router.route(1u64, &ppp(&pkt)), Route::Dropped));
         assert!(rxb.try_recv().is_err());
     }
 
     #[tokio::test]
     async fn client_to_client_disabled_drops() {
-        let router = Router::new(Ipv4Addr::new(10, 100, 0, 1), false, 1400);
+        let router = router(false);
         let (txa, _rxa) = mpsc::channel(8);
         let (txb, mut rxb) = mpsc::channel(8);
         let _ga = router
@@ -386,43 +442,118 @@ mod tests {
             64,
             b"x",
         );
-        assert!(router.route(1u64, &ppp(&pkt)).is_err());
+        // Internal dst with client_to_client disabled must be dropped, not
+        // leaked to the external NAT.
+        assert!(matches!(router.route(1u64, &ppp(&pkt)), Route::Dropped));
         assert!(rxb.try_recv().is_err());
     }
 
     #[tokio::test]
     async fn unassigned_dst_dropped() {
-        let router = Router::new(Ipv4Addr::new(10, 100, 0, 1), true, 1400);
+        let router = router(true);
         let (txa, _rxa) = mpsc::channel(8);
         let _ga = router
             .register(1, Ipv4Addr::new(10, 100, 0, 10), txa)
             .unwrap();
+        // 10.100.0.200 is inside the virtual subnet but unassigned.
         let pkt = ipv4_udp(
             Ipv4Addr::new(10, 100, 0, 10),
             Ipv4Addr::new(10, 100, 0, 200),
             64,
             b"x",
         );
-        assert!(router.route(1u64, &ppp(&pkt)).is_err());
+        assert!(matches!(router.route(1u64, &ppp(&pkt)), Route::Dropped));
+    }
+
+    #[tokio::test]
+    async fn external_valid_destination_classified() {
+        let router = router(true);
+        let (txa, _rxa) = mpsc::channel(8);
+        let _ga = router
+            .register(1, Ipv4Addr::new(10, 100, 0, 10), txa)
+            .unwrap();
+        let pkt = ipv4_udp(
+            Ipv4Addr::new(10, 100, 0, 10),
+            Ipv4Addr::new(8, 8, 8, 8),
+            64,
+            b"x",
+        );
+        match router.route(1u64, &ppp(&pkt)) {
+            Route::External { dst, ipv4 } => {
+                assert_eq!(dst, Ipv4Addr::new(8, 8, 8, 8));
+                // The carried bytes are the raw IPv4 packet (no PPP proto).
+                assert_eq!(ipv4, pkt);
+            }
+            other => panic!("expected External, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_external_packets_dropped_before_nat() {
+        // R07a core: a packet that fails any IPv4 validation must be Dropped,
+        // never External, so it can never reach the external NAT / OS socket.
+        let router = router(true);
+        let (txa, _rxa) = mpsc::channel(8);
+        let _ga = router
+            .register(1, Ipv4Addr::new(10, 100, 0, 10), txa)
+            .unwrap();
+        let ext = Ipv4Addr::new(8, 8, 8, 8);
+        let src = Ipv4Addr::new(10, 100, 0, 10);
+
+        // Bad IPv4 checksum (corrupt the header checksum field itself).
+        let mut bad_sum = ipv4_udp(src, ext, 64, b"x");
+        bad_sum[10] ^= 0xff; // IPv4 header checksum is at bytes [10..12]
+        assert!(matches!(router.route(1u64, &ppp(&bad_sum)), Route::Dropped));
+
+        // Fragment (more_frags set).
+        let mut frag = ipv4_udp(src, ext, 64, b"x");
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut frag);
+            ip.set_more_frags(true);
+            ip.set_checksum(0);
+            ip.fill_checksum();
+        }
+        assert!(matches!(router.route(1u64, &ppp(&frag)), Route::Dropped));
+
+        // TTL = 1 (would expire).
+        let ttl1 = ipv4_udp(src, ext, 1, b"x");
+        assert!(matches!(router.route(1u64, &ppp(&ttl1)), Route::Dropped));
+
+        // total_len mismatch (trailing garbage).
+        let mut mismatch = ipv4_udp(src, ext, 64, b"x");
+        mismatch.push(0u8);
+        assert!(matches!(
+            router.route(1u64, &ppp(&mismatch)),
+            Route::Dropped
+        ));
+
+        // Non-IPv4 PPP protocol.
+        let not_ip = {
+            let mut f = 0x0021u16.to_be_bytes().to_vec();
+            f.extend_from_slice(&ipv4_udp(src, ext, 64, b"x"));
+            f[1] = 0x22; // 0x0022 != 0x0021
+            f
+        };
+        assert!(matches!(router.route(1u64, &not_ip), Route::Dropped));
     }
 
     #[tokio::test]
     async fn registration_drop_unregisters_and_ip_reused() {
-        let router = Router::new(Ipv4Addr::new(10, 100, 0, 1), true, 1400);
+        let router = router(true);
         let (txa, _rxa) = mpsc::channel(8);
         let _ga = router
             .register(1, Ipv4Addr::new(10, 100, 0, 10), txa)
             .unwrap();
         let sid = 1u64;
         drop(_ga);
-        // Old sid no longer routes.
+        // Old sid no longer routes (anti-spoof fails: unknown session).
         let pkt = ipv4_udp(
             Ipv4Addr::new(10, 100, 0, 10),
             Ipv4Addr::new(10, 100, 0, 11),
             64,
             b"x",
         );
-        assert!(router.route(sid, &ppp(&pkt)).is_err());
+        assert!(matches!(router.route(sid, &ppp(&pkt)), Route::Dropped));
         // IP can be re-registered by a new session.
         let (txb, _rxb) = mpsc::channel(8);
         assert!(router

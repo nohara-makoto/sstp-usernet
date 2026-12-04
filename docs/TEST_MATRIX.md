@@ -5,7 +5,7 @@
 状態: **PASS**（実行して合格）/ **FAIL**（実行して不合格）/ **PENDING**（未実装・未実行）/
 **BLOCKED**（環境・外部条件で実行不可）。PASS には試験方法と根拠を残す。
 
-- 最終更新：2026-12-04（第1セッション終了。引き継ぎは docs/HANDOFF.md）
+- 最終更新：2026-12-04（第2セッション R07a: Router/NAT境界・ACL安全性。引き継ぎは docs/HANDOFF.md）
 
 ## フェーズ合格条件
 
@@ -15,7 +15,7 @@
 | Phase 1 | TUNなしで生IP TCP/UDP中継、Ping可/不可の縮退 | **PASS**（PoC） | `phase1-poc` 3/3。ただしTCPはOS→仮想方向のみ実証。**双方向・half-close・timeout・複数フロー・ACL・リソース回収は別途未達（PENDING）** |
 | Phase 2 | RFC2759/3079 テストベクトル、hash-password | **PASS** | 13 lib + phase2 統合テスト PASS（musl target でも実行）。PTYで hash-password の TOML と T18 ハッシュ一致を確認（2026-12-04） |
 | Phase 3 | 制御フレーム正常/異常、分割入力、再送、init、証明書世代 | **進行中** | config/check-config/TLS世代入替/init 完了。SSTP/PPP/serve は PENDING |
-| Phase 4 | 内部IP転送、分岐、詐称/重複拒否、切断時クリーンアップ | PENDING | 未着手 |
+| Phase 4 | 内部IP転送、分岐、詐称/重複拒否、切断時クリーンアップ | **進行中**（R07a: ルーター/NAT境界・ACL安全性 完了） | 内部L3転送・2セッション実転送・外部TCP/UDP実通信は PASS。R07a で IPv4 検証一元化・3値分類・不正パケットのNAT非フォールバック・external_access 適用・ACL特殊用途を確立。残：切断時クリーンアップ（JoinSet）、T09/T10 |
 | Phase 5 | 独立SSTPクライアントでIP割当・内外通信 | PENDING | 未着手 |
 | Phase 6 | Windows標準クライアント2台、直接/SNI、相互/外部通信 | BLOCKED | Windows実機なし |
 | Phase 7 | 非特権musl、scratch、fuzzing、資源制限、依存監査、README | PENDING | 未着手 |
@@ -28,10 +28,10 @@
 | T02 | RFC3079 鍵導出、MS-SSTP Compound MAC | **PASS** | `mppe` が RFC3079 §3.5.3（MasterKey/SendStartKey）一致。`crypto_binding` が MS-SSTP 例の SHA256/SHA1 Compound MAC 一致 |
 | T03 | 誤パスワード/無効ユーザー/認証前IPv4/誤Nonce・証明書・MAC拒否 | **PENDING**（認証部分PASS） | `verify_nt_response`/`verify_authenticator_response_from_hash`/`verify_compound_mac_*` の改竄・誤鍵拒否は PASS。残：認証前IPv4拒否・状態順序（serve 配線後） |
 | T04 | HTTP/SSTP/PPP 分割・結合・短文・長さ矛盾・状態違反でpanicなし | **PENDING**（パーサPASS/状態順序未） | パーサ異常は PASS。残：状態順序違反（Call Connected先行は serve 試験で一部確認、完全な状態機械試験は未） |
-| T05 | 仮想IP重複/詐称/未割当/TTL/フラグメント/MTU/内部無効化 | PENDING | Phase 4 |
-| T06 | 内部TCP/UDP/ICMP Echoが外部ソケット非生成で目的端末へ | PENDING | Phase 1/4 |
-| T07 | 外部TCP connect/転送/half-close/拒否/timeout、UDP複数フロー/期限 | PENDING | Phase 1 |
-| T08 | 許可通信のみ外部ソケット生成、禁止宛先へconnect/sendしない | PENDING | Phase 1/4 |
+| T05 | 仮想IP重複/詐称/未割当/TTL/フラグメント/MTU/内部無効化 | **PENDING**（R07a部分PASS） | 重複/詐称/未割当/TTL/フラグメント/内部無効化は router 単体で PASS（`spoofed_source_rejected`, `unassigned_dst_dropped`, `client_to_client_disabled_drops`, `invalid_external_packets_dropped_before_nat`）。残：MTU超過/2セッション実転送（`router_integration` で一部）。 |
+| T06 | 内部TCP/UDP/ICMP Echoが外部ソケット非生成で目的端末へ | **PENDING**（R07a部分PASS） | 内部転送で外部ソケット非生成は router 単体・`router_integration` で確認。残：アプリ実転送の隔離試験。 |
+| T07 | 外部TCP connect/転送/half-close/拒否/timeout、UDP複数フロー/期限 | **PASS**（基本通信） | `external_udp_and_tcp_via_sstp`, `external_tcp_via_sstp`（実OS echo, payload一致）。残：half-close/timeout/複数フロー/期限は NAT資源管理（R07b以降）。 |
+| T08 | 許可通信のみ外部ソケット生成、禁止宛先へconnect/sendしない | **PASS**（R07a） | 許可時ソケット生成は外部TCP/UDP実通信で確認。非生成は `denied_invalid_and_disabled_external_create_no_socket`（external_access=false / ACL拒否 / 不正checksum でサーバ受信0）と `loopback_destination_creates_no_socket`（明示allowでもループバック拒否）で確認。特殊用途拒否は `acl::tests::iana_special_purpose_denied`。 |
 | T09 | 切断/異常/再接続/IP再利用でタスク・ソケット・割当漏れなし | PENDING | Phase 4 |
 | T10 | 最大クライアント/未認証/フロー/キュー/認証試行超過で全体停止なし | PENDING | Phase 4/7 |
 | T11 | fuzzing（HTTPヘッダ/SSTP/PPP/IPパーサ） | PENDING | Phase 7 |

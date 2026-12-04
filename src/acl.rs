@@ -52,7 +52,7 @@ impl Acl {
     /// Whether `dst` may be relayed externally.
     pub fn is_external_allowed(&self, dst: Ipv4Addr) -> bool {
         let d = u32::from(dst);
-        // Always-denied special destinations.
+        // 1. Always-denied special destinations (never overridable by allow_cidrs).
         if dst.is_loopback()
             || dst.is_link_local()
             || dst.is_unspecified()
@@ -68,15 +68,21 @@ impl Acl {
         if in_net(d, self.virtual_subnet.0, self.virtual_subnet.1) {
             return false;
         }
-        // deny_cidrs take precedence.
+        // Hard IANA special-purpose ranges (TEST-NET, benchmarking, reserved,
+        // 0.0.0.0/8, 192.0.0.0/24, 6to4 relay): never relayed, even if an
+        // allow_cidr would otherwise match.
+        if in_any_octet_range(dst, NEVER_RELAY_RANGES) {
+            return false;
+        }
+        // 2. deny_cidrs take precedence over any allow.
         if self.deny_cidrs.iter().any(|(n, m)| in_net(d, *n, *m)) {
             return false;
         }
-        // Explicit allow_cidrs.
+        // 3. Explicit allow_cidrs (this is how private/CGNAT LANs are enabled).
         if self.allow_cidrs.iter().any(|(n, m)| in_net(d, *n, *m)) {
             return true;
         }
-        // allow_public: only global (non-private, non-CGNAT) unicast.
+        // 4. allow_public: only genuine global unicast (excludes private/CGNAT).
         if self.allow_public && is_global_unicast(dst) {
             return true;
         }
@@ -100,19 +106,48 @@ fn in_net(addr: u32, network: u32, m: u32) -> bool {
     addr & m == network & m
 }
 
-fn is_global_unicast(ip: Ipv4Addr) -> bool {
-    !(ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_multicast()
-        || ip.is_broadcast()
-        || ip.is_unspecified()
-        || is_cgnat(ip))
+/// IANA IPv4 Special-Purpose ranges that are **never** relayed, even when an
+/// explicit `allow_cidr` matches. Loopback/link-local/unspecified/broadcast/
+/// multicast are handled separately above; private-use and CGNAT are excluded
+/// here because they may be enabled explicitly. The corresponding `std`
+/// predicates (`is_documentation`, `is_benchmarking`, `is_reserved`) are still
+/// unstable, so the ranges are listed explicitly.
+const NEVER_RELAY_RANGES: &[([u8; 4], u8)] = &[
+    ([0, 0, 0, 0], 8),       // "this host on this network" (RFC 791)
+    ([192, 0, 0, 0], 24),    // IETF protocol assignments (RFC 6890)
+    ([192, 0, 2, 0], 24),    // TEST-NET-1 (RFC 5737)
+    ([192, 88, 99, 0], 24),  // 6to4 relay anycast, deprecated (RFC 3068)
+    ([198, 18, 0, 0], 15),   // benchmarking (RFC 2544)
+    ([198, 51, 100, 0], 24), // TEST-NET-2 (RFC 5737)
+    ([203, 0, 113, 0], 24),  // TEST-NET-3 (RFC 5737)
+    ([240, 0, 0, 0], 4),     // reserved, incl. 255.255.255.255 (RFC 1112)
+];
+
+/// Private-use (RFC 1918) and shared/CGNAT (RFC 6598) ranges. These are denied
+/// by default but may be enabled with an explicit `allow_cidr`.
+const PRIVATE_RANGES: &[([u8; 4], u8)] = &[
+    ([10, 0, 0, 0], 8),     // private-use (RFC 1918)
+    ([172, 16, 0, 0], 12),  // private-use (RFC 1918)
+    ([192, 168, 0, 0], 16), // private-use (RFC 1918)
+    ([100, 64, 0, 0], 10),  // shared address space / CGNAT (RFC 6598)
+];
+
+/// Whether `ip` falls inside `network/prefix` (octets / prefix length).
+fn in_octet_range(ip: Ipv4Addr, network: [u8; 4], prefix: u8) -> bool {
+    let m = mask_for(prefix);
+    (u32::from(ip) & m) == (u32::from(Ipv4Addr::from(network)) & m)
 }
 
-fn is_cgnat(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    o[0] == 100 && (o[1] & 0xc0) == 64
+fn in_any_octet_range(ip: Ipv4Addr, ranges: &[([u8; 4], u8)]) -> bool {
+    ranges
+        .iter()
+        .any(|(net, prefix)| in_octet_range(ip, *net, *prefix))
+}
+
+/// Genuine global unicast: not private-use and not shared/CGNAT. The hard
+/// special-purpose ranges are denied earlier via [`NEVER_RELAY_RANGES`].
+fn is_global_unicast(ip: Ipv4Addr) -> bool {
+    !in_any_octet_range(ip, PRIVATE_RANGES)
 }
 
 #[cfg(test)]
@@ -201,5 +236,49 @@ deny_cidrs = [{deny_toml}]
         let a = acl(true, &[], &[]);
         assert!(!a.is_external_allowed(Ipv4Addr::new(10, 100, 0, 50)));
         assert!(!a.is_external_allowed(Ipv4Addr::new(10, 100, 0, 1)));
+    }
+
+    #[test]
+    fn iana_special_purpose_denied() {
+        // With allow_public=true, every IANA special-purpose range must still be
+        // denied (they are not global unicast).
+        let a = acl(true, &[], &[]);
+        let denied = [
+            Ipv4Addr::new(0, 0, 0, 1),         // 0.0.0.0/8
+            Ipv4Addr::new(10, 1, 2, 3),        // 10.0.0.0/8
+            Ipv4Addr::new(100, 64, 0, 1),      // 100.64.0.0/10 (CGNAT)
+            Ipv4Addr::new(127, 0, 0, 1),       // 127.0.0.0/8
+            Ipv4Addr::new(169, 254, 1, 1),     // 169.254.0.0/16
+            Ipv4Addr::new(172, 16, 0, 1),      // 172.16.0.0/12
+            Ipv4Addr::new(192, 0, 0, 1),       // 192.0.0.0/24
+            Ipv4Addr::new(192, 0, 2, 1),       // TEST-NET-1
+            Ipv4Addr::new(192, 88, 99, 1),     // 6to4 relay anycast
+            Ipv4Addr::new(192, 168, 1, 1),     // 192.168.0.0/16
+            Ipv4Addr::new(198, 18, 0, 1),      // benchmarking 198.18.0.0/15
+            Ipv4Addr::new(198, 19, 255, 1),    // benchmarking upper bound
+            Ipv4Addr::new(198, 51, 100, 1),    // TEST-NET-2
+            Ipv4Addr::new(203, 0, 113, 1),     // TEST-NET-3
+            Ipv4Addr::new(224, 0, 0, 1),       // multicast 224.0.0.0/4
+            Ipv4Addr::new(240, 0, 0, 1),       // reserved 240.0.0.0/4
+            Ipv4Addr::new(255, 255, 255, 255), // limited broadcast
+        ];
+        for ip in denied {
+            assert!(
+                !a.is_external_allowed(ip),
+                "{ip} must be denied as non-global"
+            );
+        }
+        // A genuine global unicast address is allowed.
+        assert!(a.is_external_allowed(Ipv4Addr::new(8, 8, 8, 8)));
+        assert!(a.is_external_allowed(Ipv4Addr::new(1, 1, 1, 1)));
+    }
+
+    #[test]
+    fn special_purpose_still_denied_even_if_allow_cidr_matches() {
+        // deny_cidrs is not required: special-purpose ranges are always denied,
+        // even if a broad allow_cidr would otherwise match.
+        let a = acl(true, &["0.0.0.0/0"], &[]);
+        assert!(!a.is_external_allowed(Ipv4Addr::new(192, 0, 2, 1)));
+        assert!(!a.is_external_allowed(Ipv4Addr::new(240, 0, 0, 1)));
     }
 }

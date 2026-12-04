@@ -82,6 +82,10 @@ struct Env {
 }
 
 async fn setup(client_to_client: bool, allow_cidrs: &[&str]) -> Env {
+    setup_ext(client_to_client, true, allow_cidrs).await
+}
+
+async fn setup_ext(client_to_client: bool, external_access: bool, allow_cidrs: &[&str]) -> Env {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     let id = N.fetch_add(1, Ordering::Relaxed);
@@ -94,7 +98,7 @@ async fn setup(client_to_client: bool, allow_cidrs: &[&str]) -> Env {
         server_name: "localhost".into(),
         cert_mode: CertMode::Test,
         client_to_client,
-        external_access: true,
+        external_access,
         allow_cidrs: allow_cidrs.iter().map(|s| s.to_string()).collect(),
         icmp_echo: "auto".into(),
         username: "alice".into(),
@@ -625,6 +629,140 @@ async fn external_tcp_via_sstp() {
     }
     assert!(got, "TCP echo payload not received");
     let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+/// UDP echo server bound to `bind_ip` that counts received datagrams. Returns
+/// `None` (test skipped) if the egress IP is unavailable in this environment.
+async fn udp_echo_counted(
+    bind_ip: Ipv4Addr,
+    counter: Arc<std::sync::atomic::AtomicUsize>,
+) -> Option<u16> {
+    let udp = tokio::net::UdpSocket::bind((bind_ip, 0)).await.ok()?;
+    let port = udp.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut b = [0u8; 2048];
+        while let Ok((n, f)) = udp.recv_from(&mut b).await {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = udp.send_to(&b[..n], f).await;
+        }
+    });
+    Some(port)
+}
+
+/// R07a: a loopback destination must never create an external socket, even if
+/// an explicit allow_cidr would match it. Environment-independent.
+#[tokio::test]
+async fn loopback_destination_creates_no_socket() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let counter = Arc::new(AtomicUsize::new(0));
+    let port = udp_echo_counted(Ipv4Addr::new(127, 0, 0, 1), counter.clone())
+        .await
+        .expect("loopback bind always available");
+    // Explicitly allow 127.0.0.1/32: loopback must still be denied.
+    let env = setup_ext(true, true, &["127.0.0.1/32"]).await;
+    let (mut alice, ip_a) = handshake(&env, "alice", "clientPass").await;
+    send_data(
+        &mut alice,
+        &ppp(
+            0x0021,
+            &ipv4_udp_ext(ip_a, Ipv4Addr::new(127, 0, 0, 1), port, 64, b"x"),
+        ),
+    )
+    .await;
+    let mut tmp = [0u8; 64];
+    let r = tokio::time::timeout(Duration::from_millis(400), alice.read(&mut tmp)).await;
+    assert!(r.is_err(), "loopback destination must not relay");
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        0,
+        "loopback must not create an external socket even with explicit allow"
+    );
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+/// R07a: packets that are not permitted externally must never create an
+/// external OS socket. Verified by a server-side receive counter: if a socket
+/// were created and the packet injected, the echo server would receive it.
+#[tokio::test]
+async fn denied_invalid_and_disabled_external_create_no_socket() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let bind_ip: Ipv4Addr = std::env::var("SSTP_TEST_EGRESS_IP")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(Ipv4Addr::new(192, 168, 3, 230));
+    let payload = b"should-not-escape";
+
+    // Case A: external_access = false, ACL would allow the IP via /32.
+    {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let Some(port) = udp_echo_counted(bind_ip, counter.clone()).await else {
+            return; // egress IP unavailable -> skip (BLOCKED)
+        };
+        let cidr = format!("{bind_ip}/32");
+        let env = setup_ext(true, false, &[cidr.as_str()]).await;
+        let (mut alice, ip_a) = handshake(&env, "alice", "clientPass").await;
+        send_data(
+            &mut alice,
+            &ppp(0x0021, &ipv4_udp_ext(ip_a, bind_ip, port, 64, payload)),
+        )
+        .await;
+        let mut tmp = [0u8; 64];
+        let r = tokio::time::timeout(Duration::from_millis(400), alice.read(&mut tmp)).await;
+        assert!(r.is_err(), "external_access=false must not relay");
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            0,
+            "external_access=false must not create an external socket"
+        );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    // Case B: external_access = true, but the egress ACL denies the (private) IP.
+    {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let Some(port) = udp_echo_counted(bind_ip, counter.clone()).await else {
+            return;
+        };
+        let env = setup_ext(true, true, &[]).await; // default allow_public, private IP denied
+        let (mut alice, ip_a) = handshake(&env, "alice", "clientPass").await;
+        send_data(
+            &mut alice,
+            &ppp(0x0021, &ipv4_udp_ext(ip_a, bind_ip, port, 64, payload)),
+        )
+        .await;
+        let mut tmp = [0u8; 64];
+        let r = tokio::time::timeout(Duration::from_millis(400), alice.read(&mut tmp)).await;
+        assert!(r.is_err(), "ACL-denied destination must not relay");
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            0,
+            "ACL-denied destination must not create an external socket"
+        );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    // Case C: external_access = true, ACL allows, but the IPv4 checksum is bad.
+    {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let Some(port) = udp_echo_counted(bind_ip, counter.clone()).await else {
+            return;
+        };
+        let cidr = format!("{bind_ip}/32");
+        let env = setup_ext(true, true, &[cidr.as_str()]).await;
+        let (mut alice, ip_a) = handshake(&env, "alice", "clientPass").await;
+        let mut bad = ipv4_udp_ext(ip_a, bind_ip, port, 64, payload);
+        bad[10] ^= 0xff; // corrupt IPv4 header checksum
+        send_data(&mut alice, &ppp(0x0021, &bad)).await;
+        let mut tmp = [0u8; 64];
+        let r = tokio::time::timeout(Duration::from_millis(400), alice.read(&mut tmp)).await;
+        assert!(r.is_err(), "invalid-checksum packet must not relay");
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            0,
+            "invalid packet must not create an external socket"
+        );
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

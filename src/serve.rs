@@ -9,7 +9,6 @@
 //! absolute handshake deadline bounds each connection, and accept errors back
 //! off to avoid a busy loop.
 
-use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -63,6 +62,8 @@ pub async fn run(cfg: ResolvedConfig) -> Result<(), String> {
     let alloc = Arc::new(crate::session::IpAllocator::new(&cfg, &users)?);
     let router = crate::router::Router::new(
         cfg.server_ip,
+        cfg.subnet,
+        cfg.subnet_prefix,
         cfg.raw.network.client_to_client,
         cfg.raw.network.mru.min(4089),
     );
@@ -118,6 +119,8 @@ pub async fn run_on(
     let alloc = Arc::new(crate::session::IpAllocator::new(&cfg, &users)?);
     let router = crate::router::Router::new(
         cfg.server_ip,
+        cfg.subnet,
+        cfg.subnet_prefix,
         cfg.raw.network.client_to_client,
         cfg.raw.network.mru.min(4089),
     );
@@ -296,7 +299,13 @@ async fn run_session(
     let ip = reservation.ip;
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
     let acl = Arc::new(crate::acl::Acl::new(cfg)?);
-    let nat = crate::usernet::spawn(cfg, acl.clone(), tx.clone())?;
+    // External relay is only available when `external_access` is enabled. When
+    // disabled, no NAT (and therefore no external OS socket) is ever created.
+    let nat = if cfg.raw.network.external_access {
+        Some(crate::usernet::spawn(cfg, acl.clone(), tx.clone())?)
+    } else {
+        None
+    };
     let reg = router.register(sid, ip, tx)?;
     let (mut rh, mut wh) = tokio::io::split(tls);
     let writer = tokio::spawn(async move {
@@ -318,16 +327,18 @@ async fn run_session(
         buf.drain(..consumed);
         match frame {
             Frame::Data(ppp) => {
-                if router.route(sid, &ppp).is_err() {
-                    // Not internal/local. Classify as external only if the
-                    // source is valid, dst is not internal, and ACL allows.
-                    if let Some(dst) = external_dst(&ppp, ip) {
-                        if !router.is_internal(dst) && acl.is_external_allowed(dst) {
-                            // Strip the 2-byte PPP protocol field: netstack
-                            // requires a raw IPv4 packet.
-                            let ipv4 = ppp[2..].to_vec();
-                            if let Err(e) = nat.inject(ipv4).await {
-                                tracing::debug!("nat inject: {e}");
+                // Single classification path: Internal (already delivered),
+                // Dropped (invalid/unassigned/spoof/c2c-off), or a fully
+                // validated External destination. Only External may reach the
+                // NAT, and only if the egress ACL also permits it.
+                match router.route(sid, &ppp) {
+                    crate::router::Route::Internal | crate::router::Route::Dropped => {}
+                    crate::router::Route::External { dst, ipv4 } => {
+                        if let Some(nat) = &nat {
+                            if acl.is_external_allowed(dst) {
+                                if let Err(e) = nat.inject(ipv4).await {
+                                    tracing::debug!("nat inject: {e}");
+                                }
                             }
                         }
                     }
@@ -342,18 +353,6 @@ async fn run_session(
     drop(reg);
     let _ = writer.await;
     res
-}
-
-fn external_dst(frame: &[u8], src_ip: Ipv4Addr) -> Option<Ipv4Addr> {
-    use netstack_smoltcp::smoltcp::wire::Ipv4Packet;
-    if frame.len() < 2 || u16::from_be_bytes([frame[0], frame[1]]) != 0x0021 {
-        return None;
-    }
-    let ip = Ipv4Packet::new_checked(&frame[2..]).ok()?;
-    if ip.src_addr() != src_ip {
-        return None;
-    }
-    Some(ip.dst_addr())
 }
 
 async fn read_frame_async<R: tokio::io::AsyncRead + Unpin>(

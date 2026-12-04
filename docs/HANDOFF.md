@@ -1,8 +1,8 @@
 # sstp-usernet — 開発引き継ぎ文書 (HANDOFF)
 
 - 作成: 2026-12-04（第1開発セッション終了時）
-- 基準コミット: `5124cd852344f47a9cb62b7042ccd68ccd21eb75`
-- 対象: v0.1（`AGENTS.md`）。**v0.1 は未完了**。次セッションは Phase 3 残 + Phase 4b NAT 資源管理から再開する。
+- 更新: 2026-12-04（第2セッション R07a 完了。基準コミットは R07a コミット）
+- 対象: v0.1（`AGENTS.md`）。**v0.1 は未完了**。次セッションは Phase 4 残（NAT 資源管理・セッション終了処理）から再開する。
 
 ## 1. プロジェクトの目的と設計原則
 
@@ -71,10 +71,10 @@ Windows SSTP client
 
 ## 4. 既知の問題と技術的負債（現在のコミットコードと照合済）
 
-- **Router Err フォールバック**: `serve.rs:321` で `if router.route(sid,&ppp).is_err()` の中に外部 NAT を置いている。内部/外部/拒否の明確な型分離（`InternalHandled/ExternalValidated/Dropped`）が未実施。
-- **IPv4 共通検証の一元化不足**: `router.route` と `external_dst` で重複検証。
-- **external_access=false 未反映**: `run_session` は常に `Usernet` を生成する。external_access 分岐なし。
-- **ACL 特殊用途アドレス**: `is_global_unicast` は `is_private()`+CGNAT 等の一部のみ。IANA 特殊用途（0.0.0.0/8, 予約, ドキュメント, ベンチマーク）の網羅が不足。
+- ~~**Router Err フォールバック**~~ → **R07a で解決**: `serve.rs` の `if route().is_err()` フォールバックと `external_dst()` を廃止。`router.route()` が `enum Route{Internal,External{dst,ipv4},Dropped}` を返し、外部は全IPv4検証通過後のみ。
+- ~~**IPv4 共通検証の一元化不足**~~ → **R07a で解決**: `router.route()` が唯一の検証経路。重複検証を廃止。
+- ~~**external_access=false 未反映**~~ → **R07a で解決**: `run_session` で false のとき `Usernet` 非生成（`nat=None`）。
+- ~~**ACL 特殊用途アドレス**~~ → **R07a で解決**: `acl.rs` に `NEVER_RELAY_RANGES`（常に拒否）と `PRIVATE_RANGES`（明示allowで許可）を導入。
 - **TCP count 非解放**: `usernet.rs` の `count` は増加のみ。接続終了で減らない。Semaphore 未導入。
 - **UDP データグラム毎ソケット**: `udp_flow` で毎回 `OsUdp::bind`。フローテーブル未実装。
 - **UDP フローテーブル回帰**: 同一フロー再利用を試みたが単一データグラム試験を回帰させ revert（詳細 §5）。
@@ -125,7 +125,7 @@ Windows SSTP client
 
 ## 8. 次回の作業順序（優先度・依存・合格条件）
 
-1. **Router/NAT 境界・ACL 安全性**: `router.route().is_err()` フォールバック廃止。`Classify{Internal,External,Dropped}` を一元化。不正checksum/TTL/frag/MRU/詐称/未割当仮想IPをNATへ渡さない。external_access=falseでUsernet非生成。合格: 不正パケットで外部ソケット非生成を試験。
+1. ~~**Router/NAT 境界・ACL 安全性**~~ → **R07a 完了（2026-12-04）**: IPv4 検証一元化（`router.route` 単一経路）・3値分類・不正パケットのNAT非フォールバック・external_access=false で Usernet 非生成・ACL特殊用途（NEVER_RELAY/PRIVATE）確立。試験: router 単体8・acl 単体7・統合4（`denied_invalid_and_disabled_external_create_no_socket`, `loopback_destination_creates_no_socket`）。既存の外部TCP/UDP実通信は回帰なし。
 2. **セッション終了処理・全子タスク所有権**: JoinSet。Gate失効→Router解除→NAT停止→全フロー/stack/runner停止→writer停止→Reservation解放。write/flush期限・異常通知。合格: 正常/異常切断で全タスク回収・ソケット生成停止。
 3. **TCP Semaphore**: `max_tcp_per_client`をOwnedSemaphorePermitで。接続失敗/正常/異常で解放。connect_timeout_sec使用。合格: 上限到達→枠解放で新規接続可。
 4. **UDP フローテーブル**: (src,dst)キー、ソケット再利用、idle timeout、max_udp_per_client、応答元検証、境界維持。合格: 同一フロー複数データグラム往復、idle回収、枠再利用。
