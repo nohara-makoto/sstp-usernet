@@ -86,6 +86,15 @@ impl Router {
         })
     }
 
+    /// Whether `dst` is the router itself or a registered internal session.
+    pub fn is_internal(&self, dst: Ipv4Addr) -> bool {
+        if dst == self.server_ip {
+            return true;
+        }
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.by_ip.contains_key(&dst)
+    }
+
     fn unregister(&self, sid: u64) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = g.eps.remove(&sid) {

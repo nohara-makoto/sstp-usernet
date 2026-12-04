@@ -113,11 +113,11 @@ async fn tcp_relay(tcp: netstack_smoltcp::tcp::TcpListener, acl: Arc<Acl>, max: 
     use futures_util::StreamExt;
     let mut tcp = tcp;
     let mut count = 0usize;
-    while let Some((stream, local, _remote)) = tcp.next().await {
+    while let Some((stream, _local, remote)) = tcp.next().await {
         if count >= max {
             continue;
         }
-        let ip = match local.ip() {
+        let ip = match remote.ip() {
             IpAddr::V4(v4) => v4,
             _ => continue,
         };
@@ -127,7 +127,7 @@ async fn tcp_relay(tcp: netstack_smoltcp::tcp::TcpListener, acl: Arc<Acl>, max: 
         count += 1;
         let acl2 = acl.clone();
         tokio::spawn(async move {
-            let _ = tcp_conn(stream, local, acl2).await;
+            let _ = tcp_conn(stream, remote, acl2).await;
         });
     }
 }

@@ -314,6 +314,13 @@ Phase 1の限界（次段階で解消）：
 - 実測: host/musl test ok、clippy/fmt clean、musl static-pie 7,122,048B sha256 24976067…616e、no PT_INTERP/DT_NEEDED、phase0 11/11。
 - **PENDING**: 外部TCP/UDPの実通信統合試験（`usernet_integration.rs`は作成したが外部中継がタイムアウト→未達のため未コミット）。usernet単体はコンパイル・リンク済み、ACL単体PASS。外部実通信のデバッグが必要。
 
+### 4r. R06c 外部UDP実通信 成功（2026-12-04）
+
+- **根本原因修正**: (1) `nat.inject`にPPP Protocol Field(0x0021)が残りnetstackが拒否→`ppp[2..]`で生IPv4のみinject。(2) TCP外部接続先を`local`→`remote`に修正（poc_phase1実測: local=client, remote=external）。(3) `router.route().is_err()`フォールバックを廃止し`Router::is_internal`＋`external_dst`＋ACLで外部分類。
+- **実通信試験 `tests/usernet_integration.rs`（PASS）**: 非ループバック`192.168.3.230`にOS UDP echoをbind、`/32`明示許可、認証済みSSTPセッション(Alice)から外部UDP送信→実Echo Reply受信→payload完全一致（src=192.168.3.230, dst=Alice IP）。
+- 実測: host/musl test ok（外部UDP統合1含む）、clippy/fmt clean、musl static-pie 7,122,048B sha256 27b0340b…6b79、no PT_INTERP/DT_NEEDED。
+- **PENDING**: 外部TCP実通信（remote修正済・未試験）、UDPフローテーブル（現状データグラム毎ソケット）、TCP Semaphore、JoinSet回収、双方向MRU、外部ICMP Echo、T07/T08/T09/T10。
+
 ## 5. 未検証・BLOCKED
 
 ### 4h. 独立レビュー R01 対応（2026-12-04）

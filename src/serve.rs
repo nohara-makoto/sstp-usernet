@@ -319,10 +319,16 @@ async fn run_session(
         match frame {
             Frame::Data(ppp) => {
                 if router.route(sid, &ppp).is_err() {
-                    // Not internal/local; try external NAT if ACL allows.
+                    // Not internal/local. Classify as external only if the
+                    // source is valid, dst is not internal, and ACL allows.
                     if let Some(dst) = external_dst(&ppp, ip) {
-                        if acl.is_external_allowed(dst) {
-                            let _ = nat.inject(ppp).await;
+                        if !router.is_internal(dst) && acl.is_external_allowed(dst) {
+                            // Strip the 2-byte PPP protocol field: netstack
+                            // requires a raw IPv4 packet.
+                            let ipv4 = ppp[2..].to_vec();
+                            if let Err(e) = nat.inject(ipv4).await {
+                                tracing::debug!("nat inject: {e}");
+                            }
                         }
                     }
                 }
