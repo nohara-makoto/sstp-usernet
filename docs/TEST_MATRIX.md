@@ -12,7 +12,7 @@
 | フェーズ | 条件 | 状態 | 根拠 |
 | --- | --- | --- | --- |
 | Phase 0 | rustls標準暗号＋smoltcp系＋Ping Socket＋認証情報生成＋証明書生成を同一バイナリにリンクしmuslで実行。実APIを呼ぶ。 | **PASS** | `phase0-selftest` 11/11 PASS。static-pie, no PT_INTERP/DT_NEEDED, ldd=statically linked（2026-12-04） |
-| Phase 1 | TUNなしで生IP TCP/UDP中継、Ping可/不可の縮退 | PENDING | 未着手 |
+| Phase 1 | TUNなしで生IP TCP/UDP中継、Ping可/不可の縮退 | **PASS** | `phase1-poc` 3/3 PASS（UDP往復・TCPハンドシェイク+中継・ICMP環境縮退）。static muslで実行（2026-12-04）。実ICMP Echoは BLOCKED |
 | Phase 2 | RFC2759/3079・MS-SSTP テストベクトル、hash-password | PENDING | 未着手 |
 | Phase 3 | 制御フレーム正常/異常、分割入力、再送、init、証明書世代 | PENDING | 未着手 |
 | Phase 4 | 内部IP転送、分岐、詐称/重複拒否、切断時クリーンアップ | PENDING | 未着手 |

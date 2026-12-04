@@ -24,7 +24,7 @@ pub struct Report {
 }
 
 impl Report {
-    fn push(&mut self, name: &'static str, ok: bool, detail: impl Into<String>) {
+    pub fn push(&mut self, name: &'static str, ok: bool, detail: impl Into<String>) {
         self.checks.push(Check {
             name,
             ok,

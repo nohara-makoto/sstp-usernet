@@ -43,6 +43,16 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
+        // Development-only: Phase 1 user-mode NAT PoC.
+        Some("phase1-poc") => {
+            let report = sstp_usernet::poc_phase1::run();
+            print!("{}", report.render());
+            if report.all_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Some(other) => {
             eprintln!("sstp-usernet: unknown subcommand '{other}'");
             eprintln!("try 'sstp-usernet --help'");
@@ -67,6 +77,7 @@ COMMANDS (v0.1 target):
     --help, -h                    Print this help
 
 DEVELOPMENT:
-    phase0-selftest               Verify Phase 0 dependencies link and run"
+    phase0-selftest               Verify Phase 0 dependencies link and run
+    phase1-poc                    Phase 1 user-mode NAT PoC (UDP/TCP relay, ICMP)"
     );
 }

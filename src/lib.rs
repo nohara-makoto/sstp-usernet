@@ -12,3 +12,6 @@
 /// on. It is development scaffolding and is invoked by the hidden
 /// `phase0-selftest` subcommand and by the `phase0_link` integration test.
 pub mod phase0;
+
+/// Phase 1 independent PoC: user-mode NAT without TUN/TAP.
+pub mod poc_phase1;

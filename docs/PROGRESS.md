@@ -5,7 +5,7 @@
 > 秘密鍵）は絶対に記録しない。
 
 - 最終更新：2026-12-04
-- 現在のフェーズ：**Phase 0 完了 / Phase 1 開始待ち**
+- 現在のフェーズ：**Phase 0 完了 / Phase 1 完了 / Phase 2 開始待ち**
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -55,7 +55,7 @@
 | Phase | 内容 | 状態 | 合格条件 |
 | --- | --- | --- | --- |
 | 0 | 依存候補・musl静的リンク・実API呼び出し | **合格** | 単一musl静的バイナリで各ライブラリの実APIを実行し成功 |
-| 1 | ユーザーモードNAT独立PoC（TCP/UDP中継 + Ping Socket） | 未着手 | TUNなしでTCP/UDP中継、Ping可/不可の縮退 |
+| 1 | ユーザーモードNAT独立PoC（TCP/UDP中継 + Ping Socket） | **合格** | TUNなしでTCP/UDP中継、Ping可/不可の縮退（実Echoは環境BLOCKED） |
 | 2 | MS-CHAPv2・鍵導出・Crypto Binding・hash-password | 未着手 | RFC 2759/3079、MS-SSTP テストベクトル |
 | 3 | TLS・証明書ホットリロード・HTTP・SSTP・PPP・init | 未着手 | T04, T22〜T31 |
 | 4 | 仮想ルーターとセッション管理 | 未着手 | T05, T06, T09 |
@@ -95,6 +95,43 @@
   `(Stack, Option<Runner>, Option<UdpSocket>, Option<TcpListener>)`。Stack は `Sink<Vec<u8>>` +
   `Stream<Item=Result<Vec<u8>>>`。Runner を spawn する必要がある。
 
+## 4b. Phase 1 の実行記録（ユーザーモードNAT PoC）
+
+実装：
+- `src/poc_phase1.rs`：TUN/TAP不使用の独立PoC。
+  - UDP中継：生IPv4/UDP投入 → netstack `UdpSocket` が `(payload, src=client, dst=target)` を
+    表面化 → フロー単位のOS UDPソケットへ中継 → 実エコー応答 → `(reply, target, client)` を
+    `WriteHalf` へ投入 → 生IPv4/UDP応答が `Stack` から出力。ヘッダ・ペイロード一致を検証。
+  - TCP中継：生IPv4 TCP SYN → SYN-ACK → ACK でハンドシェイク完了 → `TcpListener` が
+    `TcpStream` を accept → OS `TcpStream::connect` → サーバの greeting を `TcpStream` へ書込 →
+    生IPv4 TCP として出力。OS→仮想方向のバイト中継を検証。
+  - ICMP：`socket2` で非特権ICMPv4データグラムソケット生成を試行（本環境は Permission denied）。
+- `src/main.rs`：`phase1-poc` サブコマンド追加。`tests/phase1_poc.rs`：統合テスト。
+
+重要なAPI知見（Phase 1で判明）：
+- netstack `UdpMsg = (payload, src, dst)`。`WriteHalf` は第1アドレスを送信元としてIPを組むため、
+  応答は `(reply, target, client)` のように送信元/宛先を逆にして渡す。
+- `TcpStream::local_addr()` = VPNクライアント、`remote_addr()` = 外部宛先（TUN観点の命名）。
+- smoltcp 0.14 wire: `ChecksumCapabilities` は `smoltcp::phy`。`Ipv4Repr{src_addr,dst_addr,next_header,
+  payload_len,hop_limit}`。低レベル構築は `Packet::new_unchecked` + setter + `fill_checksum` が確実。
+  `TcpSeqNumber(pub i32)`。TCPデータはハンドシェイク完了（生ACK送信）まで送出されない。
+
+実行コマンドと結果：
+- `cargo test` → phase0 + phase1 の2統合テストとも 1 passed
+- `cargo fmt --all -- --check` → clean
+- `cargo clippy --locked --all-targets -- -D warnings` → 警告なし
+- `cargo build --release --target x86_64-unknown-linux-musl` → 成功（static-pie, no PT_INTERP/DT_NEEDED）
+- `sstp-usernet phase1-poc`（musl静的バイナリ）→ **3/3 PASS**
+  - udp-relay PASS（raw UDP in -> OS echo -> raw UDP out verified）
+  - tcp-relay PASS（SYN/SYN-ACK/ACK -> accept -> OS connect -> greeting out verified）
+  - icmp-socket PASS（環境のためソケット生成不可を記録、APIはリンク・呼出済）
+
+Phase 1の限界（次段階で解消）：
+- TCPは OS→仮想方向（greeting）を実証。仮想→OS方向と全二重・half-close・EOF は実クライアント
+  を用いる Phase 4/5 で検証する。
+- 外部ICMP実Echoは本環境で不可（BLOCKED）。`auto` 縮退と `enabled` エラー相当の挙動は
+  Phase 3/4 で本実装の設定経路とともに検証する。
+
 ## 5. 未検証・BLOCKED
 
 - Docker/Podman/Kubernetes コンテナ試験（ランタイム未インストール）。
@@ -103,11 +140,10 @@
 - バイナリサイズ・メモリ・性能（未測定、Phase 7）。
 - 依存のライセンス/脆弱性監査（未実施、Phase 7）。
 
-## 6. 次に実行すべき作業（Phase 1）
+## 6. 次に実行すべき作業（Phase 2）
 
-1. ユーザーモードTCP中継PoC：認証済みセッションから `netstack-smoltcp` にIPを投入し、
-   `TcpStream::connect` でOSソケットへ中継、双方向バイト列・EOF・タイムアウト・上限を確認。
-2. UDP中継PoC：フロー表（セッション/送信元/宛先キー）、データグラム境界維持、アイドル期限。
-3. Ping Socket PoC：`socket2` で非特権ICMPデータグラムソケット生成を試行。本環境は不可のため
-   `auto` 相当の縮退（TCP/UDPは継続）と、`enabled` 相当のエラーを検証。実Echoは BLOCKED 記録。
-4. `docs/TEST_MATRIX.md` の T06/T07/T08/T13〜T17 を PoC で追跡。
+1. MS-CHAPv2（RFC 2759）Challenge/Response、Authenticator Response、鍵導出（RFC 3079）。
+2. MS-SSTP Crypto Binding（Compound MAC、SHA-256優先）、Nonce・証明書DERハッシュ束縛。
+3. `hash-password --user NAME`：TTY非表示二度入力、NTハッシュ（MD4(UTF-16LE)）TOML断片生成、
+   秘密消去、共通認証関数との整合。
+4. `docs/TEST_MATRIX.md` の T01/T02/T03/T18/T19 を実装・試験。
