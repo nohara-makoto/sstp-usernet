@@ -275,8 +275,8 @@ async fn connection(
     )
     .await?;
     state = State::Open;
-    let _ = (state, gate);
-    run_session(tls, buf, router, reservation).await
+    let _ = state;
+    run_session(tls, buf, router, reservation, gate).await
 }
 
 /// Established session: register with the router and forward IPv4 frames.
@@ -285,11 +285,15 @@ async fn run_session(
     buf: Vec<u8>,
     router: Arc<crate::router::Router>,
     reservation: crate::session::Reservation,
+    gate: crate::session::SessionGate,
 ) -> Result<(), String> {
+    if !gate.network_ready() {
+        return Err("network not ready".into());
+    }
     let sid = reservation.session_id();
     let ip = reservation.ip;
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
-    let _reg = router.register(sid, ip, tx)?;
+    let reg = router.register(sid, ip, tx)?;
     let (mut rh, mut wh) = tokio::io::split(tls);
     let writer = tokio::spawn(async move {
         while let Some(ppp) = rx.recv().await {
@@ -302,21 +306,25 @@ async fn run_session(
         Ok::<(), String>(())
     });
     let mut buf = buf;
-    loop {
-        let (frame, consumed) = read_frame_async(&mut rh, &mut buf).await?;
+    let res = loop {
+        let (frame, consumed) = match read_frame_async(&mut rh, &mut buf).await {
+            Ok(v) => v,
+            Err(e) => break Err(e),
+        };
         buf.drain(..consumed);
         match frame {
             Frame::Data(ppp) => {
                 let _ = router.route(sid, &ppp);
             }
             Frame::Control(c) => match c.msg_type {
-                MessageType::CallAbort | MessageType::CallDisconnect => break,
+                MessageType::CallAbort | MessageType::CallDisconnect => break Ok(()),
                 _ => {}
             },
         }
-    }
+    };
+    drop(reg);
     let _ = writer.await;
-    Ok(())
+    res
 }
 
 async fn read_frame_async<R: tokio::io::AsyncRead + Unpin>(

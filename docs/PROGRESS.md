@@ -287,6 +287,18 @@ Phase 1の限界（次段階で解消）：
 - 実測: host/musl test ok、clippy/fmt clean、musl static-pie 6,982,784B sha256 ba5102f4…48a8a、no PT_INTERP/DT_NEEDED。
 - **PENDING**: 2本の完全TLS/SSTP/PPPセッション間実転送の統合試験（router単体は raw IPv4 を実証、統合試験は解析バグで未達→未コミット）、外部NAT(Phase 4b)、T05/T06/T09、DNS/誤MAC/IPCP Ack欠落の独立試験。
 
+### 4o. R05b 2セッション実転送 成功（2026-12-04）
+
+- **統合試験の根本原因**: `read_ppp()` は PPP Protocol Field を除去済みで IPv4 を返すのに、試験が `ra[2..]` と二重除去し IPv4 ヘッダを破損→`Ipv4Packet::new_checked` が Err。修正: `ra`/`rb` をそのまま使用。
+- **run_session終了処理**: 共通cleanup（`drop(reg)`で登録解除→配送停止、`drop(rx)`でwriter停止、join）。early returnでもdetachを残さない。Gate `network_ready()`成立を登録前に確認。
+- **統合試験 `tests/router_integration.rs`（PASS）**: 同一serveに Alice/Bob 2アカウントで実TCP/TLS/SSTP/PPP接続、認証+Crypto Binding+IPCP完了。
+  - 割当IP: Alice=10.100.0.100, Bob=10.100.0.101（動的プール先頭2つ）
+  - Alice→Router ICMP Echo（id=0x1234, seq=0x5678, 56B非ゼロpayload）→ EchoReply 一致、checksum検証
+  - Alice→Bob ICMP Echo（TTL64→63, checksum更新）、Bob→Alice Reply（TTL63）
+  - 送信元詐称（src=Bob を Alice から）→ 破棄（Bob受信なし）
+- 実測: host/musl test ok（統合1含む）、clippy/fmt clean、musl static-pie 6,982,784B sha256 bc5b05bb…ddb2、no PT_INTERP/DT_NEEDED、phase0 11/11・phase1 3/3。
+- **PENDING**: UDP/TCPアプリ実転送、双方向MRU、宛先MRU、SSTP Echo/DisconnectAck、PPP LCP Echo/Terminate、認証試行制限、外部NAT(Phase 4b)、T05/T06/T09、DNS/誤MAC/IPCP Ack欠落の独立試験。
+
 ## 5. 未検証・BLOCKED
 
 ### 4h. 独立レビュー R01 対応（2026-12-04）
