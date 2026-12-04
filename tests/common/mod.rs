@@ -124,6 +124,27 @@ pub async fn setup_tcp(
     .await
 }
 
+/// Override `server.max_clients`, `limits.max_tcp_per_client`, and
+/// `limits.connect_timeout_sec`.
+pub async fn setup_tcp_timeout(
+    max_clients: usize,
+    max_tcp_per_client: usize,
+    connect_timeout_sec: usize,
+    external_access: bool,
+    allow_cidrs: &[&str],
+) -> (Env, ServerHandle) {
+    setup_patch(
+        &[
+            ("max_clients", max_clients),
+            ("max_tcp_per_client", max_tcp_per_client),
+            ("connect_timeout_sec", connect_timeout_sec),
+        ],
+        external_access,
+        allow_cidrs,
+    )
+    .await
+}
+
 /// Override `server.max_clients`, `limits.max_udp_per_client`, and
 /// `limits.udp_idle_timeout_sec`.
 pub async fn setup_udp(

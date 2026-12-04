@@ -5,8 +5,8 @@
 > 秘密鍵）は絶対に記録しない。
 
 - 最終更新：2026-12-04
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d 完了、残: TCP half-close/timeout・認証試行制限・外部ICMP・T09/T10 全条件）**
-- 第2セッション（2026-12-04）R07a・R07b・R07b2・R07c・R07d 完了。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R07d コミット。
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a 完了、残: UDP MTU整合・認証試行制限・外部ICMP・T09/T10 全条件）**
+- 第3セッション（2026-12-04）R08a 完了（TCP FIN/half-close・connect timeout・上限超過の完全ハンドシェイク）。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R08a コミット。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -393,6 +393,21 @@ Phase 1の限界（次段階で解消）：
 - **試験 `tests/udp_flow_limit.rs` 5件（host/musl PASS）**: `udp_same_flow_socket_reuse`（同一フロー3データグラム→OS送信元port同一）、`udp_multiple_responses`（1要求→3応答）、`udp_independent_flows`（異なるclient sport→独立ソケット）、`udp_flow_limit_and_idle_reuse`（max_udp=2で3本目拒否・既存継続・idle回収・枠再利用）、`udp_alice_bob_same_port_isolated`（同一port混同なし・Alice切断でBob維持）。共通 `setup_udp(max_clients,max_udp,idle,...)`・`ipv4_udp_ext_sport`。
 - 実測: host/musl test ok（lib 95 + udp_flow_limit 5 + tcp_flow_limit 2 + session_teardown 9 + usernet 4 他）、clippy/fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、sha256 b19c0349…e5da、phase0 11/11・phase1 3/3。
 - **PENDING（次工程）**: TCP FIN/half-close・connect timeout 実証、全タスク終了の厳密検証、未認証/キュー/認証試行制限、外部ICMP、T09/T10 全条件。
+
+### 4z. R08a TCP FIN/half-close・connect timeout・上限超過の完全ハンドシェイク（2026-12-04）
+
+- **背景**: 第2セッションの TCP 試験は RST で接続枠再利用を実証し、FIN/half-close/connect timeout は PENDING だった。今回は試験クライアント側の seq/ack 管理を正しく行い、FIN の正常終了・half-close を本番中継経由で実証する。
+- **試験クライアント**: `tests/tcp_close.rs` に状態を持つ scripted TCP クライアント `ScriptedTcp` を追加。自前で seq/ack を管理し、受信データ・FIN に ACK を返し、peer FIN に ACK して正常終了する。`connect()`（SYN/SYN-ACK/ACK）、`send()`（PSH|ACK・seq 進行）、`fin()`（FIN|ACK・1 消費）、`poll()`/`recv_data()`/`wait_fin()` を提供。netstack の API と Tokio の `copy_bidirectional` をそのまま利用し、TCP スタックの自作や upstream 改変は行わない。
+- **本番中継側の確認**: `copy_bidirectional` が FIN/half-close を正しく伝播（client FIN→OS write shutdown→server EOF→OS read EOF→vstream FIN）することを、3試験で実証。変更不要。
+- **試験（`tests/tcp_close.rs` 5件, host/musl PASS）**:
+  - `client_half_close_graceful_fin_reuses_permit`: client FIN→server クローズ→client が server FIN 受信・ACK→permit 解放→新フロー完全ハンドシェイク（max_tcp=1）。
+  - `external_os_half_close_then_client_fin`: server が write 側 half-close（FIN）→client 受信・ACK→client 継続送信（server 読取）→client FIN→正常クローズ。
+  - `connect_timeout_releases_permit`: ブラックホール宛（同一サブネット未使用 IP・ACL 明示許可）で OS connect が 1s で timeout→permit 解放→実 echo へ新フロー（connect_timeout_sec=1）。
+  - `limit_blocks_full_handshake_third_flow`: max_tcp=2 で3本目が **SYN-ACK への ACK まで完了**しても OS 接続非発生→既存フロー継続→graceful FIN で permit 解放→新規フロー完全ハンドシェイク。
+  - `graceful_fin_isolated_and_reclaimed_on_disconnect`: Alice FIN→切断で Alice 回収、Bob のフロー維持・継続通信。
+- **共通ヘルパ**: `tests/common/mod.rs` に `setup_tcp_timeout`（`limits.connect_timeout_sec` 上書き）を追加。
+- 実測: host/musl `cargo test` ok（lib 95 + tcp_close 5 + tcp_flow_limit 2 + udp_flow_limit 5 + session_teardown 9 + usernet 4 他）、clippy -D warnings clean、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、sha256 b19c0349…e5da（ライブラリ無変更のため同一）、phase0 11/11・phase1 3/3。
+- **PENDING（次工程）**: UDP payload 上限と MTU 整合、全タスク終了の厳密検証、未認証/キュー/認証試行制限、双方向/宛先 MRU、SSTP/PPP 制御、TLS 世代分離の完全版、外部ICMP、T09/T10 全条件。
 
 ## 5. 未検証・BLOCKED
 
