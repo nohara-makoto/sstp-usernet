@@ -57,7 +57,7 @@
 | 0 | 依存候補・musl静的リンク・実API呼び出し | **合格** | 単一musl静的バイナリで各ライブラリの実APIを実行し成功 |
 | 1 | ユーザーモードNAT独立PoC（TCP/UDP中継 + Ping Socket） | **合格** | TUNなしでTCP/UDP中継、Ping可/不可の縮退（実Echoは環境BLOCKED） |
 | 2 | MS-CHAPv2・鍵導出・Crypto Binding・hash-password | **合格** | RFC 2759/3079、MS-SSTP Compound MAC（SHA256/SHA1）、hash-password PTY |
-| 3 | TLS・証明書ホットリロード・HTTP・SSTP・PPP・init | **進行中** | config/check-config/TLSホットリロード+LIVEハンドシェイク試験 完了。init/SSTP/PPP 未着手（T04, T12, T22〜T26, T31 は PENDING） |
+| 3 | TLS・証明書ホットリロード・HTTP・SSTP・PPP・init | **進行中** | config/check-config/TLSホットリロード+init 完了。SSTP/PPP/serve 未着手（T04/T12 は PENDING） |
 | 4 | 仮想ルーターとセッション管理 | 未着手 | T05, T06, T09 |
 | 5 | 結合 | 未着手 | 独立SSTPクライアントで確認 |
 | 6 | Windows互換性・SNI | 未着手（**Windows実機 BLOCKED**） | T21, T26 |
@@ -185,6 +185,26 @@ Phase 1の限界（次段階で解消）：
 未達（Phase 3 残）：
 - `init` 対話（T22〜T26）、SSTP HTTP/パケット/状態（T04, T12）、PPP LCP/IPCP 統合、
   `serve` 配線、T31（コンテナ）は BLOCKED。
+
+## 4e. Phase 3 追加（init、T22〜T25）
+
+実装：
+- `src/init.rs`：`InitOptions`/`CertMode`、`generate()`（新規ディレクトリのみ・0700、
+  secret 0600・公開 0644、`create_new` で上書き防止、失敗時クリーンアップ、書込前に
+  ユーザー名/パスワード検証、書込後に check-config 相当のローカル検証）、
+  `run_interactive()`（既定値・必須はユーザー名＋パスワード二度入力）。
+  test モードは rcgen で専用CA＋サーバー証明書（別鍵、CA鍵は非保存、test-ca.crt は DER）。
+- `src/main.rs`：`init [--output-dir PATH]` 追加。
+- 単体テスト4件（test 生成＋check-config 相当検証、既存dir拒否、既存ファイル非上書き、
+  existing モード複製）。
+
+実行結果：
+- PTY で `init --output-dir`（既定＋alice/clientPass）→ 5ファイル生成、
+  dir 0700 / secret 0600 / 公開 0644、check-config OK、test CA SHA-256 表示、T18 ハッシュ。
+- `cargo test` 31 lib + 統合 ok、clippy -D warnings clean、fmt clean。
+
+未達（Phase 3 残）：
+- SSTP HTTP/パケット/状態（T04, T12）、PPP LCP/IPCP 統合、`serve` 配線、T31（コンテナ）は BLOCKED。
 
 ## 5. 未検証・BLOCKED
 

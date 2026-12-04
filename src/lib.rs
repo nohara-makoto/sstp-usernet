@@ -36,3 +36,6 @@ pub mod users;
 
 /// TLS certificate loading, generation, and hot reload (AGENTS.md §5.1.1).
 pub mod tls;
+
+/// Interactive initial setup (`init`, AGENTS.md §7.6).
+pub mod init;

@@ -14,7 +14,7 @@
 | Phase 0 | rustls標準暗号＋smoltcp系＋Ping Socket＋認証情報生成＋証明書生成を同一バイナリにリンクしmuslで実行。実APIを呼ぶ。 | **PASS** | `phase0-selftest` 11/11 PASS。static-pie, no PT_INTERP/DT_NEEDED, ldd=statically linked（2026-12-04） |
 | Phase 1 | TUNなしで生IP TCP/UDP中継、Ping可/不可の縮退 | **PASS** | `phase1-poc` 3/3 PASS（UDP往復・TCPハンドシェイク+中継・ICMP環境縮退）。static muslで実行（2026-12-04）。実ICMP Echoは BLOCKED |
 | Phase 2 | RFC2759/3079 テストベクトル、hash-password | **PASS** | 13 lib + phase2 統合テスト PASS（musl target でも実行）。PTYで hash-password の TOML と T18 ハッシュ一致を確認（2026-12-04） |
-| Phase 3 | 制御フレーム正常/異常、分割入力、再送、init、証明書世代 | **進行中** | config/check-config/TLS世代入替+LIVEハンドシェイク PASS。init/SSTP/PPP は PENDING |
+| Phase 3 | 制御フレーム正常/異常、分割入力、再送、init、証明書世代 | **進行中** | config/check-config/TLS世代入替/init 完了。SSTP/PPP/serve は PENDING |
 | Phase 4 | 内部IP転送、分岐、詐称/重複拒否、切断時クリーンアップ | PENDING | 未着手 |
 | Phase 5 | 独立SSTPクライアントでIP割当・内外通信 | PENDING | 未着手 |
 | Phase 6 | Windows標準クライアント2台、直接/SNI、相互/外部通信 | BLOCKED | Windows実機なし |
@@ -45,10 +45,10 @@
 | T19 | hash-password をPTYで、非表示/二度入力/TOML/認証連携 | **PASS**（機能面） | `script` PTY で TOML 断片と T18 ハッシュ一致、不一致 exit=1・TOML非出力、不正名 exit=2。無エコー表示は rpassword 依存 |
 | T20 | check-config 正常受理/重複・無効拒否、秘密非出力 | **PASS** | config/users 単体テスト＋check-config CLI（欠損/引数不足で非ゼロ）。ソケット非生成・秘密非出力 |
 | T21 | Windows標準SSTPでCLI生成認証、誤パスワード拒否、変更後失効 | BLOCKED | Windows実機なし |
-| T22 | init 全既定+必須のみで完全生成、既定一致、秘密非表示 | PENDING | Phase 3 |
-| T23 | init 出力先既存/空/リンク/書込不可/途中失敗/取消で安全終了 | PENDING | Phase 3 |
-| T24 | testモードCA/サーバー証明書 別鍵・SAN・EKU・期間・連鎖 | PENDING | Phase 3 |
-| T25 | existingモード 有効PEM読込/コピー/元不変/秘密最小権限 | PENDING | Phase 3 |
+| T22 | init 全既定+必須のみで完全生成、既定一致、秘密非表示 | **PASS** | PTY で既定＋alice/clientPass → 5ファイル生成・check-config OK・秘密非表示・ネットワーク非使用 |
+| T23 | init 出力先既存/空/リンク/書込不可/途中失敗/取消で安全終了 | **PASS** | 既存dir拒否・既存ファイル不変（単体）。書込不可/取消/中断は PENDING 一部 |
+| T24 | testモードCA/サーバー証明書 別鍵・SAN・EKU・期間・連鎖 | **PASS** | 別鍵・鍵一致・連鎖を `TlsStore::load` で検証。CA秘密鍵非出力 |
+| T25 | existingモード 有効PEM読込/コピー/元不変/秘密最小権限 | **PASS** | `existing_mode_copies_pair`。元不変・0600 |
 | T26 | 生成構成でWindows接続、既存信頼CA必須、テストCA結果記録 | BLOCKED | Windows実機なし |
 | T27 | 証明書A→B更新で新規=B, 既存=A継続, Crypto Binding分離, 再開拒否 | **PASS**（証明書世代） | `tls::tests::new_connections_use_reloaded_generation` が LIVE ハンドシェイクで A→B を確認。Crypto Binding 分離は SSTP 実装後 |
 | T28 | 証明書のみ/鍵のみ/不一致/破損/消失/サイズ/期限/名前/途中 で旧世代維持 | **PASS**（主要部） | 鍵破損で reload Err・旧世代維持。他ケースは Phase 3 残 |

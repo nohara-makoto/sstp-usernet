@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde::Serialize;
@@ -60,6 +60,7 @@ fn main() -> ExitCode {
         }
         Some("hash-password") => cmd_hash_password(&args[1..]),
         Some("check-config") => cmd_check_config(&args[1..]),
+        Some("init") => cmd_init(&args[1..]),
         Some(other) => {
             eprintln!("sstp-usernet: unknown subcommand '{other}'");
             eprintln!("try 'sstp-usernet --help'");
@@ -162,6 +163,49 @@ fn cmd_check_config(rest: &[String]) -> ExitCode {
         }
         Err(e) => {
             eprintln!("check-config: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `init [--output-dir PATH]`: interactive initial setup.
+fn cmd_init(rest: &[String]) -> ExitCode {
+    let mut output: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--output-dir" => {
+                if i + 1 >= rest.len() {
+                    eprintln!("init: --output-dir requires a value");
+                    return ExitCode::from(2);
+                }
+                output = Some(PathBuf::from(&rest[i + 1]));
+                i += 2;
+            }
+            other => {
+                eprintln!("init: unexpected argument '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    match sstp_usernet::init::run_interactive(output) {
+        Ok(info) => {
+            println!("Created:");
+            println!("  {}", info.config_path.display());
+            println!("  {}", info.users_path.display());
+            println!("  {}", info.cert_path.display());
+            println!("  {}", info.key_path.display());
+            if let Some(p) = &info.test_ca_path {
+                println!("  {}", p.display());
+            }
+            if let Some(fp) = &info.test_ca_fingerprint {
+                println!("test CA SHA-256: {fp}");
+            }
+            println!("Configuration validated locally. Server not started.");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("init: {e}");
             ExitCode::FAILURE
         }
     }
