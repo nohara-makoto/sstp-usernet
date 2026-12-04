@@ -299,6 +299,13 @@ Phase 1の限界（次段階で解消）：
 - 実測: host/musl test ok（統合1含む）、clippy/fmt clean、musl static-pie 6,982,784B sha256 bc5b05bb…ddb2、no PT_INTERP/DT_NEEDED、phase0 11/11・phase1 3/3。
 - **PENDING**: UDP/TCPアプリ実転送、双方向MRU、宛先MRU、SSTP Echo/DisconnectAck、PPP LCP Echo/Terminate、認証試行制限、外部NAT(Phase 4b)、T05/T06/T09、DNS/誤MAC/IPCP Ack欠落の独立試験。
 
+### 4p. R06 Phase 4b ACL + 統合試験修正（2026-12-04）
+
+- **acl.rs（R06-3）**: 外部宛先ACL。loopback/link-local/unspecified/broadcast/multicast/仮想サブネット/server_ipは常に禁止。deny_cidrs優先、allow_cidrs明示許可、allow_publicはグローバルユニキャストのみ（private/CGNATは明示許可必要、is_private()だけに依存しない）。単体5件 PASS。
+- **router_integration修正（R06-1）**: payloadは62バイト（コメント修正）。Bob→Aliceは正しいEcho Reply（Type=0, id/seq/payload一致）。内部UDP/TCPパケット双方向転送を追加（生パケット転送、アプリ通信とは区別）。
+- 実測: host/musl test ok（acl 5 + 統合1含む）、clippy/fmt clean、musl static-pie 6,982,784B sha256 3d385704…0ca9、no PT_INTERP/DT_NEEDED。
+- **PENDING**: セッション単位netstack-smoltcp（usernet.rs）、外部TCP/UDP中継、実通信統合試験（usernet_integration.rs）、外部ICMP Echo、T07/T08/T09/T10。ループバック禁止の本番ACLを緩めない。試験環境に非ループバックIPv4が無ければBLOCKED記録。
+
 ## 5. 未検証・BLOCKED
 
 ### 4h. 独立レビュー R01 対応（2026-12-04）

@@ -289,7 +289,7 @@ async fn handshake(env: &Env, username: &str, password: &str) -> (Client, Ipv4Ad
 
 fn ipv4_icmp(src: Ipv4Addr, dst: Ipv4Addr, id: u16, seq: u16, ttl: u8) -> Vec<u8> {
     use netstack_smoltcp::smoltcp::wire::{Icmpv4Message, Icmpv4Packet, IpProtocol, Ipv4Packet};
-    let payload = *b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz"; // 56 bytes
+    let payload = *b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz"; // 62 bytes
     let total = 20 + 8 + payload.len();
     let mut buf = vec![0u8; total];
     {
@@ -315,6 +315,116 @@ fn ipv4_icmp(src: Ipv4Addr, dst: Ipv4Addr, id: u16, seq: u16, ttl: u8) -> Vec<u8
     {
         let mut ic = Icmpv4Packet::new_unchecked(&mut buf[20..]);
         ic.fill_checksum();
+    }
+    {
+        let mut ip = Ipv4Packet::new_unchecked(&mut buf);
+        ip.fill_checksum();
+    }
+    buf
+}
+
+fn ipv4_icmp_reply(src: Ipv4Addr, dst: Ipv4Addr, id: u16, seq: u16, ttl: u8) -> Vec<u8> {
+    use netstack_smoltcp::smoltcp::wire::{Icmpv4Message, Icmpv4Packet, IpProtocol, Ipv4Packet};
+    let payload = *b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz";
+    let total = 20 + 8 + payload.len();
+    let mut buf = vec![0u8; total];
+    {
+        let mut ip = Ipv4Packet::new_unchecked(&mut buf);
+        ip.set_version(4);
+        ip.set_header_len(20);
+        ip.set_total_len(total as u16);
+        ip.set_next_header(IpProtocol::Icmp);
+        ip.set_src_addr(src);
+        ip.set_dst_addr(dst);
+        ip.set_hop_limit(ttl);
+        ip.clear_flags();
+        ip.set_dont_frag(true);
+    }
+    {
+        let mut ic = Icmpv4Packet::new_unchecked(&mut buf[20..]);
+        ic.set_msg_type(Icmpv4Message::EchoReply);
+        ic.set_checksum(0);
+        ic.set_echo_ident(id);
+        ic.set_echo_seq_no(seq);
+    }
+    buf[28..].copy_from_slice(&payload);
+    {
+        let mut ic = Icmpv4Packet::new_unchecked(&mut buf[20..]);
+        ic.fill_checksum();
+    }
+    {
+        let mut ip = Ipv4Packet::new_unchecked(&mut buf);
+        ip.fill_checksum();
+    }
+    buf
+}
+
+fn ipv4_udp(src: Ipv4Addr, dst: Ipv4Addr, ttl: u8, payload: &[u8]) -> Vec<u8> {
+    use netstack_smoltcp::smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, UdpPacket};
+    let total = 20 + 8 + payload.len();
+    let mut buf = vec![0u8; total];
+    {
+        let mut ip = Ipv4Packet::new_unchecked(&mut buf);
+        ip.set_version(4);
+        ip.set_header_len(20);
+        ip.set_total_len(total as u16);
+        ip.set_next_header(IpProtocol::Udp);
+        ip.set_src_addr(src);
+        ip.set_dst_addr(dst);
+        ip.set_hop_limit(ttl);
+        ip.clear_flags();
+        ip.set_dont_frag(true);
+    }
+    {
+        let s: IpAddress = src.into();
+        let d: IpAddress = dst.into();
+        let mut udp = UdpPacket::new_unchecked(&mut buf[20..]);
+        udp.set_src_port(1234);
+        udp.set_dst_port(5678);
+        udp.set_len((8 + payload.len()) as u16);
+        udp.payload_mut().copy_from_slice(payload);
+        udp.fill_checksum(&s, &d);
+    }
+    {
+        let mut ip = Ipv4Packet::new_unchecked(&mut buf);
+        ip.fill_checksum();
+    }
+    buf
+}
+
+fn ipv4_tcp(src: Ipv4Addr, dst: Ipv4Addr, ttl: u8, payload: &[u8]) -> Vec<u8> {
+    use netstack_smoltcp::smoltcp::wire::{
+        IpAddress, IpProtocol, Ipv4Packet, TcpPacket, TcpSeqNumber,
+    };
+    let total = 20 + 20 + payload.len();
+    let mut buf = vec![0u8; total];
+    {
+        let mut ip = Ipv4Packet::new_unchecked(&mut buf);
+        ip.set_version(4);
+        ip.set_header_len(20);
+        ip.set_total_len(total as u16);
+        ip.set_next_header(IpProtocol::Tcp);
+        ip.set_src_addr(src);
+        ip.set_dst_addr(dst);
+        ip.set_hop_limit(ttl);
+        ip.clear_flags();
+        ip.set_dont_frag(true);
+    }
+    {
+        let s: IpAddress = src.into();
+        let d: IpAddress = dst.into();
+        let mut tcp = TcpPacket::new_unchecked(&mut buf[20..]);
+        tcp.set_src_port(1234);
+        tcp.set_dst_port(5678);
+        tcp.set_seq_number(TcpSeqNumber(1));
+        tcp.set_ack_number(TcpSeqNumber(0));
+        tcp.set_header_len(20);
+        tcp.clear_flags();
+        tcp.set_psh(true);
+        tcp.set_ack(true);
+        tcp.set_window_len(1024);
+        tcp.payload_mut().copy_from_slice(payload);
+        tcp.fill_checksum(&s, &d);
     }
     {
         let mut ip = Ipv4Packet::new_unchecked(&mut buf);
@@ -362,13 +472,53 @@ async fn two_sessions_internal_ipv4() {
     assert_eq!(ipb.hop_limit(), 63, "TTL decremented");
     assert!(ipb.verify_checksum());
     // Bob replies.
-    send_data(&mut bob, &ppp(0x0021, &ipv4_icmp(ip_b, ip_a, 1, 2, 64))).await;
+    send_data(
+        &mut bob,
+        &ppp(0x0021, &ipv4_icmp_reply(ip_b, ip_a, 1, 2, 64)),
+    )
+    .await;
     let (_, ra2) = read_ppp(&mut alice).await;
     let ipr = netstack_smoltcp::smoltcp::wire::Ipv4Packet::new_checked(&ra2).unwrap();
     assert_eq!(ipr.src_addr(), ip_b);
     assert_eq!(ipr.dst_addr(), ip_a);
     assert_eq!(ipr.hop_limit(), 63);
     assert!(ipr.verify_checksum());
+    let icr = netstack_smoltcp::smoltcp::wire::Icmpv4Packet::new_checked(ipr.payload()).unwrap();
+    assert_eq!(
+        icr.msg_type(),
+        netstack_smoltcp::smoltcp::wire::Icmpv4Message::EchoReply
+    );
+    assert_eq!(icr.echo_ident(), 1);
+    assert_eq!(icr.echo_seq_no(), 2);
+    assert_eq!(&ipr.payload()[8..], &payload[..]);
+
+    // Internal UDP forward Alice -> Bob.
+    send_data(
+        &mut alice,
+        &ppp(0x0021, &ipv4_udp(ip_a, ip_b, 64, b"udp-internal")),
+    )
+    .await;
+    let (_, rbu) = read_ppp(&mut bob).await;
+    let ipu = netstack_smoltcp::smoltcp::wire::Ipv4Packet::new_checked(&rbu).unwrap();
+    assert_eq!(ipu.src_addr(), ip_a);
+    assert_eq!(ipu.dst_addr(), ip_b);
+    assert_eq!(ipu.hop_limit(), 63);
+    assert!(ipu.verify_checksum());
+    assert_eq!(&ipu.payload()[8..], b"udp-internal");
+
+    // Internal TCP packet forward Alice -> Bob.
+    send_data(
+        &mut alice,
+        &ppp(0x0021, &ipv4_tcp(ip_a, ip_b, 64, b"tcp-internal")),
+    )
+    .await;
+    let (_, rbt) = read_ppp(&mut bob).await;
+    let ipt = netstack_smoltcp::smoltcp::wire::Ipv4Packet::new_checked(&rbt).unwrap();
+    assert_eq!(ipt.src_addr(), ip_a);
+    assert_eq!(ipt.dst_addr(), ip_b);
+    assert_eq!(ipt.hop_limit(), 63);
+    assert!(ipt.verify_checksum());
+    assert_eq!(&ipt.payload()[20..], b"tcp-internal");
 
     // Spoofed source from Alice -> dropped.
     send_data(&mut alice, &ppp(0x0021, &ipv4_icmp(ip_b, ip_b, 3, 4, 64))).await;

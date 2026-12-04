@@ -54,3 +54,6 @@ pub mod serve;
 
 /// Virtual IPv4 router (Phase 4a, AGENTS.md §6.2).
 pub mod router;
+
+/// External destination ACL (Phase 4b, AGENTS.md §7.1).
+pub mod acl;
