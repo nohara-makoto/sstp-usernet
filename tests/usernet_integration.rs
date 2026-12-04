@@ -436,8 +436,12 @@ fn ipv4_tcp(src: Ipv4Addr, dst: Ipv4Addr, ttl: u8, payload: &[u8]) -> Vec<u8> {
 
 #[tokio::test]
 async fn external_udp_and_tcp_via_sstp() {
-    let bind_ip = std::net::Ipv4Addr::new(192, 168, 3, 230);
-    let env = setup(true, &["192.168.3.230/32"]).await;
+    let bind_ip: Ipv4Addr = std::env::var("SSTP_TEST_EGRESS_IP")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(Ipv4Addr::new(192, 168, 3, 230));
+    let cidr = format!("{bind_ip}/32");
+    let env = setup(true, &[cidr.as_str()]).await;
     let (mut alice, ip_a) = handshake(&env, "alice", "clientPass").await;
 
     // UDP echo server on the non-loopback IP.
@@ -460,6 +464,16 @@ async fn external_udp_and_tcp_via_sstp() {
     assert_eq!(ip.src_addr(), bind_ip);
     assert_eq!(ip.dst_addr(), ip_a);
     assert_eq!(&ip.payload()[8..], payload, "UDP payload round-trip");
+    // Second datagram on the SAME flow (src/dst) -> socket reuse.
+    let payload2 = b"udp-external-2";
+    send_data(
+        &mut alice,
+        &ppp(0x0021, &ipv4_udp_ext(ip_a, bind_ip, uport, 64, payload2)),
+    )
+    .await;
+    let (_, r2) = read_ppp(&mut alice).await;
+    let ip2 = netstack_smoltcp::smoltcp::wire::Ipv4Packet::new_checked(&r2).unwrap();
+    assert_eq!(&ip2.payload()[8..], payload2, "second datagram same flow");
 
     // TCP echo server.
     let tl = tokio::net::TcpListener::bind((bind_ip, 0)).await.unwrap();

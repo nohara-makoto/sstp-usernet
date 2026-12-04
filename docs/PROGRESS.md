@@ -321,6 +321,13 @@ Phase 1の限界（次段階で解消）：
 - 実測: host/musl test ok（外部UDP統合1含む）、clippy/fmt clean、musl static-pie 7,122,048B sha256 27b0340b…6b79、no PT_INTERP/DT_NEEDED。
 - **PENDING**: 外部TCP実通信（remote修正済・未試験）、UDPフローテーブル（現状データグラム毎ソケット）、TCP Semaphore、JoinSet回収、双方向MRU、外部ICMP Echo、T07/T08/T09/T10。
 
+### 4s. R06d 外部UDP可搬試験（2026-12-04）
+
+- **可搬化**: `tests/usernet_integration.rs` の宛先を `SSTP_TEST_EGRESS_IP`（既定 192.168.3.230）から取得。試験ACLはそのIPの/32のみ許可（本番ACLバイパスなし）。
+- **外部UDP実通信 PASS**（SSTPセッション経由、実OS echo、payload一致）。
+- **PENDING**: 外部TCP実通信（TCPはnetstackとのハンドシェイクが必要）、UDPフローテーブル（同一フロー再利用・idle回収）、TCP Semaphore、JoinSet回収。usernet.rsはaf393a4の動作版（データグラム毎ソケット）を維持。
+- 実測: host/musl test ok、clippy/fmt clean、musl static-pie 7,122,048B sha256 27b0340b…6b79、no PT_INTERP/DT_NEEDED。
+
 ## 5. 未検証・BLOCKED
 
 ### 4h. 独立レビュー R01 対応（2026-12-04）
