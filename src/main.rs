@@ -1,13 +1,17 @@
 //! sstp-usernet entry point.
 //!
 //! v0.1 CLI surface (see AGENTS.md §7.3): `init`, `serve`, `check-config`,
-//! `hash-password`, `--version`, `--help`. Only the scaffolding needed for
-//! Phase 0 is wired up so far; the remaining subcommands are added in later
-//! phases.
+//! `hash-password`, `--version`, `--help`. Implemented so far: `hash-password`
+//! (Phase 2) plus development self-test subcommands. The remaining subcommands
+//! are added in later phases.
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::process::ExitCode;
+
+use serde::Serialize;
+use zeroize::Zeroize;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -53,12 +57,108 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
+        Some("hash-password") => cmd_hash_password(&args[1..]),
         Some(other) => {
             eprintln!("sstp-usernet: unknown subcommand '{other}'");
             eprintln!("try 'sstp-usernet --help'");
             ExitCode::from(2)
         }
     }
+}
+
+/// `hash-password --user NAME`: read a password twice (hidden), emit a TOML
+/// fragment for `users.toml`. Never touches config/cert files or the network.
+fn cmd_hash_password(rest: &[String]) -> ExitCode {
+    let mut user: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--user" => {
+                if i + 1 >= rest.len() {
+                    eprintln!("hash-password: --user requires a value");
+                    return ExitCode::from(2);
+                }
+                user = Some(rest[i + 1].clone());
+                i += 2;
+            }
+            other => {
+                eprintln!("hash-password: unexpected argument '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let username = match user {
+        Some(u) => u,
+        None => {
+            eprintln!("hash-password: --user <USERNAME> is required");
+            return ExitCode::from(2);
+        }
+    };
+
+    if let Err(e) = sstp_usernet::auth::validate_username(&username) {
+        eprintln!("hash-password: invalid username: {e}");
+        return ExitCode::from(2);
+    }
+
+    // Hidden TTY input, twice. On any failure, abort without emitting secrets.
+    let password = match read_password_twice() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("hash-password: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(e) = sstp_usernet::auth::validate_password(&password) {
+        eprintln!("hash-password: invalid password: {e}");
+        return ExitCode::FAILURE;
+    }
+
+    let mut nt_hash = sstp_usernet::auth::nt_password_hash(&password);
+    let fragment = render_user_fragment(&username, &nt_hash);
+    nt_hash.zeroize();
+
+    // Only the TOML fragment goes to stdout.
+    print!("{fragment}");
+    ExitCode::SUCCESS
+}
+
+/// Read a password twice with echo disabled, requiring an exact match.
+fn read_password_twice() -> Result<String, String> {
+    let first = rpassword::prompt_password("Password: ")
+        .map_err(|e| format!("failed to read password: {e}"))?;
+    let second = rpassword::prompt_password("Retype password: ")
+        .map_err(|e| format!("failed to read password: {e}"))?;
+    if first != second {
+        return Err("passwords do not match".into());
+    }
+    Ok(first)
+}
+
+#[derive(Serialize)]
+struct UserEntry {
+    nt_hash: String,
+    enabled: bool,
+}
+
+#[derive(Serialize)]
+struct UsersDoc {
+    users: BTreeMap<String, UserEntry>,
+}
+
+/// Render the `[users.<name>]` TOML fragment using the shared serializer.
+fn render_user_fragment(username: &str, nt_hash: &[u8; 16]) -> String {
+    let mut users = BTreeMap::new();
+    users.insert(
+        username.to_string(),
+        UserEntry {
+            nt_hash: sstp_usernet::auth::format_nt_hash(nt_hash),
+            enabled: true,
+        },
+    );
+    let doc = UsersDoc { users };
+    toml::to_string(&doc).unwrap_or_default()
 }
 
 fn print_help() {

@@ -15,3 +15,15 @@ pub mod phase0;
 
 /// Phase 1 independent PoC: user-mode NAT without TUN/TAP.
 pub mod poc_phase1;
+
+/// NT password hashing and credential validation (RFC 2759).
+pub mod auth;
+
+/// MS-CHAPv2 NT response and authenticator response (RFC 2759).
+pub mod mschapv2;
+
+/// MPPE master/session key derivation from MS-CHAPv2 (RFC 3079 §3).
+pub mod mppe;
+
+/// SSTP Crypto Binding Compound MAC (MS-SSTP §3.2.5.2).
+pub mod crypto_binding;

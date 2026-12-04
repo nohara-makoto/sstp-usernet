@@ -5,7 +5,7 @@
 > 秘密鍵）は絶対に記録しない。
 
 - 最終更新：2026-12-04
-- 現在のフェーズ：**Phase 0 完了 / Phase 1 完了 / Phase 2 開始待ち**
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 開始待ち**
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -56,7 +56,7 @@
 | --- | --- | --- | --- |
 | 0 | 依存候補・musl静的リンク・実API呼び出し | **合格** | 単一musl静的バイナリで各ライブラリの実APIを実行し成功 |
 | 1 | ユーザーモードNAT独立PoC（TCP/UDP中継 + Ping Socket） | **合格** | TUNなしでTCP/UDP中継、Ping可/不可の縮退（実Echoは環境BLOCKED） |
-| 2 | MS-CHAPv2・鍵導出・Crypto Binding・hash-password | 未着手 | RFC 2759/3079、MS-SSTP テストベクトル |
+| 2 | MS-CHAPv2・鍵導出・Crypto Binding・hash-password | **合格** | RFC 2759/3079、MS-SSTP Compound MAC（SHA256/SHA1）、hash-password PTY |
 | 3 | TLS・証明書ホットリロード・HTTP・SSTP・PPP・init | 未着手 | T04, T22〜T31 |
 | 4 | 仮想ルーターとセッション管理 | 未着手 | T05, T06, T09 |
 | 5 | 結合 | 未着手 | 独立SSTPクライアントで確認 |
@@ -132,6 +132,37 @@ Phase 1の限界（次段階で解消）：
 - 外部ICMP実Echoは本環境で不可（BLOCKED）。`auto` 縮退と `enabled` エラー相当の挙動は
   Phase 3/4 で本実装の設定経路とともに検証する。
 
+## 4c. Phase 2 の実行記録（MS-CHAPv2・鍵導出・Crypto Binding・hash-password）
+
+実装：
+- `src/auth.rs`：NTハッシュ（MD4(UTF-16LE)）、`nt_password_hash_hash`、ユーザー名/パスワード
+  検証、定時間比較、16進パース/整形、秘密消去。
+- `src/mschapv2.rs`：ChallengeHash、DES鍵パリティ展開、`challenge_response`（NT-Response）、
+  `generate_authenticator_response`/`verify_authenticator_response`、`verify_nt_response`。
+- `src/mppe.rs`：`master_key`（RFC3079 GetMasterKey）、`asymmetric_start_key`
+  （GetAsymmetricStartKey, IsSend/IsServer）。
+- `src/crypto_binding.rs`：PRF+（HMAC-SHA256/SHA1）、CMK、Compound MAC、定時間verify。
+- `src/main.rs`：`hash-password --user NAME`（rpassword非表示二度入力、TOML断片をstdoutのみ、
+  秘密はファイル/ログに出さない）。
+- テスト：単体（auth/mschapv2/mppe/crypto_binding）＋ `tests/phase2_auth.rs`（T03系）。
+
+主なAPI知見：
+- RustCrypto DESは8バイト鍵を要求。RFCの7バイト鍵はパリティ挿入で8バイトへ展開する
+  （`expand_des_key`）。`des::Des` + `BlockEncrypt`。
+- MS-SSTPのCompound MAC入力は「Call Connected 112バイト（MACとPaddingを0化）」。
+  SHA256: MAC=[80..112]。SHA1: padding=[68..80]+[100..112], MAC=[80..100]。
+- HLAK(server)=MasterReceiveKey|MasterSendKey（各16バイト）。CMK=PRF+(HLAK,seed,len)。
+
+実行コマンドと結果：
+- `cargo test` → 13 lib + 2 phase2 + phase0 + phase1 すべて ok
+- `cargo test --target x86_64-unknown-linux-musl` → すべて ok（暗号がmuslで動作）
+- `cargo fmt --all -- --check` → clean
+- `cargo clippy --locked --all-targets -- -D warnings` → 警告なし
+- `cargo build --release --target x86_64-unknown-linux-musl` → 成功
+- PTY (`script`) で `hash-password --user alice`（clientPass）→
+  `nt_hash = "44ebba8d5312b8d611474411f56989ae"`（T18一致）、不一致は exit=1・TOML非出力、
+  不正ユーザー名は exit=2。static musl でも同一結果。
+
 ## 5. 未検証・BLOCKED
 
 - Docker/Podman/Kubernetes コンテナ試験（ランタイム未インストール）。
@@ -139,11 +170,16 @@ Phase 1の限界（次段階で解消）：
 - Windows 標準 SSTP クライアント相互運用（Windows 実機なし）。
 - バイナリサイズ・メモリ・性能（未測定、Phase 7）。
 - 依存のライセンス/脆弱性監査（未実施、Phase 7）。
+- hash-password の非表示性（エコー無効化）は rpassword に依存。PTY 試験では harness 側の
+  エコーが残るため、実端末での無エコー表示は rpassword の保証に委ねる（T19 の機能面は PASS）。
 
-## 6. 次に実行すべき作業（Phase 2）
+## 6. 次に実行すべき作業（Phase 3）
 
-1. MS-CHAPv2（RFC 2759）Challenge/Response、Authenticator Response、鍵導出（RFC 3079）。
-2. MS-SSTP Crypto Binding（Compound MAC、SHA-256優先）、Nonce・証明書DERハッシュ束縛。
-3. `hash-password --user NAME`：TTY非表示二度入力、NTハッシュ（MD4(UTF-16LE)）TOML断片生成、
-   秘密消去、共通認証関数との整合。
-4. `docs/TEST_MATRIX.md` の T01/T02/T03/T18/T19 を実装・試験。
+1. TLS 証明書読込・検証・世代交換（`src/tls.rs`）：起動時/定期ポーリング、SHA-256内容比較、
+   `RwLock<Arc<TlsGeneration>>`、失敗時旧世代維持、期限切れ新規拒否（T27〜T30）。
+2. SSTP 用 HTTP（httparse）と SSTP パケット/状態機械（`src/sstp/`）：Call Connect Request/Ack、
+   Call Connected、Crypto Binding 検証、Abort/Disconnect、分割入力（T04, T12）。
+3. PPP LCP/IPCP/MS-CHAPv2 統合（`src/ppp/`）：Identifier照合、再送、拒否、認証前IP拒否。
+4. `init` 対話 CLI（`src/init.rs`）：既定値、1ユーザー生成、test/existing 証明書、上書き防止、
+   最小権限（T22〜T26）。
+5. `check-config`（T20）。`docs/TEST_MATRIX.md` の T04/T12/T20/T22〜T31 を実装・試験。

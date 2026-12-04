@@ -13,7 +13,7 @@
 | --- | --- | --- | --- |
 | Phase 0 | rustls標準暗号＋smoltcp系＋Ping Socket＋認証情報生成＋証明書生成を同一バイナリにリンクしmuslで実行。実APIを呼ぶ。 | **PASS** | `phase0-selftest` 11/11 PASS。static-pie, no PT_INTERP/DT_NEEDED, ldd=statically linked（2026-12-04） |
 | Phase 1 | TUNなしで生IP TCP/UDP中継、Ping可/不可の縮退 | **PASS** | `phase1-poc` 3/3 PASS（UDP往復・TCPハンドシェイク+中継・ICMP環境縮退）。static muslで実行（2026-12-04）。実ICMP Echoは BLOCKED |
-| Phase 2 | RFC2759/3079・MS-SSTP テストベクトル、hash-password | PENDING | 未着手 |
+| Phase 2 | RFC2759/3079 テストベクトル、hash-password | **PASS** | 13 lib + phase2 統合テスト PASS（musl target でも実行）。PTYで hash-password の TOML と T18 ハッシュ一致を確認（2026-12-04） |
 | Phase 3 | 制御フレーム正常/異常、分割入力、再送、init、証明書世代 | PENDING | 未着手 |
 | Phase 4 | 内部IP転送、分岐、詐称/重複拒否、切断時クリーンアップ | PENDING | 未着手 |
 | Phase 5 | 独立SSTPクライアントでIP割当・内外通信 | PENDING | 未着手 |
@@ -24,9 +24,9 @@
 
 | ID | 内容 | 状態 | 根拠 / 備考 |
 | --- | --- | --- | --- |
-| T01 | RFC2759 ChallengeHash/NTResponse/Authenticator Response | PENDING | Phase 2 |
-| T02 | RFC3079 鍵導出、MS-SSTP Compound MAC | PENDING | Phase 2 |
-| T03 | 誤パスワード/無効ユーザー/認証前IPv4/誤Nonce・証明書・MAC拒否 | PENDING | Phase 2/3 |
+| T01 | RFC2759 ChallengeHash/NTResponse/Authenticator Response | **PASS** | `mschapv2::tests::rfc2759_9_2_*` が §9.2 の値と一致（Challenge D02E4386..., NT-Response 82309ECD..., Auth S=407A5589...） |
+| T02 | RFC3079 鍵導出、MS-SSTP Compound MAC | **PASS** | `mppe` が RFC3079 §3.5.3（MasterKey/SendStartKey）一致。`crypto_binding` が MS-SSTP 例の SHA256/SHA1 Compound MAC 一致 |
+| T03 | 誤パスワード/無効ユーザー/認証前IPv4/誤Nonce・証明書・MAC拒否 | **PASS**（認証部分） | `verify_nt_response`/`verify_authenticator_response`/`verify_compound_mac_*` の改竄・誤鍵拒否を確認。認証前IPv4拒否は Phase 3/4 |
 | T04 | HTTP/SSTP/PPP 分割・結合・短文・長さ矛盾・状態違反でpanicなし | PENDING | Phase 3 |
 | T05 | 仮想IP重複/詐称/未割当/TTL/フラグメント/MTU/内部無効化 | PENDING | Phase 4 |
 | T06 | 内部TCP/UDP/ICMP Echoが外部ソケット非生成で目的端末へ | PENDING | Phase 1/4 |
@@ -41,8 +41,8 @@
 | T15 | 複数端末同一Id/Seqでping混同なし、レート/同時/メモリ/timeout/解放 | PENDING | Phase 1 |
 | T16 | Ping Socket不可模擬で auto=警告+無効化, enabled=起動エラー, disabled=非生成 | PENDING | Phase 1 |
 | T17 | 非root・全Cap剥奪で Ping Socket 許可/不許可を実試験 | BLOCKED | 許可環境を用意できない（不許可側は本環境で実施可、Phase 1） |
-| T18 | RFC2759 §9.2 `clientPass` NTハッシュ = 44ebba8d...89ae、UTF-16LE等 | PENDING | Phase 2（Phase 0 で MD4 計算の一致は確認済） |
-| T19 | hash-password をPTYで、非表示/二度入力/TOML/認証連携 | PENDING | Phase 2 |
+| T18 | RFC2759 §9.2 `clientPass` NTハッシュ = 44ebba8d...89ae、UTF-16LE等 | **PASS** | `auth::tests::rfc2759_9_2_clientpass` 他（サロゲートペア・前後空白保持・空/NUL拒否・ユーザー名非依存） |
+| T19 | hash-password をPTYで、非表示/二度入力/TOML/認証連携 | **PASS**（機能面） | `script` PTY で TOML 断片と T18 ハッシュ一致、不一致 exit=1・TOML非出力、不正名 exit=2。無エコー表示は rpassword 依存 |
 | T20 | check-config 正常受理/重複・無効拒否、秘密非出力 | PENDING | Phase 3 |
 | T21 | Windows標準SSTPでCLI生成認証、誤パスワード拒否、変更後失効 | BLOCKED | Windows実機なし |
 | T22 | init 全既定+必須のみで完全生成、既定一致、秘密非表示 | PENDING | Phase 3 |
