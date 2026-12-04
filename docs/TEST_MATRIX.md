@@ -1,0 +1,63 @@
+# sstp-usernet — 試験マトリクス (TEST_MATRIX)
+
+`AGENTS.md` §10 の T01〜T31 と各フェーズ合格条件を追跡する。
+
+状態: **PASS**（実行して合格）/ **FAIL**（実行して不合格）/ **PENDING**（未実装・未実行）/
+**BLOCKED**（環境・外部条件で実行不可）。PASS には試験方法と根拠を残す。
+
+- 最終更新：2026-12-04
+
+## フェーズ合格条件
+
+| フェーズ | 条件 | 状態 | 根拠 |
+| --- | --- | --- | --- |
+| Phase 0 | rustls標準暗号＋smoltcp系＋Ping Socket＋認証情報生成＋証明書生成を同一バイナリにリンクしmuslで実行。実APIを呼ぶ。 | **PASS** | `phase0-selftest` 11/11 PASS。static-pie, no PT_INTERP/DT_NEEDED, ldd=statically linked（2026-12-04） |
+| Phase 1 | TUNなしで生IP TCP/UDP中継、Ping可/不可の縮退 | PENDING | 未着手 |
+| Phase 2 | RFC2759/3079・MS-SSTP テストベクトル、hash-password | PENDING | 未着手 |
+| Phase 3 | 制御フレーム正常/異常、分割入力、再送、init、証明書世代 | PENDING | 未着手 |
+| Phase 4 | 内部IP転送、分岐、詐称/重複拒否、切断時クリーンアップ | PENDING | 未着手 |
+| Phase 5 | 独立SSTPクライアントでIP割当・内外通信 | PENDING | 未着手 |
+| Phase 6 | Windows標準クライアント2台、直接/SNI、相互/外部通信 | BLOCKED | Windows実機なし |
+| Phase 7 | 非特権musl、scratch、fuzzing、資源制限、依存監査、README | PENDING | 未着手 |
+
+## 自動試験 T01〜T31
+
+| ID | 内容 | 状態 | 根拠 / 備考 |
+| --- | --- | --- | --- |
+| T01 | RFC2759 ChallengeHash/NTResponse/Authenticator Response | PENDING | Phase 2 |
+| T02 | RFC3079 鍵導出、MS-SSTP Compound MAC | PENDING | Phase 2 |
+| T03 | 誤パスワード/無効ユーザー/認証前IPv4/誤Nonce・証明書・MAC拒否 | PENDING | Phase 2/3 |
+| T04 | HTTP/SSTP/PPP 分割・結合・短文・長さ矛盾・状態違反でpanicなし | PENDING | Phase 3 |
+| T05 | 仮想IP重複/詐称/未割当/TTL/フラグメント/MTU/内部無効化 | PENDING | Phase 4 |
+| T06 | 内部TCP/UDP/ICMP Echoが外部ソケット非生成で目的端末へ | PENDING | Phase 1/4 |
+| T07 | 外部TCP connect/転送/half-close/拒否/timeout、UDP複数フロー/期限 | PENDING | Phase 1 |
+| T08 | 許可通信のみ外部ソケット生成、禁止宛先へconnect/sendしない | PENDING | Phase 1/4 |
+| T09 | 切断/異常/再接続/IP再利用でタスク・ソケット・割当漏れなし | PENDING | Phase 4 |
+| T10 | 最大クライアント/未認証/フロー/キュー/認証試行超過で全体停止なし | PENDING | Phase 4/7 |
+| T11 | fuzzing（HTTPヘッダ/SSTP/PPP/IPパーサ） | PENDING | Phase 7 |
+| T12 | TLS終端がサーバ自身、直接とTCPパススルーで同結果 | PENDING | Phase 3/5 |
+| T13 | 外部ping有効時、実Echo Reply中継、Identifier/Sequence/ペイロード復元 | BLOCKED | 本環境 Ping Socket 不可 |
+| T14 | ICMP不正長/Type/Code/チェックサム/詐称/禁止宛先/期限/重複/不一致拒否 | PENDING | Phase 1（モック中心） |
+| T15 | 複数端末同一Id/Seqでping混同なし、レート/同時/メモリ/timeout/解放 | PENDING | Phase 1 |
+| T16 | Ping Socket不可模擬で auto=警告+無効化, enabled=起動エラー, disabled=非生成 | PENDING | Phase 1 |
+| T17 | 非root・全Cap剥奪で Ping Socket 許可/不許可を実試験 | BLOCKED | 許可環境を用意できない（不許可側は本環境で実施可、Phase 1） |
+| T18 | RFC2759 §9.2 `clientPass` NTハッシュ = 44ebba8d...89ae、UTF-16LE等 | PENDING | Phase 2（Phase 0 で MD4 計算の一致は確認済） |
+| T19 | hash-password をPTYで、非表示/二度入力/TOML/認証連携 | PENDING | Phase 2 |
+| T20 | check-config 正常受理/重複・無効拒否、秘密非出力 | PENDING | Phase 3 |
+| T21 | Windows標準SSTPでCLI生成認証、誤パスワード拒否、変更後失効 | BLOCKED | Windows実機なし |
+| T22 | init 全既定+必須のみで完全生成、既定一致、秘密非表示 | PENDING | Phase 3 |
+| T23 | init 出力先既存/空/リンク/書込不可/途中失敗/取消で安全終了 | PENDING | Phase 3 |
+| T24 | testモードCA/サーバー証明書 別鍵・SAN・EKU・期間・連鎖 | PENDING | Phase 3 |
+| T25 | existingモード 有効PEM読込/コピー/元不変/秘密最小権限 | PENDING | Phase 3 |
+| T26 | 生成構成でWindows接続、既存信頼CA必須、テストCA結果記録 | BLOCKED | Windows実機なし |
+| T27 | 証明書A→B更新で新規=B, 既存=A継続, Crypto Binding分離, 再開拒否 | PENDING | Phase 3 |
+| T28 | 証明書のみ/鍵のみ/不一致/破損/消失/サイズ/期限/名前/途中 で旧世代維持 | PENDING | Phase 3 |
+| T29 | 同一mtime/サイズ変更, 上書き, rename, リンク切替, 重複監視なし | PENDING | Phase 3 |
+| T30 | 有効組なし初回拒否, 期限切れで新規拒否, 更新後再接続, init/checkは監視非起動 | PENDING | Phase 3 |
+| T31 | scratch非root・全Cap剥奪・読取専用で外部PEM置換→新規接続反映 | BLOCKED | コンテナランタイムなし |
+
+## 環境起因で恒常的に BLOCKED な項目
+
+- T13, T17（許可側）, T21, T26, T31：Windows実機・コンテナランタイム・Ping Socket許可環境が必要。
+- これらは「未検証」として記録し、依存しない作業（Phase 1〜5 のローカル試験）を継続する。
+- 未達の合格条件に依存する後続実装へは進まない（例：T13/T15 の実疎通を確認せずに外部ping完成を宣言しない）。
