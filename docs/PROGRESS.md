@@ -5,8 +5,8 @@
 > 秘密鍵）は絶対に記録しない。
 
 - 最終更新：2026-12-04
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a 境界・ACL / R07b・R07b2 セッション終了・全タスク所有権 完了、NAT資源管理 未着手）**
-- 第2セッション（2026-12-04）R07a・R07b・R07b2 完了。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R07b2 コミット。
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a 境界・ACL / R07b・R07b2 終了管理 / R07c TCPフロー制限 完了、UDPフローテーブル 未着手）**
+- 第2セッション（2026-12-04）R07a・R07b・R07b2・R07c 完了。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R07c コミット。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -372,6 +372,17 @@ Phase 1の限界（次段階で解消）：
 - **試験 `tests/session_teardown.rs` 9件（host/musl PASS）**: 既存5＋`multiple_sessions_then_server_shutdown`, `shutdown_at_max_clients`, `new_connection_vs_shutdown_race`, `nat_stopped_no_new_external_socket`。`udp_pending_then_disconnect_no_stale_reply` で `ip_a==ip_b` を明示検証。`session.rs` に `gate_close_propagates_to_clones` 追加。ランタイム終了を証拠にしない（各試験で `tokio::spawn().await` により生存確認）。
 - 実測: host/musl `cargo test` ok（lib 95 + session_teardown 9 + usernet 4 他）、clippy -D warnings clean、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、sha256 35fa7c06…3dbdc、phase0 11/11・phase1 3/3。
 - **PENDING（次工程）**: TCP Semaphore（`max_tcp_per_client` を OwnedSemaphorePermit 化・解放）、UDP フローテーブル。T09 は部分PASS（タスク数直接計測・親単体キャンセル・ライタ停止の直接試験は未）。
+
+### 4x. R07c TCP同時フロー制限・枠再利用（2026-12-04）
+
+- **TCP Semaphore**: `usernet.rs` の単調増加 `count` を廃止。セッション単位 `Semaphore(max_tcp_per_client)` を `try_acquire_owned` で非ブロッキング取得し、`OwnedSemaphorePermit` を中継タスクが生存期間中保持。成功/失敗/異常/abort で RAII 自動解放。上限超過時は仮想 `TcpStream` を `drop`（待機タスク非生成）。ACL 維持。
+- **tcp_conn**: 10s ハードコードを `limits.connect_timeout_sec` に。`copy_bidirectional` の `Err` を握り潰さず `Result` で返し呼び出し側で `debug` ログ（正常EOF/拒否/timeout/中継異常を区別）。個別フロー失敗でセッション全体は終了しない。
+- **JoinSet 継続回収**: `pending` にステージ→ループ先頭で `spawn`。select は `tcp.next`/`children.join_next`（`if has_children` で空セット busy loop 回避）/`stop.changed`。完了タスクは回収され保持数が増えない。
+- **停止整合**: stop 後は新規 `tcp.next`・spawn・OS 接続なし。既存子は `abort_and_join`、permit は RAII 解放。
+- **writer 二重 await 修正**: select で writer 完了→`writer_finished=true`、teardown で再 poll しない。
+- **試験 `tests/tcp_flow_limit.rs` 2件（host/musl PASS）**: `tcp_flow_limit_and_reuse`（max_tcp=2: 2本確立→3本目OS接続増えず→既存2本可→RST終了→新規確立→4回反復→Bob独立→SSTP切断でAlice回収, 実OSカウンタ）、`tcp_connect_refused_reuses_permit`。`setup_tcp`・`open_external_tcp_sport`・`tcp_pkt` に RST/FIN 追加。
+- 実測: host/musl test ok（lib 95 + tcp_flow_limit 2 + session_teardown 9 + usernet 4 他）、clippy/fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、sha256 868e8637…df43、phase0 11/11・phase1 3/3。
+- **PENDING（次工程）**: UDP フローテーブル、half-close・connect timeout 実証、未認証/キュー/認証試行制限、T09/T10 全条件。
 
 ## 5. 未検証・BLOCKED
 

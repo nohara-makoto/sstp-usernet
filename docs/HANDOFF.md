@@ -1,8 +1,8 @@
 # sstp-usernet — 開発引き継ぎ文書 (HANDOFF)
 
 - 作成: 2026-12-04（第1開発セッション終了時）
-- 更新: 2026-12-04（第2セッション R07a・R07b・R07b2 完了。基準コミットは R07b2 コミット）
-- 対象: v0.1（`AGENTS.md`）。**v0.1 は未完了**。次セッションは Phase 4 残（NAT 資源管理：TCP Semaphore・UDP フローテーブル）から再開する。
+- 更新: 2026-12-04（第2セッション R07a・R07b・R07b2・R07c 完了。基準コミットは R07c コミット）
+- 対象: v0.1（`AGENTS.md`）。**v0.1 は未完了**。次セッションは Phase 4 残（UDP フローテーブル）から再開する。
 
 ## 1. プロジェクトの目的と設計原則
 
@@ -75,7 +75,7 @@ Windows SSTP client
 - ~~**IPv4 共通検証の一元化不足**~~ → **R07a で解決**: `router.route()` が唯一の検証経路。重複検証を廃止。
 - ~~**external_access=false 未反映**~~ → **R07a で解決**: `run_session` で false のとき `Usernet` 非生成（`nat=None`）。
 - ~~**ACL 特殊用途アドレス**~~ → **R07a で解決**: `acl.rs` に `NEVER_RELAY_RANGES`（常に拒否）と `PRIVATE_RANGES`（明示allowで許可）を導入。
-- **TCP count 非解放**: `usernet.rs` の `count` は増加のみ。接続終了で減らない。Semaphore 未導入。
+- ~~**TCP count 非解放**~~ → **R07c で解決**: `usernet.rs` はセッション単位 `Semaphore(max_tcp_per_client)` を `try_acquire_owned` で取得し `OwnedSemaphorePermit` を中継タスクが保持。成功/失敗/異常/abort で RAII 解放。超過時は仮想 `TcpStream` を `drop`。JoinSet は `join_next` で継続回収。
 - **UDP データグラム毎ソケット**: `udp_flow` で毎回 `OsUdp::bind`。フローテーブル未実装。
 - **UDP フローテーブル回帰**: 同一フロー再利用を試みたが単一データグラム試験を回帰させ revert（詳細 §5）。
 - ~~**子タスク detach**~~ → **R07b2 で解決**: `usernet.rs` は各マネージャが停止時に自らの子 `JoinSet` を `abort_and_join`（abort 後 join_next で期限付き回収）してから return。`Usernet::shutdown` はマネージャを await して子のドレインを確認。停止要求（watch）と停止完了を区別。
@@ -83,7 +83,7 @@ Windows SSTP client
 - ~~**Gate 失効/終了順序**~~ → **R07b2 で解決**: `SessionGate.closing` を `Arc<AtomicBool>` で共有（Clone 間で失効）。終了順序 ①gate.close ②Router 解除 ③NAT 停止 ④writer 停止 ⑤Reservation 解放を実装。
 - **write/flush 期限・異常終了通知**: 部分（R07b2）。write/flush に `WRITE_TIMEOUT`（10s）を適用し、writer 完了を `run_session` の select で監視して reader 待ちを解除。`AbortOnDrop` で親キャンセル/panic 時も abort。NAT inject は `try_send` で非ブロッキング。
 - ~~**サーバ側 detach**~~ → **R07b2 で解決**: 単一 `supervisor()` が 1 つの `JoinSet` で全接続タスクを所有（登録競合なし・`try_join_next` で蓄積防止）。`ServerHandle` は `Drop` で abort（detach 防止）、`shutdown()` で `SUPERVISOR_HARD` 期限付き await。接続上限時は `try_acquire_owned` で拒否し shutdown を妨げない。
-- **TCP count 非解放**: `usernet.rs` の `count` は増加のみ。接続終了で減らない。Semaphore 未導入。
+- ~~**TCP count 非解放**~~ → **R07c で解決**: `usernet.rs` はセッション単位 `Semaphore(max_tcp_per_client)` を `try_acquire_owned` で取得し `OwnedSemaphorePermit` を中継タスクが保持。成功/失敗/異常/abort で RAII 解放。超過時は仮想 `TcpStream` を `drop`。JoinSet は `join_next` で継続回収。
 - **UDP データグラム毎ソケット**: `udp_flow` で毎回 `OsUdp::bind`。フローテーブル未実装。
 - **UDP フローテーブル回帰**: 同一フロー再利用を試みたが単一データグラム試験を回帰させ revert（詳細 §5）。
 - **SSTP/PPP 制御**: Echo/Disconnect/Abort/LCP Terminate 等の一部のみ。
@@ -131,7 +131,7 @@ Windows SSTP client
 
 1. ~~**Router/NAT 境界・ACL 安全性**~~ → **R07a 完了（2026-12-04）**: IPv4 検証一元化（`router.route` 単一経路）・3値分類・不正パケットのNAT非フォールバック・external_access=false で Usernet 非生成・ACL特殊用途（NEVER_RELAY/PRIVATE）確立。試験: router 単体8・acl 単体7・統合4（`denied_invalid_and_disabled_external_create_no_socket`, `loopback_destination_creates_no_socket`）。既存の外部TCP/UDP実通信は回帰なし。
 2. ~~**セッション終了処理・全子タスク所有権**~~ → **R07b・R07b2 完了（2026-12-04）**: 単一 `supervisor()` が 1 つの `JoinSet` で接続タスクを所有（登録競合・蓄積なし）。`Usernet` は watch 協調停止で各マネージャが子を `abort_and_join` してから return し、`Usernet::shutdown` がマネージャを await。`SessionGate.closing` 共有（Clone 間失効）。終了順序 ①gate.close ②Router 解除 ③NAT 停止 ④writer 停止（`AbortOnDrop`＋`WRITE_TIMEOUT`）⑤Reservation 解放。`ServerHandle` は `Drop` abort・`shutdown()` は `SUPERVISOR_HARD` 期限付き await、接続上限時は `try_acquire_owned` で拒否。試験: `tests/session_teardown.rs` 9件（CallDisconnect/CallAbort/TLS EOF/UDP応答待ち切断/server 正常終了/複数セッション/max_clients/connect競合/NAT停止後ソケット非生成, host/musl PASS, `ip_a==ip_b` 確認, ランタイム生存下で回収確認）。**残（次工程）**: TCP Semaphore・UDP フローテーブル、トキオタスク数の直接計測、親タスク単体キャンセル・ライタ書込停止の直接試験。
-3. **TCP Semaphore**: `max_tcp_per_client`をOwnedSemaphorePermitで。接続失敗/正常/異常で解放。connect_timeout_sec使用。合格: 上限到達→枠解放で新規接続可。
+3. ~~**TCP Semaphore**~~ → **R07c 完了（2026-12-04）**: `usernet.rs` の単調増加 `count` を廃止し、セッション単位 `Semaphore(max_tcp_per_client)` を `try_acquire_owned` で非ブロッキング取得。`OwnedSemaphorePermit` を中継タスクが生存期間中保持し、成功/失敗/異常/abort で RAII 解放。超過時は仮想 `TcpStream` を `drop`（待機タスク非生成）。`tcp_conn` の接続期限を `limits.connect_timeout_sec` に、`copy_bidirectional` の `Err` をログ。JoinSet は `tcp.next`/`join_next`/`stop` を select で継続回収（空セット busy loop 回避）。試験: `tests/tcp_flow_limit.rs` 2件（`tcp_flow_limit_and_reuse`, `tcp_connect_refused_reuses_permit`, host/musl PASS, 同一セッション内フロー終了・枠再利用・SSTP切断回収）。**残**: UDP フローテーブル、half-close・connect timeout の実証。
 4. **UDP フローテーブル**: (src,dst)キー、ソケット再利用、idle timeout、max_udp_per_client、応答元検証、境界維持。合格: 同一フロー複数データグラム往復、idle回収、枠再利用。
 5. **異常系・隔離試験**: half-close、接続拒否、timeout、Alice/Bob外部通信隔離、切断回収。合格: T07/T08/T09/T10の全条件。
 6. **外部 ICMP Echo**: 非特権 Ping Socket、auto/enabled/disabled、擬似成功禁止。

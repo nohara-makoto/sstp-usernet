@@ -98,6 +98,31 @@ pub async fn setup_max(
     external_access: bool,
     allow_cidrs: &[&str],
 ) -> (Env, ServerHandle) {
+    setup_patch(max_clients, 128, external_access, allow_cidrs).await
+}
+
+/// Override `server.max_clients` and `limits.max_tcp_per_client`.
+pub async fn setup_tcp(
+    max_clients: usize,
+    max_tcp_per_client: usize,
+    external_access: bool,
+    allow_cidrs: &[&str],
+) -> (Env, ServerHandle) {
+    setup_patch(
+        max_clients,
+        max_tcp_per_client,
+        external_access,
+        allow_cidrs,
+    )
+    .await
+}
+
+async fn setup_patch(
+    max_clients: usize,
+    max_tcp_per_client: usize,
+    external_access: bool,
+    allow_cidrs: &[&str],
+) -> (Env, ServerHandle) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     let id = N.fetch_add(1, Ordering::Relaxed);
@@ -117,13 +142,16 @@ pub async fn setup_max(
         password: "clientPass".into(),
     })
     .unwrap();
-    // Patch max_clients in the generated config.
+    // Patch max_clients and max_tcp_per_client in the generated config.
     let cfg_text = std::fs::read_to_string(&info.config_path).unwrap();
     let patched: String = cfg_text
         .lines()
         .map(|l| {
-            if l.trim_start().starts_with("max_clients") {
+            let t = l.trim_start();
+            if t.starts_with("max_clients") {
                 format!("max_clients = {max_clients}")
+            } else if t.starts_with("max_tcp_per_client") {
+                format!("max_tcp_per_client = {max_tcp_per_client}")
             } else {
                 l.to_string()
             }
@@ -389,6 +417,12 @@ pub fn tcp_pkt(
         t.set_ack_number(TcpSeqNumber(ack as i32));
         t.set_header_len(20);
         t.clear_flags();
+        if flags & 0x01 != 0 {
+            t.set_fin(true);
+        }
+        if flags & 0x04 != 0 {
+            t.set_rst(true);
+        }
         if flags & 0x02 != 0 {
             t.set_syn(true);
         }
@@ -418,8 +452,20 @@ pub async fn open_external_tcp(
     dport: u16,
     payload: &[u8],
 ) -> u32 {
+    open_external_tcp_sport(tls, client_ip, dst, dport, 40000, payload).await
+}
+
+/// Like [`open_external_tcp`], but with an explicit TCP source port (so several
+/// concurrent flows from one session are distinguishable).
+pub async fn open_external_tcp_sport(
+    tls: &mut Client,
+    client_ip: Ipv4Addr,
+    dst: Ipv4Addr,
+    dport: u16,
+    sport: u16,
+    payload: &[u8],
+) -> u32 {
     use netstack_smoltcp::smoltcp::wire::TcpPacket;
-    let sport = 40000u16;
     let isn = 1000u32;
     send_data(
         tls,
@@ -429,10 +475,21 @@ pub async fn open_external_tcp(
         ),
     )
     .await;
-    let (_, sa) = read_ppp(tls).await;
-    let h = TcpPacket::new_checked(&sa[20..]).unwrap();
-    assert!(h.syn() && h.ack(), "expected SYN-ACK");
-    let server_isn = h.seq_number().0 as u32;
+    // Skip stray packets (e.g. FIN/RST from a previous flow) until the SYN-ACK
+    // for this source port arrives.
+    let mut server_isn = None;
+    for _ in 0..16 {
+        let (_, r) = read_ppp(tls).await;
+        let ip = netstack_smoltcp::smoltcp::wire::Ipv4Packet::new_checked(&r).unwrap();
+        if ip.next_header() == netstack_smoltcp::smoltcp::wire::IpProtocol::Tcp {
+            let h = TcpPacket::new_checked(ip.payload()).unwrap();
+            if h.dst_port() == sport && h.syn() && h.ack() {
+                server_isn = Some(h.seq_number().0 as u32);
+                break;
+            }
+        }
+    }
+    let server_isn = server_isn.expect("expected SYN-ACK");
     send_data(
         tls,
         &ppp(

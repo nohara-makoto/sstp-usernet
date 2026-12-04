@@ -25,7 +25,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use netstack_smoltcp::{IpFilters, StackBuilder};
 use tokio::net::UdpSocket as OsUdp;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -142,10 +142,11 @@ pub fn spawn(
     if let Some(tcp) = tcp {
         let acl2 = acl.clone();
         let max_tcp = cfg.raw.limits.max_tcp_per_client;
+        let connect_timeout = Duration::from_secs(cfg.raw.limits.connect_timeout_sec);
         let grace = Duration::from_secs(2);
         let rx = stop_rx.clone();
         managers.spawn(async move {
-            tcp_relay(tcp, acl2, max_tcp, grace, rx).await;
+            tcp_relay(tcp, acl2, max_tcp, connect_timeout, grace, rx).await;
         });
     }
     // UDP accept loop (owns its own child set + writer; drains on stop)
@@ -213,21 +214,42 @@ async fn tcp_relay(
     tcp: netstack_smoltcp::tcp::TcpListener,
     acl: Arc<Acl>,
     max: usize,
+    connect_timeout: Duration,
     grace: Duration,
     mut stop: watch::Receiver<bool>,
 ) {
     use futures_util::StreamExt;
+    // Per-session concurrent-flow limit. Permits are acquired non-blocking and
+    // owned by each relay task for its whole lifetime (connect + relay), so a
+    // finished/failed/aborted flow releases its permit automatically (RAII).
+    let sem = Arc::new(Semaphore::new(max.max(1)));
     let mut tcp = tcp;
     let mut children: JoinSet<()> = JoinSet::new();
-    let mut count = 0usize;
+    // Newly accepted flows are staged here and spawned at the top of the loop,
+    // so the select below can also reap finished children without a borrow
+    // conflict (and without a busy loop on an empty set).
+    let mut pending: Vec<(
+        netstack_smoltcp::tcp::TcpStream,
+        SocketAddr,
+        OwnedSemaphorePermit,
+    )> = Vec::new();
     loop {
+        for (stream, remote, permit) in pending.drain(..) {
+            let acl2 = acl.clone();
+            children.spawn(async move {
+                let _permit = permit; // held until the flow ends -> auto release
+                if let Err(e) = tcp_conn(stream, remote, acl2, connect_timeout).await {
+                    // Do not swallow: distinguish and log, but never end the
+                    // whole VPN session because one flow failed.
+                    tracing::debug!("tcp flow ended: {e}");
+                }
+            });
+        }
+        let has_children = !children.is_empty();
         tokio::select! {
             _ = stop.changed() => break,
             item = tcp.next() => match item {
                 Some((stream, _local, remote)) => {
-                    if count >= max {
-                        continue;
-                    }
                     let ip = match remote.ip() {
                         IpAddr::V4(v4) => v4,
                         _ => continue,
@@ -235,17 +257,19 @@ async fn tcp_relay(
                     if !acl.is_external_allowed(ip) {
                         continue;
                     }
-                    count += 1;
-                    let acl2 = acl.clone();
-                    children.spawn(async move {
-                        let _ = tcp_conn(stream, remote, acl2).await;
-                    });
+                    match sem.clone().try_acquire_owned() {
+                        Ok(permit) => pending.push((stream, remote, permit)),
+                        // At capacity: safely terminate the virtual stream and
+                        // do NOT spawn a task that waits for a permit.
+                        Err(_) => drop(stream),
+                    }
                 }
                 None => break,
             },
+            Some(_) = children.join_next(), if has_children => {}
         }
     }
-    // Cooperative stop: abort AND join all connection children.
+    // Cooperative stop: abort AND join all connection children (permits drop).
     abort_and_join(&mut children, grace).await;
 }
 
@@ -253,6 +277,7 @@ async fn tcp_conn(
     mut vstream: netstack_smoltcp::tcp::TcpStream,
     local: SocketAddr,
     acl: Arc<Acl>,
+    connect_timeout: Duration,
 ) -> Result<(), String> {
     let ip = match local.ip() {
         IpAddr::V4(v4) => v4,
@@ -261,14 +286,14 @@ async fn tcp_conn(
     if !acl.is_external_allowed(ip) {
         return Err("acl".into());
     }
-    let mut os = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::net::TcpStream::connect(local),
-    )
-    .await
-    .map_err(|_| "timeout".to_string())?
-    .map_err(|e| format!("connect: {e}"))?;
-    let _ = tokio::io::copy_bidirectional(&mut vstream, &mut os).await;
+    let mut os = tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(local))
+        .await
+        .map_err(|_| "connect timeout".to_string())?
+        .map_err(|e| format!("connect: {e}"))?;
+    // Propagate relay errors (normal EOF is Ok); the caller logs, not the session.
+    tokio::io::copy_bidirectional(&mut vstream, &mut os)
+        .await
+        .map_err(|e| format!("relay: {e}"))?;
     Ok(())
 }
 

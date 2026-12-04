@@ -472,6 +472,7 @@ async fn run_session(
         Ok::<(), String>(())
     }));
     let mut buf = buf;
+    let mut writer_finished = false;
     let res = loop {
         // Server-requested shutdown: stop promptly without waiting for input.
         if !gate.network_ready() {
@@ -481,8 +482,12 @@ async fn run_session(
         tokio::pin!(notified);
         tokio::select! {
             _ = &mut notified => break Ok(()),
-            // Writer ended (error/timeout/EOF): unblock the reader and tear down.
-            _ = &mut writer.0 => break Err("writer ended".into()),
+            // Writer ended (error/timeout/EOF): unblock the reader and tear
+            // down. Remember it so teardown does not re-poll a ready handle.
+            _ = &mut writer.0 => {
+                writer_finished = true;
+                break Err("writer ended".into());
+            }
             r = read_frame_async(&mut rh, &mut buf) => {
                 let (frame, consumed) = match r {
                     Ok(v) => v,
@@ -530,14 +535,17 @@ async fn run_session(
         // 3. stop NAT: abort+reap runner, TCP/UDP children and OS sockets.
         nat.shutdown(SESSION_TEARDOWN_GRACE).await;
     }
-    // 4. stop+reap the PPP writer (rx closes once all senders are gone).
-    let mut writer = writer;
-    if tokio::time::timeout(SESSION_TEARDOWN_GRACE, &mut writer.0)
-        .await
-        .is_err()
-    {
-        writer.0.abort();
-        let _ = (&mut writer.0).await;
+    // 4. stop+reap the PPP writer (rx closes once all senders are gone). If the
+    // writer already finished in the select loop, do not poll it again.
+    if !writer_finished {
+        let mut writer = writer;
+        if tokio::time::timeout(SESSION_TEARDOWN_GRACE, &mut writer.0)
+            .await
+            .is_err()
+        {
+            writer.0.abort();
+            let _ = (&mut writer.0).await;
+        }
     }
     // 5. release the virtual IP + session id (Reservation::drop).
     drop(reservation);
