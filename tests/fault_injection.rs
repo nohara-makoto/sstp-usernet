@@ -1,12 +1,15 @@
-//! R08b-2: fault-injection tests for abnormal-termination recovery.
+//! R08b-2a: fault-injection tests for abnormal-termination recovery.
 //!
-//! These are compiled only with `--features fault-injection` (never in release)
-//! and must be run single-threaded (`--test-threads=1`) because they use
-//! process-global env vars to select the fault. They verify that:
-//! - a panicking session task is reaped by the supervisor (JoinError recovery)
-//!   and the server + other users keep working;
-//! - an unexpectedly-ended stack runner closes only that session (fatal
-//!   propagation) while the server + other users keep working.
+//! Compiled only with `--features fault-injection` (never in release) and run
+//! single-threaded (`--test-threads=1`) because they use process-global env
+//! vars to select the fault per user. They verify that:
+//! - a panicking session task is reaped (JoinError recovery) and its IP reused,
+//!   while the server + other users keep working;
+//! - an ended/killed/panicking base task (runner, base) closes only that
+//!   session (fatal propagation);
+//! - a panicking UDP flow is retired and its slot reused (not a base anomaly);
+//! - a panicking UDP writer is a base anomaly that closes the session;
+//! - a full UDP response queue drops only datagrams and keeps the flow alive.
 //!
 //! No dangerous management API is added to the production binary; the hooks are
 //! `#[cfg(feature = "fault-injection")]` and the feature is off by default.
@@ -16,11 +19,27 @@
 mod common;
 
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{handshake, ipv4_udp_ext_sport, ppp, read_ppp, send_data, setup};
+use common::{handshake, ipv4_udp_ext_sport, ppp, read_ppp, send_data, setup, setup_udp};
 use tokio::io::AsyncReadExt;
 use tokio::net::UdpSocket;
+
+/// RAII env-var guard so a fault var is always cleared, even on panic.
+struct EnvVar(&'static str);
+impl EnvVar {
+    fn set(k: &'static str, v: &str) -> Self {
+        std::env::set_var(k, v);
+        Self(k)
+    }
+}
+impl Drop for EnvVar {
+    fn drop(&mut self) {
+        std::env::remove_var(self.0);
+    }
+}
 
 fn egress_ip() -> Ipv4Addr {
     std::env::var("SSTP_TEST_EGRESS_IP")
@@ -41,74 +60,108 @@ async fn udp_echo(bind_ip: Ipv4Addr) -> Option<u16> {
     Some(port)
 }
 
-async fn udp_roundtrip(tls: &mut common::Client, ip: Ipv4Addr, dst: Ipv4Addr, port: u16) -> bool {
+/// UDP server that replies `req[0]` times (capped) with distinct payloads.
+async fn udp_reply_count(bind_ip: Ipv4Addr) -> Option<u16> {
+    let s = UdpSocket::bind((bind_ip, 0)).await.ok()?;
+    let port = s.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut b = [0u8; 2048];
+        while let Ok((n, f)) = s.recv_from(&mut b).await {
+            let count = if n > 0 { (b[0] as usize).min(200) } else { 1 };
+            for i in 0..count {
+                let _ = s.send_to(format!("r{i}").as_bytes(), f).await;
+            }
+        }
+    });
+    Some(port)
+}
+
+async fn send_udp(
+    tls: &mut common::Client,
+    client_ip: Ipv4Addr,
+    dst: Ipv4Addr,
+    sport: u16,
+    dport: u16,
+    payload: &[u8],
+) {
     send_data(
         tls,
         &ppp(
             0x0021,
-            &ipv4_udp_ext_sport(ip, dst, 1234, port, 64, b"ping"),
+            &ipv4_udp_ext_sport(client_ip, dst, sport, dport, 64, payload),
         ),
     )
     .await;
-    for _ in 0..16 {
+}
+
+async fn read_udp_sport(tls: &mut common::Client, want_sport: u16) -> Vec<u8> {
+    use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
+    loop {
         let (_, r) = read_ppp(tls).await;
-        let ip4 = netstack_smoltcp::smoltcp::wire::Ipv4Packet::new_checked(&r).unwrap();
-        if ip4.next_header() == netstack_smoltcp::smoltcp::wire::IpProtocol::Udp {
-            let u = netstack_smoltcp::smoltcp::wire::UdpPacket::new_checked(ip4.payload()).unwrap();
-            if u.payload() == b"ping" {
-                return true;
+        let ip = Ipv4Packet::new_checked(&r).unwrap();
+        if ip.next_header() == IpProtocol::Udp {
+            let u = UdpPacket::new_checked(ip.payload()).unwrap();
+            if u.dst_port() == want_sport {
+                return u.payload().to_vec();
             }
         }
     }
-    false
+}
+
+async fn try_read_udp_sport(
+    tls: &mut common::Client,
+    want_sport: u16,
+    within: Duration,
+) -> Option<Vec<u8>> {
+    tokio::time::timeout(within, read_udp_sport(tls, want_sport))
+        .await
+        .ok()
+}
+
+async fn udp_roundtrip(tls: &mut common::Client, ip: Ipv4Addr, dst: Ipv4Addr, port: u16) -> bool {
+    send_udp(tls, ip, dst, 1234, port, b"ping").await;
+    try_read_udp_sport(tls, 1234, Duration::from_secs(2))
+        .await
+        .map(|p| p == b"ping")
+        .unwrap_or(false)
 }
 
 /// A panicking session task is reaped (JoinError recovery); the server and a
 /// second user keep working, and the panicked user's virtual IP is freed.
 #[tokio::test]
 async fn panic_user_is_reaped_and_server_survives() {
-    std::env::set_var("SSTP_FAULT_PANIC_USER", "alice");
+    let _g = EnvVar::set("SSTP_FAULT_PANIC_USER", "alice");
     let bind_ip = egress_ip();
     let cidr = format!("{bind_ip}/32");
     let (env, server) = setup(true, &[cidr.as_str()]).await;
     let Some(port) = udp_echo(bind_ip).await else {
-        std::env::remove_var("SSTP_FAULT_PANIC_USER");
         return;
     };
 
-    // Alice completes the handshake; run_session then panics (fault hook).
     let (_alice, ip_a) = handshake(&env, "alice", "clientPass").await;
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    // The server must still accept Bob, and Bob reuses Alice's freed IP.
     let (mut bob, ip_b) = handshake(&env, "bob", "bobPass").await;
-    assert_eq!(ip_b, ip_a, "panicked user's IP must be freed and reused");
-    assert!(
-        udp_roundtrip(&mut bob, ip_b, bind_ip, port).await,
-        "server must relay for the surviving user"
-    );
+    assert_eq!(ip_b, ip_a, "panicked user's IP must be reused");
+    assert!(udp_roundtrip(&mut bob, ip_b, bind_ip, port).await);
 
     tokio::time::timeout(Duration::from_secs(9), server.shutdown())
         .await
         .expect("server shutdown timeout");
-    std::env::remove_var("SSTP_FAULT_PANIC_USER");
     let _ = std::fs::remove_dir_all(&env.dir);
 }
 
-/// An unexpectedly-ended stack runner closes only that session (fatal
-/// propagation); the server and a second user keep working.
+/// An unexpectedly-ended stack runner closes only that session.
 #[tokio::test]
 async fn runner_death_closes_only_that_session() {
-    std::env::set_var("SSTP_FAULT_KILL_RUNNER", "alice");
+    let _g = EnvVar::set("SSTP_FAULT_KILL_RUNNER", "alice");
     let bind_ip = egress_ip();
     let cidr = format!("{bind_ip}/32");
     let (env, server) = setup(true, &[cidr.as_str()]).await;
     let Some(port) = udp_echo(bind_ip).await else {
-        std::env::remove_var("SSTP_FAULT_KILL_RUNNER");
         return;
     };
 
-    // Alice's stack runner ends immediately -> her session must close.
     let (mut alice, _ip_a) = handshake(&env, "alice", "clientPass").await;
     let mut closed = false;
     for _ in 0..40 {
@@ -123,16 +176,184 @@ async fn runner_death_closes_only_that_session() {
     }
     assert!(closed, "runner death must close the affected session");
 
-    // Bob (no fault) connects and relays normally.
     let (mut bob, ip_b) = handshake(&env, "bob", "bobPass").await;
+    assert!(udp_roundtrip(&mut bob, ip_b, bind_ip, port).await);
+
+    tokio::time::timeout(Duration::from_secs(9), server.shutdown())
+        .await
+        .expect("server shutdown timeout");
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+/// A panicking base task is caught and propagated as a fatal session error.
+#[tokio::test]
+async fn base_panic_closes_only_that_session() {
+    let _g = EnvVar::set("SSTP_FAULT_PANIC_BASE", "alice");
+    let bind_ip = egress_ip();
+    let cidr = format!("{bind_ip}/32");
+    let (env, server) = setup(true, &[cidr.as_str()]).await;
+    let Some(port) = udp_echo(bind_ip).await else {
+        return;
+    };
+
+    let (mut alice, _ip_a) = handshake(&env, "alice", "clientPass").await;
+    let mut closed = false;
+    for _ in 0..40 {
+        let mut b = [0u8; 16];
+        match tokio::time::timeout(Duration::from_millis(100), alice.read(&mut b)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {
+                closed = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(closed, "base panic must close the affected session");
+
+    let (mut bob, ip_b) = handshake(&env, "bob", "bobPass").await;
+    assert!(udp_roundtrip(&mut bob, ip_b, bind_ip, port).await);
+
+    tokio::time::timeout(Duration::from_secs(9), server.shutdown())
+        .await
+        .expect("server shutdown timeout");
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+/// A panicking UDP writer is a base anomaly: the session closes immediately.
+#[tokio::test]
+async fn udp_writer_panic_closes_only_that_session() {
+    let _g = EnvVar::set("SSTP_FAULT_PANIC_UDP_WRITER", "alice");
+    let bind_ip = egress_ip();
+    let cidr = format!("{bind_ip}/32");
+    let (env, server) = setup(true, &[cidr.as_str()]).await;
+    let Some(port) = udp_echo(bind_ip).await else {
+        return;
+    };
+
+    let (mut alice, _ip_a) = handshake(&env, "alice", "clientPass").await;
+    // Trigger the writer (send one datagram); the writer panic must propagate.
+    send_udp(&mut alice, _ip_a, bind_ip, 1234, port, b"x").await;
+    let mut closed = false;
+    for _ in 0..40 {
+        let mut b = [0u8; 16];
+        match tokio::time::timeout(Duration::from_millis(100), alice.read(&mut b)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {
+                closed = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(closed, "udp writer panic must close the session");
+
+    let (mut bob, ip_b) = handshake(&env, "bob", "bobPass").await;
+    assert!(udp_roundtrip(&mut bob, ip_b, bind_ip, port).await);
+
+    tokio::time::timeout(Duration::from_secs(9), server.shutdown())
+        .await
+        .expect("server shutdown timeout");
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+/// A panicking UDP flow is retired (generation-checked) and its slot reused;
+/// the panic is not a base anomaly (the session and other users continue).
+#[tokio::test]
+async fn udp_flow_panic_reuses_slot_and_bob_continues() {
+    let _g = EnvVar::set("SSTP_FAULT_PANIC_UDP_FLOW", "alice");
+    let bind_ip = egress_ip();
+    let src_ports = Arc::new(Mutex::new(Vec::<u16>::new()));
+    let sport_count = Arc::new(AtomicUsize::new(0));
+    // UDP echo that records the OS source port of each datagram.
+    let s = UdpSocket::bind((bind_ip, 0)).await.unwrap();
+    let port = s.local_addr().unwrap().port();
+    {
+        let sp = src_ports.clone();
+        let sc = sport_count.clone();
+        tokio::spawn(async move {
+            let mut b = [0u8; 2048];
+            while let Ok((n, f)) = s.recv_from(&mut b).await {
+                sp.lock().unwrap().push(f.port());
+                sc.fetch_add(1, Ordering::SeqCst);
+                let _ = s.send_to(&b[..n], f).await;
+            }
+        });
+    }
+    let cidr = format!("{bind_ip}/32");
+    // max_udp_per_client = 1 so slot reuse is observable.
+    let (env, server) = setup_udp(4, 1, 60, true, &[cidr.as_str()]).await;
+    let (mut alice, ip_a) = handshake(&env, "alice", "clientPass").await;
+
+    // Flow 1: sends one datagram (active) then panics -> slot freed.
+    send_udp(&mut alice, ip_a, bind_ip, 1234, port, b"a").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _ = try_read_udp_sport(&mut alice, 1234, Duration::from_millis(200)).await;
+
+    // Flow 2 (new client port) is admitted (slot was reused). Both flows panic
+    // after their first send (per-user hook), so we prove slot reuse by the OS
+    // seeing two distinct sockets (a rejected flow would create none).
+    send_udp(&mut alice, ip_a, bind_ip, 4321, port, b"b").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let sp = src_ports.lock().unwrap().clone();
+    assert!(sp.len() >= 2, "two OS sockets used (slot reused): {sp:?}");
+    assert_ne!(
+        sp[0],
+        sp[sp.len() - 1],
+        "distinct OS sockets for the two flows"
+    );
+
+    // Bob (no fault) continues to relay.
+    let (mut bob, ip_b) = handshake(&env, "bob", "bobPass").await;
+    assert!(udp_roundtrip(&mut bob, ip_b, bind_ip, port).await);
+
+    tokio::time::timeout(Duration::from_secs(9), server.shutdown())
+        .await
+        .expect("server shutdown timeout");
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+/// A full UDP response queue drops only the excess datagrams and keeps the flow
+/// alive (a later request on the same flow is still answered).
+#[tokio::test]
+async fn udp_response_full_keeps_flow() {
+    let _g = EnvVar::set("SSTP_FAULT_SLOW_WRITER", "alice");
+    let bind_ip = egress_ip();
+    let Some(port) = udp_reply_count(bind_ip).await else {
+        return;
+    };
+    let cidr = format!("{bind_ip}/32");
+    let (env, server) = setup_udp(4, 8, 60, true, &[cidr.as_str()]).await;
+    let (mut tls, ip_a) = handshake(&env, "alice", "clientPass").await;
+
+    // Ask for 100 replies; the 64-deep response queue fills and the rest are
+    // dropped (Full), but the flow must survive.
+    send_udp(&mut tls, ip_a, bind_ip, 1234, port, &[100u8]).await;
+    let mut got = 0usize;
+    while got < 64 {
+        match try_read_udp_sport(&mut tls, 1234, Duration::from_secs(2)).await {
+            Some(_) => got += 1,
+            None => break,
+        }
+    }
+    assert_eq!(got, 64, "exactly the queued 64 replies are delivered");
+    // No 65th reply (the excess was dropped, not truncated).
     assert!(
-        udp_roundtrip(&mut bob, ip_b, bind_ip, port).await,
-        "server must relay for the unaffected user"
+        try_read_udp_sport(&mut tls, 1234, Duration::from_millis(300))
+            .await
+            .is_none(),
+        "excess replies must be dropped, not delivered"
+    );
+
+    // The flow is still alive: a new request is answered.
+    send_udp(&mut tls, ip_a, bind_ip, 1234, port, &[1u8]).await;
+    let reply = try_read_udp_sport(&mut tls, 1234, Duration::from_secs(2)).await;
+    assert_eq!(
+        reply.as_deref(),
+        Some(&b"r0"[..]),
+        "flow survives a full queue"
     );
 
     tokio::time::timeout(Duration::from_secs(9), server.shutdown())
         .await
         .expect("server shutdown timeout");
-    std::env::remove_var("SSTP_FAULT_KILL_RUNNER");
     let _ = std::fs::remove_dir_all(&env.dir);
 }

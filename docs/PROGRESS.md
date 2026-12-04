@@ -5,8 +5,8 @@
 > 秘密鍵）は絶対に記録しない。
 
 - 最終更新：2026-12-04
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2 完了、残: R08c・認証試行制限・外部ICMP・T09/T10 全条件）**
-- 第3セッション（2026-12-04）R08a・R08b-1・R08b-2 完了。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R08b-2 コミット。
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a 完了、残: R08c・認証試行制限・外部ICMP・T09/T10 全条件）**
+- 第3セッション（2026-12-04）R08a・R08b-1・R08b-2・R08b-2a 完了。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R08b-2a コミット。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -432,6 +432,17 @@ Phase 1の限界（次段階で解消）：
 - **MRU 検証**: クライアント LCP MRU オプション(type 1)の重複・長さ≠2・0 を拒否し、異常 MTU が stack へ渡らないようにする（LCP 全体の状態機械は R08c）。
 - 実測: host/musl `cargo test` ok（lib 98 + teardown_cancel 2 + fault_injection 2(feature) + 他）、clippy -D warnings clean、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,244,992 bytes sha256 b9efdb08…4969、phase0 11/11・phase1 3/3。
 - **PENDING（次工程 R08c）**: SSTP/PPP制御（Echo/Disconnect/Abort/LCP Terminate）、認証試行制限、TLS世代分離の完全版、外部ICMP、T09 のタスク数直接計測・ライタ書込停止の直接試験、T10 全条件。
+
+### 4ac. R08b-2a 異常終了処理の独立レビュー反映（2026-12-04）
+
+- **UDP writer 異常終了の即時伝播**: `udp_relay` の writer_fatal 検出（try_join_next_with_id / join_next_with_id 双方）で `fatal=true` に留めず `break 'relay` で即座にループを抜け、新規フロー処理を止めて子回収とセッション通知へ。
+- **UDP JoinError 回収**: `task_to_flow: HashMap<tokio::task::Id,(FlowKey,u64)>` を導入。正常 `Ok((id,end))`・panic/abort `Err(JoinError).id()` いずれでも世代チェック付きで FlowEntry を retire。writer の panic は `writer_id` 一致で基盤異常（fatal）、個別フローの panic は当該フローのみ終了（枠再利用）。旧世代の完了で新世代を削除しない。
+- **NAT 基盤タスクの panic 伝播**: `spawn_base` を `AssertUnwindSafe(fut).catch_unwind()` で包み、`Ok(Ok(()))`＝通常停止のみ非 fatal、`Ok(Err(()))`＝異常終了・`Err(_)`＝panic を fatal 通知。runner/入出力bridge/TCP・UDP manager/UDP writer を対象。
+- **UDP 応答キュー**: `udp_flow_task` の `wtx.try_send` を Full＝当該データグラム破棄（フロー維持）/Closed＝フロー終了に区別（送信側キューに加え応答側も）。
+- **終了結果の正確な集約**: `abort_and_join` は全子タスク回収確認時のみ `true`（期限超過は `false`）。`Usernet::shutdown` は `shutdown_result: Option<bool>` で初回結果を保持し再呼び出し時に同一結果を返す（未確認を成功で上書きしない）。子（2s）と親（2s/3s）の期限整合。
+- **試験（fault-injection 6件, host/musl PASS）**: `udp_flow_panic_reuses_slot_and_bob_continues`, `udp_writer_panic_closes_only_that_session`, `base_panic_closes_only_that_session`, `udp_response_full_keeps_flow`, `panic_user_is_reaped_and_server_survives`, `runner_death_closes_only_that_session`。teardown_cancel 2件・既存全回帰維持。
+- 実測: host/musl `cargo test` ok（lib 98 + fault_injection 6(feature) + teardown_cancel 2 + 他）、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,257,280 bytes sha256 1802508f…0a03、phase0 11/11・phase1 3/3。
+- **PENDING（次工程 R08c）**: SSTP/PPP制御、認証試行制限、TLS世代分離の完全版、外部ICMP、T09 のタスク数直接計測・ライタ書込停止の直接試験、T10 全条件。
 
 ## 5. 未検証・BLOCKED
 

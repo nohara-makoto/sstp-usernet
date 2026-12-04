@@ -484,13 +484,22 @@ async fn run_session(
     let acl = Arc::new(crate::acl::Acl::new(cfg)?);
     // External relay is only available when `external_access` is enabled. When
     // disabled, no NAT (and therefore no external OS socket) is ever created.
-    // Test-only fault injection (never enabled without the feature): simulate
-    // the stack runner ending for this user alone.
+    // Test-only fault injection (never enabled without the feature): pick
+    // per-user fault switches so only this session is affected.
     #[cfg(feature = "fault-injection")]
-    let kill_runner = std::env::var("SSTP_FAULT_KILL_RUNNER").ok().as_deref()
-        == Some(reservation.username.as_str());
+    let fault = {
+        let user = reservation.username.as_str();
+        let eq = |k: &str| std::env::var(k).ok().as_deref() == Some(user);
+        crate::usernet::FaultFlags {
+            kill_runner: eq("SSTP_FAULT_KILL_RUNNER"),
+            panic_base: eq("SSTP_FAULT_PANIC_BASE"),
+            panic_writer: eq("SSTP_FAULT_PANIC_UDP_WRITER"),
+            panic_flow: eq("SSTP_FAULT_PANIC_UDP_FLOW"),
+            slow_writer: eq("SSTP_FAULT_SLOW_WRITER"),
+        }
+    };
     #[cfg(not(feature = "fault-injection"))]
-    let kill_runner = false;
+    let fault = crate::usernet::FaultFlags::none();
     let mut nat = if cfg.raw.network.external_access {
         Some(crate::usernet::spawn(
             cfg,
@@ -498,7 +507,7 @@ async fn run_session(
             tx.clone(),
             mru.local_recv_mru,
             mru.peer_recv_mru,
-            kill_runner,
+            fault,
         )?)
     } else {
         None
