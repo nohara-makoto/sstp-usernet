@@ -206,6 +206,21 @@ Phase 1の限界（次段階で解消）：
 未達（Phase 3 残）：
 - SSTP HTTP/パケット/状態（T04, T12）、PPP LCP/IPCP 統合、`serve` 配線、T31（コンテナ）は BLOCKED。
 
+## 4f. Phase 3 追加（SSTP フレーミング、T04）
+
+実装：
+- `src/sstp.rs`：HTTP ヘッド解析（httparse、`SSTP_DUPLEX_POST` 検証、Content-Length 重複拒否、
+  64KiB 上限、ヘッダ数制限）、SSTP パケット/属性の解析・生成（version/C/length/type/numattr、
+  属性ID/長さの境界検査、最大属性数/パケット長）。全入力は Err（panic なし）。
+- 単体テスト10件（往復、短文、版本不一致、長さ超過、属性超過、属性数上限、HTTP 正常/誤method/
+  重複CL/Partial）。
+
+実行結果：
+- `cargo test` 41 lib + 統合 ok、clippy -D warnings clean、fmt clean。
+
+未達（Phase 3 残）：
+- PPP LCP/IPCP 統合、`serve` 配線、SSTP 状態機械の結合、T12、T31（コンテナ）は BLOCKED。
+
 ## 5. 未検証・BLOCKED
 
 - Docker/Podman/Kubernetes コンテナ試験（ランタイム未インストール）。

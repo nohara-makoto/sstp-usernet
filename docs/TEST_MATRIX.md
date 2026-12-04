@@ -27,7 +27,7 @@
 | T01 | RFC2759 ChallengeHash/NTResponse/Authenticator Response | **PASS** | `mschapv2::tests::rfc2759_9_2_*` が §9.2 の値と一致（Challenge D02E4386..., NT-Response 82309ECD..., Auth S=407A5589...） |
 | T02 | RFC3079 鍵導出、MS-SSTP Compound MAC | **PASS** | `mppe` が RFC3079 §3.5.3（MasterKey/SendStartKey）一致。`crypto_binding` が MS-SSTP 例の SHA256/SHA1 Compound MAC 一致 |
 | T03 | 誤パスワード/無効ユーザー/認証前IPv4/誤Nonce・証明書・MAC拒否 | **PASS**（認証部分） | `verify_nt_response`/`verify_authenticator_response`/`verify_compound_mac_*` の改竄・誤鍵拒否を確認。認証前IPv4拒否は Phase 3/4 |
-| T04 | HTTP/SSTP/PPP 分割・結合・短文・長さ矛盾・状態違反でpanicなし | PENDING | Phase 3 |
+| T04 | HTTP/SSTP/PPP 分割・結合・短文・長さ矛盾・状態違反でpanicなし | **PASS**（HTTP/SSTP） | `sstp::tests`：短文・版本不一致・長さ超過・属性超過・属性数上限・HTTP短文/重複CL/誤methodを Err で拒否。PPP状態違反は PPP 実装後 |
 | T05 | 仮想IP重複/詐称/未割当/TTL/フラグメント/MTU/内部無効化 | PENDING | Phase 4 |
 | T06 | 内部TCP/UDP/ICMP Echoが外部ソケット非生成で目的端末へ | PENDING | Phase 1/4 |
 | T07 | 外部TCP connect/転送/half-close/拒否/timeout、UDP複数フロー/期限 | PENDING | Phase 1 |

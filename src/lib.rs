@@ -39,3 +39,6 @@ pub mod tls;
 
 /// Interactive initial setup (`init`, AGENTS.md §7.6).
 pub mod init;
+
+/// SSTP framing: HTTPS request + control/data packets (MS-SSTP §5.2).
+pub mod sstp;
