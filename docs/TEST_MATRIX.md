@@ -47,13 +47,13 @@
 | T21 | Windows標準SSTPでCLI生成認証、誤パスワード拒否、変更後失効 | BLOCKED | Windows実機なし |
 | T22 | init 全既定+必須のみで完全生成、既定一致、秘密非表示 | **PASS** | PTY で既定＋alice/clientPass → 5ファイル生成・check-config OK・秘密非表示・ネットワーク非使用 |
 | T23 | init 出力先既存/空/リンク/書込不可/途中失敗/取消で安全終了 | **PENDING**（部分PASS） | 既存dir拒否・既存ファイル不変・最小権限は PASS。残：書込不可/取消/中断/途中I/O失敗 |
-| T24 | testモードCA/サーバー証明書 別鍵・SAN・EKU・期間・連鎖 | **PASS** | 別鍵・鍵一致・連鎖＋x509-parserで SAN/ServerAuth EKU/有効期間を検証。CA秘密鍵非出力、CAは Constrained(0) |
+| T24 | testモードCA/サーバー証明書 別鍵・SAN・EKU・期間・連鎖 | **PASS** | 別鍵・鍵一致・連鎖＋x509-parserで SAN/ServerAuth EKU/有効期間、**通常検証TLSクライアントで接続成功**。CA秘密鍵非出力、CA=Constrained(0) |
 | T25 | existingモード 有効PEM読込/コピー/元不変/秘密最小権限 | **PASS** | `existing_mode_copies_pair`。元不変・0600 |
 | T26 | 生成構成でWindows接続、既存信頼CA必須、テストCA結果記録 | BLOCKED | Windows実機なし |
 | T27 | 証明書A→B更新で新規=B, 既存=A継続, Crypto Binding分離, 再開拒否 | **PENDING**（世代＋再開無効PASS） | A→B 新規=B・resumption無効は PASS。残：A/B Crypto Binding 分離・既存接続維持の実測（serve 配線後） |
-| T28 | 証明書のみ/鍵のみ/不一致/破損/消失/サイズ/期限/名前/途中 で旧世代維持 | **PENDING**（主要部PASS） | 鍵破損・名前不一致・サイズ・初期無効は PASS。残：証明書のみ/消失/期限切れ/読込途中 |
-| T29 | 同一mtime/サイズ変更, 上書き, rename, リンク切替, 重複監視なし | **PENDING**（内容比較PASS） | SHA-256 内容比較（mtime非依存）は PASS。残：rename/シンボリックリンク切替/重複監視 |
-| T30 | 有効組なし初回拒否, 期限切れで新規拒否, 更新後再接続, init/checkは監視非起動 | **PENDING**（初期拒否PASS） | 初期無効拒否は PASS。残：期限切れ新規拒否・更新後再接続・監視非起動 |
+| T28 | 証明書のみ/鍵のみ/不一致/破損/消失/サイズ/期限/名前/途中 で旧世代維持 | **PENDING**（期限・主要部PASS） | 期限切れ/未有効拒否・鍵破損・名前不一致・サイズ・旧世代維持は PASS。残：証明書のみ/消失/読込途中 |
+| T29 | 同一mtime/サイズ変更, 上書き, rename, リンク切替, 重複監視なし | **PENDING**（内容比較PASS） | 内容SHA-256比較（mtime非依存）・適用スナップショット追跡は PASS。残：rename/リンク切替/重複監視 |
+| T30 | 有効組なし初回拒否, 期限切れで新規拒否, 更新後再接続, init/checkは監視非起動 | **PENDING**（期限・初期拒否PASS） | 初期無効拒否・期限切れ/未有効拒否・期限切れ候補で旧世代維持・有効化で再開は PASS。残：接続ごとの期限評価の結合・監視非起動 |
 | T31 | scratch非root・全Cap剥奪・読取専用で外部PEM置換→新規接続反映 | BLOCKED | コンテナランタイムなし |
 
 ## 環境起因で恒常的に BLOCKED な項目
