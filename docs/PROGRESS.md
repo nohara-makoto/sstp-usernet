@@ -268,6 +268,15 @@ Phase 1の限界（次段階で解消）：
 - 実測: host/musl test ok（78 lib + serve 3 + ppp_auth 1 + phase0/1/2）、clippy/fmt clean、musl static-pie 6,925,440B、no PT_INTERP/DT_NEEDED、phase0 11/11・phase1 3/3。
 - 未達(PENDING): **Phase 4 仮想ルーター・NAT・ICMP中継**、IPv4データパス、T05〜T10、R04b-1/2 の Nak/欠落Ack の scripted 負試験（一部）。
 
+### 4m. R04d + Phase 4a ルーター（2026-12-04）
+
+- **DNS値照合**: IPCPのDNS要求を値で個別検証（0.0.0.0/相違値→Nak、未設定種別→Reject、Primaryのみ許容）。
+- **router.rs（Phase 4a）**: `Router`（session_id→(ip,tx)）で内部IPv4転送。送信元詐称拒否、IPv4/長さ/checksum/TTL/frag検証、client_to_client、ルーター自身ICMP Echo、TTL減算+checksum更新、未割当/予約dstの外部流出防止、内部転送に外部ソケット非生成。RAII `Registration`で切断即時登録解除。
+- **router単体試験6件（PASS）**: forward_between_sessions_with_ttl_and_checksum（TTL64→63, checksum更新）、router_local_icmp_echo、spoofed_source_rejected、client_to_client_disabled_drops、unassigned_dst_dropped、registration_drop_unregisters_and_ip_reused。
+- 実測: host/musl test ok（78 lib + router 6 + ppp_neg 5 + serve 3 + ppp_auth 1 + phase0/1/2）、clippy/fmt clean、musl static-pie 6,933,632B sha256 93aa088e…f44d1、no PT_INTERP/DT_NEEDED。
+- **PENDING**: 2本の完全TLS/SSTP/PPPセッション間での実パケット転送試験（router単体は raw IPv4 の転送を実証、TLS統合は未）、serveへのrouter結合（data path配線）、外部NAT（Phase 4b）、T05/T06/T09。
+- 注意: ネットワーク名前解決が不安定なため cargo は `--offline` で実行（依存はキャッシュ済）。
+
 ## 5. 未検証・BLOCKED
 
 ### 4h. 独立レビュー R01 対応（2026-12-04）

@@ -51,3 +51,6 @@ pub mod session;
 
 /// Server accept loop and per-connection state machine (Phase 3).
 pub mod serve;
+
+/// Virtual IPv4 router (Phase 4a, AGENTS.md §6.2).
+pub mod router;

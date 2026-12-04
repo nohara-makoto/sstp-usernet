@@ -559,22 +559,30 @@ async fn ppp_negotiate(
                         && *t != p::IPCP_OPT_PRIMARY_DNS
                         && *t != p::IPCP_OPT_SECONDARY_DNS
                 });
-                let dns_req = r
-                    .options
-                    .iter()
-                    .filter(|(t, _)| {
-                        *t == p::IPCP_OPT_PRIMARY_DNS || *t == p::IPCP_OPT_SECONDARY_DNS
-                    })
-                    .count();
-                let dns_ok = dns_req == 0 || dns_req == dns_opts.len();
-                if unknown {
+                // Validate each requested DNS option value individually.
+                let mut dns_bad = false;
+                let mut dns_unsupported = false;
+                for (t, v) in r.options.iter() {
+                    if *t == p::IPCP_OPT_PRIMARY_DNS || *t == p::IPCP_OPT_SECONDARY_DNS {
+                        match dns_opts.iter().find(|(ct, _)| ct == t) {
+                            None => dns_unsupported = true, // unconfigured type -> Reject
+                            Some((_, cfg)) => {
+                                if v.is_empty() || v == &[0u8, 0, 0, 0] || v != cfg {
+                                    dns_bad = true; // 0.0.0.0 or wrong value -> Nak
+                                }
+                            }
+                        }
+                    }
+                }
+                let dns_ok = !dns_bad && !dns_unsupported;
+                if unknown || dns_unsupported {
                     let rej: Vec<(u8, Vec<u8>)> = r
                         .options
                         .iter()
                         .filter(|(t, _)| {
-                            *t != p::IPCP_OPT_IP_ADDRESS
-                                && *t != p::IPCP_OPT_PRIMARY_DNS
-                                && *t != p::IPCP_OPT_SECONDARY_DNS
+                            let known = *t == p::IPCP_OPT_IP_ADDRESS
+                                || dns_opts.iter().any(|(ct, _)| ct == t);
+                            !known
                         })
                         .cloned()
                         .collect();
