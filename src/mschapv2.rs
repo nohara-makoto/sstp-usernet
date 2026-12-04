@@ -23,7 +23,7 @@ fn expand_des_key(key7: &[u8; 7]) -> [u8; 8] {
         }
         value <<= 1; // parity bit is the least-significant bit
         let ones = (1..8).filter(|k| (value >> k) & 1 == 1).count();
-        if ones % 2 == 0 {
+        if ones.is_multiple_of(2) {
             value |= 1; // make total number of set bits odd
         }
         *slot = value;

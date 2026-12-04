@@ -5,7 +5,7 @@
 > 秘密鍵）は絶対に記録しない。
 
 - 最終更新：2026-12-04
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 開始待ち**
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 進行中（config・check-config・TLSホットリロード完了、init・SSTP・PPP 未着手）**
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -57,7 +57,7 @@
 | 0 | 依存候補・musl静的リンク・実API呼び出し | **合格** | 単一musl静的バイナリで各ライブラリの実APIを実行し成功 |
 | 1 | ユーザーモードNAT独立PoC（TCP/UDP中継 + Ping Socket） | **合格** | TUNなしでTCP/UDP中継、Ping可/不可の縮退（実Echoは環境BLOCKED） |
 | 2 | MS-CHAPv2・鍵導出・Crypto Binding・hash-password | **合格** | RFC 2759/3079、MS-SSTP Compound MAC（SHA256/SHA1）、hash-password PTY |
-| 3 | TLS・証明書ホットリロード・HTTP・SSTP・PPP・init | 未着手 | T04, T22〜T31 |
+| 3 | TLS・証明書ホットリロード・HTTP・SSTP・PPP・init | **進行中** | config/check-config/TLSホットリロード+LIVEハンドシェイク試験 完了。init/SSTP/PPP 未着手（T04, T12, T22〜T26, T31 は PENDING） |
 | 4 | 仮想ルーターとセッション管理 | 未着手 | T05, T06, T09 |
 | 5 | 結合 | 未着手 | 独立SSTPクライアントで確認 |
 | 6 | Windows互換性・SNI | 未着手（**Windows実機 BLOCKED**） | T21, T26 |
@@ -162,6 +162,29 @@ Phase 1の限界（次段階で解消）：
 - PTY (`script`) で `hash-password --user alice`（clientPass）→
   `nt_hash = "44ebba8d5312b8d611474411f56989ae"`（T18一致）、不一致は exit=1・TOML非出力、
   不正ユーザー名は exit=2。static musl でも同一結果。
+
+## 4d. Phase 3 の進捗（config・check-config・TLSホットリロード）
+
+実装：
+- `src/config.rs`：`Config` スキーマ（`deny_unknown_fields`）、既定値、`ResolvedConfig::load`
+  （listen/subnet/pool/dns/mru/icmp_echo/CIDR 検証、相対パス解決）。単体テスト5件。
+- `src/users.rs`：`users.toml` 読込・検証（ユーザー名規則、nt_hash 32hex、固定IP重複/サブネット）。
+  単体テスト6件。
+- `src/tls.rs`：`TlsGeneration`（ServerConfig+leaf DER+SHA-256+世代番号）、`TlsStore`
+  （`RwLock<Arc<..>>`）、`reload`（内容ハッシュ変化時のみ再構築・失敗時旧世代維持）、
+  `spawn_reloader`（30秒既定ポーリング、レート制限ログ）、`file_fingerprint`。
+  単体テスト3件（世代入替・失敗時維持・初期無効拒否・**LIVE TLSハンドシェイクで新旧証明書を確認**）。
+- `src/main.rs`：`check-config --config PATH`（設定/ユーザー/TLSペア検証、ソケット非生成、秘密非出力）。
+
+実行結果：
+- `cargo test` → 27 lib + phase0/1/2 統合すべて ok
+- `cargo clippy --locked --all-targets -- -D warnings` → 警告なし
+- `cargo fmt --all -- --check` → clean
+- `check-config` CLI：欠損/引数不足で非ゼロ終了・秘密非出力を確認
+
+未達（Phase 3 残）：
+- `init` 対話（T22〜T26）、SSTP HTTP/パケット/状態（T04, T12）、PPP LCP/IPCP 統合、
+  `serve` 配線、T31（コンテナ）は BLOCKED。
 
 ## 5. 未検証・BLOCKED
 

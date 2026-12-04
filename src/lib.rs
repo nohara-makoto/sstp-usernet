@@ -27,3 +27,12 @@ pub mod mppe;
 
 /// SSTP Crypto Binding Compound MAC (MS-SSTP §3.2.5.2).
 pub mod crypto_binding;
+
+/// Configuration schema, loading, and validation (AGENTS.md §7.1).
+pub mod config;
+
+/// `users.toml` loading and validation (AGENTS.md §7.2).
+pub mod users;
+
+/// TLS certificate loading, generation, and hot reload (AGENTS.md §5.1.1).
+pub mod tls;

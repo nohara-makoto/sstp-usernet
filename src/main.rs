@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::process::ExitCode;
 
 use serde::Serialize;
@@ -58,6 +59,7 @@ fn main() -> ExitCode {
             }
         }
         Some("hash-password") => cmd_hash_password(&args[1..]),
+        Some("check-config") => cmd_check_config(&args[1..]),
         Some(other) => {
             eprintln!("sstp-usernet: unknown subcommand '{other}'");
             eprintln!("try 'sstp-usernet --help'");
@@ -122,6 +124,60 @@ fn cmd_hash_password(rest: &[String]) -> ExitCode {
     // Only the TOML fragment goes to stdout.
     print!("{fragment}");
     ExitCode::SUCCESS
+}
+
+/// `check-config --config PATH`: validate config, users, and TLS pair.
+/// Opens no sockets and prints no secrets.
+fn cmd_check_config(rest: &[String]) -> ExitCode {
+    let mut config: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--config" => {
+                if i + 1 >= rest.len() {
+                    eprintln!("check-config: --config requires a value");
+                    return ExitCode::from(2);
+                }
+                config = Some(rest[i + 1].clone());
+                i += 2;
+            }
+            other => {
+                eprintln!("check-config: unexpected argument '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let path = match config {
+        Some(p) => p,
+        None => {
+            eprintln!("check-config: --config <PATH> is required");
+            return ExitCode::from(2);
+        }
+    };
+
+    match check_config(Path::new(&path)) {
+        Ok(()) => {
+            println!("configuration OK: {}", path);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("check-config: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn check_config(path: &Path) -> Result<(), String> {
+    let cfg = sstp_usernet::config::ResolvedConfig::load(path)?;
+    let users = sstp_usernet::users::UsersFile::load(&cfg.users_file)?;
+    users.validate(&cfg)?;
+    // Verify the TLS certificate/key pair (no socket is opened).
+    let _store = sstp_usernet::tls::TlsStore::load(
+        &cfg.cert_file,
+        &cfg.key_file,
+        cfg.raw.tls.server_name.as_deref(),
+    )?;
+    Ok(())
 }
 
 /// Read a password twice with echo disabled, requiring an exact match.

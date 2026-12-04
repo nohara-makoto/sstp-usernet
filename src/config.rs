@@ -1,0 +1,416 @@
+//! Configuration schema, defaults, loading, and validation (AGENTS.md §7.1).
+//!
+//! Unknown keys, out-of-range values, duplicates, and unreadable files are hard
+//! errors. Relative paths are resolved against the config file's directory.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub server: Server,
+    pub tls: Tls,
+    pub auth: Auth,
+    pub network: Network,
+    #[serde(default)]
+    pub egress: Egress,
+    #[serde(default)]
+    pub limits: Limits,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Server {
+    pub listen: String,
+    pub max_clients: usize,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tls {
+    pub cert_file: String,
+    pub key_file: String,
+    #[serde(default)]
+    pub server_name: Option<String>,
+    #[serde(default = "default_reload_interval")]
+    pub reload_interval_sec: u64,
+}
+
+fn default_reload_interval() -> u64 {
+    30
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Auth {
+    pub users_file: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Network {
+    pub subnet: String,
+    pub server_ip: String,
+    pub pool_start: String,
+    pub pool_end: String,
+    #[serde(default)]
+    pub dns: Vec<String>,
+    #[serde(default = "default_mru")]
+    pub mru: usize,
+    #[serde(default = "default_true")]
+    pub client_to_client: bool,
+    #[serde(default = "default_true")]
+    pub external_access: bool,
+    #[serde(default)]
+    pub nat: Nat,
+}
+
+fn default_mru() -> usize {
+    1400
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Nat {
+    #[serde(default = "default_icmp_echo")]
+    pub icmp_echo: String,
+}
+
+fn default_icmp_echo() -> String {
+    "auto".into()
+}
+
+impl Default for Nat {
+    fn default() -> Self {
+        Self {
+            icmp_echo: default_icmp_echo(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Egress {
+    #[serde(default = "default_true")]
+    pub allow_public: bool,
+    #[serde(default)]
+    pub allow_cidrs: Vec<String>,
+    #[serde(default)]
+    pub deny_cidrs: Vec<String>,
+}
+
+impl Default for Egress {
+    fn default() -> Self {
+        Self {
+            allow_public: true,
+            allow_cidrs: Vec::new(),
+            deny_cidrs: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    #[serde(default = "default_128")]
+    pub max_tcp_per_client: usize,
+    #[serde(default = "default_128")]
+    pub max_udp_per_client: usize,
+    #[serde(default = "default_16")]
+    pub max_icmp_pending_per_client: usize,
+    #[serde(default = "default_5")]
+    pub icmp_echo_timeout_sec: u64,
+    #[serde(default = "default_10")]
+    pub icmp_echo_rate_per_client: u64,
+    #[serde(default = "default_60")]
+    pub udp_idle_timeout_sec: u64,
+    #[serde(default = "default_10")]
+    pub connect_timeout_sec: u64,
+    #[serde(default = "default_30")]
+    pub handshake_timeout_sec: u64,
+}
+
+fn default_128() -> usize {
+    128
+}
+fn default_16() -> usize {
+    16
+}
+fn default_5() -> u64 {
+    5
+}
+fn default_10() -> u64 {
+    10
+}
+fn default_60() -> u64 {
+    60
+}
+fn default_30() -> u64 {
+    30
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_tcp_per_client: 128,
+            max_udp_per_client: 128,
+            max_icmp_pending_per_client: 16,
+            icmp_echo_timeout_sec: 5,
+            icmp_echo_rate_per_client: 10,
+            udp_idle_timeout_sec: 60,
+            connect_timeout_sec: 10,
+            handshake_timeout_sec: 30,
+        }
+    }
+}
+
+/// A fully resolved configuration with absolute paths and parsed addresses.
+#[derive(Debug, Clone)]
+pub struct ResolvedConfig {
+    pub raw: Config,
+    pub base_dir: PathBuf,
+    pub listen: SocketAddr,
+    pub cert_file: PathBuf,
+    pub key_file: PathBuf,
+    pub users_file: PathBuf,
+    pub subnet: Ipv4Addr,
+    pub subnet_prefix: u8,
+    pub server_ip: Ipv4Addr,
+    pub pool_start: Ipv4Addr,
+    pub pool_end: Ipv4Addr,
+}
+
+impl ResolvedConfig {
+    /// Load, parse, and validate a config file. Does not open TLS/users files.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read config {}: {e}", path.display()))?;
+        let raw: Config =
+            toml::from_str(&text).map_err(|e| format!("invalid config {}: {e}", path.display()))?;
+        let base_dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        Self::from_raw(raw, base_dir)
+    }
+
+    fn from_raw(raw: Config, base_dir: PathBuf) -> Result<Self, String> {
+        let listen: SocketAddr = raw
+            .server
+            .listen
+            .parse()
+            .map_err(|_| format!("invalid listen address '{}'", raw.server.listen))?;
+        if raw.server.max_clients == 0 {
+            return Err("server.max_clients must be > 0".into());
+        }
+        if raw.tls.reload_interval_sec < 1 || raw.tls.reload_interval_sec > 3600 {
+            return Err("tls.reload_interval_sec must be 1..=3600".into());
+        }
+        let cert_file = base_dir.join(&raw.tls.cert_file);
+        let key_file = base_dir.join(&raw.tls.key_file);
+        let users_file = base_dir.join(&raw.auth.users_file);
+
+        let (subnet, subnet_prefix) = parse_subnet(&raw.network.subnet)?;
+        let server_ip = parse_ipv4(&raw.network.server_ip, "network.server_ip")?;
+        let pool_start = parse_ipv4(&raw.network.pool_start, "network.pool_start")?;
+        let pool_end = parse_ipv4(&raw.network.pool_end, "network.pool_end")?;
+        validate_pool(subnet, subnet_prefix, server_ip, pool_start, pool_end)?;
+
+        if raw.network.mru < 576 || raw.network.mru > 65535 {
+            return Err("network.mru must be 576..=65535".into());
+        }
+        for d in &raw.network.dns {
+            d.parse::<IpAddr>()
+                .map_err(|_| format!("invalid DNS address '{d}'"))?;
+        }
+        match raw.network.nat.icmp_echo.as_str() {
+            "auto" | "enabled" | "disabled" => {}
+            other => {
+                return Err(format!(
+                    "network.nat.icmp_echo must be auto/enabled/disabled, got '{other}'"
+                ))
+            }
+        }
+        // Egress CIDRs must parse (IPv4 only in v0.1).
+        for c in raw
+            .egress
+            .allow_cidrs
+            .iter()
+            .chain(raw.egress.deny_cidrs.iter())
+        {
+            parse_cidr(c)?;
+        }
+        if raw.limits.max_tcp_per_client == 0
+            || raw.limits.max_udp_per_client == 0
+            || raw.limits.max_icmp_pending_per_client == 0
+        {
+            return Err("limits must be > 0".into());
+        }
+
+        Ok(Self {
+            raw,
+            base_dir,
+            listen,
+            cert_file,
+            key_file,
+            users_file,
+            subnet,
+            subnet_prefix,
+            server_ip,
+            pool_start,
+            pool_end,
+        })
+    }
+}
+
+fn parse_ipv4(s: &str, field: &str) -> Result<Ipv4Addr, String> {
+    s.parse::<Ipv4Addr>()
+        .map_err(|_| format!("{field}: invalid IPv4 address '{s}'"))
+}
+
+fn validate_pool(
+    subnet: Ipv4Addr,
+    prefix: u8,
+    server_ip: Ipv4Addr,
+    start: Ipv4Addr,
+    end: Ipv4Addr,
+) -> Result<(), String> {
+    if u32::from(start) > u32::from(end) {
+        return Err("network.pool_start must be <= pool_end".into());
+    }
+    if start == server_ip || end == server_ip {
+        return Err("pool must not include server_ip".into());
+    }
+    if !same_subnet(server_ip, subnet, prefix) {
+        return Err("server_ip must be within subnet".into());
+    }
+    if !same_subnet(start, subnet, prefix) || !same_subnet(end, subnet, prefix) {
+        return Err("pool must be within subnet".into());
+    }
+    Ok(())
+}
+
+fn same_subnet(ip: Ipv4Addr, subnet: Ipv4Addr, prefix: u8) -> bool {
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    u32::from(ip) & mask == u32::from(subnet) & mask
+}
+
+/// Parse a CIDR string like `10.0.0.0/8` into (network, prefix).
+pub fn parse_cidr(s: &str) -> Result<(Ipv4Addr, u8), String> {
+    let (addr, prefix) = s
+        .split_once('/')
+        .ok_or_else(|| format!("invalid CIDR '{s}' (expected addr/prefix)"))?;
+    let addr = parse_ipv4(addr, "CIDR address")?;
+    let prefix: u8 = prefix
+        .parse()
+        .map_err(|_| format!("invalid CIDR prefix in '{s}'"))?;
+    if prefix > 32 {
+        return Err(format!("CIDR prefix > 32 in '{s}'"));
+    }
+    Ok((addr, prefix))
+}
+
+/// Parse the subnet string (e.g. `10.100.0.0/24`) into (network, prefix).
+pub fn parse_subnet(s: &str) -> Result<(Ipv4Addr, u8), String> {
+    parse_cidr(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_tmp(name: &str, body: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sstp-cfg-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.toml");
+        std::fs::write(&p, body).unwrap();
+        p
+    }
+
+    const GOOD: &str = r#"
+[server]
+listen = "127.0.0.1:8443"
+max_clients = 16
+
+[tls]
+cert_file = "fullchain.pem"
+key_file = "privkey.pem"
+server_name = "localhost"
+reload_interval_sec = 30
+
+[auth]
+users_file = "users.toml"
+
+[network]
+subnet = "10.100.0.0/24"
+server_ip = "10.100.0.1"
+pool_start = "10.100.0.100"
+pool_end = "10.100.0.199"
+dns = ["1.1.1.1", "8.8.8.8"]
+mru = 1400
+client_to_client = true
+external_access = true
+
+[network.nat]
+icmp_echo = "auto"
+
+[egress]
+allow_public = true
+allow_cidrs = []
+deny_cidrs = []
+
+[limits]
+max_tcp_per_client = 128
+"#;
+
+    #[test]
+    fn good_config_resolves() {
+        let p = write_tmp("good", GOOD);
+        let r = ResolvedConfig::load(&p).unwrap();
+        assert_eq!(r.listen.to_string(), "127.0.0.1:8443");
+        assert_eq!(r.pool_start, Ipv4Addr::new(10, 100, 0, 100));
+    }
+
+    #[test]
+    fn unknown_key_rejected() {
+        let body = GOOD.replace("max_clients = 16", "max_clients = 16\nbogus = 1");
+        let p = write_tmp("unknown", &body);
+        assert!(ResolvedConfig::load(&p).is_err());
+    }
+
+    #[test]
+    fn bad_reload_interval_rejected() {
+        let body = GOOD.replace("reload_interval_sec = 30", "reload_interval_sec = 0");
+        let p = write_tmp("reload", &body);
+        assert!(ResolvedConfig::load(&p).is_err());
+    }
+
+    #[test]
+    fn bad_icmp_mode_rejected() {
+        let body = GOOD.replace("icmp_echo = \"auto\"", "icmp_echo = \"yes\"");
+        let p = write_tmp("icmp", &body);
+        assert!(ResolvedConfig::load(&p).is_err());
+    }
+
+    #[test]
+    fn pool_order_rejected() {
+        let body = GOOD.replace(
+            "pool_start = \"10.100.0.100\"",
+            "pool_start = \"10.100.0.200\"",
+        );
+        let p = write_tmp("pool", &body);
+        assert!(ResolvedConfig::load(&p).is_err());
+    }
+}
