@@ -265,6 +265,14 @@ Phase 1の限界（次段階で解消）：
 試験: `cargo test` 68 lib + 統合（host/musl）ok、clippy -D warnings clean、fmt clean、
 musl release static（no DT_NEEDED）で phase0 11/11・phase1 3/3。
 
+### 4i. Phase 3 serve 結合（2026-12-04）
+
+- `src/serve.rs`：非特権TCP待受＋TLS終端（接続ごとに不変のTLS世代、`is_valid_at`で期限切れ新規拒否）＋HTTP `SSTP_DUPLEX_POST`解析（残余保持）＋Call Connect Ack（Random Nonce＋CB Request=SHA256）。`run`/`run_on`分離。PPP/LCP/MS-CHAPv2/Crypto Binding/IPCPは次段（fail-closed）。
+- `src/main.rs`：`serve --config PATH`追加。
+- 独立試験 `tests/serve_handshake.rs`：init test証明書→通常検証TLSクライアント→HTTP＋Call Connect Request→Ack受信、CB Request(SHA256,36B)検証。
+- 到達：TCP→TLS(通常検証成功)→HTTP→Call Connect Ack。未達：PPP LCP／MS-CHAPv2／Authenticator Response／HLAK／CB検証／IPCP／IP予約／データ転送（PENDING）。
+- 実測：host/musl test ok（74 lib+serve 1+phase0/1/2）、clippy/fmt clean、musl static-pie 6,806,624B、no PT_INTERP/DT_NEEDED、phase0 11/11・phase1 3/3。
+
 ## 5. 未検証・BLOCKED
 
 - Docker/Podman/Kubernetes コンテナ試験（ランタイム未インストール）。

@@ -61,6 +61,7 @@ fn main() -> ExitCode {
         Some("hash-password") => cmd_hash_password(&args[1..]),
         Some("check-config") => cmd_check_config(&args[1..]),
         Some("init") => cmd_init(&args[1..]),
+        Some("serve") => cmd_serve(&args[1..]),
         Some(other) => {
             eprintln!("sstp-usernet: unknown subcommand '{other}'");
             eprintln!("try 'sstp-usernet --help'");
@@ -206,6 +207,59 @@ fn cmd_init(rest: &[String]) -> ExitCode {
         }
         Err(e) => {
             eprintln!("init: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `serve --config PATH`: start the server.
+fn cmd_serve(rest: &[String]) -> ExitCode {
+    let mut config: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--config" => {
+                if i + 1 >= rest.len() {
+                    eprintln!("serve: --config requires a value");
+                    return ExitCode::from(2);
+                }
+                config = Some(rest[i + 1].clone());
+                i += 2;
+            }
+            other => {
+                eprintln!("serve: unexpected argument '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let path = match config {
+        Some(p) => p,
+        None => {
+            eprintln!("serve: --config <PATH> is required");
+            return ExitCode::from(2);
+        }
+    };
+    let cfg = match sstp_usernet::config::ResolvedConfig::load(Path::new(&path)) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("serve: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("serve: runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match rt.block_on(sstp_usernet::serve::run(cfg)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("serve: {e}");
             ExitCode::FAILURE
         }
     }

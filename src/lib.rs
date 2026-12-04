@@ -48,3 +48,6 @@ pub mod ppp;
 
 /// Session network-ready gate (AGENTS.md §5.4).
 pub mod session;
+
+/// Server accept loop and per-connection state machine (Phase 3).
+pub mod serve;
