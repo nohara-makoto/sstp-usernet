@@ -89,7 +89,7 @@ pub struct Env {
 /// Start a managed server. Returns the test env and the `ServerHandle` used to
 /// shut it down. `allow_cidrs` are added to the egress allow list.
 pub async fn setup(external_access: bool, allow_cidrs: &[&str]) -> (Env, ServerHandle) {
-    setup_max(16, external_access, allow_cidrs).await
+    setup_patch(&[], external_access, allow_cidrs).await
 }
 
 /// Like [`setup`], but overrides `server.max_clients` in the generated config.
@@ -98,7 +98,12 @@ pub async fn setup_max(
     external_access: bool,
     allow_cidrs: &[&str],
 ) -> (Env, ServerHandle) {
-    setup_patch(max_clients, 128, external_access, allow_cidrs).await
+    setup_patch(
+        &[("max_clients", max_clients)],
+        external_access,
+        allow_cidrs,
+    )
+    .await
 }
 
 /// Override `server.max_clients` and `limits.max_tcp_per_client`.
@@ -109,8 +114,31 @@ pub async fn setup_tcp(
     allow_cidrs: &[&str],
 ) -> (Env, ServerHandle) {
     setup_patch(
-        max_clients,
-        max_tcp_per_client,
+        &[
+            ("max_clients", max_clients),
+            ("max_tcp_per_client", max_tcp_per_client),
+        ],
+        external_access,
+        allow_cidrs,
+    )
+    .await
+}
+
+/// Override `server.max_clients`, `limits.max_udp_per_client`, and
+/// `limits.udp_idle_timeout_sec`.
+pub async fn setup_udp(
+    max_clients: usize,
+    max_udp_per_client: usize,
+    udp_idle_timeout_sec: usize,
+    external_access: bool,
+    allow_cidrs: &[&str],
+) -> (Env, ServerHandle) {
+    setup_patch(
+        &[
+            ("max_clients", max_clients),
+            ("max_udp_per_client", max_udp_per_client),
+            ("udp_idle_timeout_sec", udp_idle_timeout_sec),
+        ],
         external_access,
         allow_cidrs,
     )
@@ -118,8 +146,7 @@ pub async fn setup_tcp(
 }
 
 async fn setup_patch(
-    max_clients: usize,
-    max_tcp_per_client: usize,
+    overrides: &[(&str, usize)],
     external_access: bool,
     allow_cidrs: &[&str],
 ) -> (Env, ServerHandle) {
@@ -142,19 +169,18 @@ async fn setup_patch(
         password: "clientPass".into(),
     })
     .unwrap();
-    // Patch max_clients and max_tcp_per_client in the generated config.
+    // Patch numeric keys in the generated config.
     let cfg_text = std::fs::read_to_string(&info.config_path).unwrap();
     let patched: String = cfg_text
         .lines()
         .map(|l| {
             let t = l.trim_start();
-            if t.starts_with("max_clients") {
-                format!("max_clients = {max_clients}")
-            } else if t.starts_with("max_tcp_per_client") {
-                format!("max_tcp_per_client = {max_tcp_per_client}")
-            } else {
-                l.to_string()
+            for (k, v) in overrides {
+                if t.starts_with(k) {
+                    return format!("{k} = {v}");
+                }
             }
+            l.to_string()
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -347,6 +373,18 @@ pub async fn handshake(env: &Env, username: &str, password: &str) -> (Client, Ip
 }
 
 pub fn ipv4_udp_ext(src: Ipv4Addr, dst: Ipv4Addr, dport: u16, ttl: u8, payload: &[u8]) -> Vec<u8> {
+    ipv4_udp_ext_sport(src, dst, 1234, dport, ttl, payload)
+}
+
+/// Like [`ipv4_udp_ext`], with an explicit UDP source port.
+pub fn ipv4_udp_ext_sport(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    sport: u16,
+    dport: u16,
+    ttl: u8,
+    payload: &[u8],
+) -> Vec<u8> {
     use netstack_smoltcp::smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, UdpPacket};
     let total = 20 + 8 + payload.len();
     let mut buf = vec![0u8; total];
@@ -366,7 +404,7 @@ pub fn ipv4_udp_ext(src: Ipv4Addr, dst: Ipv4Addr, dport: u16, ttl: u8, payload: 
         let s: IpAddress = src.into();
         let d: IpAddress = dst.into();
         let mut u = UdpPacket::new_unchecked(&mut buf[20..]);
-        u.set_src_port(1234);
+        u.set_src_port(sport);
         u.set_dst_port(dport);
         u.set_len((8 + payload.len()) as u16);
         u.payload_mut().copy_from_slice(payload);

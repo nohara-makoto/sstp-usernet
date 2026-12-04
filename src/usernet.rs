@@ -5,19 +5,22 @@
 //! ordinary OS sockets; replies are emitted as IPv4 to the session's PPP queue.
 //! Internal traffic is handled by the Router and never reaches here.
 //!
-//! Task ownership (R07b2): a single [`JoinSet`] owns the stack runner, the
-//! stack <-> channel pumps, and the TCP/UDP accept loops. Each accept loop owns
-//! its own child set (TCP connections / UDP flows + the UDP writer) and, on the
-//! cooperative stop signal, aborts **and joins** those children before it
-//! returns. [`Usernet::shutdown`] signals the stop (watch `send(true)`), awaits
-//! every manager (which drains its children) within a bound, then aborts any
-//! survivor. The stop request is distinct from stop completion, and a task that
-//! does not finish within the bound is not treated as reclaimed.
-//! `netstack-smoltcp` spawns no OS tasks: its `Runner` is a plain future we
-//! await, and the TCP/UDP handles are driven by the stack.
+//! Task ownership (R07b2/R07c/R07d): a single [`JoinSet`] owns the stack
+//! runner, the stack <-> channel pumps, and the TCP/UDP managers. Each manager
+//! owns its own child set and, on the cooperative stop signal, aborts **and
+//! joins** those children before returning. [`Usernet::shutdown`] signals the
+//! stop (watch `send(true)`), awaits every manager within a bound, then aborts
+//! any survivor.
+//!
+//! UDP (R07d): one OS UDP socket + one owner task per flow (never shared, never
+//! a parallel `recv`). The UDP manager keys flows by (client src, external dst)
+//! and stages new flows so the select can also reap finished flows without a
+//! borrow conflict or a busy loop. A per-flow generation id prevents an old
+//! flow's completion from removing a newer same-key flow.
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,7 +38,7 @@ use crate::config::ResolvedConfig;
 /// Abort every task in `set` and reap them, bounded by `grace`. Never waits
 /// indefinitely: if the grace period elapses, the remaining tasks are aborted
 /// again and the set is left for `Drop` to abort.
-async fn abort_and_join(set: &mut JoinSet<()>, grace: Duration) {
+async fn abort_and_join<T: 'static>(set: &mut JoinSet<T>, grace: Duration) {
     set.abort_all();
     let deadline = Instant::now() + grace;
     loop {
@@ -63,8 +66,6 @@ pub struct Usernet {
 
 impl Drop for Usernet {
     fn drop(&mut self) {
-        // Best effort: signal stop and abort everything. Aborting drops each
-        // task's future (closing its OS sockets); the JoinSet aborts on drop.
         let _ = self.stop.send(true);
         self.managers.abort_all();
     }
@@ -76,11 +77,12 @@ pub fn spawn(
     acl: Arc<Acl>,
     tx: mpsc::Sender<Vec<u8>>,
 ) -> Result<Usernet, String> {
+    let mtu = cfg.raw.network.mru.min(1400);
     let (stack, runner, udp, tcp) = StackBuilder::default()
         .enable_tcp(true)
         .enable_udp(true)
         .enable_icmp(false)
-        .mtu(cfg.raw.network.mru.min(1400))
+        .mtu(mtu)
         .set_ip_filters(IpFilters::new())
         .build()
         .map_err(|e| format!("stack build: {e}"))?;
@@ -149,15 +151,15 @@ pub fn spawn(
             tcp_relay(tcp, acl2, max_tcp, connect_timeout, grace, rx).await;
         });
     }
-    // UDP accept loop (owns its own child set + writer; drains on stop)
+    // UDP manager (owns its own child set: writer + per-flow tasks)
     if let Some(udp) = udp {
         let acl2 = acl.clone();
         let max_udp = cfg.raw.limits.max_udp_per_client;
-        let idle = cfg.raw.limits.udp_idle_timeout_sec;
+        let idle = Duration::from_secs(cfg.raw.limits.udp_idle_timeout_sec);
         let grace = Duration::from_secs(2);
         let rx = stop_rx.clone();
         managers.spawn(async move {
-            udp_relay(udp, acl2, max_udp, idle, grace, rx).await;
+            udp_relay(udp, acl2, max_udp, idle, mtu, grace, rx).await;
         });
     }
     Ok(Usernet {
@@ -170,8 +172,7 @@ pub fn spawn(
 
 impl Usernet {
     /// Feed an external-destined IPv4 packet (ACL already checked by caller).
-    /// Non-blocking: a full queue drops the packet rather than stalling the
-    /// session (so termination is never blocked by NAT backpressure).
+    /// Non-blocking: a full queue drops the packet rather than stalling.
     pub fn inject(&self, ipv4: Vec<u8>) -> Result<(), String> {
         self.inject
             .try_send(ipv4)
@@ -180,15 +181,12 @@ impl Usernet {
 
     /// Stop the NAT: signal cooperative stop, await every manager (each drains
     /// its children) within `grace`, then abort+reap any survivor. Idempotent.
-    /// A task that does not finish within the bound is aborted, not reported as
-    /// reclaimed.
     pub async fn shutdown(&mut self, grace: Duration) {
         if self.stopped {
             return;
         }
         self.stopped = true;
         let _ = self.stop.send(true);
-        // Cooperative phase: managers exit and drain their children.
         let deadline = Instant::now() + grace;
         loop {
             match tokio::time::timeout_at(deadline, self.managers.join_next()).await {
@@ -197,7 +195,6 @@ impl Usernet {
                 Err(_) => break,
             }
         }
-        // Force phase: abort and reap any survivor.
         self.managers.abort_all();
         let deadline = Instant::now() + grace;
         loop {
@@ -210,6 +207,8 @@ impl Usernet {
     }
 }
 
+// ------------------------------- TCP -------------------------------
+
 async fn tcp_relay(
     tcp: netstack_smoltcp::tcp::TcpListener,
     acl: Arc<Acl>,
@@ -219,28 +218,27 @@ async fn tcp_relay(
     mut stop: watch::Receiver<bool>,
 ) {
     use futures_util::StreamExt;
-    // Per-session concurrent-flow limit. Permits are acquired non-blocking and
-    // owned by each relay task for its whole lifetime (connect + relay), so a
-    // finished/failed/aborted flow releases its permit automatically (RAII).
     let sem = Arc::new(Semaphore::new(max.max(1)));
     let mut tcp = tcp;
     let mut children: JoinSet<()> = JoinSet::new();
-    // Newly accepted flows are staged here and spawned at the top of the loop,
-    // so the select below can also reap finished children without a borrow
-    // conflict (and without a busy loop on an empty set).
     let mut pending: Vec<(
         netstack_smoltcp::tcp::TcpStream,
         SocketAddr,
         OwnedSemaphorePermit,
     )> = Vec::new();
     loop {
+        if *stop.borrow() {
+            break;
+        }
         for (stream, remote, permit) in pending.drain(..) {
+            // Re-check stop right before spawning (R07d §5).
+            if *stop.borrow() {
+                break;
+            }
             let acl2 = acl.clone();
             children.spawn(async move {
-                let _permit = permit; // held until the flow ends -> auto release
+                let _permit = permit;
                 if let Err(e) = tcp_conn(stream, remote, acl2, connect_timeout).await {
-                    // Do not swallow: distinguish and log, but never end the
-                    // whole VPN session because one flow failed.
                     tracing::debug!("tcp flow ended: {e}");
                 }
             });
@@ -259,8 +257,6 @@ async fn tcp_relay(
                     }
                     match sem.clone().try_acquire_owned() {
                         Ok(permit) => pending.push((stream, remote, permit)),
-                        // At capacity: safely terminate the virtual stream and
-                        // do NOT spawn a task that waits for a permit.
                         Err(_) => drop(stream),
                     }
                 }
@@ -269,7 +265,6 @@ async fn tcp_relay(
             Some(_) = children.join_next(), if has_children => {}
         }
     }
-    // Cooperative stop: abort AND join all connection children (permits drop).
     abort_and_join(&mut children, grace).await;
 }
 
@@ -290,25 +285,54 @@ async fn tcp_conn(
         .await
         .map_err(|_| "connect timeout".to_string())?
         .map_err(|e| format!("connect: {e}"))?;
-    // Propagate relay errors (normal EOF is Ok); the caller logs, not the session.
     tokio::io::copy_bidirectional(&mut vstream, &mut os)
         .await
         .map_err(|e| format!("relay: {e}"))?;
     Ok(())
 }
 
+// ------------------------------- UDP -------------------------------
+
+/// A UDP flow key: (client source, external destination).
+type FlowKey = (SocketAddr, SocketAddr);
+
+struct FlowEntry {
+    tx: mpsc::Sender<Vec<u8>>,
+    generation: u64,
+}
+
+/// Result a child task returns when it ends, so the manager can retire it.
+struct FlowEnd {
+    key: Option<FlowKey>,
+    generation: u64,
+}
+
+/// Remove `end`'s flow from the table only if its generation still matches
+/// (so an old flow's completion cannot evict a newer same-key flow).
+fn retire(end: FlowEnd, flows: &mut HashMap<FlowKey, FlowEntry>) {
+    if let Some(key) = end.key {
+        if let Some(e) = flows.get(&key) {
+            if e.generation == end.generation {
+                flows.remove(&key);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn udp_relay(
     udp: netstack_smoltcp::udp::UdpSocket,
     acl: Arc<Acl>,
     max: usize,
-    idle: u64,
+    idle: Duration,
+    mtu: usize,
     grace: Duration,
     mut stop: watch::Receiver<bool>,
 ) {
     let (mut r, w) = udp.split();
     let (wtx, mut wrx) = mpsc::channel::<(Vec<u8>, SocketAddr, SocketAddr)>(64);
-    let mut children: JoinSet<()> = JoinSet::new();
-    // UDP writer (owns the stack write half)
+    let mut children: JoinSet<FlowEnd> = JoinSet::new();
+    // UDP writer (owns the stack write half). Returns a key-less FlowEnd.
     children.spawn(async move {
         let mut w = w;
         while let Some((pl, dst, src)) = wrx.recv().await {
@@ -316,9 +340,38 @@ async fn udp_relay(
                 break;
             }
         }
+        FlowEnd {
+            key: None,
+            generation: 0,
+        }
     });
-    let mut flows = 0usize;
+
+    let mut flows: HashMap<FlowKey, FlowEntry> = HashMap::new();
+    let mut next_gen: u64 = 0;
+    // New flows are staged and spawned at the loop top (borrow-conflict free).
+    let mut pending: Vec<(FlowKey, u64, OsUdp, mpsc::Receiver<Vec<u8>>)> = Vec::new();
+
     loop {
+        if *stop.borrow() {
+            break;
+        }
+        for (key, gen, sock, rx) in pending.drain(..) {
+            if *stop.borrow() {
+                break;
+            }
+            let wtx2 = wtx.clone();
+            let stop2 = stop.clone();
+            children.spawn(async move {
+                udp_flow_task(key, gen, sock, rx, wtx2, idle, mtu, stop2).await
+            });
+        }
+        // Reap finished flows (non-blocking).
+        while let Some(res) = children.try_join_next() {
+            if let Ok(end) = res {
+                retire(end, &mut flows);
+            }
+        }
+        let has_children = !children.is_empty();
         tokio::select! {
             _ = stop.changed() => break,
             item = r.next() => match item {
@@ -327,50 +380,92 @@ async fn udp_relay(
                         IpAddr::V4(v4) => v4,
                         _ => continue,
                     };
-                    if !acl.is_external_allowed(ip) || flows >= max {
+                    if !acl.is_external_allowed(ip) {
                         continue;
                     }
-                    flows += 1;
-                    let wtx = wtx.clone();
-                    let acl2 = acl.clone();
-                    children.spawn(async move {
-                        let _ = udp_flow(payload, src, dst, &acl2, wtx, idle).await;
-                    });
+                    let key = (src, dst);
+                    if let Some(e) = flows.get(&key) {
+                        // Existing flow: enqueue (drop if the bound is full).
+                        let _ = e.tx.try_send(payload);
+                    } else {
+                        if flows.len() >= max {
+                            continue; // at capacity: reject the new flow
+                        }
+                        let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+                        let sock = match OsUdp::bind("0.0.0.0:0").await {
+                            Ok(s) => s,
+                            Err(_) => continue,
+                        };
+                        if sock.connect(dst).await.is_err() {
+                            continue;
+                        }
+                        let gen = next_gen;
+                        next_gen = next_gen.wrapping_add(1);
+                        // Enqueue the first datagram into the new flow.
+                        let _ = tx.try_send(payload);
+                        flows.insert(key, FlowEntry { tx, generation: gen });
+                        pending.push((key, gen, sock, rx));
+                    }
                 }
                 None => break,
             },
+            Some(res) = children.join_next(), if has_children => {
+                if let Ok(end) = res {
+                    retire(end, &mut flows);
+                }
+            }
         }
     }
-    // Cooperative stop: abort AND join the writer and all flows.
     abort_and_join(&mut children, grace).await;
 }
 
-async fn udp_flow(
-    payload: Vec<u8>,
-    src: SocketAddr,
-    dst: SocketAddr,
-    _acl: &Acl,
+/// One OS UDP socket, one owner task. Serialises send/recv (no parallel recv).
+#[allow(clippy::too_many_arguments)]
+async fn udp_flow_task(
+    key: FlowKey,
+    generation: u64,
+    sock: OsUdp,
+    mut wrx: mpsc::Receiver<Vec<u8>>,
     wtx: mpsc::Sender<(Vec<u8>, SocketAddr, SocketAddr)>,
-    idle: u64,
-) -> Result<(), String> {
-    let sock = OsUdp::bind("0.0.0.0:0")
-        .await
-        .map_err(|e| format!("bind: {e}"))?;
-    sock.connect(dst)
-        .await
-        .map_err(|e| format!("connect: {e}"))?;
-    sock.send(&payload)
-        .await
-        .map_err(|e| format!("send: {e}"))?;
-    let mut buf = vec![0u8; 2048];
-    let n = tokio::time::timeout(Duration::from_secs(idle), sock.recv(&mut buf))
-        .await
-        .map_err(|_| "timeout".to_string())?
-        .map_err(|e| format!("recv: {e}"))?;
-    wtx.send((buf[..n].to_vec(), dst, src))
-        .await
-        .map_err(|_| "nat closed".to_string())?;
-    Ok(())
+    idle: Duration,
+    mtu: usize,
+    mut stop: watch::Receiver<bool>,
+) -> FlowEnd {
+    let (src, dst) = key;
+    // One byte larger than the max valid reply so truncation is detectable.
+    let mut buf = vec![0u8; mtu + 1];
+    let mut last = Instant::now();
+    loop {
+        let idle_dur = idle.saturating_sub(last.elapsed());
+        tokio::select! {
+            _ = stop.changed() => break,
+            d = wrx.recv() => match d {
+                Some(payload) => {
+                    if sock.send(&payload).await.is_err() {
+                        break;
+                    }
+                    last = Instant::now();
+                }
+                None => break,
+            },
+            r = sock.recv(&mut buf) => match r {
+                // Deliver only datagrams that fit (not truncated).
+                Ok(n) if n <= mtu => {
+                    if wtx.try_send((buf[..n].to_vec(), dst, src)).is_err() {
+                        break;
+                    }
+                    last = Instant::now();
+                }
+                Ok(_) => { /* truncated: drop, but count as activity */ last = Instant::now(); }
+                Err(_) => break,
+            },
+            _ = tokio::time::sleep(idle_dur) => break,
+        }
+    }
+    FlowEnd {
+        key: Some(key),
+        generation,
+    }
 }
 
 #[cfg(test)]

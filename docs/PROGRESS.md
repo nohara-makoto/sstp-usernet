@@ -5,8 +5,8 @@
 > 秘密鍵）は絶対に記録しない。
 
 - 最終更新：2026-12-04
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a 境界・ACL / R07b・R07b2 終了管理 / R07c TCPフロー制限 完了、UDPフローテーブル 未着手）**
-- 第2セッション（2026-12-04）R07a・R07b・R07b2・R07c 完了。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R07c コミット。
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d 完了、残: TCP half-close/timeout・認証試行制限・外部ICMP・T09/T10 全条件）**
+- 第2セッション（2026-12-04）R07a・R07b・R07b2・R07c・R07d 完了。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R07d コミット。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -383,6 +383,16 @@ Phase 1の限界（次段階で解消）：
 - **試験 `tests/tcp_flow_limit.rs` 2件（host/musl PASS）**: `tcp_flow_limit_and_reuse`（max_tcp=2: 2本確立→3本目OS接続増えず→既存2本可→RST終了→新規確立→4回反復→Bob独立→SSTP切断でAlice回収, 実OSカウンタ）、`tcp_connect_refused_reuses_permit`。`setup_tcp`・`open_external_tcp_sport`・`tcp_pkt` に RST/FIN 追加。
 - 実測: host/musl test ok（lib 95 + tcp_flow_limit 2 + session_teardown 9 + usernet 4 他）、clippy/fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、sha256 868e8637…df43、phase0 11/11・phase1 3/3。
 - **PENDING（次工程）**: UDP フローテーブル、half-close・connect timeout 実証、未認証/キュー/認証試行制限、T09/T10 全条件。
+
+### 4y. R07d UDPフローテーブル・ソケット再利用・idle回収（2026-12-04）
+
+- **設計**: フロー毎に 1 つの OS UDP ソケット＋1 つの所有タスク（並行 recv なし＝過去の失敗構造を回避）。UDP Manager が (client src, external dst) をキーにフローを管理。フローは flow key・世代ID・有界送信キュー・connected ソケット・最終通信時刻・終了情報を持つ。同一フローへの新規データグラムは既存キューへ投入（データグラム毎のソケット/受信タスク非生成）。
+- **フロータスク**: 単一タスクがソケットを所有し select で「クライアント送信/ソケット受信/idle/stop」を処理。複数応答・非1対1 UDP に対応。netstack 応答は `(payload, dst, src)` の成功実装と同一順序。受信バッファは mtu+1 で切り詰め検出、切り詰めは正常配送しない。
+- **資源制限**: `max_udp_per_client` は同時フロー数上限（累積ではない）。超過は新規フローを拒否（待機タスク非生成）、既存フローは継続可。`udp_idle_timeout_sec` を適用、通信で `last` 更新、終了でテーブル削除・枠再利用。JoinSet 継続回収。世代IDで旧フロー終了が新同一キー・フローを誤削除しない。
+- **安全性/終了**: OS ソケット作成前に ACL 検査。R07a 境界維持。stop 後は新規フロー禁止。UDP Manager・全フロー・writer を所有し SSTP 切断で `abort_and_join`。キュー満杯でも停止を妨げない（`try_send`）。TCP も pending→spawn 直前に stop 再確認。
+- **試験 `tests/udp_flow_limit.rs` 5件（host/musl PASS）**: `udp_same_flow_socket_reuse`（同一フロー3データグラム→OS送信元port同一）、`udp_multiple_responses`（1要求→3応答）、`udp_independent_flows`（異なるclient sport→独立ソケット）、`udp_flow_limit_and_idle_reuse`（max_udp=2で3本目拒否・既存継続・idle回収・枠再利用）、`udp_alice_bob_same_port_isolated`（同一port混同なし・Alice切断でBob維持）。共通 `setup_udp(max_clients,max_udp,idle,...)`・`ipv4_udp_ext_sport`。
+- 実測: host/musl test ok（lib 95 + udp_flow_limit 5 + tcp_flow_limit 2 + session_teardown 9 + usernet 4 他）、clippy/fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、sha256 b19c0349…e5da、phase0 11/11・phase1 3/3。
+- **PENDING（次工程）**: TCP FIN/half-close・connect timeout 実証、全タスク終了の厳密検証、未認証/キュー/認証試行制限、外部ICMP、T09/T10 全条件。
 
 ## 5. 未検証・BLOCKED
 
