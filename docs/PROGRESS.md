@@ -277,6 +277,16 @@ Phase 1の限界（次段階で解消）：
 - **PENDING**: 2本の完全TLS/SSTP/PPPセッション間での実パケット転送試験（router単体は raw IPv4 の転送を実証、TLS統合は未）、serveへのrouter結合（data path配線）、外部NAT（Phase 4b）、T05/T06/T09。
 - 注意: ネットワーク名前解決が不安定なため cargo は `--offline` で実行（依存はキャッシュ済）。
 
+### 4n. R05 ルーター修正 + serve結合（2026-12-04）
+
+- **ICMP Echo Reply修正**: `build_icmp_echo_reply` が受信bodyをコピー（Identifier/Sequence/payload保持）、Type=EchoReply、ICMP checksum再計算、IPv4 addr反転+checksum再計算。routeでICMP長/Type/Code/checksum検証、不正は応答しない。
+- **Session ID統合**: `Router::register(sid, ip, tx)` がReservationのsession_idを使用（独自next_sid廃止）。登録は正当なReservation/network_readyを前提。RAII `Registration`で切断即時解除。
+- **IPv4検証/MTU**: total_len==実長、余分データ非転送、mru超過拒否、frag/checksum拒否、送信元詐称拒否。Routerがmru/subnet保持、宛先分類（自身/内部/未割当/外部/拒否）。
+- **serve結合**: run/run_onで共有`Router`生成。`connection`末尾のfail-closedを`run_session`に置換（登録→bounded mpsc→read_frame_asyncでIPv4をrouter.route→writer がSSTP Data送信）。established接続にhandshake期限を適用しない。Abort/Disconnectで終了。
+- **試験**: router単体6件 PASS（forward TTL/checksum, local icmp, spoof, c2c, unassigned, drop/reuse）。`ppp_auth` は確立セッション維持（timeout）を確認。
+- 実測: host/musl test ok、clippy/fmt clean、musl static-pie 6,982,784B sha256 ba5102f4…48a8a、no PT_INTERP/DT_NEEDED。
+- **PENDING**: 2本の完全TLS/SSTP/PPPセッション間実転送の統合試験（router単体は raw IPv4 を実証、統合試験は解析バグで未達→未コミット）、外部NAT(Phase 4b)、T05/T06/T09、DNS/誤MAC/IPCP Ack欠落の独立試験。
+
 ## 5. 未検証・BLOCKED
 
 ### 4h. 独立レビュー R01 対応（2026-12-04）

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsAcceptor;
 
 use crate::config::ResolvedConfig;
@@ -60,6 +60,11 @@ pub async fn run(cfg: ResolvedConfig) -> Result<(), String> {
     users.validate(&cfg)?;
     let reg = crate::session::SessionRegistry::new();
     let alloc = Arc::new(crate::session::IpAllocator::new(&cfg, &users)?);
+    let router = crate::router::Router::new(
+        cfg.server_ip,
+        cfg.raw.network.client_to_client,
+        cfg.raw.network.mru.min(4089),
+    );
 
     let _reloader = spawn_reloader(
         store.clone(),
@@ -86,7 +91,7 @@ pub async fn run(cfg: ResolvedConfig) -> Result<(), String> {
                         };
                         let store = store.clone();
                         let cfg = cfg.clone();
-                        tokio::spawn(handle_connection(tcp, store, cfg, permit, reg.clone(), alloc.clone(), users.clone()));
+                        tokio::spawn(handle_connection(tcp, store, cfg, permit, reg.clone(), alloc.clone(), users.clone(), router.clone()));
                     }
                     Err(e) => {
                         tracing::warn!("accept error: {e}");
@@ -110,6 +115,11 @@ pub async fn run_on(
     users.validate(&cfg)?;
     let reg = crate::session::SessionRegistry::new();
     let alloc = Arc::new(crate::session::IpAllocator::new(&cfg, &users)?);
+    let router = crate::router::Router::new(
+        cfg.server_ip,
+        cfg.raw.network.client_to_client,
+        cfg.raw.network.mru.min(4089),
+    );
     let _reloader = spawn_reloader(
         store.clone(),
         cfg.cert_file.clone(),
@@ -134,6 +144,7 @@ pub async fn run_on(
                     reg.clone(),
                     alloc.clone(),
                     users.clone(),
+                    router.clone(),
                 ));
             }
             Err(e) => {
@@ -161,6 +172,7 @@ async fn shutdown_signal() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     tcp: TcpStream,
     store: Arc<TlsStore>,
@@ -169,14 +181,16 @@ async fn handle_connection(
     reg: Arc<crate::session::SessionRegistry>,
     alloc: Arc<crate::session::IpAllocator>,
     users: Arc<UsersFile>,
+    router: Arc<crate::router::Router>,
 ) {
     let deadline = Instant::now() + Duration::from_secs(cfg.raw.limits.handshake_timeout_sec);
-    if let Err(e) = connection(tcp, store, &cfg, deadline, reg, alloc, &users).await {
+    if let Err(e) = connection(tcp, store, &cfg, deadline, reg, alloc, &users, router).await {
         tracing::debug!("connection ended: {e}");
     }
 }
 
 #[allow(unused_assignments)]
+#[allow(clippy::too_many_arguments)]
 async fn connection(
     tcp: TcpStream,
     store: Arc<TlsStore>,
@@ -185,6 +199,7 @@ async fn connection(
     reg: Arc<crate::session::SessionRegistry>,
     alloc: Arc<crate::session::IpAllocator>,
     users: &UsersFile,
+    router: Arc<crate::router::Router>,
 ) -> Result<(), String> {
     let mut state = State::ReadingHttp;
 
@@ -260,9 +275,71 @@ async fn connection(
     )
     .await?;
     state = State::Open;
-    let _ = (state, gate, reservation);
-    // Data path (Phase 4) not yet wired: fail-closed after auth.
-    Err("data path not yet wired".into())
+    let _ = (state, gate);
+    run_session(tls, buf, router, reservation).await
+}
+
+/// Established session: register with the router and forward IPv4 frames.
+async fn run_session(
+    tls: tokio_rustls::server::TlsStream<TcpStream>,
+    buf: Vec<u8>,
+    router: Arc<crate::router::Router>,
+    reservation: crate::session::Reservation,
+) -> Result<(), String> {
+    let sid = reservation.session_id();
+    let ip = reservation.ip;
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
+    let _reg = router.register(sid, ip, tx)?;
+    let (mut rh, mut wh) = tokio::io::split(tls);
+    let writer = tokio::spawn(async move {
+        while let Some(ppp) = rx.recv().await {
+            let pkt = crate::sstp::build_data(&ppp)?;
+            wh.write_all(&pkt)
+                .await
+                .map_err(|e| format!("write: {e}"))?;
+            wh.flush().await.map_err(|e| format!("flush: {e}"))?;
+        }
+        Ok::<(), String>(())
+    });
+    let mut buf = buf;
+    loop {
+        let (frame, consumed) = read_frame_async(&mut rh, &mut buf).await?;
+        buf.drain(..consumed);
+        match frame {
+            Frame::Data(ppp) => {
+                let _ = router.route(sid, &ppp);
+            }
+            Frame::Control(c) => match c.msg_type {
+                MessageType::CallAbort | MessageType::CallDisconnect => break,
+                _ => {}
+            },
+        }
+    }
+    let _ = writer.await;
+    Ok(())
+}
+
+async fn read_frame_async<R: tokio::io::AsyncRead + Unpin>(
+    r: &mut R,
+    buf: &mut Vec<u8>,
+) -> Result<(Frame, usize), String> {
+    loop {
+        match parse_frame(buf) {
+            Ok((f, n)) => return Ok((f, n)),
+            Err(ParseError::Incomplete) => {
+                if buf.len() > MAX_PACKET_LEN {
+                    return Err("frame too large".into());
+                }
+                let mut tmp = [0u8; 4096];
+                let n = r.read(&mut tmp).await.map_err(|e| format!("read: {e}"))?;
+                if n == 0 {
+                    return Err("eof".into());
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            Err(e) => return Err(format!("bad frame: {e:?}")),
+        }
+    }
 }
 
 /// Read one data packet (PPP frame) from the stream.

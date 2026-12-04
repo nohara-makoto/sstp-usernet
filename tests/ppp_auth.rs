@@ -243,9 +243,10 @@ async fn full_ppp_auth_to_ipcp() {
     let ipcp2 = p::parse_ipcp_configure(&ip2d).unwrap();
     assert_eq!(ipcp2.code, p::IPCP_ACK);
 
-    // Server opens the gate then closes (data path not yet wired).
+    // Server opens the gate and keeps the session alive (router wired).
+    // No data flows yet, so a read must time out (connection maintained).
     let mut t = [0u8; 8];
-    let r = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut t)).await;
-    assert!(r.is_ok(), "server did not finish handshake");
+    let r = tokio::time::timeout(Duration::from_millis(300), tls.read(&mut t)).await;
+    assert!(r.is_err(), "server closed an established session");
     let _ = std::fs::remove_dir_all(&dir);
 }

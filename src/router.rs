@@ -23,7 +23,6 @@ struct Endpoint {
 }
 
 struct Inner {
-    next_sid: u64,
     by_ip: BTreeMap<Ipv4Addr, u64>,
     eps: BTreeMap<u64, Endpoint>,
 }
@@ -33,6 +32,7 @@ pub struct Router {
     inner: Mutex<Inner>,
     server_ip: Ipv4Addr,
     client_to_client: bool,
+    mru: usize,
 }
 
 /// RAII guard that unregisters the session on drop.
@@ -48,15 +48,15 @@ impl Drop for Registration {
 }
 
 impl Router {
-    pub fn new(server_ip: Ipv4Addr, client_to_client: bool) -> Arc<Self> {
+    pub fn new(server_ip: Ipv4Addr, client_to_client: bool, mru: usize) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(Inner {
-                next_sid: 1,
                 by_ip: BTreeMap::new(),
                 eps: BTreeMap::new(),
             }),
             server_ip,
             client_to_client,
+            mru,
         })
     }
 
@@ -67,6 +67,7 @@ impl Router {
     /// Register a session endpoint. Errors on duplicate IP.
     pub fn register(
         self: &Arc<Self>,
+        sid: u64,
         ip: Ipv4Addr,
         tx: mpsc::Sender<Vec<u8>>,
     ) -> Result<Registration, String> {
@@ -74,8 +75,9 @@ impl Router {
         if g.by_ip.contains_key(&ip) {
             return Err(format!("ip {ip} already registered"));
         }
-        let sid = g.next_sid;
-        g.next_sid = g.next_sid.checked_add(1).ok_or("session id overflow")?;
+        if g.eps.contains_key(&sid) {
+            return Err("session id already registered".into());
+        }
         g.by_ip.insert(ip, sid);
         g.eps.insert(sid, Endpoint { ip, tx });
         Ok(Registration {
@@ -98,9 +100,16 @@ impl Router {
         if frame.len() < 2 || u16::from_be_bytes([frame[0], frame[1]]) != 0x0021 {
             return Err("not IPv4".into());
         }
-        let ip = Ipv4Packet::new_checked(&frame[2..]).map_err(|_| "bad IPv4")?;
+        let ipbuf = &frame[2..];
+        let ip = Ipv4Packet::new_checked(ipbuf).map_err(|_| "bad IPv4")?;
         if ip.version() != 4 || ip.header_len() < 20 {
             return Err("bad IPv4 header".into());
+        }
+        if ip.total_len() as usize != ipbuf.len() {
+            return Err("ipv4 total_len mismatch".into());
+        }
+        if ip.total_len() as usize > self.mru {
+            return Err("mru exceeded".into());
         }
         if ip.more_frags() || ip.frag_offset() != 0 {
             return Err("fragment dropped".into());
@@ -130,7 +139,7 @@ impl Router {
             if ip.next_header() == netstack_smoltcp::smoltcp::wire::IpProtocol::Icmp {
                 let body = ip.payload();
                 if let Ok(ic) = Icmpv4Packet::new_checked(body) {
-                    if ic.msg_type() == Icmpv4Message::EchoRequest {
+                    if ic.msg_type() == Icmpv4Message::EchoRequest && ic.verify_checksum() {
                         let reply = build_icmp_echo_reply(src, dst, body);
                         return self.deliver(from_sid, &reply);
                     }
@@ -193,6 +202,7 @@ fn build_icmp_echo_reply(src: Ipv4Addr, dst: Ipv4Addr, body: &[u8]) -> Vec<u8> {
         ip.clear_flags();
         ip.set_dont_frag(true);
     }
+    buf[20..].copy_from_slice(body);
     {
         let mut ic = Icmpv4Packet::new_unchecked(&mut buf[20..]);
         ic.set_msg_type(Icmpv4Message::EchoReply);
@@ -280,12 +290,16 @@ mod tests {
 
     #[tokio::test]
     async fn forward_between_sessions_with_ttl_and_checksum() {
-        let router = Router::new(Ipv4Addr::new(10, 100, 0, 1), true);
+        let router = Router::new(Ipv4Addr::new(10, 100, 0, 1), true, 1400);
         let (txa, rxa) = mpsc::channel(8);
         let (txb, mut rxb) = mpsc::channel(8);
-        let _ga = router.register(Ipv4Addr::new(10, 100, 0, 10), txa).unwrap();
-        let _gb = router.register(Ipv4Addr::new(10, 100, 0, 11), txb).unwrap();
-        let sid_a = _ga.session_id;
+        let _ga = router
+            .register(1, Ipv4Addr::new(10, 100, 0, 10), txa)
+            .unwrap();
+        let _gb = router
+            .register(2, Ipv4Addr::new(10, 100, 0, 11), txb)
+            .unwrap();
+        let sid_a = 1u64;
         // Alice -> Bob UDP, TTL 64.
         let pkt = ipv4_udp(
             Ipv4Addr::new(10, 100, 0, 10),
@@ -305,15 +319,17 @@ mod tests {
 
     #[tokio::test]
     async fn router_local_icmp_echo() {
-        let router = Router::new(Ipv4Addr::new(10, 100, 0, 1), true);
+        let router = Router::new(Ipv4Addr::new(10, 100, 0, 1), true, 1400);
         let (txa, mut rxa) = mpsc::channel(8);
-        let ga = router.register(Ipv4Addr::new(10, 100, 0, 10), txa).unwrap();
+        let _ga = router
+            .register(1, Ipv4Addr::new(10, 100, 0, 10), txa)
+            .unwrap();
         let req = ipv4_icmp_echo(
             Ipv4Addr::new(10, 100, 0, 10),
             Ipv4Addr::new(10, 100, 0, 1),
             64,
         );
-        router.route(ga.session_id, &ppp(&req)).unwrap();
+        router.route(1u64, &ppp(&req)).unwrap();
         let out = rxa.recv().await.unwrap();
         let ip = Ipv4Packet::new_checked(&out[2..]).unwrap();
         assert_eq!(ip.src_addr(), Ipv4Addr::new(10, 100, 0, 1));
@@ -324,11 +340,15 @@ mod tests {
 
     #[tokio::test]
     async fn spoofed_source_rejected() {
-        let router = Router::new(Ipv4Addr::new(10, 100, 0, 1), true);
+        let router = Router::new(Ipv4Addr::new(10, 100, 0, 1), true, 1400);
         let (txa, _rxa) = mpsc::channel(8);
         let (txb, mut rxb) = mpsc::channel(8);
-        let ga = router.register(Ipv4Addr::new(10, 100, 0, 10), txa).unwrap();
-        let _gb = router.register(Ipv4Addr::new(10, 100, 0, 11), txb).unwrap();
+        let _ga = router
+            .register(1, Ipv4Addr::new(10, 100, 0, 10), txa)
+            .unwrap();
+        let _gb = router
+            .register(2, Ipv4Addr::new(10, 100, 0, 11), txb)
+            .unwrap();
         // Alice sends with a spoofed source 10.100.0.99.
         let pkt = ipv4_udp(
             Ipv4Addr::new(10, 100, 0, 99),
@@ -336,48 +356,56 @@ mod tests {
             64,
             b"x",
         );
-        assert!(router.route(ga.session_id, &ppp(&pkt)).is_err());
+        assert!(router.route(1u64, &ppp(&pkt)).is_err());
         assert!(rxb.try_recv().is_err());
     }
 
     #[tokio::test]
     async fn client_to_client_disabled_drops() {
-        let router = Router::new(Ipv4Addr::new(10, 100, 0, 1), false);
+        let router = Router::new(Ipv4Addr::new(10, 100, 0, 1), false, 1400);
         let (txa, _rxa) = mpsc::channel(8);
         let (txb, mut rxb) = mpsc::channel(8);
-        let ga = router.register(Ipv4Addr::new(10, 100, 0, 10), txa).unwrap();
-        let _gb = router.register(Ipv4Addr::new(10, 100, 0, 11), txb).unwrap();
+        let _ga = router
+            .register(1, Ipv4Addr::new(10, 100, 0, 10), txa)
+            .unwrap();
+        let _gb = router
+            .register(2, Ipv4Addr::new(10, 100, 0, 11), txb)
+            .unwrap();
         let pkt = ipv4_udp(
             Ipv4Addr::new(10, 100, 0, 10),
             Ipv4Addr::new(10, 100, 0, 11),
             64,
             b"x",
         );
-        assert!(router.route(ga.session_id, &ppp(&pkt)).is_err());
+        assert!(router.route(1u64, &ppp(&pkt)).is_err());
         assert!(rxb.try_recv().is_err());
     }
 
     #[tokio::test]
     async fn unassigned_dst_dropped() {
-        let router = Router::new(Ipv4Addr::new(10, 100, 0, 1), true);
+        let router = Router::new(Ipv4Addr::new(10, 100, 0, 1), true, 1400);
         let (txa, _rxa) = mpsc::channel(8);
-        let ga = router.register(Ipv4Addr::new(10, 100, 0, 10), txa).unwrap();
+        let _ga = router
+            .register(1, Ipv4Addr::new(10, 100, 0, 10), txa)
+            .unwrap();
         let pkt = ipv4_udp(
             Ipv4Addr::new(10, 100, 0, 10),
             Ipv4Addr::new(10, 100, 0, 200),
             64,
             b"x",
         );
-        assert!(router.route(ga.session_id, &ppp(&pkt)).is_err());
+        assert!(router.route(1u64, &ppp(&pkt)).is_err());
     }
 
     #[tokio::test]
     async fn registration_drop_unregisters_and_ip_reused() {
-        let router = Router::new(Ipv4Addr::new(10, 100, 0, 1), true);
+        let router = Router::new(Ipv4Addr::new(10, 100, 0, 1), true, 1400);
         let (txa, _rxa) = mpsc::channel(8);
-        let ga = router.register(Ipv4Addr::new(10, 100, 0, 10), txa).unwrap();
-        let sid = ga.session_id;
-        drop(ga);
+        let _ga = router
+            .register(1, Ipv4Addr::new(10, 100, 0, 10), txa)
+            .unwrap();
+        let sid = 1u64;
+        drop(_ga);
         // Old sid no longer routes.
         let pkt = ipv4_udp(
             Ipv4Addr::new(10, 100, 0, 10),
@@ -388,6 +416,8 @@ mod tests {
         assert!(router.route(sid, &ppp(&pkt)).is_err());
         // IP can be re-registered by a new session.
         let (txb, _rxb) = mpsc::channel(8);
-        assert!(router.register(Ipv4Addr::new(10, 100, 0, 10), txb).is_ok());
+        assert!(router
+            .register(2, Ipv4Addr::new(10, 100, 0, 10), txb)
+            .is_ok());
     }
 }
