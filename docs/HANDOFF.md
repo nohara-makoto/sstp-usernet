@@ -1,0 +1,142 @@
+# sstp-usernet — 開発引き継ぎ文書 (HANDOFF)
+
+- 作成: 2026-12-04（第1開発セッション終了時）
+- 基準コミット: `5124cd852344f47a9cb62b7042ccd68ccd21eb75`
+- 対象: v0.1（`AGENTS.md`）。**v0.1 は未完了**。次セッションは Phase 3 残 + Phase 4b NAT 資源管理から再開する。
+
+## 1. プロジェクトの目的と設計原則
+
+- **目的**: Linux 上で非特権・完全ユーザーモードの SSTP VPN サーバ。Windows 標準 SSTP クライアントが接続でき、仮想 IPv4 内で端末間通信、外部宛て TCP/UDP をユーザーモード NAT で中継する。外部 ICMP Echo は非特権 Ping Socket が使える場合のみ。
+- **上位文書**: `AGENDA.md`（理念・不変条件）と `AGENTS.md`（v0.1 仕様・試験・完成判定）。両者は変更禁止。矛盾時は記録して人間の判断を求める。
+- **Rust + musl 完全静的リンク・単一バイナリ**。設定・秘密は外部ファイル。
+- **TUN/TAP・カーネル PPP・pppd・Raw Socket・特権・追加 Capability 不要**。
+- **upstream 無改変**。独自 TLS/暗号/TCP-IP スタック禁止。
+- **自作コードは `#![forbid(unsafe_code)]`**。入力は全て信頼できない。
+- 優先順位: 安全性・正しさ > 可搬性 > 単純性 > 性能。
+
+## 2. 現在のアーキテクチャ
+
+データフロー（外部宛て）:
+```
+Windows SSTP client
+  -> TCP/TLS (rustls)
+  -> HTTP SSTP_DUPLEX_POST (sstp.rs)
+  -> SSTP control/data (sstp.rs)
+  -> PPP LCP/IPCP/CHAP (ppp.rs, mschapv2.rs, mppe.rs, crypto_binding.rs)
+  -> SessionGate (session.rs)  [認証∧CB∧LCP∧IPCP∧IP予約∧!closing]
+  -> Router (router.rs)  [内部L3 or 外部分類]
+  -> Usernet (usernet.rs)  [netstack-smoltcp -> OS TCP/UDP]
+  -> OS sockets
+```
+
+主要ファイル責務:
+- `src/serve.rs`: TCP 待受、TLS accept、HTTP、SSTP CallConnect、PPP ネゴシエーション、セッション維持（`run_session`）、Router/Usernet 結合。
+- `src/session.rs`: `SessionGate`（転送許可の論理積）、`IpAllocator`、`SessionRegistry`（ユーザー/IP 一意、`Reservation` RAII）。
+- `src/router.rs`: 仮想 IPv4 L3 転送。送信元詐称拒否、IPv4/checksum/TTL/frag 検証、client_to_client、ルーター自身 ICMP Echo、TTL 減算+checksum 更新、未割当/予約 dst の外部流出防止。
+- `src/acl.rs`: 外部宛先 ACL（loopback/link-local/unspecified/broadcast/multicast/仮想サブネット/server_ip 常時禁止、deny_cidrs 優先、allow_cidrs、allow_public=グローバルユニキャストのみ、private/CGNAT は明示許可）。
+- `src/usernet.rs`: セッション単位 netstack-smoltcp。外部 IPv4 を stack へ、TCP/UDP を OS ソケットへ中継、応答を raw IPv4 で返す。
+- `src/sstp.rs`: HTTP ヘッド解析、SSTP 4B ヘッダ+制御/データパケット、属性、Crypto Binding 検証。
+- `src/ppp.rs`: PPP フレーミング（LCP/IPCP/CHAP）。
+- `src/tls.rs`: 証明書読込・検証・世代交換・ホットリロード。
+- `src/poc_phase1.rs`: Phase 1 PoC（生 IPv4 TCP/UDP 中継、Ping Socket）。**TCP SYN/SYN-ACK/ACK とデータ処理の参照実装**。
+- 他: `auth.rs`(NTハッシュ), `mschapv2.rs`, `mppe.rs`, `crypto_binding.rs`, `config.rs`, `init.rs`, `phase0.rs`。
+
+**パケット境界（重要）**:
+- SSTP wire = 4B SSTP ヘッダ + PPP フレーム。
+- PPP フレーム = 2B Protocol Field + IPv4 パケット。
+- `sstp::parse_frame()` は PPP フレーム（Protocol Field 込み）を返す。
+- `ppp::split()` は 2B Protocol Field を除去し IPv4 を返す。
+- **netstack-smoltcp は生 IPv4 を要求**。`nat.inject` には `ppp[2..]`（Protocol Field 除去済み）を渡す。
+- **netstack TCP API: `local` = VPN クライアント、`remote` = 外部接続先**。ACL/connect には `remote` を使う（`poc_phase1.rs` 実測、`examples/forward.rs` 参照）。
+
+## 3. 現在の実装状況
+
+凡例: 実装済/単体試験済/実通信試験済/独立クライアント検証済/部分実装/未実装/FAIL/BLOCKED
+
+- ビルド・静的リンク: 実装済・実測済（musl static-pie, no PT_INTERP/DT_NEEDED）。
+- Phase 0/1 PoC: 実装済・実通信試験済（`phase0-selftest` 11/11, `phase1-poc` 3/3）。
+- MS-CHAPv2/MPPE/Crypto Binding: 実装済・単体試験済（RFC ベクタ）。
+- TLS ホットリロード: 実装済・単体試験済（世代交換・失敗維持）。
+- `init`/`check-config`/`hash-password`: 実装済・試験済。
+- SSTP HTTP/パケット: 実装済・単体試験済（独立固定バイト列試験あり）。
+- PPP LCP/IPCP/CHAP: 実装済・単体試験済。
+- 仮想ルーター（内部 L3）: 実装済・単体試験済・**2セッション実転送試験済**（ICMP/UDP/TCP raw, TTL/checksum, 詐称拒否）。
+- 外部 UDP 中継: 実装済・**実通信試験済**（`external_udp_and_tcp_via_sstp`, SSTP_TEST_EGRESS_IP）。
+- 外部 TCP 中継: 実装済・**実通信試験済**（`external_tcp_via_sstp`, 生 TCP ハンドシェイク）。
+- NAT 資源管理（TCP Semaphore/UDP フローテーブル/JoinSet）: **未実装**（現状 TCP count 増加のみ、UDP データグラム毎ソケット）。
+- 外部 ICMP Echo: **未実装**。
+- Windows 標準クライアント相互運用: **BLOCKED**（Windows 実機なし）。
+- コンテナ試験: **BLOCKED**（ランタイムなし）。
+- **外部 TCP/UDP は基本通信が成立した段階であり、NAT 全体は未完成**。
+
+## 4. 既知の問題と技術的負債（現在のコミットコードと照合済）
+
+- **Router Err フォールバック**: `serve.rs:321` で `if router.route(sid,&ppp).is_err()` の中に外部 NAT を置いている。内部/外部/拒否の明確な型分離（`InternalHandled/ExternalValidated/Dropped`）が未実施。
+- **IPv4 共通検証の一元化不足**: `router.route` と `external_dst` で重複検証。
+- **external_access=false 未反映**: `run_session` は常に `Usernet` を生成する。external_access 分岐なし。
+- **ACL 特殊用途アドレス**: `is_global_unicast` は `is_private()`+CGNAT 等の一部のみ。IANA 特殊用途（0.0.0.0/8, 予約, ドキュメント, ベンチマーク）の網羅が不足。
+- **TCP count 非解放**: `usernet.rs` の `count` は増加のみ。接続終了で減らない。Semaphore 未導入。
+- **UDP データグラム毎ソケット**: `udp_flow` で毎回 `OsUdp::bind`。フローテーブル未実装。
+- **UDP フローテーブル回帰**: 同一フロー再利用を試みたが単一データグラム試験を回帰させ revert（詳細 §5）。
+- **子タスク detach**: `usernet` の TCP/UDP 子タスクは `tokio::spawn` で detach。JoinSet 未導入。NAT Drop は親タスクのみ abort。
+- **終了待ち**: `run_session` は `drop(reg)` 後 `writer.await`。NAT が Sender を保持するため rx が閉じず writer が終了しない可能性。
+- **Gate 失効/終了順序**: Gate 失効→Router 解除→NAT 停止→writer 停止→Reservation 解放の順序が未整備。
+- **write/flush 期限・異常終了通知**: 未実装。
+- **SSTP/PPP 制御**: Echo/Disconnect/Abort/LCP Terminate 等の一部のみ。
+- **MRU 交渉**: 双方向 MRU・宛先 MRU 未実装。設定 MRU と SSTP 4095 上限の整合（4089）未整備。
+- **認証試行制限**: 未実装。
+- **TLS 世代管理残**: 期限切れ新規拒否の接続毎評価・セッション再開分離の完全版が残。
+- **外部 ICMP Echo**: 未実装。
+
+## 5. 失敗した実装と教訓
+
+### UDP フローテーブル版の回帰
+- **試した方式**: `usernet.rs` で `(src,dst)` をキーに `HashMap<_, UdpFlow{sock:Arc<OsUdp>, last}>` を持ち、同一フローで OS UDP ソケットを再利用。idle スイーパで回収。データグラム毎に `udp_flow` タスクを spawn し共有 sock で send/recv。
+- **失敗した試験**: `external_udp_and_tcp_via_sstp`（単一データグラム）が `Ipv4Packet::new_checked` で Err（2通目追加時は特に失敗）。1通目は以前 PASS していたが、flow-table 版で単一も回帰。
+- **判明した原因**: 同一 `Arc<OsUdp>` に対して複数 `udp_flow` タスクが並行 `recv` し、応答の関連付け/順序が崩れる疑い。flow の `last` 更新とスイーパのロック競合の可能性。
+- **未解明**: 単一データグラムでも失敗した正確なメカニズム（recv の取り合い、connect 再指定、応答の宛先/ポート）。
+- **revert 理由**: 動作していた単一データグラム試験を壊すため、動作版（`af393a4:usernet.rs`、データグラム毎ソケット）に復元。
+- **再実装時の注意**: フロー毎に単一の reader タスクを置き、送受信を直列化する。共有 sock への並行 recv を避ける。ソケット再利用時は connect を維持し、応答元検証をフロー単位で行う。回帰前に単一データグラム試験を先に通す。
+- **復元可能コミット**: 動作版 `af393a4:src/usernet.rs`（`git show af393a4:src/usernet.rs`）。flow-table 版はコミットしていない（revert 済）。
+
+## 6. 開発環境と再現手順
+
+- OS: Debian 13 (trixie), kernel 6.12, x86_64
+- Rust: 1.100.1（`rust-toolchain.toml` 固定）, musl target `x86_64-unknown-linux-musl` 導入済, `musl-gcc` あり
+- ビルド: `cargo build --release --target x86_64-unknown-linux-musl`
+- host 試験: `cargo test`
+- musl 試験: `cargo test --target x86_64-unknown-linux-musl`
+- fmt/clippy: `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`
+- **ネットワーク名前解決が不安定なため `cargo --locked --offline` を使用**（依存はキャッシュ済）。依存ライブラリを変更して回避しない。
+- release バイナリ: `target/x86_64-unknown-linux-musl/release/sstp-usernet`
+- 静的確認: `readelf -lW` (PT_INTERP なし), `readelf -dW` (DT_NEEDED なし), `sha256sum`
+- 外部実通信: `SSTP_TEST_EGRESS_IP=192.168.3.230 cargo test --test usernet_integration`（非ループバック IPv4。無い環境では外部実通信試験は BLOCKED 記録、本番 ACL バイパス禁止）
+- Phase 0/1 PoC: `sstp-usernet phase0-selftest`, `sstp-usernet phase1-poc`
+- 制約: Windows 実機なし、Ping Socket 不可（`ping_group_range` 空）、コンテナランタイムなし
+
+## 7. 参照先
+
+- `AGENTS.md` §5.1.1(TLS), §5.2/§5.4(SSTP/Crypto Binding), §6.1〜6.4(NAT/ICMP), §7.1(設定), §8(安全性), §9(フェーズ), §10(試験)
+- `src/poc_phase1.rs`（TCP SYN/SYN-ACK/ACK, データ処理, Ping Socket）
+- netstack-smoltcp upstream `examples/forward.rs`（`handle_inbound_stream`）
+- `Cargo.lock` 固定依存（rustls 0.23.48, netstack-smoltcp 0.2.5, smoltcp 0.14.0, socket2 0.6.5, rcgen 0.14.10, tokio 1.54.1 等）
+- 主要コミット: `7304579`(P0) `1d1669f`(P1) `2eda83c`(P2) `80d5485`(R04c) `fb234ca`(P4a) `af393a4`(R06c) `5124cd8`(R06e)
+- 試験: `tests/phase0_link.rs`, `tests/phase1_poc.rs`, `tests/phase2_auth.rs`, `tests/ppp_neg.rs`, `tests/serve_handshake.rs`, `tests/router_integration.rs`, `tests/usernet_integration.rs`
+
+## 8. 次回の作業順序（優先度・依存・合格条件）
+
+1. **Router/NAT 境界・ACL 安全性**: `router.route().is_err()` フォールバック廃止。`Classify{Internal,External,Dropped}` を一元化。不正checksum/TTL/frag/MRU/詐称/未割当仮想IPをNATへ渡さない。external_access=falseでUsernet非生成。合格: 不正パケットで外部ソケット非生成を試験。
+2. **セッション終了処理・全子タスク所有権**: JoinSet。Gate失効→Router解除→NAT停止→全フロー/stack/runner停止→writer停止→Reservation解放。write/flush期限・異常通知。合格: 正常/異常切断で全タスク回収・ソケット生成停止。
+3. **TCP Semaphore**: `max_tcp_per_client`をOwnedSemaphorePermitで。接続失敗/正常/異常で解放。connect_timeout_sec使用。合格: 上限到達→枠解放で新規接続可。
+4. **UDP フローテーブル**: (src,dst)キー、ソケット再利用、idle timeout、max_udp_per_client、応答元検証、境界維持。合格: 同一フロー複数データグラム往復、idle回収、枠再利用。
+5. **異常系・隔離試験**: half-close、接続拒否、timeout、Alice/Bob外部通信隔離、切断回収。合格: T07/T08/T09/T10の全条件。
+6. **外部 ICMP Echo**: 非特権 Ping Socket、auto/enabled/disabled、擬似成功禁止。
+7. **SSTP/PPP 制御・認証・TLS 残**: Echo/Disconnect/Abort、LCP Terminate、認証試行制限、TLS世代分離の完全版。
+8. **Phase 5 独立クライアント**: 既存の独立 SSTP/PPP クライアントで実接続。
+9. **Phase 6 Windows 標準クライアント**: Windows 実機（BLOCKED 環境）。
+10. **Phase 7 OCI・最終品質**: scratch 非特権コンテナ、fuzzing、依存監査、README。
+
+各作業は上記合格条件を満たすまで次へ進まない。未達は PENDING/BLOCKED として `docs/TEST_MATRIX.md` に記録。
+
+---
+**このセッションはここで終了する。次セッションは Phase 3 残（init/SSTP/PPP 結合）と Phase 4b NAT 資源管理から再開する。v0.1 は未完了。**

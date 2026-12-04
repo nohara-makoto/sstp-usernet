@@ -5,7 +5,8 @@
 > 秘密鍵）は絶対に記録しない。
 
 - 最終更新：2026-12-04
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 進行中（config・check-config・TLS・init・SSTP・PPP・sessionゲート 完了、serve配線 未着手）**
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 進行中（config・check-config・TLS・init・SSTP・PPP・session・router・外部TCP/UDP実通信 完了、NAT資源管理 未着手）**
+- 第1セッション終了（2026-12-04）。次セッションは新規コンテキストで再開。引き継ぎは `docs/HANDOFF.md` を参照。基準コミット `5124cd8`。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
