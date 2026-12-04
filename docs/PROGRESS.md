@@ -5,8 +5,8 @@
 > 秘密鍵）は絶対に記録しない。
 
 - 最終更新：2026-12-04
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a 完了、残: R08c・認証試行制限・外部ICMP・T09/T10 全条件）**
-- 第3セッション（2026-12-04）R08a・R08b-1・R08b-2・R08b-2a 完了。**第3セッションはここで終了。次は第4セッション R08c-1（SSTP/PPP状態機械と制御メッセージ）**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R08b-2a（`65e7014`）。
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1 完了、残: R08c-2・認証試行制限・外部ICMP・T09/T10 全条件）**
+- 第4セッション（2026-12-04）R08c-1 完了。SSTP/PPP 制御状態機械（Echo/Disconnect/Abort/LCP Terminate/Echo/Protocol-Reject・Code-Reject、Identifier/再送/重複、キープアライブ）とデータパス安全（再交渉・終了時の即時閉鎖）を実装・試験。**第4セッションはここで終了。次は第5セッション R08c-2（認証試行制限・未認証接続数制限・TLS 世代管理）**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R08c-1。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -443,6 +443,20 @@ Phase 1の限界（次段階で解消）：
 - **試験（fault-injection 6件, host/musl PASS）**: `udp_flow_panic_reuses_slot_and_bob_continues`, `udp_writer_panic_closes_only_that_session`, `base_panic_closes_only_that_session`, `udp_response_full_keeps_flow`, `panic_user_is_reaped_and_server_survives`, `runner_death_closes_only_that_session`。teardown_cancel 2件・既存全回帰維持。
 - 実測: host/musl `cargo test` ok（lib 98 + fault_injection 6(feature) + teardown_cancel 2 + 他）、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,257,280 bytes sha256 1802508f…0a03、phase0 11/11・phase1 3/3。
 - **PENDING（次工程 R08c）**: SSTP/PPP制御、認証試行制限、TLS世代分離の完全版、外部ICMP、T09 のタスク数直接計測・ライタ書込停止の直接試験、T10 全条件。
+
+### 4ad. R08c-1 SSTP/PPP 状態機械と制御メッセージ（2026-12-04）
+
+- **RFC/AGENTS確認**: MS-SSTP §2.2.2/2.2.8/2.2.13〜2.2.17（Control Packet・Status Info・Call Abort/Disconnect/Ack/Echo）、§3.1.1.1（Abort/Disconnect 状態機械）、§3.3.1.1（サーバ Call Establishment）、§3.1.5.1（不正メッセージ処理＝Call Abort）、RFC 1661（LCP §5 状態機械・Magic Number・Protocol/Code-Reject）、RFC 1332/1877（IPCP）。
+- **SSTP 状態機械（`serve::run_session`）**: 確立後の制御メッセージを規格どおり処理。Echo Request→Echo Response（属性なし）、Call Disconnect→Call Disconnect Ack 送信後クローズ、Call Abort→クローズ、Call Connected/Connect Request/Ack/Nak/Disconnect Ack 等の状態違反→Call Abort（Status Info=UNACCEPTED_FRAME_RECEIVED）送信後クローズ（fail-closed）。Call Connected 重複も状態違反として Abort。`sstp::validate_message` を全メッセージ種別に厳格化（Echo/DisconnectAck は属性 0、Abort/Disconnect は Status Info のみ 0/1）。
+- **SSTP キープアライブ（Hello Timer）**: `limits.sstp_hello_interval_sec`（既定 60、0 で無効）後に Echo Request を送信、応答が `limits.sstp_echo_timeout_sec`（既定 30）以内に無ければクローズ。設定は `[limits]` に追加（AGENTS §7.1 の暫定スキーマの範囲内、既定値は後方互換）。
+- **PPP LCP 状態機械（`serve::lcp_negotiate`）**: サーバ ConfigReq に MRU・Auth-Protocol(MS-CHAPv2)・Magic Number を広告。クライアント ConfigReq は全オプション検査のうえ Ack（未対応オプションは Configure-Reject、非 MS-CHAPv2 認証は Configure-Nak、0/重複 MRU も Reject/Nak）。自 ConfigReq は Ack 内容一致で成立、Nak/Reject は有限再送（`MAX_CONF_RETRY=8`）または AuthProto 拒否で失敗。Terminate→Terminate Ack＋失敗、Echo→Echo Reply、Code/Protocol-Reject は失敗、Magic Number ループ検出、未知 LCP コードは Code-Reject。
+- **PPP 非対応プロトコル**: CCP(0x80FD)・IPv6CP(0x8057) を LCP Protocol-Reject で拒否（交渉中・確立後とも）。確立後に IPv4(0x0021) 以外で未知プロトコルが来たらクローズ。
+- **PPP IPCP（`serve::ipcp_negotiate`）**: 双方 Configure、DNS 種別未設定は Reject・値誤り/0 は Nak、予約 IP 一致で Ack、Terminate→Terminate Ack＋失敗、Code-Reject 失敗。
+- **データパス安全性**: `network_ready` の論理積を維持。確立後の再交渉（LCP ConfigReq）・Terminate・未知プロトコル・状態違反で即座にデータパスを閉じる（`gate.close()`→Router 解除→NAT/writer 回収→IP 予約解放の既存 teardown）。認証前・IPCP 成立前の IPv4 はネゴシエーションループで無視され転送されない。
+- **構造変更**: `run_session` のライタ入力を「完全な SSTP フレーム」に変更し、Router/NAT からの PPP フレームを run_session 経由で build_data して制御フレームと一本化（単一ライタで順序保証）。`usernet::spawn`/`router.register` への `tx` は PPP フレーム通道のまま。
+- **試験 `tests/sstp_ppp_control.rs` 20件（host/musl PASS）**: `sstp_echo_request_is_answered`, `sstp_call_disconnect_is_acked_and_closes`, `sstp_call_abort_closes`, `sstp_unexpected_control_triggers_abort`, `sstp_duplicate_call_connected_triggers_abort`, `sstp_keepalive_sends_echo_and_detects_timeout`, `lcp_echo_request_is_answered_after_open`, `lcp_terminate_is_acked_and_closes`, `lcp_renegotiation_closes_data_path`, `ccp_and_ipv6cp_are_protocol_rejected_and_session_survives`, `lcp_unsupported_option_is_rejected`, `lcp_wrong_auth_protocol_is_nakd`, `lcp_terminate_during_negotiation_is_acked`, `lcp_echo_during_negotiation_is_answered`, `lcp_wrong_identifier_is_ignored_then_correct_ack_opens`, `lcp_duplicate_config_req_is_idempotently_acked`, `lcp_auth_protocol_reject_fails_negotiation`, `ipv4_before_ipcp_is_not_forwarded_but_after_is`, `data_frame_with_bogus_protocol_closes`, `data_path_closed_on_disconnect_releases_ip_for_reuse`。sstp 単体に属性規則・Status Info レイアウト試験を追加。共通ヘルパ `connect`/`finish_handshake`/`send_ctrl`/`try_read_raw`/`try_read_ctrl`/`try_read_ppp`/`setup_hello` を `tests/common/mod.rs` に追加。
+- 実測: host `cargo test` ok（lib 101 + sstp_ppp_control 20 + 他）、musl `cargo test` ok、clippy -D warnings clean（default）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,285,952 bytes sha256 8cb1b80b…ef6、phase0 11/11・phase1 3/3、fault-injection 6件 PASS。
+- **PENDING（次工程 R08c-2）**: 認証試行制限・未認証接続数制限、TLS 世代分離の完全版（接続毎期限評価・再開分離）、T09 のタスク数直接計測・ライタ書込停止の直接試験、T10 全条件、Windows 実機相互運用（BLOCKED）。
 
 ## 5. 未検証・BLOCKED
 

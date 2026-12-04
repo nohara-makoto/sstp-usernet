@@ -67,6 +67,64 @@ pub async fn read_ctrl(tls: &mut Client) -> ControlPacket {
     }
 }
 
+/// Send an SSTP control packet with the given message type and attributes.
+pub async fn send_ctrl(tls: &mut Client, msg_type: MessageType, attrs: &[Attribute]) {
+    let pkt = build_control(msg_type, attrs).unwrap();
+    tls.write_all(&pkt).await.unwrap();
+    tls.flush().await.unwrap();
+}
+
+/// Read one raw SSTP frame with a timeout. Returns `None` on timeout/EOF.
+pub async fn try_read_raw(tls: &mut Client, secs: u64) -> Option<(Vec<u8>, bool)> {
+    let mut hdr = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(secs), tls.read_exact(&mut hdr))
+        .await
+        .ok()?
+        .ok()?;
+    let len = (u16::from_be_bytes([hdr[2], hdr[3]]) & 0x0FFF) as usize;
+    if len < 4 {
+        return None;
+    }
+    let mut rest = vec![0u8; len - 4];
+    tokio::time::timeout(Duration::from_secs(secs), tls.read_exact(&mut rest))
+        .await
+        .ok()?
+        .ok()?;
+    let mut raw = hdr.to_vec();
+    raw.extend_from_slice(&rest);
+    Some((raw, hdr[1] & 0x01 != 0))
+}
+
+/// Read one control packet with a timeout. Returns `None` on timeout/EOF or if
+/// the next frame is a data packet.
+pub async fn try_read_ctrl(tls: &mut Client, secs: u64) -> Option<ControlPacket> {
+    let (raw, ctl) = try_read_raw(tls, secs).await?;
+    if !ctl {
+        return None;
+    }
+    let (f, _) = parse_frame(&raw).ok()?;
+    match f {
+        Frame::Control(c) => Some(c),
+        _ => None,
+    }
+}
+
+/// Read one data packet (PPP frame) with a timeout. Returns `None` on
+/// timeout/EOF or if the next frame is a control packet.
+pub async fn try_read_ppp(tls: &mut Client, secs: u64) -> Option<(u16, Vec<u8>)> {
+    let (raw, ctl) = try_read_raw(tls, secs).await?;
+    if ctl {
+        return None;
+    }
+    let (f, _) = parse_frame(&raw).ok()?;
+    let d = match f {
+        Frame::Data(d) => d,
+        _ => return None,
+    };
+    let (proto, pl) = p::split(&d).ok()?;
+    Some((proto, pl.to_vec()))
+}
+
 pub async fn send_data(tls: &mut Client, ppp: &[u8]) {
     let pkt = build_data(ppp).unwrap();
     tls.write_all(&pkt).await.unwrap();
@@ -190,6 +248,27 @@ pub async fn setup_mru_udp(
     .await
 }
 
+/// Override `server.max_clients` and the SSTP keepalive timings
+/// (`limits.sstp_hello_interval_sec`, `limits.sstp_echo_timeout_sec`).
+pub async fn setup_hello(
+    max_clients: usize,
+    hello_interval_sec: usize,
+    echo_timeout_sec: usize,
+    external_access: bool,
+    allow_cidrs: &[&str],
+) -> (Env, ServerHandle) {
+    setup_patch(
+        &[
+            ("max_clients", max_clients),
+            ("sstp_hello_interval_sec", hello_interval_sec),
+            ("sstp_echo_timeout_sec", echo_timeout_sec),
+        ],
+        external_access,
+        allow_cidrs,
+    )
+    .await
+}
+
 async fn setup_patch(
     overrides: &[(&str, usize)],
     external_access: bool,
@@ -255,19 +334,10 @@ async fn setup_patch(
     )
 }
 
-pub async fn handshake(env: &Env, username: &str, password: &str) -> (Client, Ipv4Addr) {
-    handshake_with_mru(env, username, password, None).await
-}
-
-/// Like [`handshake`], but advertises a specific PPP LCP receive MRU (option
-/// type 1) in the client's Configure-Request. `None` sends no MRU option (the
-/// server then applies its RFC 1661 default of 1500 for the peer receive MRU).
-pub async fn handshake_with_mru(
-    env: &Env,
-    username: &str,
-    password: &str,
-    mru: Option<u16>,
-) -> (Client, Ipv4Addr) {
+/// Connect through TCP + TLS (normal verification) + HTTP 200 + Call Connect
+/// Request/Ack. Returns the TLS client, the server leaf certificate DER, and the
+/// 32-byte nonce. Does NOT start LCP — the caller drives PPP.
+pub async fn connect(env: &Env) -> (Client, Vec<u8>, [u8; 32]) {
     let ca = std::fs::read(&env.ca).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(ca)).unwrap();
@@ -287,7 +357,6 @@ pub async fn handshake_with_mru(
         .unwrap()
         .as_ref()
         .to_vec();
-
     let head = b"SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1\r\nHost: localhost\r\nContent-Length: 18446744073709551615\r\n\r\n";
     tls.write_all(head).await.unwrap();
     tls.flush().await.unwrap();
@@ -311,8 +380,38 @@ pub async fn handshake_with_mru(
     tls.flush().await.unwrap();
     let ack = read_ctrl(&mut tls).await;
     let nonce: [u8; 32] = ack.attributes[0].value[4..36].try_into().unwrap();
+    (tls, leaf, nonce)
+}
 
-    let (_p1, lcp1d) = read_ppp(&mut tls).await;
+pub async fn handshake(env: &Env, username: &str, password: &str) -> (Client, Ipv4Addr) {
+    handshake_with_mru(env, username, password, None).await
+}
+
+/// Like [`handshake`], but advertises a specific PPP LCP receive MRU (option
+/// type 1) in the client's Configure-Request. `None` sends no MRU option (the
+/// server then applies its RFC 1661 default of 1500 for the peer receive MRU).
+pub async fn handshake_with_mru(
+    env: &Env,
+    username: &str,
+    password: &str,
+    mru: Option<u16>,
+) -> (Client, Ipv4Addr) {
+    let (mut tls, leaf, nonce) = connect(env).await;
+    let assigned = finish_handshake(&mut tls, &leaf, nonce, username, password, mru).await;
+    (tls, assigned)
+}
+
+/// Drive LCP -> MS-CHAPv2 -> Call Connected (Crypto Binding) -> IPCP on an
+/// already-connected client (after [`connect`]). Returns the assigned IP.
+pub async fn finish_handshake(
+    tls: &mut Client,
+    leaf: &[u8],
+    nonce: [u8; 32],
+    username: &str,
+    password: &str,
+    mru: Option<u16>,
+) -> Ipv4Addr {
+    let (_p1, lcp1d) = read_ppp(tls).await;
     let lcp1 = p::parse_lcp(&lcp1d).unwrap();
     // Advertise our receive MRU (option type 1) when requested.
     let lcp_opts: Vec<u8> = match mru {
@@ -324,16 +423,16 @@ pub async fn handshake_with_mru(
         None => Vec::new(),
     };
     send_data(
-        &mut tls,
+        tls,
         &ppp(
             p::PROTO_LCP,
             &p::build_lcp(p::LcpCode::ConfigureRequest as u8, 9, &lcp_opts).unwrap(),
         ),
     )
     .await;
-    let (_p2, _ld) = read_ppp(&mut tls).await;
+    let (_p2, _ld) = read_ppp(tls).await;
     send_data(
-        &mut tls,
+        tls,
         &ppp(
             p::PROTO_LCP,
             &p::build_lcp(p::LcpCode::ConfigureAck as u8, lcp1.id, &lcp1.data).unwrap(),
@@ -341,7 +440,7 @@ pub async fn handshake_with_mru(
     )
     .await;
 
-    let (cp, cpay) = read_ppp(&mut tls).await;
+    let (cp, cpay) = read_ppp(tls).await;
     assert_eq!(cp, p::PROTO_CHAP);
     let (sid, sch) = match p::parse_chap(&cpay).unwrap() {
         p::Chap::ChallengeResponse(c) => (c.id, c.value[0..16].try_into().unwrap()),
@@ -361,8 +460,8 @@ pub async fn handshake_with_mru(
     resp.extend_from_slice(username.as_bytes());
     let n = resp.len() as u16;
     resp[2..4].copy_from_slice(&n.to_be_bytes());
-    send_data(&mut tls, &ppp(p::PROTO_CHAP, &resp)).await;
-    let (sp, spay) = read_ppp(&mut tls).await;
+    send_data(tls, &ppp(p::PROTO_CHAP, &resp)).await;
+    let (sp, spay) = read_ppp(tls).await;
     assert_eq!(sp, p::PROTO_CHAP);
     assert!(
         matches!(p::parse_chap(&spay).unwrap(), p::Chap::Message(m) if m.code == p::CHAP_SUCCESS)
@@ -371,7 +470,7 @@ pub async fn handshake_with_mru(
     let pwh = nt_password_hash_hash(&nt);
     let master = mppe::master_key(&pwh, &ntr);
     let hlak = mppe::client_hlak(&master).unwrap();
-    let cert_hash = sstp_usernet::tls::sha256(&leaf);
+    let cert_hash = sstp_usernet::tls::sha256(leaf);
     let mut cb = Vec::new();
     cb.extend_from_slice(&2u32.to_be_bytes());
     cb.extend_from_slice(&nonce);
@@ -391,11 +490,11 @@ pub async fn handshake_with_mru(
     tls.write_all(&cc).await.unwrap();
     tls.flush().await.unwrap();
 
-    let (ip1, ip1d) = read_ppp(&mut tls).await;
+    let (ip1, ip1d) = read_ppp(tls).await;
     assert_eq!(ip1, p::PROTO_IPCP);
     let ipcp1 = p::parse_ipcp_configure(&ip1d).unwrap();
     send_data(
-        &mut tls,
+        tls,
         &ppp(
             p::PROTO_IPCP,
             &p::build_ipcp_ack(ipcp1.id, &ipcp1.options).unwrap(),
@@ -403,14 +502,14 @@ pub async fn handshake_with_mru(
     )
     .await;
     send_data(
-        &mut tls,
+        tls,
         &ppp(
             p::PROTO_IPCP,
             &p::build_ipcp_request(7, &[(p::IPCP_OPT_IP_ADDRESS, vec![0, 0, 0, 0])]).unwrap(),
         ),
     )
     .await;
-    let (pn, pnd) = read_ppp(&mut tls).await;
+    let (pn, pnd) = read_ppp(tls).await;
     assert_eq!(pn, p::PROTO_IPCP);
     let nak = p::parse_ipcp_configure(&pnd).unwrap();
     assert_eq!(nak.code, p::IPCP_NAK);
@@ -424,7 +523,7 @@ pub async fn handshake_with_mru(
         .unwrap();
     let assigned = Ipv4Addr::from(a4);
     send_data(
-        &mut tls,
+        tls,
         &ppp(
             p::PROTO_IPCP,
             &p::build_ipcp_request(8, &[(p::IPCP_OPT_IP_ADDRESS, assigned.octets().to_vec())])
@@ -432,10 +531,10 @@ pub async fn handshake_with_mru(
         ),
     )
     .await;
-    let (pa, pad) = read_ppp(&mut tls).await;
+    let (pa, pad) = read_ppp(tls).await;
     assert_eq!(pa, p::PROTO_IPCP);
     assert_eq!(p::parse_ipcp_configure(&pad).unwrap().code, p::IPCP_ACK);
-    (tls, assigned)
+    assigned
 }
 
 pub fn ipv4_udp_ext(src: Ipv4Addr, dst: Ipv4Addr, dport: u16, ttl: u8, payload: &[u8]) -> Vec<u8> {

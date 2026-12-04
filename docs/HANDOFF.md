@@ -1,10 +1,10 @@
 # sstp-usernet — 開発引き継ぎ文書 (HANDOFF)
 
 - 作成: 2026-12-04（第1開発セッション終了時）
-- 更新: 2026-12-04（第3開発セッション終了時。R08a〜R08b-2a 完了。基準コミット `65e7014`）
+- 更新: 2026-12-04（第4開発セッション終了時。R08c-1 完了。基準コミットは R08c-1）
 - 対象: v0.1（`AGENTS.md`）。**v0.1 は未完了**。
-- 次: 第4セッションは **R08c-1（SSTP/PPP 状態機械と制御メッセージ）** から再開する。
-- 状態: 第3セッションは R08b-2a で終了。TCP FIN/half-close/connect timeout（R08a）、双方向 MRU/MTU/UDP 境界（R08b-1）、異常終了伝播・タスク所有権・資源回収（R08b-2）とその独立レビュー反映（R08b-2a）を実証。v0.1 は未完了。
+- 次: 第5セッションは **R08c-2（認証試行制限・未認証接続数制限・TLS 世代管理）** から再開する。
+- 状態: 第4セッションは R08c-1 で終了。SSTP/PPP 制御状態機械（Call Connected/Abort/Disconnect/Echo、LCP Terminate/Echo/Code-Reject/Protocol-Reject、Identifier/再送/重複、キープアライブ）とデータパス安全（再交渉・終了時の即時閉鎖）を実装・試験。v0.1 は未完了。
 
 ## 1. プロジェクトの目的と設計原則
 
@@ -34,7 +34,7 @@ Windows SSTP client
 タスク所有構造（R07b2〜R08b-2a で確立）:
 - **サーバ側**: 単一 `supervisor()` が 1 つの `JoinSet<u64>` と `task_to_session: HashMap<task::Id,u64>` で全接続タスクを所有。select に `join_next_with_id()`（`if !set.is_empty()` で busy loop 回避）を置き常時回収。正常終了は `Ok((task_id,session_id))` で meta 除去、panic/abort は `Err(JoinError).id()` と `task_to_session` で SessionMeta を回収。停止は accept 停止→全 session に closing+notify→`SHUTDOWN_GRACE` で `join_next` ドレイン（残り abort）。`ServerHandle` は `Drop` で abort、`shutdown()/wait()` は take した `JoinHandle` を `AbortOnDrop` で包み await 中キャンセルでも supervisor を abort（detach 防止）、`SUPERVISOR_HARD` 期限付き。
 - **セッション側 (`Usernet`)**: `watch` 協調停止を全マネージャへ配布。base タスクは `spawn_base` で `AssertUnwindSafe(fut).catch_unwind()` に包み、通常停止 `Ok(Ok(()))` のみ非 fatal、異常終了 `Ok(Err(()))`・panic `Err(_)` を `fatal` チャンネルで通知。各マネージャは停止時に自らの子 `JoinSet` を `abort_and_join`（全子タスク回収確認時のみ `true`、期限超過は `false`）してから return。`Usernet::shutdown` は `shutdown_result: Option<bool>` で初回結果を保持し再呼び出し時に同一結果を返す（未確認を成功で上書きしない）。停止要求（watch `send(true)`）と停止完了（supervisor future 完了）を区別。
-- **PPP writer**: `AbortOnDrop<JoinHandle>` で親タスクのキャンセル・panic 時も writer を abort。`WRITE_TIMEOUT`（10s）で write/flush に期限。`run_session` の select が writer 完了を監視して reader 待ちを解除（二重 poll 防止に `writer_finished` フラグ）。
+- **PPP writer**: `AbortOnDrop<JoinHandle>` で親タスクのキャンセル・panic 時も writer を abort。`WRITE_TIMEOUT`（10s）で write/flush に期限。`run_session` の select が writer 完了を監視して reader 待ちを解除（二重 poll 防止に `writer_finished` フラグ）。R08c-1 でライタ入力を「完全な SSTP フレーム」に変更し、Router/NAT からの PPP フレームと SSTP 制御フレーム（Echo/Disconnect Ack/Abort/Protocol-Reject）を run_session 経由で単一ライタに集約（順序保証）。SSTP キープアライブ（Hello Timer、`limits.sstp_hello_interval_sec`/`sstp_echo_timeout_sec`）を select に追加。
 - **終了順序（run_session）**: ① `gate.close()`（共有 closing）② `drop(reg)`（Router 解除・配送停止・router tx 破棄）③ `nat.shutdown(2s)`（NAT 全タスク・外部OSソケット回収、未確認は debug ログ）④ writer を 2s 期限で停止・回収 ⑤ `drop(reservation)`（仮想IP・session id 解放）。各段有界。
 - **TCP (R07c)**: セッション単位 `Semaphore(max_tcp_per_client)` を `try_acquire_owned` で非ブロッキング取得。`OwnedSemaphorePermit` を中継タスクが生存期間中保持し、成功/失敗/異常/abort で RAII 解放。超過時は仮想 `TcpStream` を `drop`。`tcp_relay` は `pending`→ループ先頭で `spawn`、select は `tcp.next`/`children.join_next`（`if has_children`）/`stop`。`tcp_conn` の接続期限は `limits.connect_timeout_sec`、`copy_bidirectional` の `Err` は呼び出し側で `debug` ログ（個別フロー失敗でセッション全体は終了しない）。`abort_and_join` の成否を `Result` で返し、未確認は fatal 扱い。
 - **UDP (R07d/R08b-2a)**: セッション単位フローテーブル。1 フロー = 1 OS UDP ソケット＋1 所有タスク（並行 recv なし）。キー `(client src, external dst)`。フローは世代ID・有界送信キュー・connected ソケット・最終通信時刻を持つ。UDP Manager は `task_to_flow: HashMap<task::Id,(FlowKey,generation)>` を持ち、正常 `Ok((id,end))`・panic/abort `Err(JoinError).id()` いずれでも世代チェック付きで FlowEntry を retire（旧世代で新世代を削除しない）。UDP writer の panic（`writer_id` 一致）は基盤異常（fatal 即時伝播）、個別フローの panic は当該フローのみ終了（枠再利用）。送受信キューとも Full＝当該データグラムのみ破棄（フロー維持）/Closed＝フロー終了。受信バッファ `payload_max+1` で切り詰め検出、超過は配送しない。`max_udp_per_client` は同時フロー上限、超過拒否・既存継続・idle 回収・枠再利用。OS ソケット生成直前/直後で stop 再確認、生成前に ACL 検査。
@@ -75,7 +75,7 @@ Windows SSTP client
 - セッション終了・全タスク所有権: **PASS（部分）** — `tests/session_teardown.rs` 9件＋`tests/teardown_cancel.rs` 2件＋fault-injection 6件で、supervisor 常時回収・JoinError メタ回収（SessionMeta＋UDP FlowEntry）・base タスク異常/panic 伝播・UDP writer 即時伝播・`ServerHandle` キャンセル安全・終了結果の正確な集約を実証。**PENDING**: トキオタスク数の直接計測、ライタ書込停止の直接試験、Manager 子回収未確認の `Usernet::shutdown` 結果への伝播、Supervisor `abort_all` 後の join 確認（§9）。
 - TCP FIN/half-close・connect timeout: **PASS**（R08a。`tests/tcp_close.rs` 5件）。
 - 双方向 MRU・宛先 MRU・SSTP 最大フレーム長整合: **PASS**（R08b-1。`MruSet`・Router 毎 `recv_mru`・MTU-28・4089。`tests/mru_mtu.rs` 6件＋router 単体3件）。
-- SSTP/PPP 制御（Echo/Disconnect/Abort/LCP Terminate の完全版）: **PENDING（一部のみ）**。
+- SSTP/PPP 制御（Echo/Disconnect/Abort/LCP Terminate/Echo/Code-Reject/Protocol-Reject、Identifier/再送/重複、キープアライブ）: **PASS（R08c-1）**（`tests/sstp_ppp_control.rs` 20件、host/musl）。
 - 認証試行制限・未認証接続数制限: **PENDING（未実装）**。
 - TLS 世代分離の完全版（接続毎期限評価・再開分離）: **PENDING（主要部 PASS）**。
 - 外部 ICMP Echo: **PENDING（未実装）**。
@@ -87,7 +87,7 @@ Windows SSTP client
 
 R07a〜R08b-2a で解決済みの項目は §2・§3 に反映済み。ここには残課題のみを記す。
 
-- **SSTP/PPP 制御**: Echo/Disconnect/Abort/LCP Terminate 等の一部のみ（R08c-1）。
+- **SSTP/PPP 制御**: 完了（R08c-1）。
 - **認証試行制限・未認証接続数制限**: 未実装（送信元IP依存の SNI プロキシ経由でも機能する方式が必要、R08c-2）。
 - **TLS 世代管理残**: 期限切れ新規拒否の接続毎評価・セッション再開分離の完全版（R08c-2）。
 - **外部 ICMP Echo**: 未実装（R08d）。
@@ -139,14 +139,14 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 - `SSTP_FAULT_SLOW_WRITER=alice`: UDP writer を遅延させ応答キュー Full を誘発（フロー維持）。
 - 6試験: `panic_user_is_reaped_and_server_survives`, `runner_death_closes_only_that_session`, `base_panic_closes_only_that_session`, `udp_writer_panic_closes_only_that_session`, `udp_flow_panic_reuses_slot_and_bob_continues`, `udp_response_full_keeps_flow`。
 
-### 最新ビルド実測（基準コミット `65e7014`）
+### 最新ビルド実測（基準コミット R08c-1）
 - release バイナリ: `target/x86_64-unknown-linux-musl/release/sstp-usernet`
-- サイズ: **7,257,280 bytes**
-- SHA-256: **`1802508f9d4a35e3ecaf7bebeef37245279b6e0610f10bf8e7860b6d364f0a03`**（R08b-2a）
-- 形式: ELF 64-bit LSB pie executable, x86-64, static-pie linked, stripped
+- サイズ: **7,285,952 bytes**
+- SHA-256: **`8cb1b80b059e716a5c073d7fc2ca555474b581209ee438dd6cfb8cc435021ef6`**（R08c-1）
+- 形式: ELF 64-bit LSB pie executable, static-pie linked, stripped
 - PT_INTERP: なし / DT_NEEDED: なし
-- `phase0-selftest` 11/11 PASS, `phase1-poc` 3/3 PASS
-- 直近の基準 SHA: R08b-2 `b9efdb08…4969` / R08b-1 `90e82850…ef28` / R08a `b19c0349…e5da`
+- `phase0-selftest` 11/11・`phase1-poc` 3/3 PASS
+- 直近の基準 SHA: R08b-2a `1802508f…0a03` / R08b-2 `b9efdb08…4969` / R08b-1 `90e82850…ef28`
 
 ## 7. 参照先
 
@@ -155,14 +155,12 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 - netstack-smoltcp upstream `examples/forward.rs`（`handle_inbound_stream`）
 - `Cargo.lock` 固定依存（rustls 0.23.48, netstack-smoltcp 0.2.5, smoltcp 0.14.0, socket2 0.6.5, rcgen 0.14.10, tokio 1.54.1 等）
 - 主要コミット: `7304579`(P0) `1d1669f`(P1) `2eda83c`(P2) `80d5485`(R04c) `fb234ca`(P4a) `af393a4`(R06c) `5124cd8`(R06e) `32bb390`(R07a) `6439f1d`(R07b) `7c4591b`(R07b2) `7a72589`(R07c) `4014e19`(R07d) `a259eaa`(R08b-1) `cefad23`(R08b-2) `65e7014`(R08b-2a)
-- 試験ファイル: `tests/phase0_link.rs`, `tests/phase1_poc.rs`, `tests/phase2_auth.rs`, `tests/ppp_neg.rs`, `tests/serve_handshake.rs`, `tests/router_integration.rs`, `tests/usernet_integration.rs`, `tests/session_teardown.rs`, `tests/tcp_flow_limit.rs`, `tests/tcp_close.rs`, `tests/mru_mtu.rs`, `tests/teardown_cancel.rs`, `tests/fault_injection.rs`(feature), `tests/udp_flow_limit.rs`（共通ヘルパ `tests/common/mod.rs`）
+- 試験ファイル: `tests/phase0_link.rs`, `tests/phase1_poc.rs`, `tests/phase2_auth.rs`, `tests/ppp_neg.rs`, `tests/serve_handshake.rs`, `tests/router_integration.rs`, `tests/usernet_integration.rs`, `tests/session_teardown.rs`, `tests/tcp_flow_limit.rs`, `tests/tcp_close.rs`, `tests/mru_mtu.rs`, `tests/teardown_cancel.rs`, `tests/sstp_ppp_control.rs`, `tests/fault_injection.rs`(feature), `tests/udp_flow_limit.rs`（共通ヘルパ `tests/common/mod.rs`）
 
-## 8. 第4セッションの作業順序
+## 8. 第5セッションの作業順序
 
-各作業は合格条件を満たすまで次へ進まない。未達は PENDING/BLOCKED として `docs/TEST_MATRIX.md` に記録。T07/T09/T10 は全体を PASS に変更しない（部分PASSのまま、全条件充足時のみ更新）。**第3セッションで完了した R08a/R08b-1/R08b-2/R08b-2a は再掲しない**（§3 参照）。
+各作業は合格条件を満たすまで次へ進まない。未達は PENDING/BLOCKED として `docs/TEST_MATRIX.md` に記録。T07/T09/T10 は全体を PASS に変更しない（部分PASSのまま、全条件充足時のみ更新）。**第3セッションで完了した R08a/R08b-1/R08b-2/R08b-2a と第4セッションで完了した R08c-1 は再掲しない**（§3 参照）。
 
-- **R08c-1: SSTP/PPP 状態機械と制御メッセージ**
-  - SSTP Call Connected/Abort/Disconnect/Echo の完全な状態機械、PPP LCP Terminate/Echo、Code-Reject/Protocol-Reject、再送・タイマー、状態順序違反の拒否（T04 の完全版）。
 - **R08c-2: 認証試行制限・未認証接続数制限・TLS 世代管理**
   - 認証試行制限（ユーザー名＋全体制限、送信元IP非依存）、未認証接続数・キュー上限、TLS 世代分離の完全版（接続毎期限評価・再開分離）（T10/T27〜T30）。
 - **R08d: 外部 ICMP Echo と利用不可環境での縮退**
@@ -173,7 +171,7 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 
 ## 9. 独立レビューによる追加残課題（未達）
 
-以下は第3セッションの独立レビューで未達として記録されたもの。R08c 以降で扱う。T09 は全条件充足まで部分PASSを維持する。
+以下は第3セッションの独立レビューで未達として記録されたもの。R08c-2 以降で扱う。T09 は全条件充足まで部分PASSを維持する。
 
 1. **Manager 配下の子タスク回収未確認を `Usernet::shutdown` の結果まで伝播する**: マネージャの `abort_and_join` が `false`（未確認）の場合に、その結果を `Usernet::shutdown` の戻り値まで確実に伝播させる（現状はマネージャ内 `Result` で保持するが、トップ集約の試験が未）。
 2. **Supervisor の `abort_all` 後の join 確認**: 停止期限超過で `abort_all` した後の残タスク join 確認を明示的に試験する。

@@ -135,6 +135,14 @@ pub struct Limits {
     pub connect_timeout_sec: u64,
     #[serde(default = "default_30")]
     pub handshake_timeout_sec: u64,
+    /// SSTP keepalive: send an Echo Request after this many seconds of
+    /// inactivity (MS-SSTP Hello Timer). 0 disables server-initiated echo.
+    #[serde(default = "default_60")]
+    pub sstp_hello_interval_sec: u64,
+    /// Close the session if no SSTP packet arrives within this many seconds
+    /// after an Echo Request was sent. 0 disables dead-peer detection.
+    #[serde(default = "default_30")]
+    pub sstp_echo_timeout_sec: u64,
 }
 
 fn default_128() -> usize {
@@ -167,6 +175,8 @@ impl Default for Limits {
             udp_idle_timeout_sec: 60,
             connect_timeout_sec: 10,
             handshake_timeout_sec: 30,
+            sstp_hello_interval_sec: 60,
+            sstp_echo_timeout_sec: 30,
         }
     }
 }

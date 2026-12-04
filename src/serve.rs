@@ -480,7 +480,10 @@ async fn run_session(
     }
     let sid = reservation.session_id();
     let ip = reservation.ip;
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
+    // PPP frames produced by the router (internal) and the NAT (external
+    // responses) are funnelled through run_session so they can be interleaved
+    // with SSTP control frames on the single writer.
+    let (ppp_tx, mut ppp_rx) = mpsc::channel::<Vec<u8>>(64);
     let acl = Arc::new(crate::acl::Acl::new(cfg)?);
     // External relay is only available when `external_access` is enabled. When
     // disabled, no NAT (and therefore no external OS socket) is ever created.
@@ -504,7 +507,7 @@ async fn run_session(
         Some(crate::usernet::spawn(
             cfg,
             acl.clone(),
-            tx.clone(),
+            ppp_tx.clone(),
             mru.local_recv_mru,
             mru.peer_recv_mru,
             fault,
@@ -517,13 +520,14 @@ async fn run_session(
     let mut nat_fatal = nat.as_ref().map(|n| n.fatal_receiver());
     // The router enforces this session's advertised receive MRU (peer_recv_mru)
     // on every packet delivered to it.
-    let reg = router.register(sid, ip, mru.peer_recv_mru, tx)?;
+    let reg = router.register(sid, ip, mru.peer_recv_mru, ppp_tx)?;
+    // run_session -> writer: fully built SSTP frames (data or control).
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(64);
     let (mut rh, mut wh) = tokio::io::split(tls);
     let mut writer = AbortOnDrop(tokio::spawn(async move {
-        while let Some(ppp) = rx.recv().await {
-            let pkt = crate::sstp::build_data(&ppp)?;
+        while let Some(frame) = out_rx.recv().await {
             // Finite deadline so a stalled write cannot block teardown forever.
-            tokio::time::timeout(WRITE_TIMEOUT, wh.write_all(&pkt))
+            tokio::time::timeout(WRITE_TIMEOUT, wh.write_all(&frame))
                 .await
                 .map_err(|_| "write timeout".to_string())?
                 .map_err(|e| format!("write: {e}"))?;
@@ -536,6 +540,11 @@ async fn run_session(
     }));
     let mut buf = buf;
     let mut writer_finished = false;
+    // SSTP keepalive (MS-SSTP Hello Timer). A 0 interval disables it.
+    let hello_interval = Duration::from_secs(cfg.raw.limits.sstp_hello_interval_sec);
+    let echo_timeout = Duration::from_secs(cfg.raw.limits.sstp_echo_timeout_sec.max(1));
+    let mut next_hello = tokio::time::Instant::now() + hello_interval;
+    let mut awaiting_echo = false;
     let res = loop {
         // Server-requested shutdown: stop promptly without waiting for input.
         if !gate.network_ready() {
@@ -561,45 +570,163 @@ async fn run_session(
             } => {
                 break Err("nat fatal".into());
             }
+            // Keepalive: send an Echo Request when idle, or close on timeout.
+            _ = tokio::time::sleep_until(next_hello), if hello_interval > Duration::ZERO => {
+                if awaiting_echo {
+                    break Err("sstp echo timeout".into());
+                }
+                let req = crate::sstp::build_control(MessageType::EchoRequest, &[])?;
+                if out_tx.send(req).await.is_err() {
+                    break Err("writer gone".into());
+                }
+                awaiting_echo = true;
+                next_hello = tokio::time::Instant::now() + echo_timeout;
+            }
+            // Outbound PPP frame from the router or NAT: wrap and forward.
+            ppp_frame = ppp_rx.recv() => {
+                match ppp_frame {
+                    Some(p) => {
+                        let frame = crate::sstp::build_data(&p)?;
+                        if out_tx.send(frame).await.is_err() {
+                            break Err("writer gone".into());
+                        }
+                    }
+                    None => break Ok(()),
+                }
+            }
             r = read_frame_async(&mut rh, &mut buf) => {
                 let (frame, consumed) = match r {
                     Ok(v) => v,
                     Err(e) => break Err(e),
                 };
                 buf.drain(..consumed);
+                // Any received frame counts as activity for the keepalive.
+                awaiting_echo = false;
+                next_hello = tokio::time::Instant::now() + hello_interval;
                 match frame {
-                    Frame::Data(ppp) => {
-                        // Single classification path: Internal (already
-                        // delivered), Dropped (invalid/unassigned/spoof/
-                        // c2c-off), or a fully validated External destination.
-                        // Only External may reach the NAT, only if the egress
-                        // ACL also permits it and the session is still ready.
-                        match router.route(sid, &ppp) {
-                            crate::router::Route::Internal
-                            | crate::router::Route::Dropped => {}
-                            crate::router::Route::External { dst, ipv4 } => {
-                                if gate.network_ready() {
-                                    if let Some(nat) = &nat {
-                                        if acl.is_external_allowed(dst) {
-                                            // Non-blocking: a full inject queue
-                                            // must not stall termination.
-                                            if let Err(e) = nat.inject(ipv4) {
-                                                tracing::debug!("nat inject: {e}");
+                    Frame::Data(data) => {
+                        let (proto, payload) = match crate::ppp::split(&data) {
+                            Ok(v) => v,
+                            Err(_) => continue,
+                        };
+                        match proto {
+                            crate::ppp::PROTO_IPV4 => {
+                                // Single classification path: Internal (already
+                                // delivered), Dropped (invalid/unassigned/spoof/
+                                // c2c-off), or a fully validated External dest.
+                                // Only External may reach the NAT, only if the
+                                // egress ACL also permits it and we are ready.
+                                match router.route(sid, &data) {
+                                    crate::router::Route::Internal
+                                    | crate::router::Route::Dropped => {}
+                                    crate::router::Route::External { dst, ipv4 } => {
+                                        if gate.network_ready() {
+                                            if let Some(nat) = &nat {
+                                                if acl.is_external_allowed(dst) {
+                                                    if let Err(e) = nat.inject(ipv4) {
+                                                        tracing::debug!("nat inject: {e}");
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
+                            crate::ppp::PROTO_LCP => {
+                                let l = match crate::ppp::parse_lcp(payload) {
+                                    Ok(l) => l,
+                                    Err(_) => break Err("bad LCP frame after open".into()),
+                                };
+                                let code = l.code;
+                                if code == crate::ppp::LcpCode::EchoRequest as u8 {
+                                    let reply = crate::ppp::build_lcp(
+                                        crate::ppp::LcpCode::EchoReply as u8,
+                                        l.id,
+                                        &l.data,
+                                    )?;
+                                    let frame = crate::sstp::build_data(&ppp(
+                                        crate::ppp::PROTO_LCP,
+                                        &reply,
+                                    ))?;
+                                    if out_tx.send(frame).await.is_err() {
+                                        break Err("writer gone".into());
+                                    }
+                                } else if code == crate::ppp::LcpCode::TerminateRequest as u8 {
+                                    let ack = crate::ppp::build_lcp(
+                                        crate::ppp::LcpCode::TerminateAck as u8,
+                                        l.id,
+                                        &[],
+                                    )?;
+                                    let frame = crate::sstp::build_data(&ppp(
+                                        crate::ppp::PROTO_LCP,
+                                        &ack,
+                                    ))?;
+                                    let _ = out_tx.send(frame).await;
+                                    break Ok(());
+                                } else {
+                                    // Any other LCP frame after open is a
+                                    // renegotiation attempt: fail-closed.
+                                    break Err("unexpected LCP frame after open".into());
+                                }
+                            }
+                            crate::ppp::PROTO_CCP | crate::ppp::PROTO_IPV6CP => {
+                                // Unsupported protocol: send a Protocol-Reject.
+                                let mut pr = proto.to_be_bytes().to_vec();
+                                pr.extend_from_slice(payload);
+                                let rej = crate::ppp::build_lcp(
+                                    crate::ppp::LcpCode::ProtocolReject as u8,
+                                    0,
+                                    &pr,
+                                )?;
+                                let frame = crate::sstp::build_data(&ppp(
+                                    crate::ppp::PROTO_LCP,
+                                    &rej,
+                                ))?;
+                                if out_tx.send(frame).await.is_err() {
+                                    break Err("writer gone".into());
+                                }
+                            }
+                            // CHAP/IPCP after open is unexpected: close.
+                            _ => break Err("unexpected PPP protocol after open".into()),
                         }
                     }
                     Frame::Control(c) => match c.msg_type {
-                        MessageType::CallAbort | MessageType::CallDisconnect => break Ok(()),
-                        _ => {}
+                        MessageType::EchoRequest => {
+                            let resp = crate::sstp::build_control(MessageType::EchoResponse, &[])?;
+                            if out_tx.send(resp).await.is_err() {
+                                break Err("writer gone".into());
+                            }
+                        }
+                        MessageType::EchoResponse => {} // keepalive reply
+                        MessageType::CallDisconnect => {
+                            let ack = crate::sstp::build_control(
+                                MessageType::CallDisconnectAck,
+                                &[],
+                            )?;
+                            let _ = out_tx.send(ack).await;
+                            break Ok(());
+                        }
+                        MessageType::CallAbort => break Ok(()),
+                        // Unexpected control message in established state:
+                        // abort the call (fail-closed).
+                        _ => {
+                            let abort = crate::sstp::build_control(
+                                MessageType::CallAbort,
+                                &[crate::sstp::status_info_attribute(
+                                    crate::sstp::ATTR_STATUS_NO_ERROR,
+                                    crate::sstp::STATUS_UNACCEPTED_FRAME_RECEIVED,
+                                )],
+                            )?;
+                            let _ = out_tx.send(abort).await;
+                            break Err("unexpected sstp control message".into());
+                        }
                     },
                 }
             }
         }
     };
+    drop(out_tx);
+    drop(ppp_rx);
 
     // ---- ordered teardown (bounded) ----
     gate.close(); // 1. shared closing flag -> network_ready() == false for clones
@@ -729,10 +856,10 @@ struct MruSet {
     peer_recv_mru: usize,
 }
 
-/// LCP option type 1 = Maximum-Receive-Unit (RFC 1661 §4.2).
-const LCP_OPT_MRU: u8 = 1;
 /// RFC 1661 default MRU when the peer does not advertise one.
 const DEFAULT_PEER_MRU: usize = 1500;
+/// Finite retransmit limit for our LCP/IPCP Configure-Request (AGENTS.md §8.1).
+const MAX_CONF_RETRY: u8 = 8;
 
 /// LCP + MS-CHAPv2 + Call Connected (Crypto Binding) + IPCP.
 /// Returns the (fully-gated) session gate, the reservation, and the negotiated
@@ -759,90 +886,20 @@ async fn ppp_negotiate(
 > {
     use crate::ppp as p;
 
-    // ---- LCP: both-side Configure ----
-    // Server Configure-Request (MRU option type 1). The advertised receive MRU
-    // is capped to the SSTP frame capacity so we never promise more than we can
-    // receive.
+    // ---- LCP: full bidirectional Configure negotiation (RFC 1661) ----
+    // The server advertises its receive MRU (capped to the SSTP frame capacity),
+    // an Authentication-Protocol of MS-CHAPv2, and a random Magic Number. The
+    // peer's options are validated: unsupported options are Rejected, a
+    // non-MS-CHAPv2 auth protocol is Nak'd, and only a fully acceptable
+    // Configure-Request is Ack'd. Our own Configure-Request must be Ack'd with
+    // the exact options we sent before LCP is considered open both ways.
     let local_recv_mru = cfg.raw.network.mru.min(crate::router::SSTP_MAX_IPV4);
-    let mut lcp_opts = vec![1u8, 4u8];
-    lcp_opts.extend_from_slice(&(local_recv_mru as u16).to_be_bytes());
-    // Authentication-Protocol: CHAP (0xC223), algorithm MS-CHAPv2 (0x81).
-    lcp_opts.extend_from_slice(&[0x03, 0x05, 0xC2, 0x23, 0x81]);
-    write_data(
-        tls,
-        &ppp(
-            p::PROTO_LCP,
-            &p::build_lcp(p::LcpCode::ConfigureRequest as u8, 1, &lcp_opts)?,
-        ),
-    )
-    .await?;
-
-    let _cl = read_data(tls, buf, deadline).await?;
-    let (_cp, _clp) = p::split(&_cl)?;
-    let client_lcp = p::parse_lcp(_clp)?;
-    if client_lcp.code != p::LcpCode::ConfigureRequest as u8 {
-        return Err("expected LCP Configure-Request".into());
-    }
-    let client_opts = p::parse_options(&client_lcp.data)?;
-    // Validate the peer receive MRU option (type 1): at most one, exactly 2
-    // bytes, nonzero. Reject malformed values so an abnormal MTU never reaches
-    // the stack. (Full LCP state-machine hardening is R08c.)
-    let mut mru_seen = false;
-    let mut peer_mru: Option<usize> = None;
-    for (t, v) in &client_opts {
-        if *t == LCP_OPT_MRU {
-            if mru_seen {
-                return Err("duplicate LCP MRU option".into());
-            }
-            mru_seen = true;
-            if v.len() != 2 {
-                return Err("LCP MRU option must be 2 bytes".into());
-            }
-            let m = u16::from_be_bytes([v[0], v[1]]) as usize;
-            if m == 0 {
-                return Err("LCP MRU must be nonzero".into());
-            }
-            peer_mru = Some(m);
-        }
-    }
-    // Default to the RFC 1661 value if the client did not advertise one, and cap
-    // to the SSTP frame capacity.
-    let peer_recv_mru = peer_mru
-        .unwrap_or(DEFAULT_PEER_MRU)
-        .min(crate::router::SSTP_MAX_IPV4);
+    let lcp = lcp_negotiate(tls, buf, deadline, local_recv_mru).await?;
     let mru = MruSet {
         local_recv_mru,
-        peer_recv_mru,
+        peer_recv_mru: lcp.peer_recv_mru,
     };
-    write_data(
-        tls,
-        &ppp(
-            p::PROTO_LCP,
-            &p::build_lcp(
-                p::LcpCode::ConfigureAck as u8,
-                client_lcp.id,
-                &client_lcp.data,
-            )?,
-        ),
-    )
-    .await?;
-
-    // Wait for the client's Configure-Ack of OUR Configure-Request (id 1).
-    // Do NOT proceed to CHAP until LCP is opened both ways.
-    let mut lcp_opened = false;
-    let mut tries = 0;
-    while !lcp_opened {
-        tries += 1;
-        if tries > 16 {
-            return Err("LCP not acknowledged".into());
-        }
-        let d = read_proto(tls, buf, deadline, p::PROTO_LCP).await?;
-        let (_lp, lpay) = p::split(&d)?;
-        let l = p::parse_lcp(lpay)?;
-        if l.code == p::LcpCode::ConfigureAck as u8 && l.id == 1 && l.data == lcp_opts {
-            lcp_opened = true;
-        }
-    }
+    let _ = (&lcp.peer_magic, &lcp.our_magic);
 
     // ---- MS-CHAPv2 ----
     let server_challenge = crate::auth::random_bytes::<16>();
@@ -955,7 +1012,6 @@ async fn ppp_negotiate(
     // ---- IPCP: both-side Configure, finite retries, absolute deadline ----
     // Server Configure-Request carries only the server IP-Address; DNS is
     // provided via Configure-Nak when the peer requests it (RFC 1877).
-    let ipcp_opts = vec![(p::IPCP_OPT_IP_ADDRESS, cfg.server_ip.octets().to_vec())];
     let mut dns_opts: Vec<(u8, Vec<u8>)> = Vec::new();
     for (i, d) in cfg.raw.network.dns.iter().take(2).enumerate() {
         if let Ok(ip) = d.parse::<std::net::Ipv4Addr>() {
@@ -967,11 +1023,293 @@ async fn ppp_negotiate(
             dns_opts.push((t, ip.octets().to_vec()));
         }
     }
+    ipcp_negotiate(tls, buf, deadline, assigned, cfg.server_ip, &dns_opts).await?;
+    // IPCP is Opened only now (both sides acknowledged).
+
+    let gate = crate::session::SessionGate::new()
+        .with_authenticated()
+        .with_crypto_binding_verified()
+        .with_lcp_opened()
+        .with_ipcp_opened()
+        .with_unique_ip_reserved(reservation.alive_flag())
+        .with_closing(closing);
+    Ok((gate, reservation, mru))
+}
+
+/// Result of LCP negotiation.
+struct LcpNegotiated {
+    /// Largest IPv4 packet the peer can receive (its advertised MRU, capped).
+    peer_recv_mru: usize,
+    /// The peer's Magic Number, if it advertised one.
+    #[allow(dead_code)]
+    peer_magic: Option<u32>,
+    /// Our own Magic Number (random, nonzero).
+    #[allow(dead_code)]
+    our_magic: u32,
+}
+
+/// LCP bidirectional Configure negotiation (RFC 1661 §5).
+///
+/// Sends our Configure-Request (MRU + Auth-Protocol MS-CHAPv2 + Magic Number),
+/// then processes the peer's LCP frames until both directions are opened:
+/// - a peer Configure-Request is Ack'd only if every option is acceptable;
+///   unsupported options are Configure-Rejected and a non-MS-CHAPv2 auth
+///   protocol is Configure-Nak'd (never silently Ack'd);
+/// - our Configure-Request must be Ack'd with the exact options we sent;
+/// - Terminate-Request is Terminate-Ack'd and fails the negotiation;
+/// - Echo-Request is Echo-Replied; Code-Reject/Protocol-Reject fail;
+/// - an unsupported network protocol (CCP/IPv6CP) is Protocol-Rejected.
+async fn lcp_negotiate(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    buf: &mut Vec<u8>,
+    deadline: Instant,
+    local_recv_mru: usize,
+) -> Result<LcpNegotiated, String> {
+    use crate::ppp as p;
+
+    // Our Magic Number: a random nonzero 32-bit value (loop detection aid).
+    let our_magic = loop {
+        let v = u32::from_be_bytes(crate::auth::random_bytes::<4>());
+        if v != 0 {
+            break v;
+        }
+    };
+
+    // Our Configure-Request options.
+    let our_opts = p::build_options(&[
+        (
+            p::LCP_OPT_MRU,
+            (local_recv_mru as u16).to_be_bytes().to_vec(),
+        ),
+        (p::LCP_OPT_AUTH_PROTOCOL, vec![0xC2, 0x23, 0x81]),
+        (p::LCP_OPT_MAGIC_NUMBER, our_magic.to_be_bytes().to_vec()),
+    ])?;
+    let our_id = 1u8;
+    write_data(
+        tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureRequest as u8, our_id, &our_opts)?,
+        ),
+    )
+    .await?;
+
+    let mut server_opened = false;
+    let mut client_opened = false;
+    let mut peer_recv_mru = DEFAULT_PEER_MRU;
+    let mut peer_magic: Option<u32> = None;
+    let mut retries = 0u8;
+
+    while !(server_opened && client_opened) {
+        let d = read_data(tls, buf, deadline).await?;
+        let (proto, payload) = p::split(&d)?;
+        if proto != p::PROTO_LCP {
+            // Unsupported network protocol during LCP: Protocol-Reject it.
+            if proto == p::PROTO_CCP || proto == p::PROTO_IPV6CP {
+                let mut pr = proto.to_be_bytes().to_vec();
+                pr.extend_from_slice(payload);
+                write_data(
+                    tls,
+                    &ppp(
+                        p::PROTO_LCP,
+                        &p::build_lcp(p::LcpCode::ProtocolReject as u8, 0, &pr)?,
+                    ),
+                )
+                .await?;
+            }
+            continue;
+        }
+        let l = p::parse_lcp(payload)?;
+        match l.code {
+            c if c == p::LcpCode::ConfigureRequest as u8 => {
+                let copts = p::parse_options(&l.data)?;
+                // Loop detection: our own Magic Number echoed in a peer request.
+                let looped = copts.iter().any(|(t, v)| {
+                    *t == p::LCP_OPT_MAGIC_NUMBER
+                        && v.len() == 4
+                        && u32::from_be_bytes([v[0], v[1], v[2], v[3]]) == our_magic
+                });
+                if looped {
+                    continue;
+                }
+                let mut nak: Vec<(u8, Vec<u8>)> = Vec::new();
+                let mut reject: Vec<(u8, Vec<u8>)> = Vec::new();
+                let mut mru_val: Option<usize> = None;
+                let mut seen_mru = false;
+                for (t, v) in &copts {
+                    match *t {
+                        p::LCP_OPT_MRU => {
+                            if seen_mru || v.len() != 2 {
+                                reject.push((*t, v.clone()));
+                            } else {
+                                seen_mru = true;
+                                let m = u16::from_be_bytes([v[0], v[1]]) as usize;
+                                if m == 0 {
+                                    nak.push((
+                                        p::LCP_OPT_MRU,
+                                        (DEFAULT_PEER_MRU as u16).to_be_bytes().to_vec(),
+                                    ));
+                                } else {
+                                    mru_val = Some(m);
+                                }
+                            }
+                        }
+                        p::LCP_OPT_AUTH_PROTOCOL => {
+                            if v.as_slice() != [0xC2, 0x23, 0x81] {
+                                nak.push((p::LCP_OPT_AUTH_PROTOCOL, vec![0xC2, 0x23, 0x81]));
+                            }
+                        }
+                        p::LCP_OPT_MAGIC_NUMBER => {
+                            if v.len() == 4 {
+                                peer_magic = Some(u32::from_be_bytes([v[0], v[1], v[2], v[3]]));
+                            } else {
+                                reject.push((*t, v.clone()));
+                            }
+                        }
+                        _ => reject.push((*t, v.clone())),
+                    }
+                }
+                if !nak.is_empty() {
+                    write_data(
+                        tls,
+                        &ppp(
+                            p::PROTO_LCP,
+                            &p::build_lcp(
+                                p::LcpCode::ConfigureNak as u8,
+                                l.id,
+                                &p::build_options(&nak)?,
+                            )?,
+                        ),
+                    )
+                    .await?;
+                } else if !reject.is_empty() {
+                    write_data(
+                        tls,
+                        &ppp(
+                            p::PROTO_LCP,
+                            &p::build_lcp(
+                                p::LcpCode::ConfigureReject as u8,
+                                l.id,
+                                &p::build_options(&reject)?,
+                            )?,
+                        ),
+                    )
+                    .await?;
+                } else {
+                    peer_recv_mru = mru_val
+                        .unwrap_or(DEFAULT_PEER_MRU)
+                        .min(crate::router::SSTP_MAX_IPV4);
+                    write_data(
+                        tls,
+                        &ppp(
+                            p::PROTO_LCP,
+                            &p::build_lcp(p::LcpCode::ConfigureAck as u8, l.id, &l.data)?,
+                        ),
+                    )
+                    .await?;
+                    client_opened = true;
+                }
+            }
+            c if c == p::LcpCode::ConfigureAck as u8 => {
+                if l.id == our_id && l.data == our_opts {
+                    server_opened = true;
+                }
+            }
+            c if c == p::LcpCode::ConfigureNak as u8 || c == p::LcpCode::ConfigureReject as u8 => {
+                if l.id != our_id {
+                    continue;
+                }
+                let ropts = p::parse_options(&l.data).unwrap_or_default();
+                let auth_rejected = l.code == p::LcpCode::ConfigureReject as u8
+                    && ropts.iter().any(|(t, _)| *t == p::LCP_OPT_AUTH_PROTOCOL);
+                if auth_rejected {
+                    return Err("LCP authentication protocol rejected".into());
+                }
+                retries += 1;
+                if retries > MAX_CONF_RETRY {
+                    return Err("LCP negotiation retries exceeded".into());
+                }
+                write_data(
+                    tls,
+                    &ppp(
+                        p::PROTO_LCP,
+                        &p::build_lcp(p::LcpCode::ConfigureRequest as u8, our_id, &our_opts)?,
+                    ),
+                )
+                .await?;
+            }
+            c if c == p::LcpCode::TerminateRequest as u8 => {
+                write_data(
+                    tls,
+                    &ppp(
+                        p::PROTO_LCP,
+                        &p::build_lcp(p::LcpCode::TerminateAck as u8, l.id, &[])?,
+                    ),
+                )
+                .await?;
+                return Err("LCP terminated by peer".into());
+            }
+            c if c == p::LcpCode::EchoRequest as u8 => {
+                write_data(
+                    tls,
+                    &ppp(
+                        p::PROTO_LCP,
+                        &p::build_lcp(p::LcpCode::EchoReply as u8, l.id, &l.data)?,
+                    ),
+                )
+                .await?;
+            }
+            c if c == p::LcpCode::CodeReject as u8 => {
+                return Err("LCP code rejected by peer".into());
+            }
+            c if c == p::LcpCode::ProtocolReject as u8 => {
+                return Err("LCP protocol rejected by peer".into());
+            }
+            _ => {
+                // Unknown LCP code: Code-Reject the offending packet.
+                write_data(
+                    tls,
+                    &ppp(
+                        p::PROTO_LCP,
+                        &p::build_lcp(p::LcpCode::CodeReject as u8, l.id, payload)?,
+                    ),
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(LcpNegotiated {
+        peer_recv_mru,
+        peer_magic,
+        our_magic,
+    })
+}
+
+/// IPCP both-side Configure negotiation (RFC 1332/1877).
+///
+/// The server requests only its own IP-Address. A peer request is Ack'd only if
+/// the requested address equals the reserved address and every DNS option is
+/// acceptable; an unconfigured DNS type is Rejected and a wrong/zero value is
+/// Nak'd. Our request must be Ack'd with the exact options we sent. Terminate is
+/// Terminate-Ack'd and fails; Code-Reject fails; an unsupported protocol
+/// (CCP/IPv6CP) is Protocol-Rejected.
+async fn ipcp_negotiate(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    buf: &mut Vec<u8>,
+    deadline: Instant,
+    assigned: std::net::Ipv4Addr,
+    server_ip: std::net::Ipv4Addr,
+    dns_opts: &[(u8, Vec<u8>)],
+) -> Result<(), String> {
+    use crate::ppp as p;
+
+    let ipcp_opts = vec![(p::IPCP_OPT_IP_ADDRESS, server_ip.octets().to_vec())];
     write_data(
         tls,
         &ppp(p::PROTO_IPCP, &p::build_ipcp_request(3, &ipcp_opts)?),
     )
     .await?;
+
     let mut server_ack_ok = false;
     let mut client_ack_ok = false;
     let mut tries = 0;
@@ -980,15 +1318,37 @@ async fn ppp_negotiate(
         if tries > 16 {
             return Err("IPCP negotiation failed".into());
         }
-        let d = read_proto(tls, buf, deadline, p::PROTO_IPCP).await?;
-        let (_pr, cpl) = p::split(&d)?;
-        let r = p::parse_ipcp_configure(cpl)?;
+        let d = read_data(tls, buf, deadline).await?;
+        let (proto, payload) = p::split(&d)?;
+        if proto != p::PROTO_IPCP {
+            if proto == p::PROTO_CCP || proto == p::PROTO_IPV6CP {
+                let mut pr = proto.to_be_bytes().to_vec();
+                pr.extend_from_slice(payload);
+                write_data(
+                    tls,
+                    &ppp(
+                        p::PROTO_LCP,
+                        &p::build_lcp(p::LcpCode::ProtocolReject as u8, 0, &pr)?,
+                    ),
+                )
+                .await?;
+            }
+            continue;
+        }
+        let r = p::parse_ipcp_configure(payload)?;
         match r.code {
             p::IPCP_ACK if r.id == 3 => {
                 // Identifier AND full option content must match what we sent.
                 if r.options == ipcp_opts {
                     server_ack_ok = true;
                 }
+            }
+            p::IPCP_TERM_REQ => {
+                write_data(tls, &ppp(p::PROTO_IPCP, &p::build_ipcp_term_ack(r.id)?)).await?;
+                return Err("IPCP terminated by peer".into());
+            }
+            p::IPCP_CODE_REJECT => {
+                return Err("IPCP code rejected by peer".into());
             }
             p::IPCP_REQ => {
                 let req_ip = r
@@ -1055,16 +1415,7 @@ async fn ppp_negotiate(
             _ => {}
         }
     }
-    // IPCP is Opened only now (both sides acknowledged).
-
-    let gate = crate::session::SessionGate::new()
-        .with_authenticated()
-        .with_crypto_binding_verified()
-        .with_lcp_opened()
-        .with_ipcp_opened()
-        .with_unique_ip_reserved(reservation.alive_flag())
-        .with_closing(closing);
-    Ok((gate, reservation, mru))
+    Ok(())
 }
 
 fn zero_mac_112(raw: &[u8]) -> Result<Vec<u8>, String> {

@@ -24,6 +24,36 @@ pub const ATTR_STATUS_INFO: u8 = 0x02;
 pub const ATTR_CRYPTO_BINDING: u8 = 0x03;
 pub const ATTR_CRYPTO_BINDING_REQ: u8 = 0x04;
 
+/// Status Info AttribID value meaning "no error" (MS-SSTP §2.2.8, Call Disconnect).
+pub const ATTR_STATUS_NO_ERROR: u8 = 0x00;
+
+/// Status Info Status values (MS-SSTP §2.2.8 / Call Abort).
+pub const STATUS_NO_ERROR: u32 = 0x0000_0000;
+pub const STATUS_VALUE_NOT_SUPPORTED: u32 = 0x0000_0004;
+pub const STATUS_UNACCEPTED_FRAME_RECEIVED: u32 = 0x0000_0005;
+pub const STATUS_RETRY_COUNT_EXCEEDED: u32 = 0x0000_0006;
+pub const STATUS_INVALID_FRAME_RECEIVED: u32 = 0x0000_0007;
+pub const STATUS_NEGOTIATION_TIMEOUT: u32 = 0x0000_0008;
+pub const STATUS_ATTRIB_NOT_SUPPORTED_IN_MSG: u32 = 0x0000_0009;
+
+/// Build a Status Info attribute value: Reserved2(3=0) | AttribID(1) | Status(4).
+/// Used by Call Abort, Call Connect Nak, and Call Disconnect (MS-SSTP §2.2.8).
+pub fn status_info_value(attrib_id: u8, status: u32) -> Vec<u8> {
+    let mut v = Vec::with_capacity(8);
+    v.extend_from_slice(&[0u8, 0, 0]); // Reserved2
+    v.push(attrib_id);
+    v.extend_from_slice(&status.to_be_bytes());
+    v
+}
+
+/// A Status Info attribute ([`ATTR_STATUS_INFO`]) with the given AttribID/Status.
+pub fn status_info_attribute(attrib_id: u8, status: u32) -> Attribute {
+    Attribute {
+        id: ATTR_STATUS_INFO,
+        value: status_info_value(attrib_id, status),
+    }
+}
+
 /// Encapsulated protocol: PPP (MS-SSTP §2.2.5).
 pub const ENCAPSULATED_PROTOCOL_PPP: u16 = 0x0001;
 
@@ -224,13 +254,41 @@ pub fn build_data(ppp: &[u8]) -> Result<Vec<u8>, String> {
 /// checks the Encapsulated Protocol ID value is PPP.
 pub fn validate_message(pkt: &ControlPacket) -> Result<(), String> {
     use MessageType::*;
+    // Messages that MUST NOT carry any attribute (MS-SSTP §2.2.15/2.2.16/2.2.17).
+    match pkt.msg_type {
+        CallDisconnectAck | EchoRequest | EchoResponse => {
+            if !pkt.attributes.is_empty() {
+                return Err(format!("{:?} must not have attributes", pkt.msg_type));
+            }
+            return Ok(());
+        }
+        // Call Abort / Call Disconnect: at most one Status Info, nothing else.
+        CallAbort | CallDisconnect => {
+            for a in &pkt.attributes {
+                if a.id != ATTR_STATUS_INFO {
+                    return Err(format!(
+                        "{:?}: only a Status Info attribute is allowed",
+                        pkt.msg_type
+                    ));
+                }
+            }
+            if pkt.attributes.len() > 1 {
+                return Err(format!(
+                    "{:?}: at most one Status Info attribute",
+                    pkt.msg_type
+                ));
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
     let (required, what): (u8, &str) = match pkt.msg_type {
         CallConnectRequest => (ATTR_ENCAPSULATED_PROTOCOL_ID, "CallConnectRequest"),
         CallConnectAck => (ATTR_CRYPTO_BINDING_REQ, "CallConnectAck"),
         CallConnectNak => (ATTR_STATUS_INFO, "CallConnectNak"),
         CallConnected => (ATTR_CRYPTO_BINDING, "CallConnected"),
         CallAbort | CallDisconnect | CallDisconnectAck | EchoRequest | EchoResponse => {
-            return Ok(())
+            unreachable!("handled above")
         }
     };
     let mut seen_required = 0usize;
@@ -598,6 +656,70 @@ mod tests {
             ],
         };
         assert!(validate_message(&req_unknown).is_err());
+    }
+
+    #[test]
+    fn no_attribute_messages_reject_extra_attributes() {
+        // Echo Request/Response and Call Disconnect Ack MUST NOT carry attributes.
+        for mt in [
+            MessageType::EchoRequest,
+            MessageType::EchoResponse,
+            MessageType::CallDisconnectAck,
+        ] {
+            let empty = ControlPacket {
+                msg_type: mt,
+                attributes: vec![],
+            };
+            assert!(validate_message(&empty).is_ok(), "{mt:?} empty ok");
+            let extra = ControlPacket {
+                msg_type: mt,
+                attributes: vec![attr(ATTR_STATUS_INFO, vec![0; 8])],
+            };
+            assert!(validate_message(&extra).is_err(), "{mt:?} extra rejected");
+        }
+    }
+
+    #[test]
+    fn abort_disconnect_only_allow_status_info() {
+        // Call Abort: at most one Status Info, nothing else.
+        let abort_ok = ControlPacket {
+            msg_type: MessageType::CallAbort,
+            attributes: vec![attr(ATTR_STATUS_INFO, status_info_value(0, 5))],
+        };
+        assert!(validate_message(&abort_ok).is_ok());
+        let abort_empty = ControlPacket {
+            msg_type: MessageType::CallAbort,
+            attributes: vec![],
+        };
+        assert!(validate_message(&abort_empty).is_ok());
+        let abort_bad = ControlPacket {
+            msg_type: MessageType::CallAbort,
+            attributes: vec![attr(ATTR_CRYPTO_BINDING, vec![0; 100])],
+        };
+        assert!(validate_message(&abort_bad).is_err());
+        // Call Disconnect: at most one Status Info.
+        let disc_ok = ControlPacket {
+            msg_type: MessageType::CallDisconnect,
+            attributes: vec![attr(ATTR_STATUS_INFO, status_info_value(0, 0))],
+        };
+        assert!(validate_message(&disc_ok).is_ok());
+        let disc_two = ControlPacket {
+            msg_type: MessageType::CallDisconnect,
+            attributes: vec![
+                attr(ATTR_STATUS_INFO, status_info_value(0, 0)),
+                attr(ATTR_STATUS_INFO, status_info_value(0, 0)),
+            ],
+        };
+        assert!(validate_message(&disc_two).is_err());
+    }
+
+    #[test]
+    fn status_info_value_layout() {
+        let v = status_info_value(0x01, 0x0000_0007);
+        assert_eq!(v.len(), 8);
+        assert_eq!(&v[0..3], &[0, 0, 0]);
+        assert_eq!(v[3], 0x01);
+        assert_eq!(&v[4..8], &0x0000_0007u32.to_be_bytes());
     }
 
     #[test]

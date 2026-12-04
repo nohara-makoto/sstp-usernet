@@ -13,6 +13,17 @@ pub const PROTO_IPCP: u16 = 0x8021;
 pub const PROTO_CHAP: u16 = 0xC223;
 pub const PROTO_IPV4: u16 = 0x0021;
 
+/// PPP protocols we do not implement in v0.1 (AGENTS.md §5.3). A frame with one
+/// of these Protocol Fields is answered with an LCP Protocol-Reject, never
+/// silently accepted.
+pub const PROTO_CCP: u16 = 0x80FD;
+pub const PROTO_IPV6CP: u16 = 0x8057;
+
+/// LCP option types (RFC 1661 §4).
+pub const LCP_OPT_MRU: u8 = 1;
+pub const LCP_OPT_AUTH_PROTOCOL: u8 = 3;
+pub const LCP_OPT_MAGIC_NUMBER: u8 = 5;
+
 /// Split a PPP frame into (protocol, payload).
 pub fn split(buf: &[u8]) -> Result<(u16, &[u8]), String> {
     if buf.len() < 2 {
@@ -128,6 +139,9 @@ pub const IPCP_REQ: u8 = 1;
 pub const IPCP_ACK: u8 = 2;
 pub const IPCP_NAK: u8 = 3;
 pub const IPCP_REJECT: u8 = 4;
+pub const IPCP_TERM_REQ: u8 = 5;
+pub const IPCP_TERM_ACK: u8 = 6;
+pub const IPCP_CODE_REJECT: u8 = 7;
 
 /// A parsed IPCP Configure packet with options preserved in order.
 #[derive(Debug)]
@@ -199,6 +213,24 @@ pub fn build_ipcp_nak(id: u8, options: &[(u8, Vec<u8>)]) -> Result<Vec<u8>, Stri
 /// Build an IPCP Configure-Reject with the given (unsupported) options.
 pub fn build_ipcp_reject(id: u8, options: &[(u8, Vec<u8>)]) -> Result<Vec<u8>, String> {
     build_ipcp(IPCP_REJECT, id, options)
+}
+
+/// Build an IPCP Terminate-Ack (RFC 1332 §4).
+pub fn build_ipcp_term_ack(id: u8) -> Result<Vec<u8>, String> {
+    build_ipcp(IPCP_TERM_ACK, id, &[])
+}
+
+/// Build an IPCP Code-Reject carrying the rejected packet's bytes (RFC 1332 §4).
+/// The body is the raw rejected datagram, not a list of options.
+pub fn build_ipcp_code_reject(id: u8, rejected: &[u8]) -> Result<Vec<u8>, String> {
+    let len = 4usize.checked_add(rejected.len()).ok_or("IPCP overflow")?;
+    if len > u16::MAX as usize {
+        return Err("IPCP packet too long".into());
+    }
+    let mut out = vec![IPCP_CODE_REJECT, id, 0, 0];
+    out[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+    out.extend_from_slice(rejected);
+    Ok(out)
 }
 
 /// Build an IPCP Configure-Request with the given options.
