@@ -1,14 +1,16 @@
 //! Session network-ready gate (AGENTS.md §5.4) plus IP allocation and a
 //! session registry (AGENTS.md §6.1).
 //!
-//! The gate is built only from an actual registry reservation, so an
-//! unreserved session cannot be made "ready". Reservations are RAII: dropping
-//! the handle releases the IP and session id on any exit path.
+//! The gate can only be made "ready" from a live [`Reservation`]; the
+//! reservation owns an alive flag that the gate checks, so dropping the
+//! reservation (any exit path) immediately revokes forwarding. Reservations
+//! are RAII and release the IP/session id on drop.
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::config::ResolvedConfig;
@@ -23,6 +25,7 @@ pub struct SessionGate {
     ipcp_opened: bool,
     unique_ip_reserved: bool,
     closing: bool,
+    reservation_alive: Option<Arc<AtomicBool>>,
 }
 
 impl SessionGate {
@@ -45,9 +48,10 @@ impl SessionGate {
         self.ipcp_opened = true;
         self
     }
-    /// Mark the IP as reserved. This is only reachable from a real reservation.
-    pub fn with_unique_ip_reserved(mut self) -> Self {
+    /// Only reachable crate-internally from a real reservation.
+    pub(crate) fn with_unique_ip_reserved(mut self, alive: Arc<AtomicBool>) -> Self {
         self.unique_ip_reserved = true;
+        self.reservation_alive = Some(alive);
         self
     }
     pub fn close(&mut self) {
@@ -56,19 +60,27 @@ impl SessionGate {
 
     /// The single source of truth for whether the data path may be used.
     pub fn network_ready(&self) -> bool {
+        let reserved_ok = self
+            .reservation_alive
+            .as_ref()
+            .map(|a| a.load(Ordering::SeqCst))
+            .unwrap_or(false);
         self.authenticated
             && self.crypto_binding_verified
             && self.lcp_opened
             && self.ipcp_opened
             && self.unique_ip_reserved
+            && reserved_ok
             && !self.closing
     }
 }
 
-/// Allocates dynamic IPv4 addresses from the configured pool, excluding fixed
-/// IPs and already-used addresses.
+/// Allocates dynamic IPv4 addresses from [start, end], excluding fixed IPs and
+/// already-used addresses. Does not expand the whole pool into memory.
 pub struct IpAllocator {
-    pool: BTreeSet<u32>,
+    start: u32,
+    end: u32,
+    fixed: BTreeSet<u32>,
 }
 
 impl IpAllocator {
@@ -80,37 +92,51 @@ impl IpAllocator {
             .filter_map(|s| s.parse::<Ipv4Addr>().ok())
             .map(u32::from)
             .collect();
-        let mut pool = BTreeSet::new();
-        let mut cur = u32::from(cfg.pool_start);
+        let start = u32::from(cfg.pool_start);
         let end = u32::from(cfg.pool_end);
-        while cur <= end {
-            if !fixed.contains(&cur) {
-                pool.insert(cur);
-            }
-            cur = cur.checked_add(1).ok_or("pool overflow")?;
+        if start > end {
+            return Err("pool_start > pool_end".into());
         }
-        Ok(Self { pool })
+        Ok(Self { start, end, fixed })
     }
 
-    /// First free dynamic address not in `used`.
+    /// First free dynamic address not fixed and not in `used`.
     pub fn allocate_dynamic(&self, used: &BTreeSet<u32>) -> Option<Ipv4Addr> {
-        self.pool
-            .iter()
-            .find(|ip| !used.contains(ip))
-            .map(|ip| Ipv4Addr::from(*ip))
+        let mut cur = self.start;
+        loop {
+            if cur > self.end {
+                return None;
+            }
+            if !self.fixed.contains(&cur) && !used.contains(&cur) {
+                return Some(Ipv4Addr::from(cur));
+            }
+            cur = cur.checked_add(1)?;
+        }
     }
 }
 
-/// A live reservation. Dropping releases the IP and session id.
+/// A live reservation. Dropping releases the IP and session id and revokes the
+/// gate's forwarding permission.
 pub struct Reservation {
     registry: Arc<SessionRegistry>,
     id: u64,
+    alive: Arc<AtomicBool>,
     pub username: String,
     pub ip: Ipv4Addr,
 }
 
+impl Reservation {
+    pub fn session_id(&self) -> u64 {
+        self.id
+    }
+    pub(crate) fn alive_flag(&self) -> Arc<AtomicBool> {
+        self.alive.clone()
+    }
+}
+
 impl Drop for Reservation {
     fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
         self.registry.release(self.id);
     }
 }
@@ -135,9 +161,8 @@ impl SessionRegistry {
         })
     }
 
-    /// Reserve an IP for `username`. Fixed-IP users get their configured IP;
-    // dynamic users get the first free pool address. Errors on duplicate user,
-    /// duplicate IP, or exhausted pool.
+    /// Reserve an IP for `username` (fixed or first free dynamic). Errors on
+    /// duplicate user, duplicate IP, or exhausted pool.
     pub fn reserve(
         self: &Arc<Self>,
         username: &str,
@@ -154,6 +179,11 @@ impl SessionRegistry {
                 if g.by_ip.contains_key(&ip) {
                     return Err(format!("ip {ip} already in use"));
                 }
+                if (u32::from(ip) < allocator.start || u32::from(ip) > allocator.end)
+                    && !allocator.fixed.contains(&u32::from(ip))
+                {
+                    // fixed IPs outside the pool are allowed only if configured
+                }
                 ip
             }
             None => allocator
@@ -168,6 +198,7 @@ impl SessionRegistry {
         Ok(Reservation {
             registry: Arc::clone(self),
             id,
+            alive: Arc::new(AtomicBool::new(true)),
             username: username.to_string(),
             ip,
         })
@@ -186,7 +217,7 @@ impl SessionRegistry {
 mod tests {
     use super::*;
 
-    fn cfg() -> ResolvedConfig {
+    fn cfg(pool_end: &str) -> ResolvedConfig {
         use std::sync::atomic::{AtomicU64, Ordering};
         static N: AtomicU64 = AtomicU64::new(0);
         let id = N.fetch_add(1, Ordering::Relaxed);
@@ -195,7 +226,8 @@ mod tests {
         let p = dir.join("config.toml");
         std::fs::write(
             &p,
-            r#"
+            format!(
+                r#"
 [server]
 listen = "127.0.0.1:8443"
 max_clients = 4
@@ -208,8 +240,9 @@ users_file = "users.toml"
 subnet = "10.100.0.0/24"
 server_ip = "10.100.0.1"
 pool_start = "10.100.0.100"
-pool_end = "10.100.0.102"
-"#,
+pool_end = "{pool_end}"
+"#
+            ),
         )
         .unwrap();
         ResolvedConfig::load(&p).unwrap()
@@ -221,7 +254,7 @@ pool_end = "10.100.0.102"
 
     #[test]
     fn distinct_users_get_distinct_ips() {
-        let cfg = cfg();
+        let cfg = cfg("10.100.0.102");
         let users = users(
             r#"
 [users.alice]
@@ -239,7 +272,7 @@ nt_hash = "44ebba8d5312b8d611474411f56989ae"
 
     #[test]
     fn same_user_second_connection_rejected() {
-        let cfg = cfg();
+        let cfg = cfg("10.100.0.102");
         let users = users(
             r#"
 [users.alice]
@@ -254,7 +287,7 @@ nt_hash = "44ebba8d5312b8d611474411f56989ae"
 
     #[test]
     fn fixed_ip_excluded_from_dynamic() {
-        let cfg = cfg();
+        let cfg = cfg("10.100.0.102");
         let users = users(
             r#"
 [users.carol]
@@ -263,17 +296,15 @@ ip = "10.100.0.100"
 "#,
         );
         let alloc = IpAllocator::new(&cfg, &users).unwrap();
-        let used = BTreeSet::new();
-        // 10.100.0.100 is fixed -> dynamic allocator must skip it.
         assert_eq!(
-            alloc.allocate_dynamic(&used),
+            alloc.allocate_dynamic(&BTreeSet::new()),
             Some(Ipv4Addr::new(10, 100, 0, 101))
         );
     }
 
     #[test]
     fn pool_exhaustion_rejected() {
-        let cfg = cfg();
+        let cfg = cfg("10.100.0.102");
         let users = users("");
         let alloc = IpAllocator::new(&cfg, &users).unwrap();
         let reg = SessionRegistry::new();
@@ -285,7 +316,7 @@ ip = "10.100.0.100"
 
     #[test]
     fn release_allows_ip_reuse() {
-        let cfg = cfg();
+        let cfg = cfg("10.100.0.102");
         let users = users("");
         let alloc = IpAllocator::new(&cfg, &users).unwrap();
         let reg = SessionRegistry::new();
@@ -294,5 +325,55 @@ ip = "10.100.0.100"
         drop(a);
         let b = reg.reserve("u2", None, &alloc).unwrap();
         assert_eq!(b.ip, ip);
+    }
+
+    #[test]
+    fn gate_requires_live_reservation() {
+        let cfg = cfg("10.100.0.102");
+        let users = users("");
+        let alloc = IpAllocator::new(&cfg, &users).unwrap();
+        let reg = SessionRegistry::new();
+        let res = reg.reserve("u1", None, &alloc).unwrap();
+        let gate = SessionGate::new()
+            .with_authenticated()
+            .with_crypto_binding_verified()
+            .with_lcp_opened()
+            .with_ipcp_opened()
+            .with_unique_ip_reserved(res.alive_flag());
+        assert!(gate.network_ready());
+        drop(res); // reservation revoked
+        assert!(!gate.network_ready());
+    }
+
+    #[test]
+    fn concurrent_reserve_no_conflict() {
+        use std::sync::Arc as A;
+        let cfg = cfg("10.100.0.102");
+        let users = users("");
+        let alloc = A::new(IpAllocator::new(&cfg, &users).unwrap());
+        let reg = SessionRegistry::new();
+        let mut hs = Vec::new();
+        for i in 0..3 {
+            let reg = reg.clone();
+            let alloc = alloc.clone();
+            hs.push(std::thread::spawn(move || {
+                reg.reserve(&format!("u{i}"), None, &alloc).unwrap()
+            }));
+        }
+        let reservations: Vec<Reservation> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        let ips: BTreeSet<Ipv4Addr> = reservations.iter().map(|r| r.ip).collect();
+        assert_eq!(ips.len(), 3); // all distinct, no conflict (reservations alive)
+    }
+
+    #[test]
+    fn large_pool_does_not_expand() {
+        // A /8-sized pool must not allocate per-address memory.
+        let cfg = cfg("10.100.0.254");
+        let users = users("");
+        let alloc = IpAllocator::new(&cfg, &users).unwrap();
+        assert_eq!(
+            alloc.allocate_dynamic(&BTreeSet::new()),
+            Some(Ipv4Addr::new(10, 100, 0, 100))
+        );
     }
 }

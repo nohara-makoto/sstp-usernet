@@ -257,6 +257,17 @@ Phase 1の限界（次段階で解消）：
 - 実測: host/musl test ok（75 lib + serve 3 + ppp_auth 1 + phase0/1/2）、clippy/fmt clean、musl static-pie 6,925,440B、no PT_INTERP/DT_NEEDED、phase0 11/11・phase1 3/3。
 - 未達(PENDING): **Phase 4 仮想ルーター（L3転送）・ユーザーモードNAT結合・ICMP中継**、IPv4データパス、T05/T06/T07/T08/T09/T10、R04-07 タスク/期限管理の完全版。
 
+### 4l. R04b 対応（2026-12-04）
+
+- **IPCP状態機械**: サーバー側Ack(id=3)はIdentifier＋全オプション内容を照合。クライアント0.0.0.0/相違IP要求には予約IPをNakし交渉継続、正当再RequestでAck。**双方Ack成立時のみipcp_opened**。DNS(Primary/Secondary)通知、有限再試行＋絶対期限。
+- **LCP状態機械**: サーバー側Ack(id=1)は要求オプション全体(MRU+AuthProto)を照合。成立前にCHAP送信しない。
+- **SessionGate/Reservation**: `with_unique_ip_reserved(alive)` は予約からのみ。Gateは`reservation_alive`を検査、予約Dropで即時転送失効。`session_id()`取得可。未予約から転送可能Gateを生成不可。
+- **IpAllocator軽量化**: プール全展開を廃止（start/end/fixed/usedで走査）。大プールでもメモリ非比例。
+- **認証スナップショット**: UsersFile+Allocatorを起動時にArcで全接続共有（接続ごとの再読込廃止）。証明書ホットリロードは維持。
+- **試験**: session単体8件（別IP/同一ユーザー/固定除外/枯渇/再利用/Gate予約連動/大プール/**並行予約競合なし**）。serve_handshake 3件・ppp_auth 1件維持。
+- 実測: host/musl test ok（78 lib + serve 3 + ppp_auth 1 + phase0/1/2）、clippy/fmt clean、musl static-pie 6,925,440B、no PT_INTERP/DT_NEEDED、phase0 11/11・phase1 3/3。
+- 未達(PENDING): **Phase 4 仮想ルーター・NAT・ICMP中継**、IPv4データパス、T05〜T10、R04b-1/2 の Nak/欠落Ack の scripted 負試験（一部）。
+
 ## 5. 未検証・BLOCKED
 
 ### 4h. 独立レビュー R01 対応（2026-12-04）

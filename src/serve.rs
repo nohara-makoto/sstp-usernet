@@ -56,7 +56,7 @@ pub async fn run(cfg: ResolvedConfig) -> Result<(), String> {
         .await
         .map_err(|e| format!("bind {}: {e}", cfg.listen))?;
     let sem = Arc::new(Semaphore::new(cfg.raw.server.max_clients.max(1)));
-    let users = UsersFile::load(&cfg.users_file)?;
+    let users = Arc::new(UsersFile::load(&cfg.users_file)?);
     users.validate(&cfg)?;
     let reg = crate::session::SessionRegistry::new();
     let alloc = Arc::new(crate::session::IpAllocator::new(&cfg, &users)?);
@@ -86,7 +86,7 @@ pub async fn run(cfg: ResolvedConfig) -> Result<(), String> {
                         };
                         let store = store.clone();
                         let cfg = cfg.clone();
-                        tokio::spawn(handle_connection(tcp, store, cfg, permit, reg.clone(), alloc.clone()));
+                        tokio::spawn(handle_connection(tcp, store, cfg, permit, reg.clone(), alloc.clone(), users.clone()));
                     }
                     Err(e) => {
                         tracing::warn!("accept error: {e}");
@@ -106,7 +106,7 @@ pub async fn run_on(
     cfg: ResolvedConfig,
 ) -> Result<(), String> {
     let sem = Arc::new(Semaphore::new(cfg.raw.server.max_clients.max(1)));
-    let users = UsersFile::load(&cfg.users_file)?;
+    let users = Arc::new(UsersFile::load(&cfg.users_file)?);
     users.validate(&cfg)?;
     let reg = crate::session::SessionRegistry::new();
     let alloc = Arc::new(crate::session::IpAllocator::new(&cfg, &users)?);
@@ -133,6 +133,7 @@ pub async fn run_on(
                     permit,
                     reg.clone(),
                     alloc.clone(),
+                    users.clone(),
                 ));
             }
             Err(e) => {
@@ -167,9 +168,10 @@ async fn handle_connection(
     _permit: OwnedSemaphorePermit,
     reg: Arc<crate::session::SessionRegistry>,
     alloc: Arc<crate::session::IpAllocator>,
+    users: Arc<UsersFile>,
 ) {
     let deadline = Instant::now() + Duration::from_secs(cfg.raw.limits.handshake_timeout_sec);
-    if let Err(e) = connection(tcp, store, &cfg, deadline, reg, alloc).await {
+    if let Err(e) = connection(tcp, store, &cfg, deadline, reg, alloc, &users).await {
         tracing::debug!("connection ended: {e}");
     }
 }
@@ -182,6 +184,7 @@ async fn connection(
     deadline: Instant,
     reg: Arc<crate::session::SessionRegistry>,
     alloc: Arc<crate::session::IpAllocator>,
+    users: &UsersFile,
 ) -> Result<(), String> {
     let mut state = State::ReadingHttp;
 
@@ -251,11 +254,9 @@ async fn connection(
     tls.flush().await.map_err(|e| format!("flush: {e}"))?;
 
     // ---- PPP LCP / MS-CHAPv2 / Crypto Binding / IPCP (R03-05) ----
-    let users = UsersFile::load(&cfg.users_file)?;
-    users.validate(cfg)?;
     state = State::Ppp;
     let (gate, reservation) = ppp_negotiate(
-        &mut tls, &mut buf, deadline, &users, cfg, &gen, &nonce, &reg, &alloc,
+        &mut tls, &mut buf, deadline, users, cfg, &gen, &nonce, &reg, &alloc,
     )
     .await?;
     state = State::Open;
@@ -389,7 +390,7 @@ async fn ppp_negotiate(
         let d = read_proto(tls, buf, deadline, p::PROTO_LCP).await?;
         let (_lp, lpay) = p::split(&d)?;
         let l = p::parse_lcp(lpay)?;
-        if l.code == p::LcpCode::ConfigureAck as u8 && l.id == 1 {
+        if l.code == p::LcpCode::ConfigureAck as u8 && l.id == 1 && l.data == lcp_opts {
             lcp_opened = true;
         }
     }
@@ -502,52 +503,77 @@ async fn ppp_negotiate(
     let reservation = reg.reserve(&username, fixed, alloc)?;
     let assigned = reservation.ip;
 
-    // ---- IPCP ----
-    // Server Configure-Request with IP-Address = server_ip.
-    let ipcp_opts = vec![(p::IPCP_OPT_IP_ADDRESS, cfg.server_ip.octets().to_vec())];
+    // ---- IPCP: both-side Configure, finite retries, absolute deadline ----
+    let mut ipcp_opts = vec![(p::IPCP_OPT_IP_ADDRESS, cfg.server_ip.octets().to_vec())];
+    for (i, d) in cfg.raw.network.dns.iter().enumerate() {
+        if let Ok(ip) = d.parse::<std::net::Ipv4Addr>() {
+            let t = if i == 0 {
+                p::IPCP_OPT_PRIMARY_DNS
+            } else {
+                p::IPCP_OPT_SECONDARY_DNS
+            };
+            ipcp_opts.push((t, ip.octets().to_vec()));
+        }
+    }
     write_data(
         tls,
         &ppp(p::PROTO_IPCP, &p::build_ipcp_request(3, &ipcp_opts)?),
     )
     .await?;
-    // Client Configure-Request -> Ack (echo) or Nak (assigned).
-    let cfg_req = loop {
+    let mut server_ack_ok = false;
+    let mut client_ack_ok = false;
+    let mut tries = 0;
+    while !(server_ack_ok && client_ack_ok) {
+        tries += 1;
+        if tries > 16 {
+            return Err("IPCP negotiation failed".into());
+        }
         let d = read_proto(tls, buf, deadline, p::PROTO_IPCP).await?;
         let (_pr, cpl) = p::split(&d)?;
         let r = p::parse_ipcp_configure(cpl)?;
-        if r.code == p::IPCP_REQ {
-            break r;
-        }
-        // ignore the client's Ack/Nak of our Configure-Request
-    };
-    let req_ip = cfg_req
-        .options
-        .iter()
-        .find(|(t, _)| *t == p::IPCP_OPT_IP_ADDRESS)
-        .and_then(|(_, v)| -> Option<std::net::Ipv4Addr> {
-            if v.len() == 4 {
-                let a: [u8; 4] = v[..4].try_into().ok()?;
-                Some(std::net::Ipv4Addr::from(a))
-            } else {
-                None
+        match r.code {
+            p::IPCP_ACK if r.id == 3 => {
+                // Identifier AND full option content must match what we sent.
+                if r.options == ipcp_opts {
+                    server_ack_ok = true;
+                }
             }
-        });
-    let reply = if req_ip == Some(assigned) {
-        p::build_ipcp_ack(cfg_req.id, &cfg_req.options)?
-    } else {
-        p::build_ipcp_nak(
-            cfg_req.id,
-            &[(p::IPCP_OPT_IP_ADDRESS, assigned.octets().to_vec())],
-        )?
-    };
-    write_data(tls, &ppp(p::PROTO_IPCP, &reply)).await?;
+            p::IPCP_REQ => {
+                let req_ip = r
+                    .options
+                    .iter()
+                    .find(|(t, _)| *t == p::IPCP_OPT_IP_ADDRESS)
+                    .and_then(|(_, v)| -> Option<std::net::Ipv4Addr> {
+                        if v.len() == 4 {
+                            let a: [u8; 4] = v[..4].try_into().ok()?;
+                            Some(std::net::Ipv4Addr::from(a))
+                        } else {
+                            None
+                        }
+                    });
+                let reply = if req_ip == Some(assigned) {
+                    client_ack_ok = true;
+                    p::build_ipcp_ack(r.id, &r.options)?
+                } else {
+                    client_ack_ok = false;
+                    p::build_ipcp_nak(
+                        r.id,
+                        &[(p::IPCP_OPT_IP_ADDRESS, assigned.octets().to_vec())],
+                    )?
+                };
+                write_data(tls, &ppp(p::PROTO_IPCP, &reply)).await?;
+            }
+            _ => {}
+        }
+    }
+    // IPCP is Opened only now (both sides acknowledged).
 
     let gate = crate::session::SessionGate::new()
         .with_authenticated()
         .with_crypto_binding_verified()
         .with_lcp_opened()
         .with_ipcp_opened()
-        .with_unique_ip_reserved();
+        .with_unique_ip_reserved(reservation.alive_flag());
     Ok((gate, reservation))
 }
 
