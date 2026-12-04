@@ -328,6 +328,13 @@ Phase 1の限界（次段階で解消）：
 - **PENDING**: 外部TCP実通信（TCPはnetstackとのハンドシェイクが必要）、UDPフローテーブル（同一フロー再利用・idle回収）、TCP Semaphore、JoinSet回収。usernet.rsはaf393a4の動作版（データグラム毎ソケット）を維持。
 - 実測: host/musl test ok、clippy/fmt clean、musl static-pie 7,122,048B sha256 27b0340b…6b79、no PT_INTERP/DT_NEEDED。
 
+### 4t. R06e 外部TCP実通信 成功（2026-12-04）
+
+- `tests/usernet_integration.rs` に `external_tcp_via_sstp` 追加。`SSTP_TEST_EGRESS_IP`（既定 192.168.3.230）にOS TCP echoをbind、`/32`のみ明示許可（allow_public=false）。scripted clientが生TCPハンドシェイク（SYN→SYN-ACK解析→ACK→PSHデータ）を行い、netstack経由でOS echoへ中継、双方向payload完全一致を確認。**PASS**。
+- 外部UDP試験も維持（2試験ともPASS）。
+- 実測: host/musl test ok（外部TCP+UDP統合2）、clippy/fmt clean、musl static-pie 7,122,048B sha256 27b0340b…6b79、no PT_INTERP/DT_NEEDED。
+- **PENDING**: UDPフローテーブル、TCP Semaphore、JoinSet回収、双方向MRU、SSTP/PPP制御、認証試行制限、TLS世代分離、外部ICMP Echo、T07/T08/T09/T10（全条件充足時）。
+
 ## 5. 未検証・BLOCKED
 
 ### 4h. 独立レビュー R01 対応（2026-12-04）

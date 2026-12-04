@@ -522,3 +522,165 @@ fn ipv4_udp_ext(src: Ipv4Addr, dst: Ipv4Addr, dport: u16, ttl: u8, payload: &[u8
     }
     buf
 }
+
+#[tokio::test]
+async fn external_tcp_via_sstp() {
+    use netstack_smoltcp::smoltcp::wire::TcpPacket;
+    let bind_ip: Ipv4Addr = std::env::var("SSTP_TEST_EGRESS_IP")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(Ipv4Addr::new(192, 168, 3, 230));
+    let cidr = format!("{bind_ip}/32");
+    let env = setup(false, &[cidr.as_str()]).await;
+    let (mut alice, ip_a) = handshake(&env, "alice", "clientPass").await;
+
+    // OS TCP echo server.
+    let tl = tokio::net::TcpListener::bind((bind_ip, 0)).await.unwrap();
+    let tport = tl.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = tl.accept().await {
+            let mut b = [0u8; 512];
+            loop {
+                match s.read(&mut b).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if s.write_all(&b[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    });
+
+    let sport = 40000u16;
+    let isn = 1000u32;
+    // SYN
+    send_data(
+        &mut alice,
+        &ppp(
+            0x0021,
+            &tcp_pkt(ip_a, bind_ip, sport, tport, isn, 0, 0x02, &[]),
+        ),
+    )
+    .await;
+    // SYN-ACK
+    let (_, sa) = read_ppp(&mut alice).await;
+    let h = TcpPacket::new_checked(&sa[20..]).unwrap();
+    assert!(h.syn() && h.ack(), "expected SYN-ACK");
+    let server_isn = h.seq_number().0 as u32;
+    // ACK
+    send_data(
+        &mut alice,
+        &ppp(
+            0x0021,
+            &tcp_pkt(
+                ip_a,
+                bind_ip,
+                sport,
+                tport,
+                isn + 1,
+                server_isn + 1,
+                0x10,
+                &[],
+            ),
+        ),
+    )
+    .await;
+    // Data
+    let payload = b"tcp-external-payload";
+    send_data(
+        &mut alice,
+        &ppp(
+            0x0021,
+            &tcp_pkt(
+                ip_a,
+                bind_ip,
+                sport,
+                tport,
+                isn + 1,
+                server_isn + 1,
+                0x18,
+                payload,
+            ),
+        ),
+    )
+    .await;
+
+    // Read until echo payload (skip ACK-only packets), bounded.
+    let mut got = false;
+    for _ in 0..16 {
+        let (_, r) = read_ppp(&mut alice).await;
+        let ip = netstack_smoltcp::smoltcp::wire::Ipv4Packet::new_checked(&r).unwrap();
+        if ip.next_header() == netstack_smoltcp::smoltcp::wire::IpProtocol::Tcp {
+            let t = TcpPacket::new_checked(ip.payload()).unwrap();
+            if t.payload() == payload {
+                assert_eq!(ip.src_addr(), bind_ip);
+                assert_eq!(ip.dst_addr(), ip_a);
+                got = true;
+                break;
+            }
+        }
+    }
+    assert!(got, "TCP echo payload not received");
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tcp_pkt(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    sport: u16,
+    dport: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    use netstack_smoltcp::smoltcp::wire::{
+        IpAddress, IpProtocol, Ipv4Packet, TcpPacket, TcpSeqNumber,
+    };
+    let total = 20 + 20 + payload.len();
+    let mut buf = vec![0u8; total];
+    {
+        let mut ip = Ipv4Packet::new_unchecked(&mut buf);
+        ip.set_version(4);
+        ip.set_header_len(20);
+        ip.set_total_len(total as u16);
+        ip.set_next_header(IpProtocol::Tcp);
+        ip.set_src_addr(src);
+        ip.set_dst_addr(dst);
+        ip.set_hop_limit(64);
+        ip.clear_flags();
+        ip.set_dont_frag(true);
+    }
+    {
+        let s: IpAddress = src.into();
+        let d: IpAddress = dst.into();
+        let mut t = TcpPacket::new_unchecked(&mut buf[20..]);
+        t.set_src_port(sport);
+        t.set_dst_port(dport);
+        t.set_seq_number(TcpSeqNumber(seq as i32));
+        t.set_ack_number(TcpSeqNumber(ack as i32));
+        t.set_header_len(20);
+        t.clear_flags();
+        if flags & 0x02 != 0 {
+            t.set_syn(true);
+        }
+        if flags & 0x10 != 0 {
+            t.set_ack(true);
+        }
+        if flags & 0x08 != 0 {
+            t.set_psh(true);
+        }
+        t.set_window_len(65535);
+        t.payload_mut().copy_from_slice(payload);
+        t.fill_checksum(&s, &d);
+    }
+    {
+        let mut ip = Ipv4Packet::new_unchecked(&mut buf);
+        ip.fill_checksum();
+    }
+    buf
+}
