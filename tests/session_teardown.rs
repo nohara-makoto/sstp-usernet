@@ -12,10 +12,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{handshake, ipv4_udp_ext, open_external_tcp, ppp, read_ppp, send_data, setup, Client};
+use common::{
+    handshake, ipv4_udp_ext, open_external_tcp, ppp, read_ppp, send_data, setup, setup_max, Client,
+};
 use sstp_usernet::sstp::{build_control, MessageType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Notify;
 
 fn egress_ip() -> Ipv4Addr {
@@ -253,6 +255,7 @@ async fn udp_pending_then_disconnect_no_stale_reply() {
 
     // Reconnect the same user; the new session must get only its own reply.
     let (mut alice2, ip_b) = handshake(&env, "alice", "clientPass").await;
+    assert_eq!(ip_a, ip_b, "same user must reuse the same virtual IP");
     send_data(
         &mut alice2,
         &ppp(0x0021, &ipv4_udp_ext(ip_b, bind_ip, port, 64, b"fresh")),
@@ -294,5 +297,177 @@ async fn server_shutdown_reclaims_session() {
     );
     // Runtime still works after the server is gone.
     assert_eq!(tokio::spawn(async { 1 + 1 }).await.unwrap(), 2);
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+/// Multiple sessions held open, then server shutdown: every external socket is
+/// closed, shutdown completes within the bound, and the runtime stays alive.
+#[tokio::test]
+async fn multiple_sessions_then_server_shutdown() {
+    let bind_ip = egress_ip();
+    let active = Arc::new(AtomicUsize::new(0));
+    let closed = Arc::new(Notify::new());
+    let Some(port) = tcp_echo_counted(bind_ip, active.clone(), closed.clone()).await else {
+        return;
+    };
+    let cidr = format!("{bind_ip}/32");
+    let (env, server) = setup(true, &[cidr.as_str()]).await;
+    let (mut alice, ip_a) = handshake(&env, "alice", "clientPass").await;
+    let (mut bob, ip_b) = handshake(&env, "bob", "bobPass").await;
+    open_external_tcp(&mut alice, ip_a, bind_ip, port, b"a").await;
+    assert!(read_tcp_payload(&mut alice, b"a").await);
+    open_external_tcp(&mut bob, ip_b, bind_ip, port, b"b").await;
+    assert!(read_tcp_payload(&mut bob, b"b").await);
+    assert_eq!(active.load(Ordering::SeqCst), 2);
+
+    tokio::time::timeout(Duration::from_secs(9), server.shutdown())
+        .await
+        .expect("server shutdown did not complete in time");
+    assert!(
+        wait_active_zero(&active, &closed, Duration::from_secs(3)).await,
+        "not all external sockets closed after server shutdown"
+    );
+    assert_eq!(tokio::spawn(async { 3 }).await.unwrap(), 3);
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+/// Shutdown must complete even when the server is at max_clients and a new
+/// connection arrives during shutdown (no register/deregister deadlock).
+#[tokio::test]
+async fn shutdown_at_max_clients() {
+    let bind_ip = egress_ip();
+    let active = Arc::new(AtomicUsize::new(0));
+    let closed = Arc::new(Notify::new());
+    let Some(port) = tcp_echo_counted(bind_ip, active.clone(), closed.clone()).await else {
+        return;
+    };
+    let cidr = format!("{bind_ip}/32");
+    // max_clients = 2; fill it with two sessions.
+    let (env, server) = setup_max(2, true, &[cidr.as_str()]).await;
+    let (mut alice, ip_a) = handshake(&env, "alice", "clientPass").await;
+    let (mut bob, ip_b) = handshake(&env, "bob", "bobPass").await;
+    open_external_tcp(&mut alice, ip_a, bind_ip, port, b"a").await;
+    assert!(read_tcp_payload(&mut alice, b"a").await);
+    open_external_tcp(&mut bob, ip_b, bind_ip, port, b"b").await;
+    assert!(read_tcp_payload(&mut bob, b"b").await);
+    assert_eq!(active.load(Ordering::SeqCst), 2);
+
+    // A third connection is rejected (server at capacity) but must not block.
+    let addr = env.addr;
+    let extra = tokio::spawn(async move {
+        if let Ok(mut s) = TcpStream::connect(addr).await {
+            let mut b = [0u8; 8];
+            let _ = tokio::time::timeout(Duration::from_millis(500), s.read(&mut b)).await;
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(9), server.shutdown())
+        .await
+        .expect("shutdown blocked at max_clients");
+    let _ = extra.await;
+    assert!(
+        wait_active_zero(&active, &closed, Duration::from_secs(3)).await,
+        "external sockets not closed after shutdown at capacity"
+    );
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+/// A connection attempt racing with shutdown must not hang shutdown; shutdown
+/// still completes and the runtime stays alive.
+#[tokio::test]
+async fn new_connection_vs_shutdown_race() {
+    let bind_ip = egress_ip();
+    // Only need the egress IP present to exercise the real accept path.
+    if TcpListener::bind((bind_ip, 0)).await.is_err() {
+        return;
+    }
+    let cidr = format!("{bind_ip}/32");
+    let (env, server) = setup(true, &[cidr.as_str()]).await;
+    let addr = env.addr;
+    let shutdown = tokio::spawn(async move { server.shutdown().await });
+    // Hammer connect while shutdown proceeds.
+    let mut hs = Vec::new();
+    for _ in 0..10 {
+        hs.push(tokio::spawn(async move {
+            let _ = TcpStream::connect(addr).await;
+        }));
+    }
+    for h in hs {
+        let _ = h.await;
+    }
+    tokio::time::timeout(Duration::from_secs(9), shutdown)
+        .await
+        .expect("shutdown hung on connect race")
+        .unwrap();
+    assert_eq!(tokio::spawn(async { 5 }).await.unwrap(), 5);
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+/// After the NAT is stopped (server shutdown), no new external socket is
+/// created: the external server sees no further connections.
+#[tokio::test]
+async fn nat_stopped_no_new_external_socket() {
+    let bind_ip = egress_ip();
+    let active = Arc::new(AtomicUsize::new(0));
+    let closed = Arc::new(Notify::new());
+    let accepts = Arc::new(AtomicUsize::new(0));
+    // Inline echo server that also counts total accepts.
+    let tl = match TcpListener::bind((bind_ip, 0)).await {
+        Ok(t) => t,
+        Err(_) => return,
+    };
+    let port = tl.local_addr().unwrap().port();
+    {
+        let active = active.clone();
+        let closed = closed.clone();
+        let accepts = accepts.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = match tl.accept().await {
+                    Ok(x) => x,
+                    Err(_) => break,
+                };
+                accepts.fetch_add(1, Ordering::SeqCst);
+                active.fetch_add(1, Ordering::SeqCst);
+                let active2 = active.clone();
+                let closed2 = closed.clone();
+                tokio::spawn(async move {
+                    let mut b = [0u8; 512];
+                    loop {
+                        match s.read(&mut b).await {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if s.write_all(&b[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    active2.fetch_sub(1, Ordering::SeqCst);
+                    closed2.notify_one();
+                });
+            }
+        });
+    }
+    let cidr = format!("{bind_ip}/32");
+    let (env, server) = setup(true, &[cidr.as_str()]).await;
+    let (mut alice, ip_a) = handshake(&env, "alice", "clientPass").await;
+    open_external_tcp(&mut alice, ip_a, bind_ip, port, b"x").await;
+    assert!(read_tcp_payload(&mut alice, b"x").await);
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    tokio::time::timeout(Duration::from_secs(9), server.shutdown())
+        .await
+        .expect("shutdown timeout");
+    assert!(wait_active_zero(&active, &closed, Duration::from_secs(3)).await);
+    let after = accepts.load(Ordering::SeqCst);
+    // Give any (incorrect) late relay a chance to fire, then re-check.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        after,
+        "no new external socket after NAT stop"
+    );
     let _ = std::fs::remove_dir_all(&env.dir);
 }

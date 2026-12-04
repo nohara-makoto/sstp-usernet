@@ -89,6 +89,15 @@ pub struct Env {
 /// Start a managed server. Returns the test env and the `ServerHandle` used to
 /// shut it down. `allow_cidrs` are added to the egress allow list.
 pub async fn setup(external_access: bool, allow_cidrs: &[&str]) -> (Env, ServerHandle) {
+    setup_max(16, external_access, allow_cidrs).await
+}
+
+/// Like [`setup`], but overrides `server.max_clients` in the generated config.
+pub async fn setup_max(
+    max_clients: usize,
+    external_access: bool,
+    allow_cidrs: &[&str],
+) -> (Env, ServerHandle) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     let id = N.fetch_add(1, Ordering::Relaxed);
@@ -108,6 +117,20 @@ pub async fn setup(external_access: bool, allow_cidrs: &[&str]) -> (Env, ServerH
         password: "clientPass".into(),
     })
     .unwrap();
+    // Patch max_clients in the generated config.
+    let cfg_text = std::fs::read_to_string(&info.config_path).unwrap();
+    let patched: String = cfg_text
+        .lines()
+        .map(|l| {
+            if l.trim_start().starts_with("max_clients") {
+                format!("max_clients = {max_clients}")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&info.config_path, patched).unwrap();
     let users_path = info.users_path.clone();
     let mut body = std::fs::read_to_string(&users_path).unwrap();
     let bob = nt_password_hash("bobPass");

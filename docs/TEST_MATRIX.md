@@ -5,7 +5,7 @@
 状態: **PASS**（実行して合格）/ **FAIL**（実行して不合格）/ **PENDING**（未実装・未実行）/
 **BLOCKED**（環境・外部条件で実行不可）。PASS には試験方法と根拠を残す。
 
-- 最終更新：2026-12-04（第2セッション R07b: セッション終了処理・全タスク所有権。引き継ぎは docs/HANDOFF.md）
+- 最終更新：2026-12-04（第2セッション R07b2: 終了管理の残存問題修正。引き継ぎは docs/HANDOFF.md）
 
 ## フェーズ合格条件
 
@@ -32,7 +32,7 @@
 | T06 | 内部TCP/UDP/ICMP Echoが外部ソケット非生成で目的端末へ | **PENDING**（R07a部分PASS） | 内部転送で外部ソケット非生成は router 単体・`router_integration` で確認。残：アプリ実転送の隔離試験。 |
 | T07 | 外部TCP connect/転送/half-close/拒否/timeout、UDP複数フロー/期限 | **PASS**（基本通信のみ） | `external_udp_and_tcp_via_sstp`, `external_tcp_via_sstp`（実OS echo, payload一致）。**全体は PENDING**：half-close/timeout/複数フロー/期限は NAT資源管理（R07c以降）。 |
 | T08 | 許可通信のみ外部ソケット生成、禁止宛先へconnect/sendしない | **PASS**（R07a） | 許可時ソケット生成は外部TCP/UDP実通信で確認。禁止宛先は `denied_invalid_and_disabled_external_create_no_socket` と `loopback_destination_creates_no_socket` で「サーバ受信カウンタ=0」を確認。特殊用途拒否は `acl::tests::iana_special_purpose_denied`。**注意：サーバ受信ゼロは「通信が到達しない」証拠であり、ソケット非生成の直接証拠とは区別する**（ソケット非生成は external_access=false で `Usernet` 非生成＝OSソケットを作らない構造と ACL 単体で担保）。 |
-| T09 | 切断/異常/再接続/IP再利用でタスク・ソケット・割当漏れなし | **PASS**（R07b） | `tests/session_teardown.rs` 5件（host/musl）。外部TCP保持中の CallDisconnect / CallAbort / TLS EOF で外部OSソケット閉鎖（サーバ側 active=0）・同一ユーザー再接続成功・サーバ正常終了を await で確認。UDP応答待ち中切断で新セッションが旧応答を混入しない（同一IP・同一UDP5タプル）ことを確認。ランタイムは生きたまま検証。**残（PENDING）**：TCP Semaphore/UDPフローテーブル導入後の再検証、親タスク単体キャンセルとライタ書込停止の直接試験（現行はサーバ終了の abort で親キャンセルを代替）。 |
+| T09 | 切断/異常/再接続/IP再利用でタスク・ソケット・割当漏れなし | **部分PASS**（R07b2） | 実証済（`tests/session_teardown.rs` 9件, host/musl, ランタイム生存下）: CallDisconnect/CallAbort/TLS EOF/複数セッション/server 正常終了で外部OSソケット閉鎖（サーバ側 active=0）・同一ユーザー再接続・**同一仮想IP再利用（ip_a==ip_b）**・同一UDP5タプルで旧応答非混入・接続上限到達時 shutdown・connect と shutdown 競合・SessionGate Clone 間失効・NAT停止後の外部ソケット非生成。**未検証（PENDING）**: トキオタスク数の直接計測（metrics 未導入）、親タスク単体キャンセルとライタ書込停止の直接試験（構造的には `AbortOnDrop`＋`WRITE_TIMEOUT` で担保、server 終了の abort で代替）、TCP Semaphore/UDPフローテーブル導入後の再検証。 |
 | T10 | 最大クライアント/未認証/フロー/キュー/認証試行超過で全体停止なし | PENDING | Phase 4/7 |
 | T11 | fuzzing（HTTPヘッダ/SSTP/PPP/IPパーサ） | PENDING | Phase 7 |
 | T12 | TLS終端・直接とTCPパススルーで同じ結果 | **PENDING** | サーバTLS終端は実装。直接 vs SNIパススルーの比較試験は未（要2経路） |

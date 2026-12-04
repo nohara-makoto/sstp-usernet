@@ -353,6 +353,28 @@ ip = "10.100.0.100"
     }
 
     #[test]
+    fn gate_close_propagates_to_clones() {
+        // R07b2: closing is shared across clones.
+        let cfg = cfg("10.100.0.102");
+        let users = users("");
+        let alloc = IpAllocator::new(&cfg, &users).unwrap();
+        let reg = SessionRegistry::new();
+        let res = reg.reserve("u1", None, &alloc).unwrap();
+        let gate = SessionGate::new()
+            .with_authenticated()
+            .with_crypto_binding_verified()
+            .with_lcp_opened()
+            .with_ipcp_opened()
+            .with_unique_ip_reserved(res.alive_flag());
+        let mut clone = gate.clone();
+        assert!(gate.network_ready());
+        clone.close(); // close via one clone
+        assert!(!gate.network_ready(), "close must affect the original");
+        assert!(!clone.network_ready());
+        drop(res);
+    }
+
+    #[test]
     fn concurrent_reserve_no_conflict() {
         use std::sync::Arc as A;
         let cfg = cfg("10.100.0.102");

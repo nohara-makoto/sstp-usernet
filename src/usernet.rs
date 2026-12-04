@@ -5,14 +5,16 @@
 //! ordinary OS sockets; replies are emitted as IPv4 to the session's PPP queue.
 //! Internal traffic is handled by the Router and never reaches here.
 //!
-//! Task ownership (R07b): every asynchronous task started here is owned by a
-//! [`JoinSet`]. The top-level set owns the stack runner, the stack <-> channel
-//! pumps, and the TCP/UDP accept loops; each accept loop owns its own child set
-//! (TCP connections / UDP flows + the UDP writer). [`Usernet::shutdown`] aborts
-//! everything and reaps it within a bounded time, so no task or OS socket
-//! outlives the session. `netstack-smoltcp` itself spawns no OS tasks: its
-//! `Runner` is a plain future we await, and the TCP/UDP handles are driven by
-//! the stack, so aborting our wrapper tasks is sufficient to close them.
+//! Task ownership (R07b2): a single [`JoinSet`] owns the stack runner, the
+//! stack <-> channel pumps, and the TCP/UDP accept loops. Each accept loop owns
+//! its own child set (TCP connections / UDP flows + the UDP writer) and, on the
+//! cooperative stop signal, aborts **and joins** those children before it
+//! returns. [`Usernet::shutdown`] signals the stop (watch `send(true)`), awaits
+//! every manager (which drains its children) within a bound, then aborts any
+//! survivor. The stop request is distinct from stop completion, and a task that
+//! does not finish within the bound is not treated as reclaimed.
+//! `netstack-smoltcp` spawns no OS tasks: its `Runner` is a plain future we
+//! await, and the TCP/UDP handles are driven by the stack.
 
 #![forbid(unsafe_code)]
 
@@ -23,7 +25,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use netstack_smoltcp::{IpFilters, StackBuilder};
 use tokio::net::UdpSocket as OsUdp;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -54,15 +56,17 @@ async fn abort_and_join(set: &mut JoinSet<()>, grace: Duration) {
 /// the owner is cancelled without calling `shutdown`.
 pub struct Usernet {
     inject: mpsc::Sender<Vec<u8>>,
-    tasks: JoinSet<()>,
+    stop: watch::Sender<bool>,
+    managers: JoinSet<()>,
+    stopped: bool,
 }
 
 impl Drop for Usernet {
     fn drop(&mut self) {
-        // Best effort: abort everything. We cannot await here, but aborting
-        // drops each task's future (closing its OS sockets) and the JoinSet
-        // itself aborts on drop.
-        self.tasks.abort_all();
+        // Best effort: signal stop and abort everything. Aborting drops each
+        // task's future (closing its OS sockets); the JoinSet aborts on drop.
+        let _ = self.stop.send(true);
+        self.managers.abort_all();
     }
 }
 
@@ -80,73 +84,128 @@ pub fn spawn(
         .set_ip_filters(IpFilters::new())
         .build()
         .map_err(|e| format!("stack build: {e}"))?;
-    let mut tasks: JoinSet<()> = JoinSet::new();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut managers: JoinSet<()> = JoinSet::new();
+
     if let Some(runner) = runner {
-        tasks.spawn(async move {
-            let _ = runner.await;
+        let mut rx = stop_rx.clone();
+        managers.spawn(async move {
+            tokio::select! {
+                _ = rx.changed() => {}
+                r = runner => { let _ = r; }
+            }
         });
     }
     let (mut stack_sink, mut stack_stream) = stack.split();
     let (inject_tx, mut inject_rx) = mpsc::channel::<Vec<u8>>(64);
     // stack output -> session PPP queue
-    tasks.spawn(async move {
-        while let Some(pkt) = stack_stream.next().await {
-            if let Ok(pkt) = pkt {
-                let mut ppp = 0x0021u16.to_be_bytes().to_vec();
-                ppp.extend_from_slice(&pkt);
-                if tx.send(ppp).await.is_err() {
-                    break;
+    {
+        let mut rx = stop_rx.clone();
+        managers.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = rx.changed() => break,
+                    pkt = stack_stream.next() => match pkt {
+                        Some(Ok(pkt)) => {
+                            let mut ppp = 0x0021u16.to_be_bytes().to_vec();
+                            ppp.extend_from_slice(&pkt);
+                            if tx.send(ppp).await.is_err() {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
                 }
             }
-        }
-    });
+        });
+    }
     // inject channel -> stack
-    tasks.spawn(async move {
-        while let Some(pkt) = inject_rx.recv().await {
-            if stack_sink.send(pkt).await.is_err() {
-                break;
+    {
+        let mut rx = stop_rx.clone();
+        managers.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = rx.changed() => break,
+                    pkt = inject_rx.recv() => match pkt {
+                        Some(pkt) => {
+                            if stack_sink.send(pkt).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
             }
-        }
-    });
-    // TCP accept loop (owns its own child set)
+        });
+    }
+    // TCP accept loop (owns its own child set; drains children on stop)
     if let Some(tcp) = tcp {
         let acl2 = acl.clone();
         let max_tcp = cfg.raw.limits.max_tcp_per_client;
         let grace = Duration::from_secs(2);
-        tasks.spawn(async move {
-            tcp_relay(tcp, acl2, max_tcp, grace).await;
+        let rx = stop_rx.clone();
+        managers.spawn(async move {
+            tcp_relay(tcp, acl2, max_tcp, grace, rx).await;
         });
     }
-    // UDP accept loop (owns its own child set + writer)
+    // UDP accept loop (owns its own child set + writer; drains on stop)
     if let Some(udp) = udp {
         let acl2 = acl.clone();
         let max_udp = cfg.raw.limits.max_udp_per_client;
         let idle = cfg.raw.limits.udp_idle_timeout_sec;
         let grace = Duration::from_secs(2);
-        tasks.spawn(async move {
-            udp_relay(udp, acl2, max_udp, idle, grace).await;
+        let rx = stop_rx.clone();
+        managers.spawn(async move {
+            udp_relay(udp, acl2, max_udp, idle, grace, rx).await;
         });
     }
     Ok(Usernet {
         inject: inject_tx,
-        tasks,
+        stop: stop_tx,
+        managers,
+        stopped: false,
     })
 }
 
 impl Usernet {
     /// Feed an external-destined IPv4 packet (ACL already checked by caller).
-    pub async fn inject(&self, ipv4: Vec<u8>) -> Result<(), String> {
+    /// Non-blocking: a full queue drops the packet rather than stalling the
+    /// session (so termination is never blocked by NAT backpressure).
+    pub fn inject(&self, ipv4: Vec<u8>) -> Result<(), String> {
         self.inject
-            .send(ipv4)
-            .await
-            .map_err(|_| "nat closed".to_string())
+            .try_send(ipv4)
+            .map_err(|_| "nat closed/full".to_string())
     }
 
-    /// Stop the NAT: abort and reap every task (including nested TCP/UDP child
-    /// tasks) within `grace`. Idempotent. After this returns, no NAT task or OS
-    /// socket owned by this NAT remains (subject only to the grace bound).
+    /// Stop the NAT: signal cooperative stop, await every manager (each drains
+    /// its children) within `grace`, then abort+reap any survivor. Idempotent.
+    /// A task that does not finish within the bound is aborted, not reported as
+    /// reclaimed.
     pub async fn shutdown(&mut self, grace: Duration) {
-        abort_and_join(&mut self.tasks, grace).await;
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        let _ = self.stop.send(true);
+        // Cooperative phase: managers exit and drain their children.
+        let deadline = Instant::now() + grace;
+        loop {
+            match tokio::time::timeout_at(deadline, self.managers.join_next()).await {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        // Force phase: abort and reap any survivor.
+        self.managers.abort_all();
+        let deadline = Instant::now() + grace;
+        loop {
+            match tokio::time::timeout_at(deadline, self.managers.join_next()).await {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
     }
 }
 
@@ -155,29 +214,38 @@ async fn tcp_relay(
     acl: Arc<Acl>,
     max: usize,
     grace: Duration,
+    mut stop: watch::Receiver<bool>,
 ) {
     use futures_util::StreamExt;
     let mut tcp = tcp;
     let mut children: JoinSet<()> = JoinSet::new();
     let mut count = 0usize;
-    while let Some((stream, _local, remote)) = tcp.next().await {
-        if count >= max {
-            continue;
+    loop {
+        tokio::select! {
+            _ = stop.changed() => break,
+            item = tcp.next() => match item {
+                Some((stream, _local, remote)) => {
+                    if count >= max {
+                        continue;
+                    }
+                    let ip = match remote.ip() {
+                        IpAddr::V4(v4) => v4,
+                        _ => continue,
+                    };
+                    if !acl.is_external_allowed(ip) {
+                        continue;
+                    }
+                    count += 1;
+                    let acl2 = acl.clone();
+                    children.spawn(async move {
+                        let _ = tcp_conn(stream, remote, acl2).await;
+                    });
+                }
+                None => break,
+            },
         }
-        let ip = match remote.ip() {
-            IpAddr::V4(v4) => v4,
-            _ => continue,
-        };
-        if !acl.is_external_allowed(ip) {
-            continue;
-        }
-        count += 1;
-        let acl2 = acl.clone();
-        children.spawn(async move {
-            let _ = tcp_conn(stream, remote, acl2).await;
-        });
     }
-    // Listener closed: stop all connection children.
+    // Cooperative stop: abort AND join all connection children.
     abort_and_join(&mut children, grace).await;
 }
 
@@ -210,6 +278,7 @@ async fn udp_relay(
     max: usize,
     idle: u64,
     grace: Duration,
+    mut stop: watch::Receiver<bool>,
 ) {
     let (mut r, w) = udp.split();
     let (wtx, mut wrx) = mpsc::channel::<(Vec<u8>, SocketAddr, SocketAddr)>(64);
@@ -224,22 +293,30 @@ async fn udp_relay(
         }
     });
     let mut flows = 0usize;
-    while let Some((payload, src, dst)) = r.next().await {
-        let ip = match dst.ip() {
-            IpAddr::V4(v4) => v4,
-            _ => continue,
-        };
-        if !acl.is_external_allowed(ip) || flows >= max {
-            continue;
+    loop {
+        tokio::select! {
+            _ = stop.changed() => break,
+            item = r.next() => match item {
+                Some((payload, src, dst)) => {
+                    let ip = match dst.ip() {
+                        IpAddr::V4(v4) => v4,
+                        _ => continue,
+                    };
+                    if !acl.is_external_allowed(ip) || flows >= max {
+                        continue;
+                    }
+                    flows += 1;
+                    let wtx = wtx.clone();
+                    let acl2 = acl.clone();
+                    children.spawn(async move {
+                        let _ = udp_flow(payload, src, dst, &acl2, wtx, idle).await;
+                    });
+                }
+                None => break,
+            },
         }
-        flows += 1;
-        let wtx = wtx.clone();
-        let acl2 = acl.clone();
-        children.spawn(async move {
-            let _ = udp_flow(payload, src, dst, &acl2, wtx, idle).await;
-        });
     }
-    // Socket closed: stop the writer and all flows.
+    // Cooperative stop: abort AND join the writer and all flows.
     abort_and_join(&mut children, grace).await;
 }
 

@@ -10,14 +10,14 @@
 //! off to avoid a busy loop.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::sync::{mpsc, watch, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 
 use crate::config::ResolvedConfig;
@@ -52,6 +52,10 @@ enum State {
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 /// Bounded grace period for a single session's NAT/writer teardown.
 const SESSION_TEARDOWN_GRACE: Duration = Duration::from_secs(2);
+/// Finite deadline for a single PPP writer write+flush.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Hard deadline for the supervisor to finish during server shutdown.
+const SUPERVISOR_HARD: Duration = Duration::from_secs(6);
 
 /// A JoinHandle that aborts its task on drop. Used for the PPP writer so that
 /// cancelling or panicking the session task can never leave the writer behind.
@@ -63,108 +67,149 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
-/// One live connection tracked by the server so it can be closed on shutdown.
-struct SessionEntry {
-    handle: JoinHandle<()>,
+/// Per-session close signal registered by the supervisor.
+struct SessionMeta {
     closing: Arc<AtomicBool>,
     notify: Arc<Notify>,
 }
 
-/// Shared server state: the connection semaphore plus the set of live sessions.
-/// The server owns every connection task; on shutdown it signals each session
-/// to stop, waits up to [`SHUTDOWN_GRACE`], then aborts any survivor.
-struct ServerShared {
+/// Single supervisor that owns every connection task (in one [`JoinSet`]) and
+/// the per-session close signals. Because accepting, registering and reaping all
+/// happen in this one task, there is no register/deregister race and no
+/// finished-handle buildup (finished tasks are reaped with `try_join_next`).
+///
+/// On stop it first stops accepting, then signals every session to close, then
+/// drains the set within [`SHUTDOWN_GRACE`], aborting any survivor. The stop
+/// request (watch `send(true)`) is distinct from stop completion (the supervisor
+/// future returning).
+#[allow(clippy::too_many_arguments)]
+async fn supervisor(
+    mut set: JoinSet<u64>,
+    mut metas: HashMap<u64, SessionMeta>,
+    mut next_id: u64,
     sem: Arc<Semaphore>,
-    sessions: std::sync::Mutex<HashMap<u64, SessionEntry>>,
-    next_id: AtomicU64,
-    shutting_down: AtomicBool,
-}
-
-impl ServerShared {
-    fn new(max_clients: usize) -> Arc<Self> {
-        Arc::new(Self {
-            sem: Arc::new(Semaphore::new(max_clients.max(1))),
-            sessions: std::sync::Mutex::new(HashMap::new()),
-            next_id: AtomicU64::new(1),
-            shutting_down: AtomicBool::new(false),
-        })
+    mut stop: watch::Receiver<bool>,
+    listener: TcpListener,
+    store: Arc<TlsStore>,
+    cfg: ResolvedConfig,
+    reg: Arc<crate::session::SessionRegistry>,
+    alloc: Arc<crate::session::IpAllocator>,
+    users: Arc<UsersFile>,
+    router: Arc<crate::router::Router>,
+) {
+    tracing::info!(listen = %cfg.listen, max_clients = cfg.raw.server.max_clients, "sstp-usernet listening");
+    loop {
+        // Reap finished connections without blocking (prevents handle buildup).
+        while let Some(res) = set.try_join_next() {
+            if let Ok(id) = res {
+                metas.remove(&id);
+            }
+        }
+        tokio::select! {
+            _ = stop.changed() => break,
+            accepted = listener.accept() => match accepted {
+                Ok((tcp, _peer)) => {
+                    // Non-blocking permit: never blocks shutdown at capacity.
+                    let permit = match sem.clone().try_acquire_owned() {
+                        Ok(p) => p,
+                        Err(_) => continue, // at max_clients: reject this connection
+                    };
+                    let id = next_id;
+                    next_id = next_id.wrapping_add(1);
+                    let closing = Arc::new(AtomicBool::new(false));
+                    let notify = Arc::new(Notify::new());
+                    metas.insert(id, SessionMeta { closing: closing.clone(), notify: notify.clone() });
+                    let store = store.clone();
+                    let cfg = cfg.clone();
+                    let reg = reg.clone();
+                    let alloc = alloc.clone();
+                    let users = users.clone();
+                    let router = router.clone();
+                    set.spawn(async move {
+                        handle_connection(
+                            tcp, store, cfg, permit, reg, alloc, users, router, closing, notify,
+                        )
+                        .await;
+                        id
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!("accept error: {e}");
+                    tokio::time::sleep(ACCEPT_BACKOFF).await;
+                }
+            },
+        }
     }
-
-    fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(Ordering::SeqCst)
+    // Stopped accepting: now it is safe to fix the shutdown target set.
+    for m in metas.values() {
+        m.closing.store(true, Ordering::SeqCst);
+        m.notify.notify_one();
     }
-
-    async fn register(
-        &self,
-        id: u64,
-        handle: JoinHandle<()>,
-        closing: Arc<AtomicBool>,
-        notify: Arc<Notify>,
-    ) {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                id,
-                SessionEntry {
-                    handle,
-                    closing,
-                    notify,
-                },
-            );
-    }
-
-    fn deregister(&self, id: u64) {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
-    }
-
-    /// Stop accepting, signal every session to close, and reap them within
-    /// [`SHUTDOWN_GRACE`], aborting any that do not finish in time.
-    async fn shutdown(&self) {
-        self.shutting_down.store(true, Ordering::SeqCst);
-        let entries: Vec<SessionEntry> = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain()
-            .map(|(_, e)| e)
-            .collect();
-        let deadline = Instant::now() + SHUTDOWN_GRACE;
-        for mut e in entries {
-            e.closing.store(true, Ordering::SeqCst);
-            e.notify.notify_one();
-            if timeout_at(deadline, &mut e.handle).await.is_err() {
-                e.handle.abort();
-                let _ = e.handle.await;
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
+    loop {
+        match tokio::time::timeout_at(deadline, set.join_next()).await {
+            Ok(Some(Ok(id))) => {
+                metas.remove(&id);
+            }
+            Ok(Some(Err(_))) => { /* aborted task; its meta is dropped with the set */ }
+            Ok(None) => break,
+            Err(_) => {
+                set.abort_all();
+                break;
             }
         }
     }
 }
 
-/// Handle to a running server. Dropping it does not stop the server; call
-/// [`ServerHandle::shutdown`] to stop accepting, close all sessions, and await
-/// their teardown.
+/// Handle to a running server. Dropping it aborts the supervisor and reloader
+/// (best effort, no detach); call [`ServerHandle::shutdown`] for a graceful,
+/// awaited teardown, or [`ServerHandle::wait`] to await the supervisor only.
 pub struct ServerHandle {
-    shared: Arc<ServerShared>,
-    accept: JoinHandle<()>,
-    reloader: JoinHandle<()>,
+    supervisor: Option<JoinHandle<()>>,
+    stop: watch::Sender<bool>,
+    reloader: Option<JoinHandle<()>>,
     store: Arc<TlsStore>,
 }
 
-impl ServerHandle {
-    /// Stop the server: signal all sessions, reap them (bounded), stop the
-    /// accept loop and the certificate reloader. Returns once everything is
-    /// joined (or aborted after the grace bound).
-    pub async fn shutdown(self) {
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        // Best effort: never leave tasks detached if the handle is dropped
+        // without an explicit shutdown.
         self.store.shutdown();
-        self.shared.shutdown().await;
-        self.accept.abort();
-        let _ = self.accept.await;
-        self.reloader.abort();
-        let _ = self.reloader.await;
+        let _ = self.stop.send(true);
+        if let Some(h) = self.supervisor.take() {
+            h.abort();
+        }
+        if let Some(h) = self.reloader.take() {
+            h.abort();
+        }
+    }
+}
+
+impl ServerHandle {
+    /// Stop the server gracefully: stop the reloader, signal the supervisor to
+    /// stop accepting and close all sessions, then await the supervisor within
+    /// [`SUPERVISOR_HARD`] (aborting it if it overruns).
+    pub async fn shutdown(mut self) {
+        self.store.shutdown();
+        let _ = self.stop.send(true);
+        if let Some(mut h) = self.supervisor.take() {
+            if tokio::time::timeout(SUPERVISOR_HARD, &mut h).await.is_err() {
+                h.abort();
+                let _ = (&mut h).await;
+            }
+        }
+        if let Some(mut h) = self.reloader.take() {
+            h.abort();
+            let _ = (&mut h).await;
+        }
+    }
+
+    /// Await the supervisor (runs until the server is signalled to stop).
+    pub async fn wait(mut self) {
+        if let Some(mut h) = self.supervisor.take() {
+            let _ = (&mut h).await;
+        }
     }
 }
 
@@ -186,14 +231,14 @@ pub async fn run(cfg: ResolvedConfig) -> Result<(), String> {
 }
 
 /// Accept loop over a pre-bound listener (used by tests; no signal handling).
-/// Runs until the listener errors; the returned task is owned by the caller.
+/// Runs until the server is signalled to stop.
 pub async fn run_on(
     listener: TcpListener,
     store: Arc<TlsStore>,
     cfg: ResolvedConfig,
 ) -> Result<(), String> {
     let handle = run_on_managed(listener, store, cfg).await?;
-    let _ = handle.accept.await;
+    handle.wait().await;
     Ok(())
 }
 
@@ -204,7 +249,7 @@ pub async fn run_on_managed(
     store: Arc<TlsStore>,
     cfg: ResolvedConfig,
 ) -> Result<ServerHandle, String> {
-    let shared = ServerShared::new(cfg.raw.server.max_clients);
+    let sem = Arc::new(Semaphore::new(cfg.raw.server.max_clients.max(1)));
     let users = Arc::new(UsersFile::load(&cfg.users_file)?);
     users.validate(&cfg)?;
     let reg = crate::session::SessionRegistry::new();
@@ -223,74 +268,27 @@ pub async fn run_on_managed(
         cfg.raw.tls.server_name.clone(),
         Duration::from_secs(cfg.raw.tls.reload_interval_sec),
     );
-    let accept = tokio::spawn(accept_loop(
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let supervisor = tokio::spawn(supervisor(
+        JoinSet::new(),
+        HashMap::new(),
+        1,
+        sem,
+        stop_rx,
         listener,
         store.clone(),
         cfg,
-        shared.clone(),
         reg,
         alloc,
         users,
         router,
     ));
     Ok(ServerHandle {
-        shared,
-        accept,
-        reloader,
+        supervisor: Some(supervisor),
+        stop: stop_tx,
+        reloader: Some(reloader),
         store,
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn accept_loop(
-    listener: TcpListener,
-    store: Arc<TlsStore>,
-    cfg: ResolvedConfig,
-    shared: Arc<ServerShared>,
-    reg: Arc<crate::session::SessionRegistry>,
-    alloc: Arc<crate::session::IpAllocator>,
-    users: Arc<UsersFile>,
-    router: Arc<crate::router::Router>,
-) {
-    tracing::info!(listen = %cfg.listen, max_clients = cfg.raw.server.max_clients, "sstp-usernet listening");
-    loop {
-        if shared.is_shutting_down() {
-            break;
-        }
-        match listener.accept().await {
-            Ok((tcp, _peer)) => {
-                let permit = match shared.sem.clone().acquire_owned().await {
-                    Ok(p) => p,
-                    Err(_) => break,
-                };
-                if shared.is_shutting_down() {
-                    break;
-                }
-                let id = shared.next_id.fetch_add(1, Ordering::SeqCst);
-                let closing = Arc::new(AtomicBool::new(false));
-                let notify = Arc::new(Notify::new());
-                let handle = tokio::spawn(handle_connection(
-                    tcp,
-                    store.clone(),
-                    cfg.clone(),
-                    permit,
-                    reg.clone(),
-                    alloc.clone(),
-                    users.clone(),
-                    router.clone(),
-                    shared.clone(),
-                    id,
-                    closing.clone(),
-                    notify.clone(),
-                ));
-                shared.register(id, handle, closing, notify).await;
-            }
-            Err(e) => {
-                tracing::warn!("accept error: {e}");
-                tokio::time::sleep(ACCEPT_BACKOFF).await;
-            }
-        }
-    }
 }
 
 async fn shutdown_signal() {
@@ -319,20 +317,15 @@ async fn handle_connection(
     alloc: Arc<crate::session::IpAllocator>,
     users: Arc<UsersFile>,
     router: Arc<crate::router::Router>,
-    shared: Arc<ServerShared>,
-    id: u64,
     closing: Arc<AtomicBool>,
     notify: Arc<Notify>,
 ) {
     let deadline = Instant::now() + Duration::from_secs(cfg.raw.limits.handshake_timeout_sec);
-    let res = connection(
+    if let Err(e) = connection(
         tcp, store, &cfg, deadline, reg, alloc, &users, router, closing, notify,
     )
-    .await;
-    // Always deregister, including on the shutdown race where this connection
-    // was registered just after the server began draining.
-    shared.deregister(id);
-    if let Err(e) = res {
+    .await
+    {
         tracing::debug!("connection ended: {e}");
     }
 }
@@ -463,13 +456,18 @@ async fn run_session(
     };
     let reg = router.register(sid, ip, tx)?;
     let (mut rh, mut wh) = tokio::io::split(tls);
-    let writer = AbortOnDrop(tokio::spawn(async move {
+    let mut writer = AbortOnDrop(tokio::spawn(async move {
         while let Some(ppp) = rx.recv().await {
             let pkt = crate::sstp::build_data(&ppp)?;
-            wh.write_all(&pkt)
+            // Finite deadline so a stalled write cannot block teardown forever.
+            tokio::time::timeout(WRITE_TIMEOUT, wh.write_all(&pkt))
                 .await
+                .map_err(|_| "write timeout".to_string())?
                 .map_err(|e| format!("write: {e}"))?;
-            wh.flush().await.map_err(|e| format!("flush: {e}"))?;
+            tokio::time::timeout(WRITE_TIMEOUT, wh.flush())
+                .await
+                .map_err(|_| "flush timeout".to_string())?
+                .map_err(|e| format!("flush: {e}"))?;
         }
         Ok::<(), String>(())
     }));
@@ -483,6 +481,8 @@ async fn run_session(
         tokio::pin!(notified);
         tokio::select! {
             _ = &mut notified => break Ok(()),
+            // Writer ended (error/timeout/EOF): unblock the reader and tear down.
+            _ = &mut writer.0 => break Err("writer ended".into()),
             r = read_frame_async(&mut rh, &mut buf) => {
                 let (frame, consumed) = match r {
                     Ok(v) => v,
@@ -503,7 +503,9 @@ async fn run_session(
                                 if gate.network_ready() {
                                     if let Some(nat) = &nat {
                                         if acl.is_external_allowed(dst) {
-                                            if let Err(e) = nat.inject(ipv4).await {
+                                            // Non-blocking: a full inject queue
+                                            // must not stall termination.
+                                            if let Err(e) = nat.inject(ipv4) {
                                                 tracing::debug!("nat inject: {e}");
                                             }
                                         }

@@ -5,8 +5,8 @@
 > 秘密鍵）は絶対に記録しない。
 
 - 最終更新：2026-12-04
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a 境界・ACL / R07b セッション終了・全タスク所有権 完了、NAT資源管理 未着手）**
-- 第2セッション（2026-12-04）R07a・R07b 完了。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R07b コミット。
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a 境界・ACL / R07b・R07b2 セッション終了・全タスク所有権 完了、NAT資源管理 未着手）**
+- 第2セッション（2026-12-04）R07a・R07b・R07b2 完了。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R07b2 コミット。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -361,6 +361,17 @@ Phase 1の限界（次段階で解消）：
 - **試験 `tests/session_teardown.rs`（5件, host/musl PASS）**: `tcp_open_then_disconnect_reclaims_all`（外部TCP保持→CallDisconnect→外部socket閉鎖 active=0→ランタイム生存→同一ユーザー再接続→server shutdown await）、`call_abort_reclaims_all`、`tls_eof_reclaims_all`、`udp_pending_then_disconnect_no_stale_reply`（応答待ち切断→新セッションが同一IP/同一5タプルで旧応答非混入）、`server_shutdown_reclaims_session`（セッション保持中の server 正常終了・回収・ランタイム生存）。共通ヘルパは `tests/common/mod.rs`。
 - 実測: host/musl `cargo test` ok（lib 94 + session_teardown 5 + usernet 4 他）、clippy -D warnings clean、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、sha256 f078bada…7896、phase0 11/11・phase1 3/3。
 - **PENDING（R07b対象外）**: TCP Semaphore（`max_tcp_per_client` は count のみ・非解放）、UDPフローテーブル、双方向MRU、SSTP/PPP制御、認証試行制限、TLS世代分離、外部ICMP Echo、T10。R07b の T09 は「全条件成立時 PASS」とし、TCP Semaphore/UDPフローテーブル導入後の再検証を残す。
+
+### 4w. R07b2 終了管理の残存問題修正（2026-12-04）
+
+- **サーバ側単一 Supervisor**: `ServerShared`（register/deregister 競合あり）を廃止し、`supervisor()` が 1 つの `JoinSet<u64>` で全接続タスクと per-session close シグナルを所有。accept・登録・ reap が同一タスク内のため登録競合なし。`try_join_next` で終了済みハンドルを逐次回収（蓄積防止）。停止は accept 停止→全 session へ closing+notify→`SHUTDOWN_GRACE` で `join_next` ドレイン（残りは abort）。stop 要求（watch `send(true)`）と停止完了（supervisor future 完了）を区別。
+- **接続上限**: `try_acquire_owned` で非ブロッキング。満杯時は接続を拒否（drop）し、shutdown を妨げない。`ServerHandle` は `Option<JoinHandle>`＋`Drop` で最悪時 abort（detach 防止）。`shutdown()` は `SUPERVISOR_HARD` 期限で supervisor を await（超過時 abort）。`wait()` で supervisor のみ await。
+- **NAT 協調停止**: `Usernet` は `watch` stop を全マネージャへ配布。runner/stack 入出力/TCP・UDP マネージャは stop を select で監視し、マネージャは停止時に自らの子 `JoinSet` を `abort_and_join`（abort 後 join_next で期限付き回収）してから return。`Usernet::shutdown` は stop 送信→マネージャ await（子をドレイン）→残り abort。停止要求と完了を区別し、期限超過タスクを「回収済み」と扱わない。
+- **inject 非ブロッキング**: `Usernet::inject` を `try_send` 化。NAT キュー満杯でもセッション終了通知を処理可能。
+- **writer 異常終了伝播**: `run_session` の select に writer 完了分岐を追加（writer 終了で reader 待ち解除）。write/flush に `WRITE_TIMEOUT`（10s）を適用。`AbortOnDrop` で親キャンセル/panic 時も writer abort。Gate 失効後は `network_ready()` で NAT inject を抑止。
+- **試験 `tests/session_teardown.rs` 9件（host/musl PASS）**: 既存5＋`multiple_sessions_then_server_shutdown`, `shutdown_at_max_clients`, `new_connection_vs_shutdown_race`, `nat_stopped_no_new_external_socket`。`udp_pending_then_disconnect_no_stale_reply` で `ip_a==ip_b` を明示検証。`session.rs` に `gate_close_propagates_to_clones` 追加。ランタイム終了を証拠にしない（各試験で `tokio::spawn().await` により生存確認）。
+- 実測: host/musl `cargo test` ok（lib 95 + session_teardown 9 + usernet 4 他）、clippy -D warnings clean、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、sha256 35fa7c06…3dbdc、phase0 11/11・phase1 3/3。
+- **PENDING（次工程）**: TCP Semaphore（`max_tcp_per_client` を OwnedSemaphorePermit 化・解放）、UDP フローテーブル。T09 は部分PASS（タスク数直接計測・親単体キャンセル・ライタ停止の直接試験は未）。
 
 ## 5. 未検証・BLOCKED
 
