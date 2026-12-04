@@ -246,6 +246,17 @@ Phase 1の限界（次段階で解消）：
 - 未達(PENDING): IPv4 データ転送（Phase 4 の router/usernet 結合）、user 多重接続拒否/IP 予約の原子性、認証試行制限、T12/T04 状態順序。
 - 実測: host/musl `cargo test` ok（74 lib + serve_handshake 3 + ppp_auth 1 + phase0/1/2）、clippy -D warnings clean、fmt clean、musl static-pie 6,896,768B、no PT_INTERP/DT_NEEDED、phase0 11/11・phase1 3/3。
 
+### 4k. R04 対応（2026-12-04）
+
+- **R04-04 IP Allocator/Registry**: `src/session.rs` に `IpAllocator`（固定IP除外・動的プール）と `SessionRegistry`（ユーザー/IP一意・Session ID・RAII `Reservation`・Dropで解放）。単体試験5件（別ユーザー別IP、同一ユーザー拒否、固定IP除外、枯渇拒否、解放後再利用）。
+- **R04-01 LCP**: サーバーConfigReqにAuthentication-Protocol(03 05 C2 23 81=MS-CHAPv2)追加。クライアントConfigReq Ack後、**自ConfigReqへのAck(id=1)を待ってから**CHAPへ。未AckならCHAP送信しない。
+- **R04-02 CHAP**: Response Identifier照合(cr.id==2)、ユーザー名を厳格UTF-8（lossy禁止）。
+- **R04-03 Crypto Binding**: CallConnected 112B・属性値100Bを厳格検証（範囲外アクセス防止）。
+- **R04-05 IPCP**: 予約済みIPのみ正当。0.0.0.0/相違IP要求には予約IPをNak。正当要求のみAck。
+- **R04-06 Gate**: `with_unique_ip_reserved` は実予約からのみ。`SessionGate`は予約ハンドルと共łościで成立。認証・CB・LCP・IPCP・予約・!closingの論理積。
+- 実測: host/musl test ok（75 lib + serve 3 + ppp_auth 1 + phase0/1/2）、clippy/fmt clean、musl static-pie 6,925,440B、no PT_INTERP/DT_NEEDED、phase0 11/11・phase1 3/3。
+- 未達(PENDING): **Phase 4 仮想ルーター（L3転送）・ユーザーモードNAT結合・ICMP中継**、IPv4データパス、T05/T06/T07/T08/T09/T10、R04-07 タスク/期限管理の完全版。
+
 ## 5. 未検証・BLOCKED
 
 ### 4h. 独立レビュー R01 対応（2026-12-04）

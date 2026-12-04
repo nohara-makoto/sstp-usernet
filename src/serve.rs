@@ -56,6 +56,10 @@ pub async fn run(cfg: ResolvedConfig) -> Result<(), String> {
         .await
         .map_err(|e| format!("bind {}: {e}", cfg.listen))?;
     let sem = Arc::new(Semaphore::new(cfg.raw.server.max_clients.max(1)));
+    let users = UsersFile::load(&cfg.users_file)?;
+    users.validate(&cfg)?;
+    let reg = crate::session::SessionRegistry::new();
+    let alloc = Arc::new(crate::session::IpAllocator::new(&cfg, &users)?);
 
     let _reloader = spawn_reloader(
         store.clone(),
@@ -82,7 +86,7 @@ pub async fn run(cfg: ResolvedConfig) -> Result<(), String> {
                         };
                         let store = store.clone();
                         let cfg = cfg.clone();
-                        tokio::spawn(handle_connection(tcp, store, cfg, permit));
+                        tokio::spawn(handle_connection(tcp, store, cfg, permit, reg.clone(), alloc.clone()));
                     }
                     Err(e) => {
                         tracing::warn!("accept error: {e}");
@@ -102,6 +106,10 @@ pub async fn run_on(
     cfg: ResolvedConfig,
 ) -> Result<(), String> {
     let sem = Arc::new(Semaphore::new(cfg.raw.server.max_clients.max(1)));
+    let users = UsersFile::load(&cfg.users_file)?;
+    users.validate(&cfg)?;
+    let reg = crate::session::SessionRegistry::new();
+    let alloc = Arc::new(crate::session::IpAllocator::new(&cfg, &users)?);
     let _reloader = spawn_reloader(
         store.clone(),
         cfg.cert_file.clone(),
@@ -118,7 +126,14 @@ pub async fn run_on(
                 };
                 let store = store.clone();
                 let cfg = cfg.clone();
-                tokio::spawn(handle_connection(tcp, store, cfg, permit));
+                tokio::spawn(handle_connection(
+                    tcp,
+                    store,
+                    cfg,
+                    permit,
+                    reg.clone(),
+                    alloc.clone(),
+                ));
             }
             Err(e) => {
                 tracing::warn!("accept error: {e}");
@@ -150,9 +165,11 @@ async fn handle_connection(
     store: Arc<TlsStore>,
     cfg: ResolvedConfig,
     _permit: OwnedSemaphorePermit,
+    reg: Arc<crate::session::SessionRegistry>,
+    alloc: Arc<crate::session::IpAllocator>,
 ) {
     let deadline = Instant::now() + Duration::from_secs(cfg.raw.limits.handshake_timeout_sec);
-    if let Err(e) = connection(tcp, store, &cfg, deadline).await {
+    if let Err(e) = connection(tcp, store, &cfg, deadline, reg, alloc).await {
         tracing::debug!("connection ended: {e}");
     }
 }
@@ -163,6 +180,8 @@ async fn connection(
     store: Arc<TlsStore>,
     cfg: &ResolvedConfig,
     deadline: Instant,
+    reg: Arc<crate::session::SessionRegistry>,
+    alloc: Arc<crate::session::IpAllocator>,
 ) -> Result<(), String> {
     let mut state = State::ReadingHttp;
 
@@ -235,10 +254,12 @@ async fn connection(
     let users = UsersFile::load(&cfg.users_file)?;
     users.validate(cfg)?;
     state = State::Ppp;
-    let (gate, _assigned) =
-        ppp_negotiate(&mut tls, &mut buf, deadline, &users, cfg, &gen, &nonce).await?;
+    let (gate, reservation) = ppp_negotiate(
+        &mut tls, &mut buf, deadline, &users, cfg, &gen, &nonce, &reg, &alloc,
+    )
+    .await?;
     state = State::Open;
-    let _ = (state, gate);
+    let _ = (state, gate, reservation);
     // Data path (Phase 4) not yet wired: fail-closed after auth.
     Err("data path not yet wired".into())
 }
@@ -305,7 +326,8 @@ fn ppp(proto: u16, payload: &[u8]) -> Vec<u8> {
 }
 
 /// LCP + MS-CHAPv2 + Call Connected (Crypto Binding) + IPCP.
-/// Returns the (fully-gated) session gate and the assigned client IP.
+/// Returns the (fully-gated) session gate and the reservation.
+#[allow(clippy::too_many_arguments)]
 async fn ppp_negotiate(
     tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
     buf: &mut Vec<u8>,
@@ -314,7 +336,9 @@ async fn ppp_negotiate(
     cfg: &ResolvedConfig,
     gen: &TlsGeneration,
     nonce: &[u8; 32],
-) -> Result<(crate::session::SessionGate, std::net::Ipv4Addr), String> {
+    reg: &Arc<crate::session::SessionRegistry>,
+    alloc: &crate::session::IpAllocator,
+) -> Result<(crate::session::SessionGate, crate::session::Reservation), String> {
     use crate::ppp as p;
 
     // ---- LCP: both-side Configure ----
@@ -322,6 +346,8 @@ async fn ppp_negotiate(
     let mru = cfg.raw.network.mru as u16;
     let mut lcp_opts = vec![1u8, 4u8];
     lcp_opts.extend_from_slice(&mru.to_be_bytes());
+    // Authentication-Protocol: CHAP (0xC223), algorithm MS-CHAPv2 (0x81).
+    lcp_opts.extend_from_slice(&[0x03, 0x05, 0xC2, 0x23, 0x81]);
     write_data(
         tls,
         &ppp(
@@ -351,6 +377,23 @@ async fn ppp_negotiate(
     )
     .await?;
 
+    // Wait for the client's Configure-Ack of OUR Configure-Request (id 1).
+    // Do NOT proceed to CHAP until LCP is opened both ways.
+    let mut lcp_opened = false;
+    let mut tries = 0;
+    while !lcp_opened {
+        tries += 1;
+        if tries > 16 {
+            return Err("LCP not acknowledged".into());
+        }
+        let d = read_proto(tls, buf, deadline, p::PROTO_LCP).await?;
+        let (_lp, lpay) = p::split(&d)?;
+        let l = p::parse_lcp(lpay)?;
+        if l.code == p::LcpCode::ConfigureAck as u8 && l.id == 1 {
+            lcp_opened = true;
+        }
+    }
+
     // ---- MS-CHAPv2 ----
     let server_challenge = crate::auth::random_bytes::<16>();
     let mut chap = vec![p::CHAP_CHALLENGE, 2, 0, 0, server_challenge.len() as u8];
@@ -374,7 +417,11 @@ async fn ppp_negotiate(
     if cr.code != p::CHAP_RESPONSE || cr.value.len() != 49 {
         return Err("bad CHAP response".into());
     }
-    let username = String::from_utf8_lossy(&cr.name).to_string();
+    if cr.id != 2 {
+        return Err("CHAP identifier mismatch".into());
+    }
+    let username =
+        String::from_utf8(cr.name.clone()).map_err(|_| "invalid username encoding".to_string())?;
     let user = users
         .users
         .get(&username)
@@ -416,9 +463,18 @@ async fn ppp_negotiate(
         .iter()
         .find(|a| a.id == ATTR_CRYPTO_BINDING)
         .ok_or("missing crypto binding")?;
+    if cc_raw.len() != 112 {
+        return Err(format!(
+            "Call Connected must be 112 bytes, got {}",
+            cc_raw.len()
+        ));
+    }
     let v = &cb.value;
-    if v.len() < 4 + 32 + 20 {
-        return Err("crypto binding too short".into());
+    if v.len() != 100 {
+        return Err(format!(
+            "crypto binding value must be 100 bytes, got {}",
+            v.len()
+        ));
     }
     if u32::from_be_bytes([v[0], v[1], v[2], v[3]]) != 2 {
         return Err("only SHA256 crypto binding supported".into());
@@ -438,8 +494,15 @@ async fn ppp_negotiate(
         return Err("compound mac mismatch".into());
     }
 
+    // ---- reserve IP (RAII) ----
+    let fixed = user
+        .ip
+        .as_ref()
+        .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
+    let reservation = reg.reserve(&username, fixed, alloc)?;
+    let assigned = reservation.ip;
+
     // ---- IPCP ----
-    let assigned = assign_ip(cfg)?;
     // Server Configure-Request with IP-Address = server_ip.
     let ipcp_opts = vec![(p::IPCP_OPT_IP_ADDRESS, cfg.server_ip.octets().to_vec())];
     write_data(
@@ -457,14 +520,27 @@ async fn ppp_negotiate(
         }
         // ignore the client's Ack/Nak of our Configure-Request
     };
-    write_data(
-        tls,
-        &ppp(
-            p::PROTO_IPCP,
-            &p::build_ipcp_ack(cfg_req.id, &cfg_req.options)?,
-        ),
-    )
-    .await?;
+    let req_ip = cfg_req
+        .options
+        .iter()
+        .find(|(t, _)| *t == p::IPCP_OPT_IP_ADDRESS)
+        .and_then(|(_, v)| -> Option<std::net::Ipv4Addr> {
+            if v.len() == 4 {
+                let a: [u8; 4] = v[..4].try_into().ok()?;
+                Some(std::net::Ipv4Addr::from(a))
+            } else {
+                None
+            }
+        });
+    let reply = if req_ip == Some(assigned) {
+        p::build_ipcp_ack(cfg_req.id, &cfg_req.options)?
+    } else {
+        p::build_ipcp_nak(
+            cfg_req.id,
+            &[(p::IPCP_OPT_IP_ADDRESS, assigned.octets().to_vec())],
+        )?
+    };
+    write_data(tls, &ppp(p::PROTO_IPCP, &reply)).await?;
 
     let gate = crate::session::SessionGate::new()
         .with_authenticated()
@@ -472,13 +548,7 @@ async fn ppp_negotiate(
         .with_lcp_opened()
         .with_ipcp_opened()
         .with_unique_ip_reserved();
-    Ok((gate, assigned))
-}
-
-fn assign_ip(cfg: &ResolvedConfig) -> Result<std::net::Ipv4Addr, String> {
-    // Minimal: hand out the first pool address (Phase 4 replaces with real
-    // allocation that excludes fixed IPs and is atomic).
-    Ok(cfg.pool_start)
+    Ok((gate, reservation))
 }
 
 fn zero_mac_112(raw: &[u8]) -> Result<Vec<u8>, String> {
