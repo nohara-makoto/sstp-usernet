@@ -4,9 +4,9 @@
 > 引き継ぎを想定し、フェーズごとに更新する。秘密情報（本番パスワード、NTハッシュ、
 > 秘密鍵）は絶対に記録しない。
 
-- 最終更新：2026-12-05（Phase 7a-1）
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a・R08c-2a-1・R08d/R08d-1/R08d-1a・Phase 7a-1 完了、Phase 5a BLOCKED、残: Phase5/6・T09 全条件）**
-- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。R08d で外部 ICMP Echo を実装（実疎通は BLOCKED）。**次は R08d（外部 ICMP Echo）・Phase 5（独立SSTPクライアント接続試験）**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは Phase 7a-1。
+- 最終更新：2026-12-05（Phase 7a-1 部分完了）
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a・R08c-2a-1・R08d/R08d-1/R08d-1a・Phase 7a-1 部分完了、Phase 5a BLOCKED、残: Phase7a-1b・Phase5/6・T09 全条件）**
+- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。R08d で外部 ICMP Echo を実装（実疎通は BLOCKED）。**次は Phase 7a-1b（資源回収の本体コード改修）**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは 06821d1（Phase 7a-1 部分完了）。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -550,6 +550,17 @@ Phase 1の限界（次段階で解消）：
 - **試験**: `tests/session_teardown.rs` に再接続リーク試験追加。ICMP は `usernet` 単体（`rate_allow_limits_per_window`, `verify_icmp_reply_matching`, `parse_icmp_echo_request_rejects_bad_checksum` 等）＋`tests/icmp_echo.rs` 6件。実 Ping Socket 応答・同時要求/期限/枠再利用の直接実測は環境 BLOCKED（純粋関数＋構造で担保）。
 - 実測: host `cargo test` ok、musl `cargo test` ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,400,832 bytes sha256 13a44247…77f、phase0 11/11・phase1 3/3、fault-injection 6件 PASS。
 - **PENDING/BLOCKED**: T09 のトキオタスク数直接計測・ライタ書込停止の直接試験、T13/T17 実外部疎通、Phase 5/6、Phase 7a-2（残存品質保証）。
+
+### 4an. Phase 7a-1 部分完了の残課題（2026-12-05 独立レビュー）
+
+- **Phase 7a-1 は部分完了**。ICMP の期限・送信エラー処理は改善されたが、資源回収の本体コード改修は未着手。
+- spawn_base → Usernet::shutdown の子タスク回収結果の伝播は未実装。
+- Supervisor の abort_all 後の join 確認は未実装。
+- 親子タスクの停止期限整合は未達。
+- SessionGate 失効後の通常データ配送停止は未達。
+- ICMP の外部 Identifier 取得値は照合されていない。
+- FD リーク試験（repeated_reconnect_does_not_leak_fds_or_ips）は簡易試験であり、完全な資源回収証明ではない。
+- 次セッションは Phase 7a-1b から再開する。従来の未達条件・BLOCKED 条件は維持。
 
 ## 5. 未検証・BLOCKED
 

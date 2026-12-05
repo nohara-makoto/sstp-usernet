@@ -1,9 +1,9 @@
 # sstp-usernet — 開発引き継ぎ文書 (HANDOFF)
 
 - 作成: 2026-12-04（第1開発セッション終了時）
-- 更新: 2026-12-05（Phase 7a-1 完了。基準コミットは Phase 7a-1）
+- 更新: 2026-12-05（Phase 7a-1 部分完了。基準コミットは 06821d1）
 - 対象: v0.1（`AGENTS.md`）。**v0.1 は未完了**。
-- 次: **Phase 7a-2（残存品質保証）・Phase 5/6（独立クライアント・Windows 実機）** から再開する。
+- 次: **Phase 7a-1b（資源回収の本体コード改修）から再開する。**（その後 Phase 7a-2・Phase 5/6）
 - 状態: R08c-1 で SSTP/PPP 制御状態機械とデータパス安全を実装。R08c-1a で独立レビューを反映（RFC 1661 §5.8/§6.4、§4.6、RFC 1332/1877、MS-SSTP §2.2）。R08c-1b で交渉状態と結果の整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限を handshake のみに分離、AuthLimiter、per-session inbound MRU、TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。R08d で外部 ICMP Echo 中継を実装（実疎通は環境 BLOCKED）。R08d-1 で ICMP チェックサム検証・専用経路・外部 seq・`verify_icmp_reply`・絶対期限・try_send・起動前 resolve・範囲検証を修正。R08d-1a で Router Echo Code 確認とレート純粋関数を追加。Phase 7a-1 で ICMP 絶対期限・I/O エラー区別・再接続リーク試験を追加。v0.1 は未完了。
 
 ## 1. プロジェクトの目的と設計原則
@@ -93,6 +93,17 @@ R07a〜R08b-2a で解決済みの項目は §2・§3 に反映済み。ここに
 - **write/flush 期限・異常終了通知**: 部分。`WRITE_TIMEOUT`（10s）と writer 完了監視（`AbortOnDrop`）は実装済。個別の write/flush タイムアウト種別と異常終了の明示通知、ライタ書込停止の直接試験は未整備。
 - **全タスク終了の厳密検証**: 構造的担保＋fault-injection で主要異常を実証済。残：トキオタスク数の直接計測、Manager 子回収未確認の伝播、Supervisor `abort_all` 後の join 確認（§9）。
 - **ICMP エラー生成（TTL/MTU/DF）**: v0.1 は破棄のみ。規格準拠の ICMP エラー返送は未実装（§9-7、AGENTS §6.2 の未達条件として残す）。
+
+### Phase 7a-1（部分完了）の残課題（2026-12-05 独立レビュー）
+
+- **Phase 7a-1 は部分完了**。ICMP の期限・送信エラー処理は改善されたが、資源回収の本体コード改修は未着手。
+- **spawn_base → Usernet::shutdown の子タスク回収結果の伝播は未実装**（マネージャの `abort_and_join` が `false` の場合をトップ集約へ伝播できていない）。
+- **Supervisor の `abort_all` 後の join 確認は未実装**。
+- **親子タスクの停止期限整合は未達**。
+- **SessionGate 失効後の通常データ配送停止は未達**。
+- **ICMP の外部 Identifier 取得値は照合されていない**（Reply ヘッダから取得しているが照合に用いていない）。
+- **FD リーク試験（`repeated_reconnect_does_not_leak_fds_or_ips`）は簡易試験**であり、完全な資源回収証明ではない。
+- 次セッションは **Phase 7a-1b** から再開する。
 
 ## 5. 失敗した実装と教訓（UDP フローテーブル）
 
