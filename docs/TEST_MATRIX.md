@@ -86,9 +86,11 @@
 | `cargo fmt --all -- --check` | **PASS** | clean。 |
 | コンパイル（host, `cargo test --locked --no-run`） | **PASS** | exit 0 / 0 warnings / 0 errors、22テストターゲット。 |
 | 実行試験（host, 自動検出） | **PASS** | `external_udp_and_tcp_via_sstp` が `SSTP_TEST_EGRESS_IP` 未設定で自動検出→外部中継成功。 |
-| 実行試験（host, 明示不正値） | **FAIL**（期待どおり） | `SSTP_TEST_EGRESS_IP=10.255.255.1` で「通信先として使用不能」→設定エラーで FAIL（BLOCKED とは区別）。 |
+| 否定試験（host, 明示不正値の拒否） | **PASS**（否定試験） | `SSTP_TEST_EGRESS_IP=10.255.255.1` の使用不能を期待どおり拒否（設定エラー）。不正入力の期待どおりの拒否は否定試験の PASS として記録（FAIL ではない）。 |
 | 全回帰（host/musl）・musl静的ビルド | **PASS**（CI run `47529747740`） | `tests (host / gnu)`・`tests (musl)`・`release musl static build + verify`（PT_INTERP/DT_NEEDED 無・sha256・phase0 11/11・phase1 3/3）すべて成功。 |
-| 非特権コンテナ実通信 | **PASS**（CI run `47529747740`） | `container` ジョブで scratch・非root・全Cap剥奪・read-only・`check-config`・**実TLSハンドシェイク**（Verify return code 0）まで成功。 |
+| 非特権コンテナ: TLS接続成功 | **PASS**（CI run `47529747740`） | `container` ジョブで scratch・非root・全Cap剥奪・read-only・`check-config`・**TLSハンドシェイク成功**（Verify return code 0）。TLS接続成功とSSTP VPN実通信成功は別項目として区別する。 |
+| 非特権コンテナ: SSTP VPN実通信（認証・内部・外部TCP/UDP） | **未実施** | Phase 5 独立クライアント（sstpc/pppd）で検証予定。TLS接続成功をVPN実通信成功と混同しない。 |
+| CI 厳格BLOCKED判定 | **PASS**（実装） | test-host/test-musl/fault-injection で `--nocapture` 出力に `BLOCKED:` があればジョブを失敗（必須試験のBLOCKEDを成功扱いしない）。 |
 | GitHub Actions 構成 | **PASS** | `/.github/workflows/ci.yml` を push して実行。7/7 ジョブ成功（fmt / clippy×2 / test-host / test-musl / fault-injection / release-musl / container）。 |
 | 非特権コンテナ試験 | **PASS**（CI）/ **BLOCKED**（ローカル） | CI で scratch・非root・全Cap剥奪・read-only の実通信まで成功。ローカルは docker/podman ランタイムなしで BLOCKED。 |
 | Ping Socket 利用不可時の縮退 | **PASS**（既存試験） / 実疎通 **BLOCKED** | `icmp_echo=auto` で外部pingのみ無効化、TCP/UDP・内部ping継続。sysctl変更・Capability追加は製品条件にしない。 |

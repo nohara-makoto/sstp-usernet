@@ -714,5 +714,8 @@ musl release static（no DT_NEEDED）で phase0 11/11・phase1 3/3。
 - **musl設定（`/.cargo/config.toml`）**: `linker=musl-gcc`、`CC/AR_x86_64_unknown_linux_musl` をコミット。新規チェックアウトで再現可能、hostビルド無影響。
 - **CI構成（`/.github/workflows/ci.yml`, `/Dockerfile`, `/.dockerignore`）**: fmt / clippy(default+feature) / test-host / test-musl / fault-injection(単一スレッド) / release-musl(readelf PT_INTERP・DT_NEEDED無/file/ldd/sha256/phase0・phase1) / container(scratch・非root・全Cap剥奪・read-onlyで`--version`・`phase0-selftest`・`check-config`・**実TLSハンドシェイク**まで実行)。`CARGO_BUILD_JOBS=2`/`RUST_TEST_THREADS=2`。秘密情報はCIに設定しない。Ping Socketは`auto`縮退維持、sysctl変更・Capability追加不要。**PASS**（run `47529747740`、7/7）。
 - **CIで発見した製品欠陥の修正（`src/init.rs`）**: test モードの CA とサーバー証明書が両方空DNで既定subject同一→opensslがCA署名リーフを自己署名と誤認（verify error 18）。識別可能なCN（CA=`sstp-usernet test CA`、サーバー=`server_name`）を設定し、全検証者で曖昧でないチェーンに修正（CA鍵は非保存のまま）。T24（rustls）も維持。
+- **CI厳格BLOCKED判定**: test-host/test-musl/fault-injection で `--nocapture` 出力に `BLOCKED:` があればジョブ失敗（必須試験のBLOCKEDを成功扱いしない）。
+- **否定試験のPASS記録**: 明示不正IPの使用不能拒否は否定試験の **PASS**（FAIL ではない）。
+- **TLS接続とVPN実通信の区別**: container のTLSハンドシェイク成功は「TLS接続成功」。SSTP認証・内部・外部TCP/UDP実通信は Phase 5 独立クライアントで別途検証（**未実施**）。
 - **実測（fmt/compile/run を分離）**: `cargo fmt --all -- --check` **PASS**（clean）。`cargo test --locked --no-run` **PASS**（exit 0 / 0 warnings / 0 errors、22テストターゲット）。実行試験 `external_udp_and_tcp_via_sstp` **PASS**（自動検出→外部中継成功）。明示不正値 `SSTP_TEST_EGRESS_IP=10.255.255.1` は**FAIL**（設定エラー、BLOCKED と区別）。CI 全7ジョブ **PASS**。
 - **状態**: fmt/compile/実行(1件)/CI 全ジョブ は **PASS**。Ping Socket実疎通・Windows実機・ローカルコンテナ・実K8sは **BLOCKED**。長時間運転・資源直接計測・OCI最終化・Phase5/6 は **未実施**。低メモリを理由に仕様・安全性・試験を緩和していない。

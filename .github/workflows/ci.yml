@@ -66,7 +66,16 @@ jobs:
           echo "SSTP_TEST_EGRESS_IP=$IP" >> "$GITHUB_ENV"
           echo "using SSTP_TEST_EGRESS_IP=$IP"
       - name: cargo test
-        run: cargo test --locked
+        run: |
+          set -o pipefail
+          cargo test --locked -- --nocapture 2>&1 | tee test-host.log
+          # Strict: a mandatory test that could not run (BLOCKED) is NOT a pass.
+          if grep -q 'BLOCKED:' test-host.log; then
+            echo "FAIL: a mandatory test was BLOCKED (BLOCKED is not a pass)"
+            grep -n 'BLOCKED:' test-host.log
+            exit 1
+          fi
+          echo "PASS: no mandatory test was BLOCKED"
 
   test-musl:
     name: tests (musl)
@@ -85,7 +94,16 @@ jobs:
           test -n "$IP"
           echo "SSTP_TEST_EGRESS_IP=$IP" >> "$GITHUB_ENV"
       - name: cargo test (musl)
-        run: cargo test --locked --target x86_64-unknown-linux-musl
+        run: |
+          set -o pipefail
+          cargo test --locked --target x86_64-unknown-linux-musl -- --nocapture 2>&1 | tee test-musl.log
+          # Strict: a mandatory test that could not run (BLOCKED) is NOT a pass.
+          if grep -q 'BLOCKED:' test-musl.log; then
+            echo "FAIL: a mandatory test was BLOCKED (BLOCKED is not a pass)"
+            grep -n 'BLOCKED:' test-musl.log
+            exit 1
+          fi
+          echo "PASS: no mandatory test was BLOCKED"
 
   fault-injection:
     name: fault-injection (single-threaded)
@@ -101,8 +119,16 @@ jobs:
           echo "SSTP_TEST_EGRESS_IP=$IP" >> "$GITHUB_ENV"
       - name: cargo test --features fault-injection
         run: |
+          set -o pipefail
           cargo test --locked --features fault-injection \
-            --test fault_injection -- --test-threads=1
+            --test fault_injection -- --test-threads=1 --nocapture 2>&1 | tee fault.log
+          # Strict: a mandatory test that could not run (BLOCKED) is NOT a pass.
+          if grep -q 'BLOCKED:' fault.log; then
+            echo "FAIL: a mandatory test was BLOCKED (BLOCKED is not a pass)"
+            grep -n 'BLOCKED:' fault.log
+            exit 1
+          fi
+          echo "PASS: no mandatory test was BLOCKED"
 
   release-musl:
     name: release musl static build + verify

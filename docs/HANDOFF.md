@@ -176,18 +176,20 @@ SSTP_TEST_EGRESS_IP=<新環境のIP> \
 - `phase0-selftest` 11/11・`phase1-poc` 3/3 PASS
 - 直近の基準 SHA: Phase 7a-3b `20830fee…fb6` / Phase 7a-3a `d664d820…5ca` / Phase 7a-2a `b61b6489…1fff`
 
-## 6b. GitHub Actions ビルド移管（構成提示済み・未実施）
+## 6b. GitHub Actions ビルド移管（PASS、run `47529747740`）
 
-移行先（低メモリ VPS）では **ソース編集・軽量検証・実行時試験**を主に担当し、**重いコンパイル・全回帰試験・最終 musl 静的リンク・静的リンク検査・非特権コンテナ試験**を **GitHub Actions** へ移管する。構成は `/.github/workflows/ci.yml` に提示済み（**未実施**: まだ CI を走らせていない）。
+移行先（低メモリ VPS）では **ソース編集・軽量検証・実行時試験**を主に担当し、**重いコンパイル・全回帰試験・最終 musl 静的リンク・静的リンク検査・非特権コンテナ試験**を **GitHub Actions** へ移管する。`/.github/workflows/ci.yml` を push して実行し、**7/7 ジョブが PASS**。
 
 - ジョブ:
   - `fmt`: `cargo fmt --all -- --check`
   - `clippy`: `cargo clippy --locked --all-targets -- -D warnings`（default と `--features fault-injection` の2回）
-  - `test-host`: `cargo test --locked`（非ループバック IPv4 を `SSTP_TEST_EGRESS_IP` に明示設定）
-  - `test-musl`: `cargo test --locked --target x86_64-unknown-linux-musl`
-  - `fault-injection`: `cargo test --locked --features fault-injection --test fault_injection -- --test-threads=1`
+  - `test-host`: `cargo test --locked -- --nocapture`（非ループバック IPv4 を `SSTP_TEST_EGRESS_IP` に明示設定）
+  - `test-musl`: `cargo test --locked --target x86_64-unknown-linux-musl -- --nocapture`
+  - `fault-injection`: `cargo test --locked --features fault-injection --test fault_injection -- --test-threads=1 --nocapture`
   - `release-musl`: release musl ビルド → `readelf`（PT_INTERP/DT_NEEDED なし）・`file`・`ldd`・`sha256sum`・`phase0-selftest`・`phase1-poc`、バイナリを artifact 保存
-  - `container`: `release-musl` の artifact を使い `FROM scratch` イメージをビルドし、`--cap-drop=ALL --security-opt=no-new-privileges --read-only` で `--version` と `phase0-selftest` を実行（非特権コンテナ試験）
+  - `container`: `release-musl` の artifact を使い `FROM scratch` イメージをビルドし、`--cap-drop=ALL --security-opt=no-new-privileges --read-only` で `--version`・`phase0-selftest`・`check-config`・**TLSハンドシェイク**を実行（非特権コンテナ試験）
+- **厳格BLOCKED判定**: `test-host`/`test-musl`/`fault-injection` は `--nocapture` 出力に `BLOCKED:` があればジョブを失敗させる（必須試験のBLOCKEDを成功扱いしない）。
+- **TLS接続成功とSSTP VPN実通信成功の区別**: `container` のTLSハンドシェイク成功は「TLS接続成功」として記録。SSTP認証・内部通信・外部TCP/UDPの実通信は Phase 5 独立クライアント（sstpc/pppd）で別途検証する（**未実施**）。
 - 低メモリのため `CARGO_BUILD_JOBS=2` / `RUST_TEST_THREADS=2` で並列度を抑える。ローカル VPS の1GiB制約はテスト要件・安全性・仕様の緩和に使わない。
 - 秘密情報・APIキー・トークンは CI に設定・記録しない。Ping Socket は `icmp_echo=auto` の縮退を維持し、CI で sysctl 変更・Capability 追加を要求しない。
 - 状態: **PASS**（run `47529747740` で 7/7 ジョブ成功。fmt / clippy×2 / test-host / test-musl / fault-injection / release-musl / container）。
