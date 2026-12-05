@@ -73,23 +73,26 @@ pub fn generate(opts: &InitOptions) -> Result<GeneratedInfo, String> {
     // Prepare TLS material in memory (test) or read source (existing).
     let (cert_pem, key_pem, test_ca_der) = build_tls(opts)?;
 
-    // Create the directory with 0700 and write files with create_new.
-    let res = (|| -> Result<GeneratedInfo, String> {
-        DirBuilder::new()
-            .mode(0o700)
-            .create(&opts.output_dir)
-            .map_err(|e| format!("create dir: {e}"))?;
-        let out = &opts.output_dir;
-        let config_path = out.join("config.toml");
-        let users_path = out.join("users.toml");
-        let cert_path = out.join("fullchain.pem");
-        let key_path = out.join("privkey.pem");
-        let test_ca_path = if test_ca_der.is_some() {
-            Some(out.join("test-ca.crt"))
-        } else {
-            None
-        };
+    // Create the directory with 0700. If creation fails (already exists,
+    // symlink, permission, race), do NOT delete anything — the directory is
+    // not ours.
+    if let Err(e) = DirBuilder::new().mode(0o700).create(&opts.output_dir) {
+        return Err(format!("create dir: {e}"));
+    }
+    // We created the directory. Define the exact files we will create so a
+    // failure can remove ONLY those (never foreign files).
+    let out = &opts.output_dir;
+    let config_path = out.join("config.toml");
+    let users_path = out.join("users.toml");
+    let cert_path = out.join("fullchain.pem");
+    let key_path = out.join("privkey.pem");
+    let test_ca_path = if test_ca_der.is_some() {
+        Some(out.join("test-ca.crt"))
+    } else {
+        None
+    };
 
+    let res = (|| -> Result<GeneratedInfo, String> {
         write_new(&users_path, users_toml.as_bytes(), 0o600)?;
         write_new(&key_path, key_pem.as_bytes(), 0o600)?;
         write_new(&cert_path, cert_pem.as_bytes(), 0o644)?;
@@ -114,17 +117,26 @@ pub fn generate(opts: &InitOptions) -> Result<GeneratedInfo, String> {
             .map(|der| hex::encode(fingerprint(der)));
         Ok(GeneratedInfo {
             output_dir: out.clone(),
-            config_path,
-            users_path,
-            cert_path,
-            key_path,
-            test_ca_path,
+            config_path: config_path.clone(),
+            users_path: users_path.clone(),
+            cert_path: cert_path.clone(),
+            key_path: key_path.clone(),
+            test_ca_path: test_ca_path.clone(),
             test_ca_fingerprint,
         })
     })();
 
     if res.is_err() {
-        let _ = std::fs::remove_dir_all(&opts.output_dir);
+        // Remove ONLY the files this call created, then the directory only if
+        // it is empty (remove_dir fails if a foreign file is present, leaving
+        // it untouched).
+        for p in [&users_path, &key_path, &cert_path, &config_path] {
+            let _ = std::fs::remove_file(p);
+        }
+        if let Some(p) = &test_ca_path {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = std::fs::remove_dir(&opts.output_dir);
     }
     res
 }
@@ -257,8 +269,47 @@ fn build_tls(opts: &InitOptions) -> Result<(String, String, Option<Vec<u8>>), St
 
 use zeroize::Zeroize;
 
+/// Maximum accepted interactive line length (bytes).
+const MAX_LINE: usize = 4096;
+/// Maximum retries for a yes/no or enum answer.
+const MAX_RETRIES: usize = 3;
+
+/// Read a yes/no answer (Enter accepts `default`). Rejects invalid input with
+/// a finite number of retries; EOF is an error.
+fn ask_confirm(stdin: &std::io::Stdin, prompt: &str, default: bool) -> Result<bool, String> {
+    use std::io::BufRead;
+    let def = if default { "yes" } else { "no" };
+    for _ in 0..MAX_RETRIES {
+        print!("{} [{}]: ", prompt, def);
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let n = stdin
+            .lock()
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("unexpected EOF".into());
+        }
+        if line.len() > MAX_LINE {
+            return Err("input line too long".into());
+        }
+        let t = line.trim().to_ascii_lowercase();
+        if t.is_empty() {
+            return Ok(default);
+        }
+        match t.as_str() {
+            "yes" | "y" => return Ok(true),
+            "no" | "n" => return Ok(false),
+            _ => eprintln!("please answer yes or no"),
+        }
+    }
+    Err("too many invalid answers".into())
+}
+
 /// Interactive driver: prompt for each field (Enter accepts the default),
-/// read the password twice (hidden), then generate.
+/// read the password twice (hidden), show a non-secret summary with a final
+/// yes/no confirmation, then generate. `no`/EOF/interrupt generate nothing.
 pub fn run_interactive(output_dir: Option<PathBuf>) -> Result<GeneratedInfo, String> {
     use std::io::BufRead;
     let stdin = std::io::stdin();
@@ -275,8 +326,11 @@ pub fn run_interactive(output_dir: Option<PathBuf>) -> Result<GeneratedInfo, Str
                 .read_line(&mut line)
                 .map_err(|e| e.to_string())?;
             if n == 0 {
-                // EOF (e.g. no TTY / closed stdin): reject instead of looping.
+                // EOF (e.g. no TTY): reject instead of looping.
                 return Err("unexpected EOF".into());
+            }
+            if line.len() > MAX_LINE {
+                return Err("input line too long".into());
             }
             let t = line.trim();
             if t.is_empty() {
@@ -293,48 +347,108 @@ pub fn run_interactive(output_dir: Option<PathBuf>) -> Result<GeneratedInfo, Str
     };
     let listen = ask!("Listen address", "127.0.0.1:8443");
     let server_name = ask!("VPN server DNS name (certificate name)", "localhost");
-    let cert_mode = match ask!("TLS certificate mode (test/existing)", "test").as_str() {
-        "existing" => {
-            let cert = PathBuf::from(ask!("Existing certificate chain path", "./fullchain.pem"));
-            let key = PathBuf::from(ask!("Existing private key path", "./privkey.pem"));
-            CertMode::Existing { cert, key }
+    // Certificate mode: only "test" or "existing" are accepted (unknown rejected).
+    let cert_mode = {
+        let mut mode = None;
+        for _ in 0..MAX_RETRIES {
+            match ask!("TLS certificate mode (test/existing)", "test").as_str() {
+                "test" => {
+                    mode = Some(CertMode::Test);
+                    break;
+                }
+                "existing" => {
+                    let cert =
+                        PathBuf::from(ask!("Existing certificate chain path", "./fullchain.pem"));
+                    let key = PathBuf::from(ask!("Existing private key path", "./privkey.pem"));
+                    mode = Some(CertMode::Existing { cert, key });
+                    break;
+                }
+                _ => eprintln!("unknown certificate mode (test/existing)"),
+            }
         }
-        _ => CertMode::Test,
+        mode.ok_or_else(|| "invalid certificate mode".to_string())?
     };
-    let client_to_client = ask!("Allow VPN client-to-client communication [yes]", "yes") != "no";
-    let external_access = ask!("Allow outbound TCP/UDP and optional ping [yes]", "yes") != "no";
+    let client_to_client = ask_confirm(&stdin, "Allow VPN client-to-client communication", true)?;
+    let external_access = ask_confirm(&stdin, "Allow outbound TCP/UDP and optional ping", true)?;
     let allow_cidrs: Vec<String> = ask!("Additional allowed LAN CIDRs (comma separated)", "none")
         .split(',')
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && s != "none")
         .collect();
-    let icmp_echo = ask!("External ICMP Echo (auto/enabled/disabled)", "auto");
+    // ICMP mode: only auto/enabled/disabled are accepted (unknown rejected).
+    let icmp_echo = {
+        let mut v = None;
+        for _ in 0..MAX_RETRIES {
+            let m = ask!("External ICMP Echo (auto/enabled/disabled)", "auto");
+            match m.as_str() {
+                "auto" | "enabled" | "disabled" => {
+                    v = Some(m);
+                    break;
+                }
+                _ => eprintln!("unknown ICMP mode (auto/enabled/disabled)"),
+            }
+        }
+        v.ok_or_else(|| "invalid ICMP mode".to_string())?
+    };
 
-    let username = loop {
-        let u = ask!("First VPN username (required)", "");
-        if u.is_empty() {
+    let username = {
+        let mut u = String::new();
+        for _ in 0..MAX_RETRIES {
+            let t = ask!("First VPN username (required)", "");
+            if !t.is_empty() {
+                u = t;
+                break;
+            }
             eprintln!("username is required");
-            continue;
         }
-        break u;
+        if u.is_empty() {
+            return Err("username is required".into());
+        }
+        u
     };
-    let password = loop {
-        let p = rpassword::prompt_password("VPN password (required): ")
-            .map_err(|e| format!("read password: {e}"))?;
-        if p.is_empty() {
-            eprintln!("password is required");
-            continue;
+    let password = {
+        let mut pw = String::new();
+        for _ in 0..MAX_RETRIES {
+            let p = rpassword::prompt_password("VPN password (required): ")
+                .map_err(|e| format!("read password: {e}"))?;
+            if p.is_empty() {
+                eprintln!("password is required");
+                continue;
+            }
+            let mut q = rpassword::prompt_password("Confirm VPN password (required): ")
+                .map_err(|e| format!("read password: {e}"))?;
+            if p != q {
+                q.zeroize();
+                eprintln!("passwords do not match");
+                continue;
+            }
+            q.zeroize();
+            pw = p;
+            break;
         }
-        let q = rpassword::prompt_password("Confirm VPN password (required): ")
-            .map_err(|e| format!("read password: {e}"))?;
-        if p != q {
-            eprintln!("passwords do not match");
-            continue;
+        if pw.is_empty() {
+            return Err("password is required".into());
         }
-        break p;
+        pw
     };
 
-    let opts = InitOptions {
+    // Non-secret summary + final confirmation.
+    println!();
+    println!("Output directory: {}", output_dir.display());
+    println!("Listen: {}", listen);
+    println!("VPN subnet: 10.100.0.0/24");
+    match &cert_mode {
+        CertMode::Test => {
+            println!("TLS mode: test");
+            println!("  Warning: test certificates are not publicly trusted.");
+        }
+        CertMode::Existing { .. } => println!("TLS mode: existing"),
+    }
+    if !ask_confirm(&stdin, "Create new configuration?", true)? {
+        return Err("cancelled".into());
+    }
+
+    let mut opts = InitOptions {
         output_dir,
         listen,
         server_name,
@@ -346,7 +460,9 @@ pub fn run_interactive(output_dir: Option<PathBuf>) -> Result<GeneratedInfo, Str
         username,
         password,
     };
-    generate(&opts)
+    let res = generate(&opts);
+    opts.password.zeroize();
+    res
 }
 
 #[cfg(test)]

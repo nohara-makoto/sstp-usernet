@@ -1,7 +1,7 @@
 # sstp-usernet — 開発引き継ぎ文書 (HANDOFF)
 
 - 作成: 2026-12-04（第1開発セッション終了時）
-- 更新: 2026-12-05（Phase 7a-3b 完了。基準コミットは 70cc743）
+- 更新: 2026-12-05（Phase 7a-3b-1 完了。基準コミットは fe1b5f1）
 - 対象: v0.1（`AGENTS.md`）。**v0.1 は未完了**。
 - 次: **Phase 7a-2（残存品質保証）から再開する。**（その後 Phase 5/6）
 - 状態: R08c-1 で SSTP/PPP 制御状態機械とデータパス安全を実装。R08c-1a で独立レビューを反映（RFC 1661 §5.8/§6.4、§4.6、RFC 1332/1877、MS-SSTP §2.2）。R08c-1b で交渉状態と結果の整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限を handshake のみに分離、AuthLimiter、per-session inbound MRU、TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。R08d で外部 ICMP Echo 中継を実装（実疎通は環境 BLOCKED）。R08d-1 で ICMP チェックサム検証・専用経路・外部 seq・`verify_icmp_reply`・絶対期限・try_send・起動前 resolve・範囲検証を修正。R08d-1a で Router Echo Code 確認とレート純粋関数を追加。Phase 7a-1 で ICMP 絶対期限・I/O エラー区別・再接続リーク試験を追加。Phase 7a-1b で Usernet 回収結果伝播（`JoinSet<bool>`）・Supervisor abort 後 join 確認・親子停止期限整合を実装。v0.1 は未完了。
@@ -66,7 +66,7 @@ Windows SSTP client
 - Phase 0/1 PoC: **PASS**（`phase0-selftest` 11/11, `phase1-poc` 3/3）。
 - MS-CHAPv2/MPPE/Crypto Binding: **PASS**（RFC 2759/3079, MS-SSTP ベクタ）。
 - TLS ホットリロード: **PASS**（世代交換・失敗維持・期限切れ新規拒否・**実 TCP/UDP 継続・認証中更新で A の CB・片側/消失/不一致・rename/symlink/同一mtime・監視品質**、T24/T27/T28/T29/T30）。
-- `init`/`check-config`/`hash-password`: **PASS（自動PTY）**（`tests/cli_pty.rs` 9件: hash-password 非表示/二度入力/TOML/実認証連携・不一致/無効名/TTYなし/長すぎ拒否、init 既定生成/権限/既存dir拒否/TTYなし/existing mode、check-config 重複IP/不正nt_hash/特殊仮想IP拒否、TLS生成CA実ハンドシェイク）。
+- `init`/`check-config`/`hash-password`: **PASS（自動PTY）**（`tests/cli_pty.rs` 15件: hash-password 非表示/二度入力/TOML/実認証連携・不一致/無効名/TTYなし/長すぎ拒否、init 既定生成/権限/既存dir・symlink拒否/最終確認no非生成/検証失敗回収/existing mode、check-config 重複IP/不正nt_hash/特殊仮想IP・pool交差・上限拒否、TLS生成CA実ハンドシェイク）。
 - SSTP HTTP/パケット: **PASS**（独立固定バイト列試験あり）。
 - PPP LCP/IPCP/CHAP: **PASS**。
 - 仮想ルーター（内部 L3・双方向 MRU）: **PASS**（router 単体＋2セッション実転送 `router_integration`、`tests/mru_mtu.rs`）。**Phase 7a-2a**: TTL 満了→Time Exceeded、DF+宛先 recv_mru 超過→Frag Needed、非DF超過ドロップ、エラー応答抑止、送信元 gate 検査（router 単体7件）。
@@ -163,6 +163,14 @@ R07a〜R08b-2a で解決済みの項目は §2・§3 に反映済み。ここに
 - 実測: host/musl `cargo test` ok（lib 153 + cli_pty 9 + tls_generation 8 + fuzz_smoke 7 + fault_injection 9）、musl fault-injection 9 ok、clippy -D warnings（default/feature）、fmt、musl static-pie no PT_INTERP/DT_NEEDED、7,429,600 bytes sha256 20830fee…fb6、phase0 11/11・phase1 3/3。
 - **残課題（次工程 Phase 7a-3c へ引き継ぎ）**: 実 Kubernetes クラスタ試験（BLOCKED）、本来の coverage-guided fuzzing（BLOCKED）、実 Ping Socket 疎通（BLOCKED）、TLS 残試験、OCI 化、長時間運転、トキオタスク数直接計測・ライタ書込停止の直接試験、回収未確認の決定的 fault、T13/T17 実外部疎通、Phase 5/6、資源直接計測・TLS運用品質残修正（次工程）。
 
+### Phase 7a-3b-1 完了（CLI安全性の限定残修正、2026-12-05）
+
+- **init ファイル保護（`src/init.rs`）**: `generate` はディレクトリ作成失敗時に削除処理を行わない。作成成功後のみ、この実行が作成したファイルだけを `remove_file` し、`remove_dir`（空のみ成功）で回収。既存dir・symlink・競合で既存データを保護（`generate_cleans_up_on_validation_failure`, `generate_preserves_existing_dir_and_symlink`）。
+- **対話入力（`src/init.rs`）**: 非機密サマリ＋最終確認 yes/no（`ask_confirm`）を実装。no/EOF/中断で非生成（`init_final_confirm_no_generates_nothing`）。未知cert/yes-no/ICMPモードを有限再試行で拒否。行長（`MAX_LINE`）・再試行（`MAX_RETRIES`）有限。password zeroize。
+- **設定境界（`src/config.rs`, `src/users.rs`, `src/router.rs`）**: Router 宛先 0.0.0.0 拒否（`dst_unspecified_dropped`）。`is_unicast_host` でプール・固定IP共通化（users は network/broadcast 併用）。プール禁止範囲交差（`range_has_forbidden`, `config_rejects_pool_intersection`）。上限（`config_rejects_excessive_limits`、各項目固有の理由）。fixed loopback 拒否（`config_rejects_non_unicast_fixed_ip`）。
+- 実測: host/musl `cargo test` ok（lib 154 + cli_pty 15 + tls_generation 8 + fuzz_smoke 7 + fault_injection 9）、musl fault-injection 9 ok、clippy -D warnings（default/feature）、fmt、musl static-pie no PT_INTERP/DT_NEEDED、7,433,696 bytes sha256 c1beac08…c41f5、phase0 11/11・phase1 3/3。
+- **残課題（次工程 Phase 7a-3c へ引き継ぎ）**: 実 Kubernetes クラスタ試験（BLOCKED）、本来の coverage-guided fuzzing（BLOCKED）、実 Ping Socket 疎通（BLOCKED）、TLS 残試験、OCI 化、長時間運転、トキオタスク数直接計測・ライタ書込停止の直接試験、回収未確認の決定的 fault、T13/T17 実外部疎通、Phase 5/6、資源直接計測・TLS運用品質残修正（次工程）。
+
 ## 5. 失敗した実装と教訓（UDP フローテーブル）
 
 ### UDP フローテーブル版の回帰（第1セッション）
@@ -214,7 +222,7 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 - 形式: ELF 64-bit LSB pie executable, static-pie linked, stripped
 - PT_INTERP: なし / DT_NEEDED: なし
 - `phase0-selftest` 11/11・`phase1-poc` 3/3 PASS
-- 直近の基準 SHA: Phase 7a-3a `d664d820…5ca` / Phase 7a-2a `b61b6489…1fff` / Phase 7a-1d `410635e7…a566`
+- 直近の基準 SHA: Phase 7a-3b `20830fee…fb6` / Phase 7a-3a `d664d820…5ca` / Phase 7a-2a `b61b6489…1fff`
 
 ## 7. 参照先
 
@@ -227,7 +235,7 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 
 ## 8. 次セッションの作業順序
 
-各作業は合格条件を満たすまで次へ進まない。未達は PENDING/BLOCKED として `docs/TEST_MATRIX.md` に記録。T07/T09/T10 は全体を PASS に変更しない（部分PASSのまま、全条件充足時のみ更新）。**第3セッションで完了した R08a/R08b-1/R08b-2/R08b-2a と第4/5セッションで完了した R08c-1/1a/1b/R08c-2/R08c-2a/R08c-2a-1/R08d/Phase 7a-1b/Phase 7a-1c/Phase 7a-1d/Phase 7a-2a/Phase 7a-2b/Phase 7a-3a/Phase 7a-3b は再掲しない**（§3 参照）。
+各作業は合格条件を満たすまで次へ進まない。未達は PENDING/BLOCKED として `docs/TEST_MATRIX.md` に記録。T07/T09/T10 は全体を PASS に変更しない（部分PASSのまま、全条件充足時のみ更新）。**第3セッションで完了した R08a/R08b-1/R08b-2/R08b-2a と第4/5セッションで完了した R08c-1/1a/1b/R08c-2/R08c-2a/R08c-2a-1/R08d/Phase 7a-1b/Phase 7a-1c/Phase 7a-1d/Phase 7a-2a/Phase 7a-2b/Phase 7a-3a/Phase 7a-3b/Phase 7a-3b-1 は再掲しない**（§3 参照）。
 
 - **Phase 5/6: 独立SSTPクライアント・Windows 実機（先行）**
   - Phase 5a（独立クライアント実接続）は本環境で **BLOCKED**（sstpc 未導入・pppd 実行不可・ppp モジュール/`/dev/ppp` 無し・root 不可）。`docs/PHASE5.md` に再現コマンドと段階別結果を記録。root での sstpc 実接続と Windows 実機（Phase 6）を待つ。
@@ -258,6 +266,8 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 **Phase 7a-3a で解決（第10回レビュー）**: TLS 世代管理の最終品質保証（T27 実 TCP/UDP 継続・認証中更新で A の CB、T28 片側/消失/不一致、T29 rename/symlink/同一mtime/非増加、T30 期限・監視終了）。実 K8s・本来の fuzzing・実 Ping Socket は BLOCKED。CLI 本体改修・OCI 化・長時間運転・直接資源計測は Phase 7a-3b 以降へ引き継ぐ。
 
 **Phase 7a-3b で解決（第11回レビュー）**: CLI・初期設定・設定検証の品質保証（T19 hash-password PTY、T22/T23 init、T24/T25 TLS生成、T20 check-config/設定境界）。init EOF無限ループ修正、config特殊仮想IP拒否、router 宛先 unspecified 拒否、`router_ab` RAII修正、HANDOFF の TTL/MTU/DF 古い記述訂正。実 K8s・本来の fuzzing・実 Ping Socket は BLOCKED。OCI 化・長時間運転・直接資源計測・TLS運用品質残修正は Phase 7a-3c へ引き継ぐ。
+
+**Phase 7a-3b-1 で解決（第12回レビュー）**: init ファイル保護（作成失敗時削除なし・自前ファイルのみ回収）、対話入力の最終確認 yes/no・入力安全（行長・再試行・zeroize）、設定境界（Router 0.0.0.0 拒否・仮想IP共通検証・pool交差・上限）。実 K8s・本来の fuzzing・実 Ping Socket は BLOCKED。OCI 化・長時間運転・直接資源計測・TLS運用品質残修正は Phase 7a-3c へ引き継ぐ。
 
 ## 10. 環境起因で恒常的に BLOCKED な項目
 

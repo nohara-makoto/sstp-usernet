@@ -64,7 +64,14 @@ impl UsersFile {
                 if !same_subnet(addr, cfg.subnet, cfg.subnet_prefix) {
                     return Err(format!("user '{name}': fixed ip not in subnet"));
                 }
-                // Reject network/broadcast addresses.
+                // Reject network/broadcast/unspecified/loopback/link-local/multicast
+                // using the SAME unicast-host rule as the dynamic pool (AGENTS
+                // §6.1): a fixed VPN address must be a unicast host.
+                if !crate::config::is_unicast_host(addr) {
+                    return Err(format!("user '{name}': fixed ip is not a unicast host"));
+                }
+                // Also reject the subnet network/broadcast addresses (not covered
+                // by is_unicast_host for ordinary subnets).
                 let mask = if cfg.subnet_prefix == 0 {
                     0
                 } else {

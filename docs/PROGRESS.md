@@ -4,9 +4,9 @@
 > 引き継ぎを想定し、フェーズごとに更新する。秘密情報（本番パスワード、NTハッシュ、
 > 秘密鍵）は絶対に記録しない。
 
-- 最終更新：2026-12-05（Phase 7a-3b 完了：CLI・初期設定・設定検証の品質保証）
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a・R08c-2a-1・R08d/R08d-1/R08d-1a・Phase 7a-3b 完了、Phase 5a BLOCKED、残: Phase7a-3c・Phase5/6・T09 全条件）**
-- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。R08d で外部 ICMP Echo を実装（実疎通は BLOCKED）。**Phase 7a-3b（CLI・初期設定・設定検証）完了。次は Phase 7a-3c**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは 06821d1 に続く docs コミット。
+- 最終更新：2026-12-05（Phase 7a-3b-1 完了：CLI安全性の限定残修正）
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a・R08c-2a-1・R08d/R08d-1/R08d-1a・Phase 7a-3b-1 完了、Phase 5a BLOCKED、残: Phase7a-3c・Phase5/6・T09 全条件）**
+- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。R08d で外部 ICMP Echo を実装（実疎通は BLOCKED）。**Phase 7a-3b-1（CLI安全性の限定残修正）完了。次は Phase 7a-3c**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは 06821d1 に続く docs コミット。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -635,6 +635,15 @@ Phase 1の限界（次段階で解消）：
 - **本体修正（最小）**: `src/init.rs` の `ask!` でEOF（read_line=0）をErrで拒否（無限ループ防止）。`src/config.rs` に server_ip/pool の unspecified/multicast/loopback 拒否。`src/router.rs` の宛先 unspecified 拒否追加、`router_ab` 試験ヘルパーを `mem::forget` から通常のRAII所有へ修正。
 - **試験区分**: 単体（config/users/tls）／実バイナリPTY（hash-password/init）／実TLS接続（生成CA）／実K8s（BLOCKED）を区別。
 - 実測: host `cargo test` ok（lib 153 + cli_pty 9 + tls_generation 8 + fuzz_smoke 7 + fault_injection 9(feature) + 他）、musl `cargo test` ok、musl fault-injection 9件 ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、**7,429,600 bytes sha256 20830fee…fb6**、phase0 11/11・phase1 3/3。
+- **PENDING/BLOCKED（次工程 Phase 7a-3c へ引き継ぎ）**: 実 Kubernetes クラスタ試験（BLOCKED）、本来の coverage-guided fuzzing（BLOCKED）、実 Ping Socket 疎通（BLOCKED）、TLS 残試験、OCI 化、長時間運転、トキオタスク数直接計測・ライタ書込停止の直接試験、回収未確認の決定的 fault、T13/T17 実外部疎通、Phase 5/6、資源直接計測・TLS運用品質残修正（次工程）。
+
+### 4ap. Phase 7a-3b-1 CLI安全性の限定残修正（2026-12-05）
+
+- **init のファイル保護（`src/init.rs`）**: `generate` はディレクトリ作成失敗時に削除処理を行わない。作成成功後のみ、この実行が作成したファイル（users/key/cert/config/test-ca）だけを `remove_file` し、`remove_dir`（空の場合のみ成功）でディレクトリを回収。既存dir・symlink・競合による作成失敗で既存データを保護。`generate_cleans_up_on_validation_failure`（検証失敗で回収）、`generate_preserves_existing_dir_and_symlink`（既存dir・symlink不変）で試験。
+- **対話入力の安全性（`src/init.rs`）**: 非機密の設定概要＋最終確認 yes/no（`ask_confirm`）を実装。no/EOF/中断で何も生成しない（`init_final_confirm_no_generates_nothing`）。未知の証明書モード・yes/no・ICMPモードを有限再試行で拒否。通常入力の行長（`MAX_LINE`）と再試行回数（`MAX_RETRIES`）を有限化。パスワードの一時バッファ（確認入力・opts.password）を `zeroize`。
+- **設定境界（`src/config.rs`, `src/users.rs`, `src/router.rs`）**: Router 宛先 0.0.0.0 拒否を本体実装（`dst_unspecified_dropped`）。仮想IP検証を `is_unicast_host` で動的プール・固定IP共通化（users は network/broadcast も併用）。プール両端でなく禁止範囲との交差を確認（`range_has_forbidden`, `config_rejects_pool_intersection`）。max_clients/TCP・UDPフロー上限・各種時間設定に安全上限（`config_rejects_excessive_limits`、各項目固有の理由で拒否）。Semaphore/Instant の生成・加算でpanicしない（上限で担保）。
+- **試験判定**: PTY試験はstdout/stderrを確認、timeout強制終了を入力拒否と混同しない、CLI引数をクォート。T11/T19/T20/T22/T23/T24/T25/T27〜T30の未実証条件を記録。
+- 実測: host `cargo test` ok（lib 154 + cli_pty 15 + tls_generation 8 + fuzz_smoke 7 + fault_injection 9(feature) + 他）、musl `cargo test` ok、musl fault-injection 9件 ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,433,696 bytes sha256 c1beac08…c41f5、phase0 11/11・phase1 3/3。
 - **PENDING/BLOCKED（次工程 Phase 7a-3c へ引き継ぎ）**: 実 Kubernetes クラスタ試験（BLOCKED）、本来の coverage-guided fuzzing（BLOCKED）、実 Ping Socket 疎通（BLOCKED）、TLS 残試験、OCI 化、長時間運転、トキオタスク数直接計測・ライタ書込停止の直接試験、回収未確認の決定的 fault、T13/T17 実外部疎通、Phase 5/6、資源直接計測・TLS運用品質残修正（次工程）。
 
 ## 5. 未検証・BLOCKED

@@ -5,7 +5,7 @@
 状態: **PASS**（実行して合格）/ **FAIL**（実行して不合格）/ **PENDING**（未実装・未実行）/
 **BLOCKED**（環境・外部条件で実行不可）。PASS には試験方法と根拠を残す。
 
-- 最終更新：2026-12-05（Phase 7a-3b 完了：CLI・初期設定・設定検証の品質保証。次は Phase7a-3c。引き継ぎは docs/HANDOFF.md）
+- 最終更新：2026-12-05（Phase 7a-3b-1 完了：CLI安全性の限定残修正。次は Phase7a-3c。引き継ぎは docs/HANDOFF.md）
 
 ## フェーズ合格条件
 
@@ -56,15 +56,13 @@
 | T30 | 有効組なし初回拒否, 期限切れで新規拒否, 更新後再接続, init/checkは監視非起動 | **PASS**（7a-3a） | `no_valid_pair_fails_initial_load`、`reload_keeps_old_on_expired_candidate`、`TlsGeneration::is_valid_at`（接続毎期限, serve が `is_valid_at` で新規拒否）、`reloader_ends_on_shutdown`。init/check-config は監視非起動（既存構造）。 |
 | T31 | scratch非root・全Cap剥奪・読取専用で外部PEM置換→新規接続反映 | BLOCKED | コンテナランタイムなし |
 
-## Phase 7a-3b の判定
+## Phase 7a-3b-1 の判定
 
-- Phase 7a-3b は **完了**（CLI・初期設定・設定検証の品質保証）。
-  - **T19**: `hash_password_pty_happy`（実バイナリPTY・非表示・二度入力・正しいTOML・生成NTハッシュが実MS-CHAPv2検証通過・秘密非出力）、`hash_password_rejects_bad_inputs`（不一致・無効名exit2・TTYなし非ゼロ）、`hash_password_too_long_rejected`。
-  - **T22/T23**: `init_defaults_pty`（空Enterで完全生成・7.1既定一致・dir0700/secret0600/公開0644・check-config OK・生成nt_hashが実認証で有効）、`init_rejects_existing_and_no_tty`（既存dir拒否・既存ファイル不変・TTYなし非ゼロ・dir未作成）。EOF無限ループを本体修正（`ask!`でEOF拒否）。
-  - **T24/T25**: `tls_test_mode_chain_and_handshake`（CA秘密鍵非出力・SAN・ServerAuth EKU・有効期間・鍵一致・生成CA信頼で実TLS成功・未信頼/名前不一致失敗）、`init_existing_mode_copies_pair`（正常コピー・元不変・秘密鍵0600・test-ca非生成）。
-  - **T20**: `check_config_rejects_bad_users`（正常受理・重複IP・不正nt_hash拒否・秘密非出力）、`config_rejects_bad_virtual_ips`（unspecified/multicast/broadcast/loopback仮想IP・pool禁止範囲拒否）。
-  - **本体修正（最小）**: init EOF拒否、config の server_ip/pool 特殊アドレス拒否、router 宛先 unspecified 拒否、`router_ab` をRAII所有へ。
-  - **試験区分**: 単体（config/users/tls）／実バイナリPTY（hash-password/init）／実TLS接続（生成CA）／実K8s（BLOCKED）を区別。
+- Phase 7a-3b-1 は **完了**（CLI安全性の限定残修正）。
+  - **init ファイル保護**: `generate` は作成失敗時に削除せず、作成後のみ自前ファイルを `remove_file`＋`remove_dir`（空のみ）。`generate_cleans_up_on_validation_failure`、`generate_preserves_existing_dir_and_symlink`。
+  - **対話入力**: 非機密サマリ＋最終確認 yes/no（`ask_confirm`）、no/EOF/中断で非生成（`init_final_confirm_no_generates_nothing`）、未知cert/yes-no/ICMPモード拒否、行長・再試行有限、password zeroize。
+  - **設定境界**: Router 宛先 0.0.0.0 拒否（`dst_unspecified_dropped`）、仮想IP検証を `is_unicast_host` でプール・固定IP共通化、プール禁止範囲交差（`config_rejects_pool_intersection`）、上限（`config_rejects_excessive_limits`、各項目固有の理由）、fixed loopback 拒否（`config_rejects_non_unicast_fixed_ip`）。
+  - **試験区分**: 単体（config/users/tls）／実バイナリPTY（hash-password/init）／実TLS接続（生成CA）／実K8s（BLOCKED）。
 - T19/T20/T22/T25: **PASS**。T23/T24: **PASS（主要部）**。T11: **PASS（smoke fuzz）**、coverage-guided fuzzing は **BLOCKED**。
 - T09 の残 PENDING: トキオタスク数の直接計測、ライタ書込停止の直接試験、回収未確認の決定的 fault。
 - T13/T17 の実外部疎通（実 Ping Socket）は **BLOCKED を維持**。次セッションは Phase 7a-3c（資源直接計測・長時間運転・TLS運用品質残修正）。

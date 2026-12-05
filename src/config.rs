@@ -269,8 +269,8 @@ impl ResolvedConfig {
             .listen
             .parse()
             .map_err(|_| format!("invalid listen address '{}'", raw.server.listen))?;
-        if raw.server.max_clients == 0 {
-            return Err("server.max_clients must be > 0".into());
+        if raw.server.max_clients == 0 || raw.server.max_clients > 65535 {
+            return Err("server.max_clients must be 1..=65535".into());
         }
         if raw.server.max_unauthenticated < 1 || raw.server.max_unauthenticated > 4096 {
             return Err("server.max_unauthenticated must be 1..=4096".into());
@@ -326,10 +326,32 @@ impl ResolvedConfig {
             parse_cidr(c)?;
         }
         if raw.limits.max_tcp_per_client == 0
+            || raw.limits.max_tcp_per_client > 65535
             || raw.limits.max_udp_per_client == 0
+            || raw.limits.max_udp_per_client > 65535
             || raw.limits.max_icmp_pending_per_client == 0
         {
-            return Err("limits must be > 0".into());
+            return Err("limits max_tcp/max_udp must be 1..=65535, max_icmp > 0".into());
+        }
+        // Time settings: finite upper bounds so Instant/Duration arithmetic
+        // cannot overflow (no panic on huge values).
+        const MAX_SECS: u64 = 86400;
+        if raw.limits.udp_idle_timeout_sec < 1 || raw.limits.udp_idle_timeout_sec > MAX_SECS {
+            return Err("limits.udp_idle_timeout_sec must be 1..=86400".into());
+        }
+        if raw.limits.connect_timeout_sec < 1 || raw.limits.connect_timeout_sec > MAX_SECS {
+            return Err("limits.connect_timeout_sec must be 1..=86400".into());
+        }
+        if raw.limits.handshake_timeout_sec < 1 || raw.limits.handshake_timeout_sec > MAX_SECS {
+            return Err("limits.handshake_timeout_sec must be 1..=86400".into());
+        }
+        if raw.limits.sstp_hello_interval_sec > MAX_SECS
+            || raw.limits.sstp_echo_timeout_sec < 1
+            || raw.limits.sstp_echo_timeout_sec > MAX_SECS
+        {
+            return Err(
+                "limits sstp_hello_interval_sec 0..=86400, sstp_echo_timeout_sec 1..=86400".into(),
+            );
         }
         if raw.limits.max_icmp_pending_per_client > 1024 {
             return Err("limits.max_icmp_pending_per_client must be <= 1024".into());
@@ -409,29 +431,54 @@ fn validate_pool(
     }
     // Reject unspecified / multicast / loopback virtual addresses (RFC 1812
     // §4.3.2.3/§4.3.2.8): a VPN tunnel address must be a unicast host.
-    if is_unspecified(server_ip) || is_multicast(server_ip) || is_loopback(server_ip) {
+    if !is_unicast_host(server_ip) {
         return Err("server_ip must be a unicast host address".into());
     }
-    if is_unspecified(start)
-        || is_multicast(start)
-        || is_loopback(start)
-        || is_unspecified(end)
-        || is_multicast(end)
-        || is_loopback(end)
-    {
+    if !is_unicast_host(start) || !is_unicast_host(end) {
         return Err("pool must be unicast host addresses".into());
+    }
+    // The pool range must not INTERSECT any forbidden range (not just its ends):
+    // unspecified, loopback, link-local, multicast, broadcast.
+    if range_has_forbidden(s, e) {
+        return Err("pool intersects a forbidden address range".into());
     }
     Ok(())
 }
 
-fn is_unspecified(ip: Ipv4Addr) -> bool {
-    u32::from(ip) == 0
+/// A unicast host address: not unspecified, not loopback, not link-local,
+/// not multicast, not broadcast.
+pub(crate) fn is_unicast_host(ip: Ipv4Addr) -> bool {
+    let u = u32::from(ip);
+    !(u == 0
+        || u == u32::MAX
+        || (ip.octets()[0] == 127)
+        || (ip.octets()[0] == 169 && ip.octets()[1] == 254)
+        || (ip.octets()[0] & 0xf0) == 0xe0)
 }
-fn is_multicast(ip: Ipv4Addr) -> bool {
-    (ip.octets()[0] & 0xf0) == 0xe0
-}
-fn is_loopback(ip: Ipv4Addr) -> bool {
-    ip.octets()[0] == 127
+
+/// Whether the inclusive range [start, end] intersects a forbidden range.
+fn range_has_forbidden(start: u32, end: u32) -> bool {
+    // 0.0.0.0 (unspecified) is the minimum address.
+    if start == 0 {
+        return true;
+    }
+    // 127.0.0.0/8 loopback
+    if start <= 0x7FFF_FFFF && end >= 0x7F00_0000 {
+        return true;
+    }
+    // 169.254.0.0/16 link-local
+    if start <= 0xA9FE_FFFF && end >= 0xA9FE_0000 {
+        return true;
+    }
+    // 224.0.0.0/4 multicast
+    if start <= 0xEFFF_FFFF && end >= 0xE000_0000 {
+        return true;
+    }
+    // 255.255.255.255 broadcast
+    if end == u32::MAX {
+        return true;
+    }
+    false
 }
 
 fn same_subnet(ip: Ipv4Addr, subnet: Ipv4Addr, prefix: u8) -> bool {

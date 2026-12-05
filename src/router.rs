@@ -244,7 +244,7 @@ impl Router {
         if is_unspecified(src) || is_multicast(src) || is_broadcast(src) {
             return Route::Dropped;
         }
-        if is_multicast(dst) || is_broadcast(dst) {
+        if is_unspecified(dst) || is_multicast(dst) || is_broadcast(dst) {
             return Route::Dropped;
         }
 
@@ -1437,6 +1437,16 @@ mod tests {
             }
         }
         drop(reg);
+    }
+
+    /// Destination 0.0.0.0 (unspecified) is dropped, never relayed.
+    #[tokio::test]
+    async fn dst_unspecified_dropped() {
+        let (router, mut rxa, mut rxb, _ga, _gb) = router_ab();
+        let pkt = ipv4_udp(A, Ipv4Addr::new(0, 0, 0, 0), 64, b"x");
+        assert!(matches!(router.route(1u64, &ppp(&pkt)), Route::Dropped));
+        assert!(rxa.try_recv().is_err());
+        assert!(rxb.try_recv().is_err());
     }
 
     /// Every truncation of a valid IPv4 packet must not panic.

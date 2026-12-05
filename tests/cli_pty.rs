@@ -184,6 +184,16 @@ const INIT_DEFAULTS: &[&str] = &[
     "", // icmp (auto)
 ];
 
+/// Full default init input: 7 defaults + user + password + confirm + final yes.
+fn init_lines<'a>(user: &'a str, pass: &'a str) -> Vec<&'a str> {
+    let mut v: Vec<&str> = INIT_DEFAULTS.to_vec();
+    v.push(user);
+    v.push(pass);
+    v.push(pass);
+    v.push(""); // final "Create new configuration? [yes]"
+    v
+}
+
 #[test]
 fn init_defaults_pty() {
     if !have_script() {
@@ -192,10 +202,7 @@ fn init_defaults_pty() {
     }
     let parent = tmpdir("init");
     let out_dir = parent.join("config");
-    let mut lines: Vec<&str> = INIT_DEFAULTS.to_vec();
-    lines.push("alice");
-    lines.push("clientPass");
-    lines.push("clientPass");
+    let lines = init_lines("alice", "clientPass");
     let (out, code) = run_pty(&["init", "--output-dir", out_dir.to_str().unwrap()], &lines);
     assert_eq!(code, 0, "init exit 0: {out}");
     assert!(out_dir.join("config.toml").exists(), "config.toml");
@@ -241,10 +248,7 @@ fn init_rejects_existing_and_no_tty() {
     let out_dir = parent.join("config");
     std::fs::create_dir_all(&out_dir).unwrap();
     std::fs::write(out_dir.join("keep.txt"), "keep").unwrap();
-    let mut lines: Vec<&str> = INIT_DEFAULTS.to_vec();
-    lines.push("alice");
-    lines.push("clientPass");
-    lines.push("clientPass");
+    let lines = init_lines("alice", "clientPass");
     let (out, code) = run_pty(&["init", "--output-dir", out_dir.to_str().unwrap()], &lines);
     assert_ne!(code, 0, "existing dir must fail: {out}");
     assert!(out_dir.join("keep.txt").exists(), "existing file untouched");
@@ -268,10 +272,7 @@ fn init_existing_mode_copies_pair() {
     // Prepare an existing PEM pair (test CA + server cert via a prior init).
     let parent = tmpdir("initexisting");
     let src = parent.join("src");
-    let mut lines: Vec<&str> = INIT_DEFAULTS.to_vec();
-    lines.push("alice");
-    lines.push("clientPass");
-    lines.push("clientPass");
+    let lines = init_lines("alice", "clientPass");
     let (_, code) = run_pty(&["init", "--output-dir", src.to_str().unwrap()], &lines);
     assert_eq!(code, 0, "seed init");
     let src_cert = src.join("fullchain.pem");
@@ -294,6 +295,7 @@ fn init_existing_mode_copies_pair() {
         "bob",
         "bobPass",
         "bobPass",
+        "", // final yes
     ];
     let (out, code) = run_pty(&["init", "--output-dir", out_dir.to_str().unwrap()], &ex);
     assert_eq!(code, 0, "existing init: {out}");
@@ -326,10 +328,7 @@ async fn tls_test_mode_chain_and_handshake() {
     }
     let parent = tmpdir("tlsgen");
     let out_dir = parent.join("config");
-    let mut lines: Vec<&str> = INIT_DEFAULTS.to_vec();
-    lines.push("alice");
-    lines.push("clientPass");
-    lines.push("clientPass");
+    let lines = init_lines("alice", "clientPass");
     let (_, code) = run_pty(&["init", "--output-dir", out_dir.to_str().unwrap()], &lines);
     assert_eq!(code, 0, "init");
 
@@ -560,3 +559,216 @@ fn mode(p: &Path) -> u32 {
 // silence unused warnings for helpers used only in some tests
 #[allow(dead_code)]
 fn _unused(_: Ipv4Addr) {}
+
+// --------------------- init final confirmation & cleanup ---------------------
+
+#[test]
+fn init_final_confirm_no_generates_nothing() {
+    if !have_script() {
+        eprintln!("BLOCKED: script(1) unavailable");
+        return;
+    }
+    let parent = tmpdir("initno");
+    let out_dir = parent.join("config");
+    let mut lines = init_lines("alice", "clientPass");
+    // Replace the final default-yes with an explicit "no".
+    let n = lines.len();
+    lines[n - 1] = "no";
+    let (out, code) = run_pty(&["init", "--output-dir", out_dir.to_str().unwrap()], &lines);
+    assert_ne!(code, 0, "final confirm no must not succeed: {out}");
+    assert!(!out_dir.exists(), "no directory on final confirm no");
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn generate_cleans_up_on_validation_failure() {
+    // Invalid listen -> files are written, then local validation fails; the
+    // files created by THIS call (and the dir) must be removed.
+    let parent = tmpdir("genclean");
+    let out_dir = parent.join("config");
+    let res = sstp_usernet::init::generate(&sstp_usernet::init::InitOptions {
+        output_dir: out_dir.clone(),
+        listen: "not-an-addr".into(),
+        server_name: "localhost".into(),
+        cert_mode: sstp_usernet::init::CertMode::Test,
+        client_to_client: true,
+        external_access: true,
+        allow_cidrs: vec![],
+        icmp_echo: "auto".into(),
+        username: "alice".into(),
+        password: "clientPass".into(),
+    });
+    assert!(res.is_err(), "invalid listen must fail");
+    assert!(
+        !out_dir.exists(),
+        "created dir must be cleaned up: {:?}",
+        out_dir
+    );
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn generate_preserves_existing_dir_and_symlink() {
+    // Existing dir with a foreign file: rejected, nothing removed.
+    let parent = tmpdir("genprotect");
+    let out_dir = parent.join("config");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::write(out_dir.join("keep.txt"), "keep").unwrap();
+    let res = sstp_usernet::init::generate(&sstp_usernet::init::InitOptions {
+        output_dir: out_dir.clone(),
+        listen: "127.0.0.1:0".into(),
+        server_name: "localhost".into(),
+        cert_mode: sstp_usernet::init::CertMode::Test,
+        client_to_client: true,
+        external_access: true,
+        allow_cidrs: vec![],
+        icmp_echo: "auto".into(),
+        username: "alice".into(),
+        password: "clientPass".into(),
+    });
+    assert!(res.is_err(), "existing dir must fail");
+    assert!(out_dir.join("keep.txt").exists(), "foreign file untouched");
+    assert!(!out_dir.join("config.toml").exists(), "no config written");
+
+    // Symlink to a real dir: rejected, target untouched.
+    let target = parent.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("keep.txt"), "keep").unwrap();
+    let link = parent.join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let res = sstp_usernet::init::generate(&sstp_usernet::init::InitOptions {
+        output_dir: link.clone(),
+        listen: "127.0.0.1:0".into(),
+        server_name: "localhost".into(),
+        cert_mode: sstp_usernet::init::CertMode::Test,
+        client_to_client: true,
+        external_access: true,
+        allow_cidrs: vec![],
+        icmp_echo: "auto".into(),
+        username: "alice".into(),
+        password: "clientPass".into(),
+    });
+    assert!(res.is_err(), "symlink output must fail");
+    assert!(target.join("keep.txt").exists(), "symlink target untouched");
+    assert!(
+        link.symlink_metadata().unwrap().file_type().is_symlink(),
+        "symlink preserved"
+    );
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
+// --------------------------- config boundary (T20) ---------------------------
+
+#[test]
+fn config_rejects_pool_intersection() {
+    // Endpoints are unicast, but the range crosses 127.0.0.0/8 (loopback).
+    let body = r#"
+[server]
+listen = "127.0.0.1:8443"
+max_clients = 4
+[tls]
+cert_file = "c.pem"
+key_file = "k.pem"
+[auth]
+users_file = "users.toml"
+[network]
+subnet = "0.0.0.0/0"
+server_ip = "10.0.0.1"
+pool_start = "126.255.255.254"
+pool_end = "128.0.0.1"
+"#;
+    let p = write_cfg("cfg-intersect", body);
+    let e = sstp_usernet::config::ResolvedConfig::load(&p).unwrap_err();
+    assert!(
+        e.contains("forbidden"),
+        "must be rejected for intersection: {e}"
+    );
+}
+
+#[test]
+fn config_rejects_excessive_limits() {
+    // Each invalid value must be rejected for ITS OWN reason (not an earlier check).
+    let base = |limits: &str, max_clients: &str| {
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:8443"
+max_clients = {max_clients}
+[tls]
+cert_file = "c.pem"
+key_file = "k.pem"
+[auth]
+users_file = "users.toml"
+[network]
+subnet = "10.100.0.0/24"
+server_ip = "10.100.0.1"
+pool_start = "10.100.0.100"
+pool_end = "10.100.0.199"
+[limits]
+{limits}
+"#
+        )
+    };
+    let e = sstp_usernet::config::ResolvedConfig::load(&write_cfg("cfg-mc", &base("", "70000")))
+        .unwrap_err();
+    assert!(e.contains("max_clients"), "max_clients: {e}");
+    let e = sstp_usernet::config::ResolvedConfig::load(&write_cfg(
+        "cfg-tcp",
+        &base("max_tcp_per_client = 70000", "4"),
+    ))
+    .unwrap_err();
+    assert!(e.contains("max_tcp"), "max_tcp: {e}");
+    let e = sstp_usernet::config::ResolvedConfig::load(&write_cfg(
+        "cfg-hs",
+        &base("handshake_timeout_sec = 999999", "4"),
+    ))
+    .unwrap_err();
+    assert!(e.contains("handshake_timeout_sec"), "handshake: {e}");
+    let e = sstp_usernet::config::ResolvedConfig::load(&write_cfg(
+        "cfg-udp",
+        &base("udp_idle_timeout_sec = 999999", "4"),
+    ))
+    .unwrap_err();
+    assert!(e.contains("udp_idle_timeout_sec"), "udp idle: {e}");
+}
+
+#[test]
+fn config_rejects_non_unicast_fixed_ip() {
+    // Subnet 0.0.0.0/0 with a valid unicast server_ip; the fixed loopback IP is
+    // IN-subnet, so the ONLY reason for rejection is the unicast-host rule.
+    let dir = tmpdir("cfg-fixed");
+    let cfg_p = dir.join("config.toml");
+    std::fs::write(
+        &cfg_p,
+        r#"
+[server]
+listen = "127.0.0.1:8443"
+max_clients = 4
+[tls]
+cert_file = "c.pem"
+key_file = "k.pem"
+[auth]
+users_file = "users.toml"
+[network]
+subnet = "0.0.0.0/0"
+server_ip = "10.0.0.1"
+pool_start = "10.100.0.100"
+pool_end = "10.100.0.199"
+"#,
+    )
+    .unwrap();
+    let cfg = sstp_usernet::config::ResolvedConfig::load(&cfg_p).unwrap();
+    let users_p = dir.join("users.toml");
+    std::fs::write(
+        &users_p,
+        "[users.alice]\nnt_hash = \"44ebba8d5312b8d611474411f56989ae\"\nenabled = true\nip = \"127.0.0.1\"\n",
+    )
+    .unwrap();
+    let users = sstp_usernet::users::UsersFile::load(&users_p).unwrap();
+    let e = users.validate(&cfg).unwrap_err();
+    assert!(
+        e.contains("unicast"),
+        "fixed loopback must be rejected by unicast rule: {e}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
