@@ -1,0 +1,118 @@
+name: Phase5 probe
+
+# Dispatch-only probe to develop the independent-client (sstpc + pppd) Phase 5
+# integration without turning the main CI red while iterating. Once green, the
+# job is promoted into ci.yml.
+#
+# Client side may use pppd/TUN (test-only); the product server runs in a
+# scratch, non-root, all-caps-dropped, read-only container.
+
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  phase5:
+    name: independent SSTP client (sstpc + pppd)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install client + build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sstp-client ppp musl-tools
+          rustup show
+          rustup target add x86_64-unknown-linux-musl
+          sudo modprobe ppp || true
+          ls -l /dev/ppp /dev/net/tun 2>&1 || true
+          sstpc --version 2>&1 | head -2 || true
+          pppd --version 2>&1 | head -2 || true
+      - name: Build release musl server
+        run: cargo build --locked --release --target x86_64-unknown-linux-musl
+      - name: Generate test config (test CA, dummy creds)
+        run: |
+          set -e
+          rm -rf /tmp/cfg
+          {
+            echo "0.0.0.0:8443"
+            echo ""
+            echo ""
+            echo ""
+            echo ""
+            echo ""
+            echo ""
+            echo "alice"
+            echo "clientPass"
+            echo "clientPass"
+            echo "yes"
+          } | script -qec "./target/x86_64-unknown-linux-musl/release/sstp-usernet init --output-dir /tmp/cfg" /dev/null
+          openssl x509 -inform DER -in /tmp/cfg/test-ca.crt -out /tmp/cfg/test-ca.pem
+          chmod 755 /tmp/cfg; chmod 644 /tmp/cfg/*
+          cat /tmp/cfg/config.toml
+      - name: Start non-privileged scratch server
+        run: |
+          set -e
+          docker build -t sstp-usernet:ci .
+          docker rm -f sstp-ci >/dev/null 2>&1 || true
+          docker run -d --name sstp-ci --cap-drop=ALL \
+            --security-opt=no-new-privileges --read-only \
+            -p 127.0.0.1:18443:8443/tcp -v /tmp/cfg:/config:ro \
+            sstp-usernet:ci
+          for _ in $(seq 1 30); do
+            if openssl s_client -connect 127.0.0.1:18443 -servername localhost \
+                 -CAfile /tmp/cfg/test-ca.pem -verify_hostname localhost -tls1_2 \
+                 </dev/null 2>/dev/null | grep -q 'Verify return code: 0'; then
+              echo "server TLS up"; break
+            fi
+            sleep 0.5
+          done
+      - name: Connect independent client and verify data path
+        run: |
+          set -e
+          sudo sstpc --ca-cert /tmp/cfg/test-ca.pem --user alice --password clientPass \
+            --ipparam sstpc --tls-ext --log-stderr --save-server-route \
+            "localhost:18443" -- \
+            noauth nobsdcomp nodeflate nopcomp noaccomp defaultroute replacedefaultroute \
+            >/tmp/opencode/sstpc.log 2>&1 &
+          SSTPC_PID=$!
+          ok=0
+          for _ in $(seq 1 40); do
+            if ip addr show ppp0 >/dev/null 2>&1; then ok=1; break; fi
+            sleep 0.5
+          done
+          if [ "$ok" != 1 ]; then
+            echo "FAIL: ppp0 not created"; cat /tmp/opencode/sstpc.log; exit 1
+          fi
+          ip addr show ppp0
+          echo "=== internal ping (server virtual IP) ==="
+          ping -c1 -W2 10.100.0.1
+          echo "=== external UDP (1.1.1.1:53) ==="
+          python3 - <<'PY'
+          import socket
+          s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+          s.settimeout(5)
+          # minimal DNS query for example.com A
+          q = bytes.fromhex('abcd0100000100000000000007') + b'example' + bytes.fromhex('03com0000010001')
+          s.sendto(q, ('1.1.1.1', 53))
+          data, addr = s.recvfrom(512)
+          print('UDP reply from', addr, 'len', len(data))
+          PY
+          echo "=== external TCP (1.1.1.1:443) ==="
+          python3 - <<'PY'
+          import socket
+          s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+          s.settimeout(5)
+          s.connect(('1.1.1.1', 443))
+          print('TCP connect ok')
+          s.close()
+          PY
+          echo "PASS: Phase 5 data path"
+          sudo kill "$SSTPC_PID" 2>/dev/null || true
+      - name: Cleanup
+        if: always()
+        run: |
+          sudo pkill -f sstpc || true
+          docker rm -f sstp-ci >/dev/null 2>&1 || true
