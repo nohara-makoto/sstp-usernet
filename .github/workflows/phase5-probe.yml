@@ -81,17 +81,18 @@ jobs:
             >/tmp/sstpc.log 2>&1 &
           SSTPC_PID=$!
           ok=0
-          for _ in $(seq 1 40); do
-            if ip addr show ppp0 >/dev/null 2>&1; then ok=1; break; fi
+          for _ in $(seq 1 60); do
+            if ip -4 addr show ppp0 2>/dev/null | grep -q 'inet 10.100.0.'; then ok=1; break; fi
             sleep 0.5
           done
+          echo "--- ip addr ppp0 ---"; ip addr show ppp0 || true
+          echo "--- ip route ---"; ip route || true
+          echo "--- sstpc.log ---"; cat /tmp/sstpc.log || true
+          echo "--- server log ---"; docker logs sstp-ci || true
           if [ "$ok" != 1 ]; then
-            echo "FAIL: ppp0 not created"
-            echo "--- sstpc.log ---"; cat /tmp/sstpc.log || true
-            echo "--- server log ---"; docker logs sstp-ci || true
+            echo "FAIL: ppp0 has no IPv4 (IPCP did not complete)"
             exit 1
           fi
-          ip addr show ppp0
           echo "=== internal ping (server virtual IP) ==="
           ping -c1 -W2 10.100.0.1
           echo "=== external UDP (1.1.1.1:53) ==="
