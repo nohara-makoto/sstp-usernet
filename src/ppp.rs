@@ -26,11 +26,19 @@ pub const LCP_OPT_MAGIC_NUMBER: u8 = 5;
 
 /// Split a PPP frame into (protocol, payload).
 pub fn split(buf: &[u8]) -> Result<(u16, &[u8]), String> {
-    if buf.len() < 2 {
+    // When ACFC (Address-and-Control-Field Compression) has not been
+    // negotiated, a PPP frame is prefixed with the Address (0xFF) and Control
+    // (0x03) fields. Real peers (e.g. pppd) send this prefix; skip it so the
+    // Protocol field is read at the correct offset.
+    let mut off = 0;
+    if buf.len() >= 2 && buf[0] == 0xFF && buf[1] == 0x03 {
+        off = 2;
+    }
+    if buf.len() < off + 2 {
         return Err("frame shorter than protocol field".into());
     }
-    let proto = u16::from_be_bytes([buf[0], buf[1]]);
-    Ok((proto, &buf[2..]))
+    let proto = u16::from_be_bytes([buf[off], buf[off + 1]]);
+    Ok((proto, &buf[off + 2..]))
 }
 
 // ---------------------------------------------------------------- LCP
@@ -394,6 +402,23 @@ mod tests {
         let mut pkt = build_lcp(1, 1, &[]).unwrap();
         pkt[2..4].copy_from_slice(&100u16.to_be_bytes());
         assert!(parse_lcp(&pkt).is_err());
+    }
+
+    #[test]
+    fn split_skips_address_control_prefix() {
+        // Without ACFC, a PPP frame carries Address(0xFF)+Control(0x03).
+        let with_ac = [0xFFu8, 0x03, 0xC0, 0x21, 0x01, 0x02];
+        let (proto, payload) = split(&with_ac).unwrap();
+        assert_eq!(proto, PROTO_LCP);
+        assert_eq!(payload, &[0x01, 0x02]);
+        // Without the prefix, the Protocol field is read directly.
+        let no_ac = [0xC0u8, 0x21, 0x01, 0x02];
+        let (proto, payload) = split(&no_ac).unwrap();
+        assert_eq!(proto, PROTO_LCP);
+        assert_eq!(payload, &[0x01, 0x02]);
+        // Too short.
+        assert!(split(&[0xFF, 0x03, 0xC0]).is_err());
+        assert!(split(&[0xC0]).is_err());
     }
 
     #[test]
