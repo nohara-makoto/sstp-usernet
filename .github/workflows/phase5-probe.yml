@@ -76,7 +76,7 @@ jobs:
         run: |
           set -e
           sudo sstpc --ca-cert /tmp/cfg/test-ca.pem --user alice --password clientPass \
-            --ipparam sstpc --log-stderr --log-level debug --save-server-route \
+            --ipparam sstpc --tls-ext --log-stderr --log-level debug --save-server-route \
             --host localhost "127.0.0.1:18443" -- \
             noauth nobsdcomp nodeflate nopcomp noaccomp defaultroute replacedefaultroute \
             >/tmp/sstpc.log 2>&1 &
