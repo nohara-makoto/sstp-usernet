@@ -70,9 +70,9 @@ jobs:
           set -o pipefail
           cargo test --locked -- --nocapture 2>&1 | tee test-host.log
           # Strict: a mandatory test that could not run (BLOCKED) is NOT a pass.
-          if grep -q 'BLOCKED:' test-host.log; then
+          if grep -q 'BLOCKED(mandatory):' test-host.log; then
             echo "FAIL: a mandatory test was BLOCKED (BLOCKED is not a pass)"
-            grep -n 'BLOCKED:' test-host.log
+            grep -n 'BLOCKED(mandatory):' test-host.log
             exit 1
           fi
           echo "PASS: no mandatory test was BLOCKED"
@@ -98,9 +98,9 @@ jobs:
           set -o pipefail
           cargo test --locked --target x86_64-unknown-linux-musl -- --nocapture 2>&1 | tee test-musl.log
           # Strict: a mandatory test that could not run (BLOCKED) is NOT a pass.
-          if grep -q 'BLOCKED:' test-musl.log; then
+          if grep -q 'BLOCKED(mandatory):' test-musl.log; then
             echo "FAIL: a mandatory test was BLOCKED (BLOCKED is not a pass)"
-            grep -n 'BLOCKED:' test-musl.log
+            grep -n 'BLOCKED(mandatory):' test-musl.log
             exit 1
           fi
           echo "PASS: no mandatory test was BLOCKED"
@@ -123,9 +123,9 @@ jobs:
           cargo test --locked --features fault-injection \
             --test fault_injection -- --test-threads=1 --nocapture 2>&1 | tee fault.log
           # Strict: a mandatory test that could not run (BLOCKED) is NOT a pass.
-          if grep -q 'BLOCKED:' fault.log; then
+          if grep -q 'BLOCKED(mandatory):' fault.log; then
             echo "FAIL: a mandatory test was BLOCKED (BLOCKED is not a pass)"
-            grep -n 'BLOCKED:' fault.log
+            grep -n 'BLOCKED(mandatory):' fault.log
             exit 1
           fi
           echo "PASS: no mandatory test was BLOCKED"

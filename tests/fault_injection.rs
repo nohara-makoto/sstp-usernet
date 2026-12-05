@@ -130,7 +130,7 @@ async fn panic_user_is_reaped_and_server_survives() {
     let bind_ip = match common::egress_ipv4_opt() {
         Some(ip) => ip,
         None => {
-            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            eprintln!("BLOCKED(mandatory): no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
             return;
         }
     };
@@ -160,7 +160,7 @@ async fn runner_death_closes_only_that_session() {
     let bind_ip = match common::egress_ipv4_opt() {
         Some(ip) => ip,
         None => {
-            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            eprintln!("BLOCKED(mandatory): no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
             return;
         }
     };
@@ -200,7 +200,7 @@ async fn base_panic_closes_only_that_session() {
     let bind_ip = match common::egress_ipv4_opt() {
         Some(ip) => ip,
         None => {
-            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            eprintln!("BLOCKED(mandatory): no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
             return;
         }
     };
@@ -240,7 +240,7 @@ async fn udp_writer_panic_closes_only_that_session() {
     let bind_ip = match common::egress_ipv4_opt() {
         Some(ip) => ip,
         None => {
-            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            eprintln!("BLOCKED(mandatory): no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
             return;
         }
     };
@@ -283,7 +283,7 @@ async fn udp_flow_panic_reuses_slot_and_bob_continues() {
     let bind_ip = match common::egress_ipv4_opt() {
         Some(ip) => ip,
         None => {
-            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            eprintln!("BLOCKED(mandatory): no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
             return;
         }
     };
@@ -345,7 +345,7 @@ async fn udp_response_full_keeps_flow() {
     let bind_ip = match common::egress_ipv4_opt() {
         Some(ip) => ip,
         None => {
-            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            eprintln!("BLOCKED(mandatory): no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
             return;
         }
     };
@@ -457,7 +457,7 @@ async fn child_reclaim_failure_propagates_without_regression() {
     let bind_ip = match common::egress_ipv4_opt() {
         Some(ip) => ip,
         None => {
-            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            eprintln!("BLOCKED(mandatory): no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
             return;
         }
     };
@@ -497,7 +497,7 @@ async fn stalled_writer_ends_session_and_bob_continues() {
     let bind_ip = match common::egress_ipv4_opt() {
         Some(ip) => ip,
         None => {
-            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            eprintln!("BLOCKED(mandatory): no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
             return;
         }
     };

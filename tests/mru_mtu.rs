@@ -114,7 +114,7 @@ async fn udp_max_payload_boundary() {
     let bind_ip = match common::egress_ipv4_opt() {
         Some(ip) => ip,
         None => {
-            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            eprintln!("BLOCKED(mandatory): no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
             return;
         }
     };
@@ -166,7 +166,7 @@ async fn udp_over_max_reply_not_truncated() {
     let bind_ip = match common::egress_ipv4_opt() {
         Some(ip) => ip,
         None => {
-            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            eprintln!("BLOCKED(mandatory): no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
             return;
         }
     };
@@ -207,7 +207,7 @@ async fn udp_idle_extension() {
     let bind_ip = match common::egress_ipv4_opt() {
         Some(ip) => ip,
         None => {
-            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            eprintln!("BLOCKED(mandatory): no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
             return;
         }
     };
@@ -251,7 +251,7 @@ async fn internal_forward_respects_dest_mru() {
     let bind_ip = match common::egress_ipv4_opt() {
         Some(ip) => ip,
         None => {
-            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            eprintln!("BLOCKED(mandatory): no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
             return;
         }
     };
@@ -294,7 +294,7 @@ async fn external_reply_respects_client_mru() {
     let bind_ip = match common::egress_ipv4_opt() {
         Some(ip) => ip,
         None => {
-            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            eprintln!("BLOCKED(mandatory): no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
             return;
         }
     };
@@ -334,7 +334,7 @@ async fn sstp_max_ipv4_roundtrip() {
     let bind_ip = match common::egress_ipv4_opt() {
         Some(ip) => ip,
         None => {
-            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            eprintln!("BLOCKED(mandatory): no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
             return;
         }
     };

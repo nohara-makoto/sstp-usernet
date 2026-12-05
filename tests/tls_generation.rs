@@ -493,7 +493,7 @@ async fn established_session_survives_reload_with_tcp_udp() {
     let bind_ip = match common::egress_ipv4_opt() {
         Some(ip) => ip,
         None => {
-            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            eprintln!("BLOCKED(mandatory): no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
             return;
         }
     };

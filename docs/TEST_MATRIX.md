@@ -90,7 +90,8 @@
 | 全回帰（host/musl）・musl静的ビルド | **PASS**（CI run `47529747740`） | `tests (host / gnu)`・`tests (musl)`・`release musl static build + verify`（PT_INTERP/DT_NEEDED 無・sha256・phase0 11/11・phase1 3/3）すべて成功。 |
 | 非特権コンテナ: TLS接続成功 | **PASS**（CI run `47529747740`） | `container` ジョブで scratch・非root・全Cap剥奪・read-only・`check-config`・**TLSハンドシェイク成功**（Verify return code 0）。TLS接続成功とSSTP VPN実通信成功は別項目として区別する。 |
 | 非特権コンテナ: SSTP VPN実通信（認証・内部・外部TCP/UDP） | **未実施** | Phase 5 独立クライアント（sstpc/pppd）で検証予定。TLS接続成功をVPN実通信成功と混同しない。 |
-| CI 厳格BLOCKED判定 | **PASS**（実装） | test-host/test-musl/fault-injection で `--nocapture` 出力に `BLOCKED:` があればジョブを失敗（必須試験のBLOCKEDを成功扱いしない）。 |
+| CI 厳格BLOCKED判定 | **PASS**（実装） | test-host/test-musl/fault-injection で `--nocapture` 出力に `BLOCKED(mandatory):` があればジョブを失敗（必須試験のBLOCKEDを成功扱いしない）。任意機能（Ping Socket実疎通）の `BLOCKED(optional):` は失敗させず BLOCKED として記録。 |
+| 任意機能BLOCKED（Ping Socket実疎通） | **BLOCKED**（任意） | `src/usernet.rs` の `real_ping_socket_identifier_matches` が `BLOCKED(optional):` を出力。必須試験ではないため CI は失敗しないが、PASS とは記録しない。 |
 | GitHub Actions 構成 | **PASS** | `/.github/workflows/ci.yml` を push して実行。7/7 ジョブ成功（fmt / clippy×2 / test-host / test-musl / fault-injection / release-musl / container）。 |
 | 非特権コンテナ試験 | **PASS**（CI）/ **BLOCKED**（ローカル） | CI で scratch・非root・全Cap剥奪・read-only の実通信まで成功。ローカルは docker/podman ランタイムなしで BLOCKED。 |
 | Ping Socket 利用不可時の縮退 | **PASS**（既存試験） / 実疎通 **BLOCKED** | `icmp_echo=auto` で外部pingのみ無効化、TCP/UDP・内部ping継続。sysctl変更・Capability追加は製品条件にしない。 |

@@ -188,7 +188,7 @@ SSTP_TEST_EGRESS_IP=<新環境のIP> \
   - `fault-injection`: `cargo test --locked --features fault-injection --test fault_injection -- --test-threads=1 --nocapture`
   - `release-musl`: release musl ビルド → `readelf`（PT_INTERP/DT_NEEDED なし）・`file`・`ldd`・`sha256sum`・`phase0-selftest`・`phase1-poc`、バイナリを artifact 保存
   - `container`: `release-musl` の artifact を使い `FROM scratch` イメージをビルドし、`--cap-drop=ALL --security-opt=no-new-privileges --read-only` で `--version`・`phase0-selftest`・`check-config`・**TLSハンドシェイク**を実行（非特権コンテナ試験）
-- **厳格BLOCKED判定**: `test-host`/`test-musl`/`fault-injection` は `--nocapture` 出力に `BLOCKED:` があればジョブを失敗させる（必須試験のBLOCKEDを成功扱いしない）。
+- **厳格BLOCKED判定**: `test-host`/`test-musl`/`fault-injection` は `--nocapture` 出力に `BLOCKED(mandatory):` があればジョブを失敗させる（必須試験のBLOCKEDを成功扱いしない）。任意機能の `BLOCKED(optional):`（Ping Socket実疎通）は失敗させず BLOCKED として記録。
 - **TLS接続成功とSSTP VPN実通信成功の区別**: `container` のTLSハンドシェイク成功は「TLS接続成功」として記録。SSTP認証・内部通信・外部TCP/UDPの実通信は Phase 5 独立クライアント（sstpc/pppd）で別途検証する（**未実施**）。
 - 低メモリのため `CARGO_BUILD_JOBS=2` / `RUST_TEST_THREADS=2` で並列度を抑える。ローカル VPS の1GiB制約はテスト要件・安全性・仕様の緩和に使わない。
 - 秘密情報・APIキー・トークンは CI に設定・記録しない。Ping Socket は `icmp_echo=auto` の縮退を維持し、CI で sysctl 変更・Capability 追加を要求しない。

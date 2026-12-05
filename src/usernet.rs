@@ -1530,7 +1530,7 @@ allow_public = false
         let sock = match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4)) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("BLOCKED: ping socket unavailable: {e}");
+                eprintln!("BLOCKED(optional): ping socket unavailable: {e}");
                 return;
             }
         };
@@ -1539,7 +1539,7 @@ allow_public = false
         }
         let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 0);
         if sock.connect(&socket2::SockAddr::from(dst)).is_err() {
-            eprintln!("BLOCKED: ping socket connect failed");
+            eprintln!("BLOCKED(optional): ping socket connect failed");
             return;
         }
         let ident = match sock
