@@ -2439,4 +2439,29 @@ mod tests {
             .unwrap();
         assert!(r.is_err(), "a stalled write must report a write timeout");
     }
+
+    /// Deterministic pseudo-random fuzz of the ICMP parsers (real production
+    /// functions). A panic fails the test with the offending input.
+    #[test]
+    fn fuzz_icmp_parsers_no_panic() {
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        for i in 0..12_000 {
+            let n = (next() as usize) % 600;
+            let b: Vec<u8> = (0..n).map(|_| (next() >> 33) as u8).collect();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = is_icmpv4_packet(&b);
+                let _ = parse_icmp_echo_request(&b);
+            }));
+            if r.is_err() {
+                let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+                panic!("icmp parser panicked at iter {i}: {hex}");
+            }
+        }
+    }
 }

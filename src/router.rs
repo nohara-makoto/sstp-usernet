@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::session::SessionGate;
 use netstack_smoltcp::smoltcp::wire::{Icmpv4Message, Icmpv4Packet, Ipv4Packet};
@@ -24,6 +25,9 @@ use tokio::sync::mpsc;
 /// 4095 - 4 - 2 = 4089 bytes for the IPv4 packet. No session may send or
 /// receive a larger IPv4 packet regardless of the configured MRU.
 pub const SSTP_MAX_IPV4: usize = 4089;
+
+/// Maximum ICMP errors generated per second (router-wide, RFC 1812 §4.3.2.7).
+const ICMP_ERR_RATE: u32 = 10;
 
 /// Per-session endpoint: the session id, its assigned IP, the MRU it advertised
 /// (the largest IPv4 packet it can receive, already capped to
@@ -49,6 +53,13 @@ struct Inner {
     eps: BTreeMap<u64, Endpoint>,
 }
 
+/// Fixed-window rate limiter for ICMP error generation (RFC 1812 §4.3.2.7).
+#[derive(Default)]
+struct IcmpErrWindow {
+    start: Option<Instant>,
+    count: u32,
+}
+
 /// The virtual router.
 pub struct Router {
     inner: Mutex<Inner>,
@@ -62,6 +73,8 @@ pub struct Router {
     /// confirmed MRU (see [`Endpoint::inbound_mru`]); this is the fallback.
     #[allow(dead_code)]
     local_recv_mru: usize,
+    /// Rate limiter for ICMP error generation (bounded per second).
+    icmp_err: Mutex<IcmpErrWindow>,
 }
 
 /// Outcome of routing one inbound PPP frame (AGENTS.md §6.2, R07a).
@@ -116,6 +129,7 @@ impl Router {
             subnet: (u32::from(subnet) & mask, mask),
             client_to_client,
             local_recv_mru: local_recv_mru.min(SSTP_MAX_IPV4),
+            icmp_err: Mutex::new(IcmpErrWindow::default()),
         })
     }
 
@@ -224,6 +238,16 @@ impl Router {
         let dst = ip.dst_addr();
         let next_header = ip.next_header();
 
+        // Reject unspecified / multicast / broadcast addresses outright (RFC 1812
+        // §4.3.2.3/§4.3.2.8): a VPN client must use a unicast source, and
+        // multicast/broadcast destinations are never relayed or forwarded.
+        if is_unspecified(src) || is_multicast(src) || is_broadcast(src) {
+            return Route::Dropped;
+        }
+        if is_multicast(dst) || is_broadcast(dst) {
+            return Route::Dropped;
+        }
+
         // Source anti-spoof: must match the registering session's IP.
         let from_ip = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -263,6 +287,20 @@ impl Router {
             if !self.client_to_client {
                 return Route::Dropped;
             }
+            // The destination session must still be valid (registered AND ready)
+            // before any forwarding decision or ICMP error about the next hop.
+            // A vanished registration must NOT be treated as MRU=0 (which would
+            // fabricate a bogus Fragmentation Needed).
+            let (dst_recv_mru, dst_ready) = {
+                let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                match g.eps.get(&t) {
+                    Some(e) => (e.recv_mru, e.gate.network_ready()),
+                    None => return Route::Dropped,
+                }
+            };
+            if !dst_ready {
+                return Route::Dropped;
+            }
             // Forwarding hop: TTL is decremented here. A packet that would
             // expire at this hop yields an ICMP Time Exceeded to the source.
             if hop <= 1 {
@@ -277,10 +315,6 @@ impl Router {
             }
             // Next-hop MTU is what the destination session can receive (its
             // advertised/ confirmed receive MRU) — a known value, not a guess.
-            let dst_recv_mru = {
-                let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                g.eps.get(&t).map(|e| e.recv_mru).unwrap_or(0)
-            };
             if ipbuf.len() > dst_recv_mru {
                 if ip.dont_frag() {
                     // DF set and larger than the next-hop MTU: ICMP
@@ -365,14 +399,38 @@ impl Router {
         next_hop_mtu: Option<u16>,
         orig: &[u8],
     ) -> Route {
-        // Do not generate an error in response to an error.
-        if is_icmp_error_packet(orig) {
+        // Suppress errors for ICMP errors and invalid ICMP (RFC 1812 §4.3.2.7).
+        if should_suppress_icmp_error(orig) {
+            return Route::Dropped;
+        }
+        // Finite rate limit on ICMP error generation.
+        if !self.icmp_error_allowed() {
             return Route::Dropped;
         }
         let err = build_icmp_error_ipv4(self.server_ip, src, msg_type, code, next_hop_mtu, orig);
         match self.deliver(from_sid, &err) {
             Ok(()) => Route::Internal,
             Err(_) => Route::Dropped,
+        }
+    }
+
+    /// Fixed-window rate limiter (at most [`ICMP_ERR_RATE`] errors per second).
+    fn icmp_error_allowed(&self) -> bool {
+        let now = Instant::now();
+        let mut w = self.icmp_err.lock().unwrap_or_else(|e| e.into_inner());
+        match w.start {
+            Some(s) if now.duration_since(s) <= Duration::from_secs(1) => {
+                if w.count >= ICMP_ERR_RATE {
+                    return false;
+                }
+                w.count += 1;
+                true
+            }
+            _ => {
+                w.start = Some(now);
+                w.count = 1;
+                true
+            }
         }
     }
 }
@@ -406,10 +464,11 @@ fn build_icmp_echo_reply(src: Ipv4Addr, dst: Ipv4Addr, body: &[u8]) -> Vec<u8> {
     buf
 }
 
-/// True if `orig` is an IPv4 packet carrying an ICMP error message
-/// (Destination Unreachable, Source Quench, Redirect, Time Exceeded, or
-/// Parameter Problem). Used to suppress error-in-response-to-error.
-fn is_icmp_error_packet(orig: &[u8]) -> bool {
+/// True if an ICMP error must NOT be generated in response to `orig`: either
+/// `orig` is itself an ICMP error (Destination Unreachable, Source Quench,
+/// Redirect, Time Exceeded, Parameter Problem) or it carries invalid/malformed
+/// ICMP (bad checksum or unparseable). RFC 1812 §4.3.2.7.
+fn should_suppress_icmp_error(orig: &[u8]) -> bool {
     if orig.len() < 20 {
         return false;
     }
@@ -423,10 +482,26 @@ fn is_icmp_error_packet(orig: &[u8]) -> bool {
     match Icmpv4Packet::new_checked(ip.payload()) {
         Ok(ic) => {
             let raw: u8 = ic.msg_type().into();
-            matches!(raw, 3 | 4 | 5 | 11 | 12)
+            matches!(raw, 3 | 4 | 5 | 11 | 12) || !ic.verify_checksum()
         }
-        Err(_) => false,
+        Err(_) => true, // malformed ICMP: suppress
     }
+}
+
+/// The unspecified address 0.0.0.0.
+fn is_unspecified(ip: Ipv4Addr) -> bool {
+    u32::from(ip) == 0
+}
+
+/// IPv4 multicast 224.0.0.0/4.
+fn is_multicast(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    (o[0] & 0xf0) == 0xe0
+}
+
+/// The limited broadcast 255.255.255.255.
+fn is_broadcast(ip: Ipv4Addr) -> bool {
+    u32::from(ip) == u32::MAX
 }
 
 /// Build an ICMP error (Time Exceeded / Destination Unreachable) in an IPv4
@@ -485,6 +560,7 @@ mod tests {
     use super::*;
     use netstack_smoltcp::smoltcp::wire::IpAddress;
     use std::net::Ipv4Addr;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
 
     const SERVER: Ipv4Addr = Ipv4Addr::new(10, 100, 0, 1);
     const SUBNET: Ipv4Addr = Ipv4Addr::new(10, 100, 0, 0);
@@ -1229,5 +1305,155 @@ mod tests {
         let pkt = ipv4_udp(A, B, 64, b"x");
         assert!(matches!(router.route(1u64, &ppp(&pkt)), Route::Dropped));
         assert!(rxb.try_recv().is_err());
+    }
+
+    fn router_ab() -> (
+        Arc<Router>,
+        mpsc::Receiver<Vec<u8>>,
+        mpsc::Receiver<Vec<u8>>,
+    ) {
+        let router = router(true);
+        let (txa, rxa) = mpsc::channel(64);
+        let (txb, rxb) = mpsc::channel(64);
+        let ga = router
+            .register(1, A, 1400, 1400, txa, SessionGate::ready_for_test())
+            .unwrap();
+        let gb = router
+            .register(2, B, 1400, 1400, txb, SessionGate::ready_for_test())
+            .unwrap();
+        // Keep the registrations alive for the whole test (leak is fine here).
+        std::mem::forget(ga);
+        std::mem::forget(gb);
+        (router, rxa, rxb)
+    }
+
+    #[tokio::test]
+    async fn special_source_and_dest_rejected() {
+        let (router, mut rxa, mut rxb) = router_ab();
+        // Multicast / broadcast / unspecified SOURCE.
+        for src in [
+            Ipv4Addr::new(224, 0, 0, 1),
+            Ipv4Addr::new(255, 255, 255, 255),
+            Ipv4Addr::new(0, 0, 0, 0),
+        ] {
+            let pkt = ipv4_udp(src, B, 64, b"x");
+            assert!(matches!(router.route(1u64, &ppp(&pkt)), Route::Dropped));
+        }
+        // Multicast / broadcast DESTINATION.
+        for dst in [
+            Ipv4Addr::new(224, 0, 0, 1),
+            Ipv4Addr::new(255, 255, 255, 255),
+        ] {
+            let pkt = ipv4_udp(A, dst, 64, b"x");
+            assert!(matches!(router.route(1u64, &ppp(&pkt)), Route::Dropped));
+        }
+        assert!(rxa.try_recv().is_err());
+        assert!(rxb.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn icmp_error_rate_limited() {
+        let (router, mut rxa, _rxb) = router_ab();
+        let mut delivered = 0;
+        let mut last = Route::Dropped;
+        for _ in 0..11 {
+            let pkt = ipv4_udp(A, B, 1, b"x"); // TTL 1 -> Time Exceeded
+            last = router.route(1u64, &ppp(&pkt));
+            while rxa.try_recv().is_ok() {
+                delivered += 1;
+            }
+        }
+        assert_eq!(delivered, 10, "at most ICMP_ERR_RATE errors per second");
+        assert!(matches!(last, Route::Dropped), "11th error is rate-limited");
+    }
+
+    #[tokio::test]
+    async fn dst_registration_gone_no_error() {
+        let router = router(true);
+        let (txa, mut rxa) = mpsc::channel(64);
+        let (txb, _rxb) = mpsc::channel(64);
+        let _ga = router
+            .register(1, A, 1400, 1400, txa, SessionGate::ready_for_test())
+            .unwrap();
+        let gb = router
+            .register(2, B, 1400, 1400, txb, SessionGate::ready_for_test())
+            .unwrap();
+        drop(gb); // destination registration gone
+                  // A -> B, TTL 1: destination no longer exists -> dropped, no error.
+        let pkt = ipv4_udp(A, B, 1, b"x");
+        assert!(matches!(router.route(1u64, &ppp(&pkt)), Route::Dropped));
+        assert!(
+            rxa.try_recv().is_err(),
+            "no fabricated error for a gone dst"
+        );
+    }
+
+    #[tokio::test]
+    async fn external_ttl_zero_and_one_relayed() {
+        let (router, mut rxa, _rxb) = router_ab();
+        let ext = Ipv4Addr::new(8, 8, 8, 8);
+        // External NAT uses a new OS socket: the original TTL is not a forwarding
+        // TTL, so TTL 0/1 external packets are relayed (no ICMP error).
+        for ttl in [0u8, 1u8] {
+            let pkt = ipv4_udp(A, ext, ttl, b"x");
+            assert!(matches!(
+                router.route(1u64, &ppp(&pkt)),
+                Route::External { .. }
+            ));
+        }
+        assert!(rxa.try_recv().is_err(), "no error for external TTL 0/1");
+    }
+
+    /// Deterministic pseudo-random fuzz of the real `Router::route` (no
+    /// reimplementation). A panic fails the test with the offending input.
+    #[test]
+    fn fuzz_route_no_panic() {
+        let router = router(true);
+        let (tx, _rx) = mpsc::channel(64);
+        let reg = router
+            .register(1, A, 1400, 1400, tx, SessionGate::ready_for_test())
+            .unwrap();
+        let mut rng = 0x0505_0505_0505_0505u64;
+        let mut next = || {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        for i in 0..12_000 {
+            let n = (next() as usize) % 600;
+            let b: Vec<u8> = (0..n).map(|_| (next() >> 33) as u8).collect();
+            let mut ppp = 0x0021u16.to_be_bytes().to_vec();
+            ppp.extend_from_slice(&b);
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                let _ = router.route(1, &ppp);
+            }));
+            if r.is_err() {
+                let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+                panic!("router::route panicked at iter {i}: {hex}");
+            }
+        }
+        drop(reg);
+    }
+
+    /// Every truncation of a valid IPv4 packet must not panic.
+    #[test]
+    fn boundary_ipv4_truncations_no_panic() {
+        let router = router(true);
+        let (tx, _rx) = mpsc::channel(64);
+        let _reg = router
+            .register(1, A, 1400, 1400, tx, SessionGate::ready_for_test())
+            .unwrap();
+        let mut valid = [0u8; 20 + 8 + 4];
+        valid[0] = 0x45;
+        valid[9] = 17;
+        valid[2..4].copy_from_slice(&32u16.to_be_bytes());
+        valid[12..16].copy_from_slice(&[10, 100, 0, 10]);
+        valid[16..20].copy_from_slice(&[8, 8, 8, 8]);
+        for k in 0..=valid.len() {
+            let mut ppp = 0x0021u16.to_be_bytes().to_vec();
+            ppp.extend_from_slice(&valid[..k]);
+            let _ = router.route(1, &ppp);
+        }
     }
 }

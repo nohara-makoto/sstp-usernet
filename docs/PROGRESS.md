@@ -4,9 +4,9 @@
 > 引き継ぎを想定し、フェーズごとに更新する。秘密情報（本番パスワード、NTハッシュ、
 > 秘密鍵）は絶対に記録しない。
 
-- 最終更新：2026-12-05（Phase 7a-2a 完了：IPv4ルーティング境界とICMPの完成）
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a・R08c-2a-1・R08d/R08d-1/R08d-1a・Phase 7a-2a 完了、Phase 5a BLOCKED、残: Phase7a-2b・Phase5/6・T09 全条件）**
-- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。R08d で外部 ICMP Echo を実装（実疎通は BLOCKED）。**Phase 7a-2a（IPv4ルーティング境界とICMP）完了。次は Phase 7a-2b**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは 06821d1 に続く docs コミット。
+- 最終更新：2026-12-05（Phase 7a-2b 完了：パーサー・入力境界・fuzzing）
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a・R08c-2a-1・R08d/R08d-1/R08d-1a・Phase 7a-2b 完了、Phase 5a BLOCKED、残: Phase7a-3・Phase5/6・T09 全条件）**
+- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。R08d で外部 ICMP Echo を実装（実疎通は BLOCKED）。**Phase 7a-2b（パーサー・入力境界・fuzzing）完了。次は Phase 7a-3**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは 06821d1 に続く docs コミット。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -605,6 +605,17 @@ Phase 1の限界（次段階で解消）：
   - 既存 TCP/UDP/内部 ping 回帰なし（host/musl 全回帰）。
 - 実測: host `cargo test` ok（lib 140 + fault_injection 9(feature) + 他）、musl `cargo test` ok、musl fault-injection 9件 ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,429,600 bytes sha256 b61b6489…1fff、phase0 11/11・phase1 3/3。
 - **PENDING/BLOCKED（次工程 Phase 7a-2b へ引き継ぎ）**: 実 Ping Socket 疎通（`ping_group_range` 空で BLOCKED）、fuzzing、TLS 残試験、OCI 化、トキオタスク数直接計測・ライタ書込停止の直接試験、回収未確認の決定的 fault、T13/T17 実外部疎通、Phase 5/6。
+
+### 4as. Phase 7a-2b パーサー・入力境界・fuzzing（2026-12-05）
+
+- **IPv4/ICMP 限定残修正（`src/router.rs`, `src/usernet.rs`）**: TTL/MTU エラー判定前に宛先セッションの有効性（登録∃∧gate ready）を確認、登録消失時は MRU=0 を代入せず破棄（偽の Frag Needed 非生成）。送信元/宛先の unspecified・multicast(224/4)・broadcast(255.255.255.255) を拒否。ICMP エラー・不正 ICMP（チェックサム不正/解析不能）へのエラー生成を抑止（`should_suppress_icmp_error`）。ICMP エラー生成に有限レート制限（`ICMP_ERR_RATE=10`/秒, 固定窓）。外部 NAT の TTL=0/1 は新 OS ソケット方式のため中継（偽エラー非生成）を採用・文書化・試験。ICMP Echo Reply 配送直前に絶対期限を再確認。
+- **fuzzing（T11）**: cargo-fuzz/libFuzzer は本環境で利用不可（nightly ツールチェーン無し・offline）。理由を記録し、固定 seed の xorshift64* による再現可能な疑似ランダム入力試験（実本番パーサーを直接検証、test-only 再実装なし）と境界値試験を追加。対象: `sstp::parse_frame`, `sstp::parse_http_head`, `sstp::validate_message`, `ppp::split/parse_lcp/parse_options/parse_ipcp_configure/parse_chap`, `router::Router::route`, `crypto_binding::verify_compound_mac_sha256/compound_mac_sha256`, `serve::parse_icmp_echo_request/is_icmpv4_packet`, `usernet::verify_icmp_reply`。各パーサ 12,000 反復、panic を `catch_unwind` で検出（発見時は最小入力を出力）。代替試験のみで本来の fuzzing 完了とはしない。
+- **試験**:
+  - `tests/fuzz_smoke.rs`: `fuzz_sstp_parse_frame`, `fuzz_sstp_parse_http_head`, `fuzz_sstp_validate_message`, `fuzz_ppp_parsers`, `fuzz_crypto_binding`, `boundary_sstp_lengths_and_attrs`, `boundary_http_head`（7件）。
+  - `router` 単体: `fuzz_route_no_panic`, `boundary_ipv4_truncations_no_panic`, `special_source_and_dest_rejected`, `icmp_error_rate_limited`, `dst_registration_gone_no_error`, `external_ttl_zero_and_one_relayed`（既存23件＋6件）。
+  - `serve` 単体: `fuzz_icmp_parsers_no_panic`。`usernet` 単体: `fuzz_verify_icmp_reply_no_panic`。
+- 実測: host `cargo test` ok（lib 150 + fuzz_smoke 7 + fault_injection 9(feature) + 他）、musl `cargo test` ok、musl fault-injection 9件 ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,429,600 bytes sha256 d664d820…5ca、phase0 11/11・phase1 3/3。
+- **PENDING/BLOCKED（次工程 Phase 7a-3 へ引き継ぎ）**: 実 Ping Socket 疎通（BLOCKED）、本来の coverage-guided fuzzing（cargo-fuzz/nightly 不可）、TLS 残試験、OCI 化、長時間運転、トキオタスク数直接計測・ライタ書込停止の直接試験、回収未確認の決定的 fault、T13/T17 実外部疎通、Phase 5/6。
 
 ## 5. 未検証・BLOCKED
 

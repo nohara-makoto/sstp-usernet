@@ -1,7 +1,7 @@
 # sstp-usernet — 開発引き継ぎ文書 (HANDOFF)
 
 - 作成: 2026-12-04（第1開発セッション終了時）
-- 更新: 2026-12-05（Phase 7a-2a 完了。基準コミットは 854797f）
+- 更新: 2026-12-05（Phase 7a-2b 完了。基準コミットは b04d2fe）
 - 対象: v0.1（`AGENTS.md`）。**v0.1 は未完了**。
 - 次: **Phase 7a-2（残存品質保証）から再開する。**（その後 Phase 5/6）
 - 状態: R08c-1 で SSTP/PPP 制御状態機械とデータパス安全を実装。R08c-1a で独立レビューを反映（RFC 1661 §5.8/§6.4、§4.6、RFC 1332/1877、MS-SSTP §2.2）。R08c-1b で交渉状態と結果の整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限を handshake のみに分離、AuthLimiter、per-session inbound MRU、TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。R08d で外部 ICMP Echo 中継を実装（実疎通は環境 BLOCKED）。R08d-1 で ICMP チェックサム検証・専用経路・外部 seq・`verify_icmp_reply`・絶対期限・try_send・起動前 resolve・範囲検証を修正。R08d-1a で Router Echo Code 確認とレート純粋関数を追加。Phase 7a-1 で ICMP 絶対期限・I/O エラー区別・再接続リーク試験を追加。Phase 7a-1b で Usernet 回収結果伝播（`JoinSet<bool>`）・Supervisor abort 後 join 確認・親子停止期限整合を実装。v0.1 は未完了。
@@ -44,7 +44,7 @@ Windows SSTP client
 - `src/session.rs`: `SessionGate`（転送許可の論理積・共有 closing）、`IpAllocator`、`SessionRegistry`（ユーザー/IP 一意、`Reservation` RAII）。
 - `src/router.rs`: 仮想 IPv4 L3 転送。送信元詐称拒否、IPv4/checksum/TTL/frag 検証、`Route{Internal,External,Dropped}`、client_to_client、ルーター自身 ICMP Echo、TTL 減算+checksum 更新、未割当/予約 dst の外部流出防止、セッション毎 `recv_mru` の入/出検証、`SSTP_MAX_IPV4=4089`。
 - `src/acl.rs`: 外部宛先 ACL（loopback/link-local/unspecified/broadcast/multicast/仮想サブネット/server_ip 常時禁止、`NEVER_RELAY_RANGES` 常時拒否、`PRIVATE_RANGES` は明示 allow、deny_cidrs 優先、allow_public=グローバルユニキャストのみ）。
-- `src/usernet.rs`: セッション単位 netstack-smoltcp。TCP Semaphore・UDP フローテーブル・外部中継・応答を raw IPv4 で返す。`fatal` 伝播・`task_to_flow`・`catch_unwind`・Full/Closed・`shutdown_result`。Phase 7a-2a: `inject`→stack・既存 UDP フロー投入・UDP bind/connect 後・ICMP Echo Reply 配送前に gate 検査、外部 Identifier を socket2 `local_addr` で取得し `verify_icmp_reply` で照合（不一致拒否）。
+- `src/usernet.rs`: セッション単位 netstack-smoltcp。TCP Semaphore・UDP フローテーブル・外部中継・応答を raw IPv4 で返す。`fatal` 伝播・`task_to_flow`・`catch_unwind`・Full/Closed・`shutdown_result`。Phase 7a-2a: `inject`→stack・既存 UDP フロー投入・UDP bind/connect 後・ICMP Echo Reply 配送前に gate 検査、外部 Identifier を socket2 `local_addr` で取得し `verify_icmp_reply` で照合（不一致拒否）。Phase 7a-2b: ICMP Echo Reply 配送直前に絶対期限を再確認。
 - `src/sstp.rs`: HTTP ヘッド解析、SSTP 4B ヘッダ+制御/データパケット、属性、Crypto Binding 検証。
 - `src/ppp.rs`: PPP フレーミング（LCP/IPCP/CHAP）。
 - `src/tls.rs`: 証明書読込・検証・世代交換・ホットリロード。
@@ -76,6 +76,7 @@ Windows SSTP client
 - TCP FIN/half-close・connect timeout: **PASS**（R08a。`tests/tcp_close.rs` 5件）。
 - 双方向 MRU・宛先 MRU・SSTP 最大フレーム長整合: **PASS**（R08b-1。`MruSet`・Router 毎 `recv_mru`・MTU-28・4089。`tests/mru_mtu.rs` 6件＋router 単体3件）。
 - SSTP/PPP 制御（Echo/Disconnect/Abort/LCP Terminate/Echo/Code-Reject/Protocol-Reject、Identifier/再送/重複、キープアライブ、Magic-Number、Restart Timer、SSTP 制御属性）: **PASS（R08c-1/1a/1b・R08c-2・R08c-2a）**（`tests/sstp_ppp_control.rs` 40件, `tests/ratelimit.rs` 10件, `tests/tls_generation.rs` 3件, `tests/mru_session.rs` 1件、host/musl）。
+- fuzzing（T11）: **PASS（smoke fuzz＋境界値）** — `tests/fuzz_smoke.rs` 7件＋router/serve/usernet 単体 fuzz（実本番パーサー, 固定 seed xorshift64*, 各12,000反復, panic検出）。本来の coverage-guided fuzzing（cargo-fuzz/libFuzzer）は nightly 無し・offline で **BLOCKED**（Phase 7a-2b）。
 - 認証試行制限・未認証接続数制限: **PENDING（未実装）**。
 - TLS 世代分離の完全版（接続毎期限評価・再開分離）: **PENDING（主要部 PASS）**。
 - 外部 ICMP Echo: **PASS（実装済、実疎通 BLOCKED）**（R08d/R08d-1/R08d-1a・Phase 7a-2a で Identifier 照合追加。実 Ping Socket 疎通は `ping_group_range` 空で BLOCKED）。
@@ -133,6 +134,14 @@ R07a〜R08b-2a で解決済みの項目は §2・§3 に反映済み。ここに
 - 実測: host/musl `cargo test` ok（lib 140 + fault_injection 9）、musl fault-injection 9 ok、clippy -D warnings（default/feature）、fmt、musl static-pie no PT_INTERP/DT_NEEDED、7,429,600 bytes sha256 b61b6489…1fff、phase0 11/11・phase1 3/3。
 - **残課題（次工程 Phase 7a-2b へ引き継ぎ）**: 実 Ping Socket 疎通（BLOCKED）、fuzzing、TLS 残試験、OCI 化、トキオタスク数直接計測・ライタ書込停止の直接試験、回収未確認の決定的 fault、T13/T17 実外部疎通、Phase 5/6。
 
+### Phase 7a-2b 完了（パーサー・入力境界・fuzzing、2026-12-05）
+
+- **IPv4/ICMP 限定残（`src/router.rs`, `src/usernet.rs`）**: TTL/MTU 判定前に宛先有効性（登録∃∧gate ready）確認、登録消失時は MRU=0 非代入・破棄（偽 Frag Needed 非生成）。unspecified/multicast(224/4)/broadcast(255.255.255.255) 送信元・宛先拒否。ICMP エラー・不正 ICMP（チェックサム不正/解析不能）へのエラー抑止（`should_suppress_icmp_error`）。ICMP エラー生成に有限レート制限（`ICMP_ERR_RATE=10`/秒, 固定窓）。外部 NAT TTL=0/1 は新 OS ソケット方式のため中継（偽エラー非生成）を文書化・試験。ICMP Echo Reply 配送直前に絶対期限再確認。
+- **fuzzing（T11）**: cargo-fuzz/libFuzzer 不可（nightly 無し・offline）→ 固定 seed xorshift64* の再現可能疑似ランダム入力試験（実本番パーサー直接検証, test-only 再実装なし）＋境界値試験。対象: sstp parse_frame/parse_http_head/validate_message, ppp split/parse_lcp/parse_options/parse_ipcp_configure/parse_chap, router route, crypto_binding verify/compound_mac, serve parse_icmp_echo_request/is_icmpv4_packet, usernet verify_icmp_reply。各12,000反復, catch_unwind で panic 検出（発見時最小入力出力）。代替試験のみで本来の fuzzing 完了としない。
+- **試験**: `tests/fuzz_smoke.rs` 7件。router 単体6件（fuzz_route_no_panic, boundary_ipv4_truncations_no_panic, special_source_and_dest_rejected, icmp_error_rate_limited, dst_registration_gone_no_error, external_ttl_zero_and_one_relayed）。serve 単体 fuzz_icmp_parsers_no_panic、usernet 単体 fuzz_verify_icmp_reply_no_panic。既存回帰なし。
+- 実測: host/musl `cargo test` ok（lib 150 + fuzz_smoke 7 + fault_injection 9）、musl fault-injection 9 ok、clippy -D warnings（default/feature）、fmt、musl static-pie no PT_INTERP/DT_NEEDED、7,429,600 bytes sha256 d664d820…5ca、phase0 11/11・phase1 3/3。
+- **残課題（次工程 Phase 7a-3 へ引き継ぎ）**: 実 Ping Socket 疎通（BLOCKED）、本来の coverage-guided fuzzing（cargo-fuzz/nightly 不可）、TLS 残試験、OCI 化、長時間運転、トキオタスク数直接計測・ライタ書込停止の直接試験、回収未確認の決定的 fault、T13/T17 実外部疎通、Phase 5/6。
+
 ## 5. 失敗した実装と教訓（UDP フローテーブル）
 
 ### UDP フローテーブル版の回帰（第1セッション）
@@ -180,11 +189,11 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 ### 最新ビルド実測（基準コミット Phase 7a-1）
 - release バイナリ: `target/x86_64-unknown-linux-musl/release/sstp-usernet`
 - サイズ: **7,429,600 bytes**
-- SHA-256: **`b61b6489bdf32d649fd9efbed939e8a41cd459b38cfa146af27bdf9493321fff`**（Phase 7a-2a）
+- SHA-256: **`d664d8200ac0b816bbbc55c44d4203bddbd99f2b00e50abf163d29f53a6cb5ca`**（Phase 7a-2b）
 - 形式: ELF 64-bit LSB pie executable, static-pie linked, stripped
 - PT_INTERP: なし / DT_NEEDED: なし
 - `phase0-selftest` 11/11・`phase1-poc` 3/3 PASS
-- 直近の基準 SHA: Phase 7a-1d `410635e7…a566` / Phase 7a-1c `f568d9b9…2535` / Phase 7a-1b `5d006aba…c2af`
+- 直近の基準 SHA: Phase 7a-2a `b61b6489…1fff` / Phase 7a-1d `410635e7…a566` / Phase 7a-1c `f568d9b9…2535`
 
 ## 7. 参照先
 
@@ -197,7 +206,7 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 
 ## 8. 次セッションの作業順序
 
-各作業は合格条件を満たすまで次へ進まない。未達は PENDING/BLOCKED として `docs/TEST_MATRIX.md` に記録。T07/T09/T10 は全体を PASS に変更しない（部分PASSのまま、全条件充足時のみ更新）。**第3セッションで完了した R08a/R08b-1/R08b-2/R08b-2a と第4/5セッションで完了した R08c-1/1a/1b/R08c-2/R08c-2a/R08c-2a-1/R08d/Phase 7a-1b/Phase 7a-1c/Phase 7a-1d/Phase 7a-2a は再掲しない**（§3 参照）。
+各作業は合格条件を満たすまで次へ進まない。未達は PENDING/BLOCKED として `docs/TEST_MATRIX.md` に記録。T07/T09/T10 は全体を PASS に変更しない（部分PASSのまま、全条件充足時のみ更新）。**第3セッションで完了した R08a/R08b-1/R08b-2/R08b-2a と第4/5セッションで完了した R08c-1/1a/1b/R08c-2/R08c-2a/R08c-2a-1/R08d/Phase 7a-1b/Phase 7a-1c/Phase 7a-1d/Phase 7a-2a/Phase 7a-2b は再掲しない**（§3 参照）。
 
 - **Phase 5/6: 独立SSTPクライアント・Windows 実機（先行）**
   - Phase 5a（独立クライアント実接続）は本環境で **BLOCKED**（sstpc 未導入・pppd 実行不可・ppp モジュール/`/dev/ppp` 無し・root 不可）。`docs/PHASE5.md` に再現コマンドと段階別結果を記録。root での sstpc 実接続と Windows 実機（Phase 6）を待つ。
@@ -222,6 +231,8 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 **Phase 7a-1d で解決（第7回レビュー）**: SessionGate をデータパス全境界（入力・配送・Usernet 入出力・外部ソケット生成・Writer 送信）に適用、Writer の通常データ/終了制御分離（term 優先・満杯非阻害・失効後破棄・書込停止で有限終了）。ICMP Identifier 照合・TTL/MTU/DF・fuzzing・TLS 残・OCI 化は次工程へ引き継ぐ。
 
 **Phase 7a-2a で解決（第8回レビュー）**: SessionGate 限定残（送信元・inject→stack・既存 UDP フロー・bind/connect 後・ICMP Reply 配送前）、ICMP 外部 Identifier 照合（socket2 local_addr）、TTL/MTU/DF ICMP エラー（Time Exceeded / Frag Needed, エラー応答抑止）。実 Ping Socket 疎通は BLOCKED。fuzzing・TLS 残・OCI 化・直接資源計測は Phase 7a-2b へ引き継ぐ。
+
+**Phase 7a-2b で解決（第9回レビュー）**: IPv4/ICMP 限定残（宛先有効性・特殊アドレス拒否・エラー抑止・レート制限・外部 TTL 文書化・Reply 絶対期限）、実パーサへの smoke fuzz＋境界値（T11 PASS）。本来の coverage-guided fuzzing は cargo-fuzz/nightly 不可で BLOCKED。TLS 残・OCI 化・長時間運転・直接資源計測は Phase 7a-3 へ引き継ぐ。
 
 ## 10. 環境起因で恒常的に BLOCKED な項目
 

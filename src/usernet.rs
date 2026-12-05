@@ -1171,6 +1171,10 @@ async fn icmp_echo_task(
             if *stop.borrow() {
                 return;
             }
+            // Absolute deadline: do not deliver a reply that arrived too late.
+            if Instant::now() >= deadline {
+                return;
+            }
             // SessionGate boundary: do not deliver the reply once the session is
             // no longer ready.
             if !gate.network_ready() {
@@ -1567,6 +1571,32 @@ allow_public = false
                 );
             }
             _ => eprintln!("BLOCKED: no real echo reply (loopback/ping filtered)"),
+        }
+    }
+
+    /// Deterministic pseudo-random fuzz of `verify_icmp_reply` (real production
+    /// function). A panic fails the test with the offending input.
+    #[test]
+    fn fuzz_verify_icmp_reply_no_panic() {
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = || {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        for i in 0..12_000 {
+            let n = (next() as usize) % 200;
+            let b: Vec<u8> = (0..n).map(|_| (next() >> 33) as u8).collect();
+            let ident = (next() >> 16) as u16;
+            let seq = (next() >> 16) as u16;
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = verify_icmp_reply(&b, ident, seq, &b);
+            }));
+            if r.is_err() {
+                let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+                panic!("verify_icmp_reply panicked at iter {i}: {hex}");
+            }
         }
     }
 }
