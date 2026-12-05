@@ -4,9 +4,9 @@
 > 引き継ぎを想定し、フェーズごとに更新する。秘密情報（本番パスワード、NTハッシュ、
 > 秘密鍵）は絶対に記録しない。
 
-- 最終更新：2026-12-05（Phase 5a）
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a・R08c-2a-1 完了、Phase 5a BLOCKED、残: Phase5/6・R08d・T09 全条件）**
-- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。**次は R08d（外部 ICMP Echo）・Phase 5（独立SSTPクライアント接続試験）**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R08c-2a-1（Phase 5a BLOCKED）。
+- 最終更新：2026-12-05（R08d）
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a・R08c-2a-1・R08d 完了、Phase 5a BLOCKED、残: Phase5/6・T09 全条件）**
+- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。R08d で外部 ICMP Echo を実装（実疎通は BLOCKED）。**次は R08d（外部 ICMP Echo）・Phase 5（独立SSTPクライアント接続試験）**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R08d。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -509,6 +509,18 @@ Phase 1の限界（次段階で解消）：
 - **結果**: 独立クライアント実接続は **BLOCKED**。`docs/PHASE5.md` に再現コマンド（root: apt install sstp-client ppp・modprobe ppp・CA 信頼登録・peers 設定・sstpc 起動）と段階別 PASS/FAIL/BLOCKED 表を記録。ホストのネットワーク設定・デフォルトルート・本番VPNは不変更。独立クライアントのソース改変なし。
 - **代替検証**: `tests/serve_handshake.rs`（固定バイト列の独立 SSTP wire 検証）と全自動試験は PASS だが、独立クライアント実接続の代替とはしない。
 - **次**: Phase 5（root での sstpc 実接続・Windows 実機）先行、その後 R08d。
+
+### 4aj. R08d 外部ICMP Echo 実装と安全な縮退（2026-12-05）
+
+- **RFC/AGENTS確認**: AGENTS §6.4、RFC 792（ICMPv4 Echo Request/Reply）、Linux ping_group_range（非特権 Ping Socket）。
+- **実装（`src/usernet.rs`）**: セッション単位の外部 ICMP Echo 中継。`socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMPV4)` を socket2 で生成し `tokio::net::UdpSocket::from_std` で非同期送受信。方式は「未完了 Echo 要求ごとに 1 つの接続済み Ping Socket＋有限同時要求数」（AGENTS 第一候補）。外部へは ident=0（kernel 再割当）・seq=要求毎割当で送信し、受信 Echo Reply を source（接続済みソケット）・type 0・code 0・seq・payload で照合。実応答があった場合のみ、元の ident/seq/payload を保ち src=外部 dst・dst=クライアント IP の IPv4 Echo Reply を生成して返す（擬似成功は禁止）。
+- **Router/ACL 連携**: `serve::run_session` で `Route::External` かつ ICMP Echo Request の場合、`nat.icmp_enabled()` なら `inject_icmp_echo` へ（TCP/UDP NAT には渡さない）。Router の IPv4 検証・送信元詐称防止・ACL（`acl.is_external_allowed`）を通過した要求のみ。ソケット生成前に宛先・Type/Code・チェックサム・サイズ・レート・同時上限を確認。
+- **モード（`resolve_icmp_echo`）**: `auto`=起動時 probe し利用不可なら警告＋無効化、`enabled`=不可なら起動エラー、`disabled`=probe せず無効、`external_access=false`=モードに関わらず無効。probe は `Socket::new` のみ（sysctl 変更・raw socket・権限昇格なし）。TCP/UDP NAT・内部 ping には影響しない。
+- **資源管理**: セッション `Semaphore(max_icmp_pending_per_client)` で同時要求上限、`icmp_echo_rate_per_client`（1 秒窓）でレート制限、`icmp_echo_timeout_sec` で有限待機。要求タスクは timeout で自己終了、セッション停止時は `abort_and_join`。既存の `Usernet` 所有・停止構造に統合（新デーモン・特権ヘルパーなし）。全体上限はセッション数×セッション上限で有限。
+- **試験**: `tests/icmp_echo.rs` 5件（`auto_mode_external_icmp_no_pseudo_reply_session_alive`, `disabled_mode_no_icmp_and_session_alive`, `enabled_mode_errors_without_ping_socket`, `external_access_false_starts_without_ping`, `bad_checksum_external_icmp_no_reply`）。`usernet` 単体4件（`parse_icmp_echo_request_roundtrip`, `parse_icmp_echo_request_rejects_non_echo`, `build_icmp_reply_ipv4_layout`, `acl_blocks_loopback`）。
+- **BLOCKED**: 本環境は Ping Socket 不可（`ping_group_range` 空）のため、実外部 Echo Reply の取得（T13/T17 の許可側）は BLOCKED。モック試験と実 OS ソケット試験を区別。実応答が無い場合は成功応答を返さないことを確認。
+- 実測: host `cargo test` ok（lib 119 + icmp_echo 5 + 他）、musl `cargo test` ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,396,672 bytes sha256 f9fa9130…18c、phase0 11/11・phase1 3/3、fault-injection 6件 PASS。
+- **PENDING**: Phase 5/6（独立クライアント・Windows 実機, BLOCKED）、T13/T17 実疎通、T09 のタスク数直接計測・ライタ書込停止の直接試験。
 
 ## 5. 未検証・BLOCKED
 

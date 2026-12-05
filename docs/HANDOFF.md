@@ -1,10 +1,10 @@
 # sstp-usernet — 開発引き継ぎ文書 (HANDOFF)
 
 - 作成: 2026-12-04（第1開発セッション終了時）
-- 更新: 2026-12-05（Phase 5a BLOCKED。基準コミットは R08c-2a-1）
+- 更新: 2026-12-05（R08d 完了。基準コミットは R08d）
 - 対象: v0.1（`AGENTS.md`）。**v0.1 は未完了**。
-- 次: **Phase 5（独立SSTPクライアント接続試験）・R08d（外部 ICMP Echo）** から再開する。
-- 状態: R08c-1 で SSTP/PPP 制御状態機械とデータパス安全を実装。R08c-1a で独立レビューを反映（RFC 1661 §5.8/§6.4、§4.6、RFC 1332/1877、MS-SSTP §2.2）。R08c-1b で交渉状態と結果の整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限を handshake のみに分離（確立セッションは期限なし）、AuthLimiter（failures+pending・sweep・global 回復・timing 抑制）、per-session inbound MRU、TLS 試験（実クローズ確認・回復・35秒継続）を修正。v0.1 は未完了。
+- 次: **Phase 5/6（独立SSTPクライアント・Windows 実機）・残存品質保証/OCI** から再開する。
+- 状態: R08c-1 で SSTP/PPP 制御状態機械とデータパス安全を実装。R08c-1a で独立レビューを反映（RFC 1661 §5.8/§6.4、§4.6、RFC 1332/1877、MS-SSTP §2.2）。R08c-1b で交渉状態と結果の整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限を handshake のみに分離、AuthLimiter、per-session inbound MRU、TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。R08d で外部 ICMP Echo 中継（非特権 Ping Socket・auto/enabled/disabled・レート/同時上限・実応答のみ成功・擬似成功禁止）を実装（実疎通は環境 BLOCKED）。v0.1 は未完了。
 
 ## 1. プロジェクトの目的と設計原則
 
@@ -89,7 +89,7 @@ R07a〜R08b-2a で解決済みの項目は §2・§3 に反映済み。ここに
 
 - **SSTP/PPP 制御**: 完了（R08c-1/1a/1b）。
 - **認証試行制限・未認証接続数制限・TLS 世代**: 完了（R08c-2・R08c-2a）。
-- **外部 ICMP Echo**: 未実装（R08d）。
+- **外部 ICMP Echo**: 実装完了（R08d）。実外部 Echo Reply の中継は環境 BLOCKED（`ping_group_range` 空）。`auto`/`enabled`/`disabled`・`external_access=false`・レート/同時上限・擬似成功禁止を試験。
 - **write/flush 期限・異常終了通知**: 部分。`WRITE_TIMEOUT`（10s）と writer 完了監視（`AbortOnDrop`）は実装済。個別の write/flush タイムアウト種別と異常終了の明示通知、ライタ書込停止の直接試験は未整備。
 - **全タスク終了の厳密検証**: 構造的担保＋fault-injection で主要異常を実証済。残：トキオタスク数の直接計測、Manager 子回収未確認の伝播、Supervisor `abort_all` 後の join 確認（§9）。
 - **ICMP エラー生成（TTL/MTU/DF）**: v0.1 は破棄のみ。規格準拠の ICMP エラー返送は未実装（§9-7、AGENTS §6.2 の未達条件として残す）。
@@ -138,14 +138,14 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 - `SSTP_FAULT_SLOW_WRITER=alice`: UDP writer を遅延させ応答キュー Full を誘発（フロー維持）。
 - 6試験: `panic_user_is_reaped_and_server_survives`, `runner_death_closes_only_that_session`, `base_panic_closes_only_that_session`, `udp_writer_panic_closes_only_that_session`, `udp_flow_panic_reuses_slot_and_bob_continues`, `udp_response_full_keeps_flow`。
 
-### 最新ビルド実測（基準コミット R08c-2a-1 / Phase 5a）
+### 最新ビルド実測（基準コミット R08d）
 - release バイナリ: `target/x86_64-unknown-linux-musl/release/sstp-usernet`
-- サイズ: **7,343,360 bytes**
-- SHA-256: **`16bea9a5143fbea76d87264a80b48862ded986001afb4cc38db5b8456a40fdbf`**（R08c-2a-1）
+- サイズ: **7,396,672 bytes**
+- SHA-256: **`f9fa9130f26e584c40d2ab07b745f3a0d925147b97001faf80ff39eb28bdb18c`**（R08d）
 - 形式: ELF 64-bit LSB pie executable, static-pie linked, stripped
 - PT_INTERP: なし / DT_NEEDED: なし
 - `phase0-selftest` 11/11・`phase1-poc` 3/3 PASS
-- 直近の基準 SHA: R08c-2a `2865ed62…51b0` / R08c-2 `bb88cab8…f2c` / R08c-1b `26e3625c…04fd`
+- 直近の基準 SHA: R08c-2a-1 `16bea9a5…fdbf` / R08c-2a `2865ed62…51b0` / R08c-2 `bb88cab8…f2c`
 
 ## 7. 参照先
 
@@ -154,18 +154,15 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 - netstack-smoltcp upstream `examples/forward.rs`（`handle_inbound_stream`）
 - `Cargo.lock` 固定依存（rustls 0.23.48, netstack-smoltcp 0.2.5, smoltcp 0.14.0, socket2 0.6.5, rcgen 0.14.10, tokio 1.54.1 等）
 - 主要コミット: `7304579`(P0) `1d1669f`(P1) `2eda83c`(P2) `80d5485`(R04c) `fb234ca`(P4a) `af393a4`(R06c) `5124cd8`(R06e) `32bb390`(R07a) `6439f1d`(R07b) `7c4591b`(R07b2) `7a72589`(R07c) `4014e19`(R07d) `a259eaa`(R08b-1) `cefad23`(R08b-2) `65e7014`(R08b-2a)
-- 試験ファイル: `tests/phase0_link.rs`, `tests/phase1_poc.rs`, `tests/phase2_auth.rs`, `tests/ppp_neg.rs`, `tests/serve_handshake.rs`, `tests/router_integration.rs`, `tests/usernet_integration.rs`, `tests/session_teardown.rs`, `tests/tcp_flow_limit.rs`, `tests/tcp_close.rs`, `tests/mru_mtu.rs`, `tests/teardown_cancel.rs`, `tests/sstp_ppp_control.rs`, `tests/ratelimit.rs`, `tests/tls_generation.rs`, `tests/mru_session.rs`, `tests/fault_injection.rs`(feature), `tests/udp_flow_limit.rs`（共通ヘルパ `tests/common/mod.rs`）
+- 試験ファイル: `tests/phase0_link.rs`, `tests/phase1_poc.rs`, `tests/phase2_auth.rs`, `tests/ppp_neg.rs`, `tests/serve_handshake.rs`, `tests/router_integration.rs`, `tests/usernet_integration.rs`, `tests/session_teardown.rs`, `tests/tcp_flow_limit.rs`, `tests/tcp_close.rs`, `tests/mru_mtu.rs`, `tests/teardown_cancel.rs`, `tests/sstp_ppp_control.rs`, `tests/ratelimit.rs`, `tests/tls_generation.rs`, `tests/mru_session.rs`, `tests/icmp_echo.rs`, `tests/fault_injection.rs`(feature), `tests/udp_flow_limit.rs`（共通ヘルパ `tests/common/mod.rs`）
 
 ## 8. 次セッションの作業順序
 
-各作業は合格条件を満たすまで次へ進まない。未達は PENDING/BLOCKED として `docs/TEST_MATRIX.md` に記録。T07/T09/T10 は全体を PASS に変更しない（部分PASSのまま、全条件充足時のみ更新）。**第3セッションで完了した R08a/R08b-1/R08b-2/R08b-2a と第4/5セッションで完了した R08c-1/R08c-1a/R08c-1b/R08c-2 は再掲しない**（§3 参照）。
+各作業は合格条件を満たすまで次へ進まない。未達は PENDING/BLOCKED として `docs/TEST_MATRIX.md` に記録。T07/T09/T10 は全体を PASS に変更しない（部分PASSのまま、全条件充足時のみ更新）。**第3セッションで完了した R08a/R08b-1/R08b-2/R08b-2a と第4/5セッションで完了した R08c-1/1a/1b/R08c-2/R08c-2a/R08c-2a-1/R08d は再掲しない**（§3 参照）。
 
-- **Phase 5: 独立SSTPクライアントによる結合試験（先行）**
-  - Phase 5a（独立クライアント実接続）は本環境で **BLOCKED**（sstpc 未導入・pppd 実行不可・ppp モジュール/`/dev/ppp` 無し・root 不可）。`docs/PHASE5.md` に再現コマンドと段階別結果を記録。root での実施と Windows 実機（Phase 6）を待つ。
-- **R08d: 外部 ICMP Echo と利用不可環境での縮退**
-  - 非特権 Ping Socket、auto/enabled/disabled、擬似成功禁止、非許可環境で TCP/UDP・内部ping 継続（T13〜T17）。
-- **Phase 6: Windows標準SSTPクライアント実証**（Windows 実機。現状 BLOCKED）。
-- **Phase 7: 残る品質保証条件・OCI・fuzzing・依存監査**（scratch 非特権コンテナ、fuzzing、依存監査、README、SBOM、資源回収の未達条件解消）。
+- **Phase 5/6: 独立SSTPクライアント・Windows 実機（先行）**
+  - Phase 5a（独立クライアント実接続）は本環境で **BLOCKED**（sstpc 未導入・pppd 実行不可・ppp モジュール/`/dev/ppp` 無し・root 不可）。`docs/PHASE5.md` に再現コマンドと段階別結果を記録。root での sstpc 実接続と Windows 実機（Phase 6）を待つ。
+- **残存品質保証/OCI 配布準備**（Phase 7: scratch 非特権コンテナ、fuzzing、依存監査、README、SBOM、T09 のタスク数直接計測・ライタ書込停止の直接試験）。
 
 ## 9. 独立レビューによる追加残課題（未達）
 
@@ -190,4 +187,4 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 
 ---
 
-**次工程は Phase 5（独立クライアント実接続・Windows 実機）先行、その後 R08d（外部 ICMP）。v0.1 は未完了。**
+**次工程は Phase 5/6（独立クライアント実接続・Windows 実機）・残存品質保証/OCI 配布準備。v0.1 は未完了。**

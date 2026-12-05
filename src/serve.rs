@@ -280,7 +280,7 @@ pub async fn run_on(
 pub async fn run_on_managed(
     listener: TcpListener,
     store: Arc<TlsStore>,
-    cfg: ResolvedConfig,
+    mut cfg: ResolvedConfig,
 ) -> Result<ServerHandle, String> {
     let sem = Arc::new(Semaphore::new(cfg.raw.server.max_clients.max(1)));
     let unauth = Arc::new(Semaphore::new(cfg.raw.server.max_unauthenticated.max(1)));
@@ -308,6 +308,9 @@ pub async fn run_on_managed(
         cfg.raw.tls.server_name.clone(),
         Duration::from_secs(cfg.raw.tls.reload_interval_sec),
     );
+    // Resolve external ICMP Echo availability once at startup (AGENTS.md §6.4).
+    let icmp_on = resolve_icmp_echo(&cfg)?;
+    cfg.icmp_echo_enabled = icmp_on;
     let (stop_tx, stop_rx) = watch::channel(false);
     let supervisor = tokio::spawn(supervisor(
         JoinSet::new(),
@@ -332,6 +335,40 @@ pub async fn run_on_managed(
         reloader: Some(reloader),
         store,
     })
+}
+
+/// Resolve whether the external ICMP Echo relay may run (AGENTS.md §6.4).
+/// `auto` probes the non-privileged Ping Socket and degrades gracefully;
+/// `enabled` fails startup if unavailable; `disabled` never probes.
+fn resolve_icmp_echo(cfg: &ResolvedConfig) -> Result<bool, String> {
+    if !cfg.raw.network.external_access {
+        return Ok(false);
+    }
+    match cfg.raw.network.nat.icmp_echo.as_str() {
+        "disabled" => Ok(false),
+        "enabled" => probe_icmp()
+            .map(|()| true)
+            .map_err(|e| format!("icmp_echo=enabled but Ping Socket unavailable: {e}")),
+        _ => match probe_icmp() {
+            Ok(()) => {
+                tracing::info!("external ICMP Echo enabled (Ping Socket available)");
+                Ok(true)
+            }
+            Err(e) => {
+                tracing::warn!("external ICMP Echo disabled (Ping Socket unavailable): {e}");
+                Ok(false)
+            }
+        },
+    }
+}
+
+/// Probe the non-privileged ICMPv4 datagram socket (no sysctl change, no raw socket).
+fn probe_icmp() -> Result<(), String> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4))
+        .map_err(|e| e.to_string())?;
+    drop(s);
+    Ok(())
 }
 
 async fn shutdown_signal() {
@@ -598,6 +635,12 @@ async fn run_session(
     };
     #[cfg(not(feature = "fault-injection"))]
     let fault = crate::usernet::FaultFlags::none();
+    let icmp = crate::usernet::IcmpConfig {
+        enabled: cfg.icmp_echo_enabled && cfg.raw.network.external_access,
+        max_pending: cfg.raw.limits.max_icmp_pending_per_client,
+        rate: cfg.raw.limits.icmp_echo_rate_per_client,
+        timeout: Duration::from_secs(cfg.raw.limits.icmp_echo_timeout_sec.max(1)),
+    };
     let mut nat = if cfg.raw.network.external_access {
         Some(crate::usernet::spawn(
             cfg,
@@ -606,6 +649,7 @@ async fn run_session(
             mru.local_recv_mru,
             mru.peer_recv_mru,
             fault,
+            icmp,
         )?)
     } else {
         None
@@ -720,6 +764,32 @@ async fn run_session(
                                         if gate.network_ready() {
                                             if let Some(nat) = &nat {
                                                 if acl.is_external_allowed(dst) {
+                                                    // External ICMP Echo Request:
+                                                    // hand to the Ping Socket relay
+                                                    // (never to the TCP/UDP NAT).
+                                                    if nat.icmp_enabled() {
+                                                        if let Some((ident, seq, payload)) =
+                                                            parse_icmp_echo_request(&ipv4)
+                                                        {
+                                                            let req =
+                                                                crate::usernet::IcmpEchoRequest {
+                                                                    session_id: sid,
+                                                                    client_ip: ip,
+                                                                    dst,
+                                                                    ident,
+                                                                    seq,
+                                                                    payload,
+                                                                };
+                                                            if let Err(e) =
+                                                                nat.inject_icmp_echo(req)
+                                                            {
+                                                                tracing::debug!(
+                                                                    "icmp echo: {e}"
+                                                                );
+                                                            }
+                                                            continue;
+                                                        }
+                                                    }
                                                     if let Err(e) = nat.inject(ipv4) {
                                                         tracing::debug!("nat inject: {e}");
                                                     }
@@ -1870,6 +1940,21 @@ async fn ipcp_negotiate(
         }
     }
     Ok(())
+}
+
+/// Parse an IPv4 ICMPv4 Echo Request (type 8, code 0) into (ident, seq, payload).
+/// Returns `None` for anything that is not a well-formed Echo Request.
+pub(crate) fn parse_icmp_echo_request(ipv4: &[u8]) -> Option<(u16, u16, Vec<u8>)> {
+    use netstack_smoltcp::smoltcp::wire::{Icmpv4Message, Icmpv4Packet, Ipv4Packet};
+    let ip = Ipv4Packet::new_checked(ipv4).ok()?;
+    if ip.next_header() != netstack_smoltcp::smoltcp::wire::IpProtocol::Icmp {
+        return None;
+    }
+    let ic = Icmpv4Packet::new_checked(ip.payload()).ok()?;
+    if ic.msg_type() != Icmpv4Message::EchoRequest || ic.msg_code() != 0 {
+        return None;
+    }
+    Some((ic.echo_ident(), ic.echo_seq_no(), ic.data().to_vec()))
 }
 
 fn zero_mac_112(raw: &[u8]) -> Result<Vec<u8>, String> {

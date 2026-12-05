@@ -20,8 +20,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -104,6 +104,35 @@ pub struct Usernet {
     #[allow(dead_code)]
     fatal: watch::Sender<bool>,
     fatal_rx: watch::Receiver<bool>,
+    icmp_req: mpsc::Sender<IcmpEchoRequest>,
+    icmp_on: bool,
+}
+
+/// An external ICMP Echo request relayed from a VPN client (AGENTS.md §6.4).
+#[derive(Debug, Clone)]
+pub struct IcmpEchoRequest {
+    /// Session that owns this request (for validity; the relay is per-session).
+    #[allow(dead_code)]
+    pub session_id: u64,
+    /// The VPN client's assigned address (reply destination).
+    pub client_ip: Ipv4Addr,
+    /// External destination.
+    pub dst: Ipv4Addr,
+    /// The client's original Identifier (restored in the reply).
+    pub ident: u16,
+    /// The client's original Sequence (restored in the reply).
+    pub seq: u16,
+    /// The client's original payload (echoed back).
+    pub payload: Vec<u8>,
+}
+
+/// Resolved external ICMP Echo configuration for a session.
+#[derive(Clone, Copy)]
+pub struct IcmpConfig {
+    pub enabled: bool,
+    pub max_pending: usize,
+    pub rate: u64,
+    pub timeout: Duration,
 }
 
 impl Drop for Usernet {
@@ -129,6 +158,7 @@ pub fn spawn(
     local_recv_mru: usize,
     peer_recv_mru: usize,
     fault: FaultFlags,
+    icmp: IcmpConfig,
 ) -> Result<Usernet, String> {
     let mtu = local_recv_mru
         .min(peer_recv_mru)
@@ -167,6 +197,9 @@ pub fn spawn(
     }
     let (mut stack_sink, mut stack_stream) = stack.split();
     let (inject_tx, mut inject_rx) = mpsc::channel::<Vec<u8>>(64);
+    // Clone for the ICMP echo relay (the original `tx` is moved into the
+    // stack-output task below).
+    let icmp_ppp_tx = tx.clone();
     // stack output -> session PPP queue
     {
         let mut rx = stop_rx.clone();
@@ -229,6 +262,24 @@ pub fn spawn(
             udp_relay(udp, acl2, max_udp, idle, udp_payload_max, grace, rx, fault).await
         });
     }
+    // External ICMP Echo relay (per session). The channel is always created;
+    // the relay task only runs when icmp.enabled (AGENTS.md §6.4).
+    let (icmp_req_tx, icmp_req_rx) = mpsc::channel::<IcmpEchoRequest>(32);
+    if icmp.enabled {
+        let rx = stop_rx.clone();
+        spawn_base(&mut managers, fatal_tx.clone(), async move {
+            icmp_echo_relay(
+                icmp_req_rx,
+                icmp.max_pending,
+                icmp.rate,
+                icmp.timeout,
+                Duration::from_secs(2),
+                rx,
+                icmp_ppp_tx,
+            )
+            .await
+        });
+    }
     Ok(Usernet {
         inject: inject_tx,
         stop: stop_tx,
@@ -236,6 +287,8 @@ pub fn spawn(
         shutdown_result: None,
         fatal: fatal_tx,
         fatal_rx,
+        icmp_req: icmp_req_tx,
+        icmp_on: icmp.enabled,
     })
 }
 
@@ -252,6 +305,22 @@ impl Usernet {
     /// The session owner should treat this as a fatal session error.
     pub fn fatal_receiver(&self) -> watch::Receiver<bool> {
         self.fatal_rx.clone()
+    }
+
+    /// Whether external ICMP Echo relay is available for this session.
+    pub fn icmp_enabled(&self) -> bool {
+        self.icmp_on
+    }
+
+    /// Hand an external ICMP Echo request to the relay. Non-blocking: a full
+    /// queue drops the request rather than stalling.
+    pub fn inject_icmp_echo(&self, req: IcmpEchoRequest) -> Result<(), String> {
+        if !self.icmp_on {
+            return Err("icmp disabled".into());
+        }
+        self.icmp_req
+            .try_send(req)
+            .map_err(|_| "icmp closed/full".to_string())
     }
 
     /// Stop the NAT: signal cooperative stop, await every manager (each drains
@@ -693,9 +762,256 @@ async fn udp_flow_task(
     }
 }
 
+// --------------------------- ICMP Echo relay ---------------------------
+
+/// Build an ICMPv4 Echo Request/Reply message (type, code, checksum, id, seq, payload).
+fn build_icmp_echo(msg_type: u8, ident: u16, seq: u16, payload: &[u8]) -> Vec<u8> {
+    use netstack_smoltcp::smoltcp::wire::{Icmpv4Message, Icmpv4Packet};
+    let mut buf = vec![0u8; 8 + payload.len()];
+    {
+        let mut ic = Icmpv4Packet::new_unchecked(&mut buf);
+        ic.set_msg_type(match msg_type {
+            0 => Icmpv4Message::EchoReply,
+            _ => Icmpv4Message::EchoRequest,
+        });
+        ic.set_msg_code(0);
+        ic.set_checksum(0);
+        ic.set_echo_ident(ident);
+        ic.set_echo_seq_no(seq);
+        ic.data_mut().copy_from_slice(payload);
+        ic.fill_checksum();
+    }
+    buf
+}
+
+/// Wrap an ICMP Echo Reply into an IPv4 packet (src=dst, dst=client).
+fn build_icmp_reply_ipv4(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    ident: u16,
+    seq: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet};
+    let icmp = build_icmp_echo(0, ident, seq, payload);
+    let total = 20 + icmp.len();
+    let mut buf = vec![0u8; total];
+    {
+        let mut ip = Ipv4Packet::new_unchecked(&mut buf);
+        ip.set_version(4);
+        ip.set_header_len(20);
+        ip.set_total_len(total as u16);
+        ip.set_next_header(IpProtocol::Icmp);
+        ip.set_src_addr(src);
+        ip.set_dst_addr(dst);
+        ip.set_hop_limit(64);
+        ip.clear_flags();
+        ip.set_dont_frag(true);
+    }
+    buf[20..].copy_from_slice(&icmp);
+    {
+        let mut ip = Ipv4Packet::new_unchecked(&mut buf);
+        ip.fill_checksum();
+    }
+    buf
+}
+
+/// Per-session external ICMP Echo relay. Owns a bounded set of per-request tasks
+/// (one connected non-privileged Ping Socket each) and enforces a per-client rate.
+#[allow(clippy::too_many_arguments)]
+async fn icmp_echo_relay(
+    mut rx: mpsc::Receiver<IcmpEchoRequest>,
+    max_pending: usize,
+    rate: u64,
+    timeout: Duration,
+    grace: Duration,
+    mut stop: watch::Receiver<bool>,
+    ppp_tx: mpsc::Sender<Vec<u8>>,
+) -> Result<(), ()> {
+    let sem = Arc::new(Semaphore::new(max_pending.max(1)));
+    let rate = rate.max(1);
+    let mut children: JoinSet<()> = JoinSet::new();
+    let mut recent: VecDeque<Instant> = VecDeque::new();
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        // Reap finished request tasks (non-blocking).
+        while children.try_join_next().is_some() {}
+        let has_children = !children.is_empty();
+        tokio::select! {
+            _ = stop.changed() => break,
+            req = rx.recv() => match req {
+                Some(req) => {
+                    // Rate limit: allow at most `rate` requests per second.
+                    let now = Instant::now();
+                    while let Some(t) = recent.front() {
+                        if now.duration_since(*t) > Duration::from_secs(1) {
+                            recent.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    if recent.len() as u64 >= rate {
+                        continue; // over rate: drop this request
+                    }
+                    if let Ok(permit) = sem.clone().try_acquire_owned() {
+                        recent.push_back(now);
+                        let ppp_tx = ppp_tx.clone();
+                        children.spawn(async move {
+                            let _permit = permit;
+                            icmp_echo_task(req, timeout, ppp_tx).await;
+                        });
+                    } // at capacity: drop
+                }
+                None => break,
+            },
+            Some(_) = children.join_next(), if has_children => {}
+        }
+    }
+    let drained = abort_and_join(&mut children, grace).await;
+    if !drained {
+        Err(())
+    } else {
+        Ok(())
+    }
+}
+
+/// One external Echo request: a connected non-privileged Ping Socket, send the
+/// request, await the real Echo Reply, and return it to the VPN client with the
+/// original Identifier/Sequence/payload. No pseudo-success is ever produced.
+async fn icmp_echo_task(req: IcmpEchoRequest, timeout: Duration, ppp_tx: mpsc::Sender<Vec<u8>>) {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let sock = match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4)) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    if sock.set_nonblocking(true).is_err() {
+        return;
+    }
+    let dst = socket2::SockAddr::from(SocketAddr::new(IpAddr::V4(req.dst), 0));
+    if sock.connect(&dst).is_err() {
+        return;
+    }
+    let std_sock: std::net::UdpSocket = sock.into();
+    let udp = match tokio::net::UdpSocket::from_std(std_sock) {
+        Ok(u) => u,
+        Err(_) => return,
+    };
+    // The kernel assigns the Identifier on a ping socket; we set 0 when sending.
+    // We assign the external Sequence per request to match the reply.
+    let ext_seq = req.seq;
+    let echo = build_icmp_echo(8, 0, ext_seq, &req.payload);
+    if udp.send(&echo).await.is_err() {
+        return;
+    }
+    // Await the real Echo Reply (connected socket filters the source).
+    let mut buf = vec![0u8; req.payload.len() + 8 + 1];
+    match tokio::time::timeout(timeout, udp.recv(&mut buf)).await {
+        Ok(Ok(n)) => {
+            // Verify the reply: type 0, code 0, sequence, payload.
+            use netstack_smoltcp::smoltcp::wire::{Icmpv4Message, Icmpv4Packet};
+            let ic = match Icmpv4Packet::new_checked(&buf[..n]) {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+            if ic.msg_type() != Icmpv4Message::EchoReply
+                || ic.msg_code() != 0
+                || ic.echo_seq_no() != ext_seq
+                || ic.data() != req.payload.as_slice()
+            {
+                return; // mismatch: no reply to the client
+            }
+            let reply =
+                build_icmp_reply_ipv4(req.dst, req.client_ip, req.ident, req.seq, &req.payload);
+            let mut ppp = 0x0021u16.to_be_bytes().to_vec();
+            ppp.extend_from_slice(&reply);
+            let _ = ppp_tx.send(ppp).await;
+        }
+        _ => { /* timeout or error: no reply */ }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn icmp_echo_ipv4(ident: u16, seq: u16, payload: &[u8]) -> Vec<u8> {
+        // Reuse the module builder via a raw IPv4 wrap.
+        let icmp = build_icmp_echo(8, ident, seq, payload);
+        let total = 20 + icmp.len();
+        let mut buf = vec![0u8; total];
+        {
+            use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet};
+            let mut ip = Ipv4Packet::new_unchecked(&mut buf);
+            ip.set_version(4);
+            ip.set_header_len(20);
+            ip.set_total_len(total as u16);
+            ip.set_next_header(IpProtocol::Icmp);
+            ip.set_src_addr(Ipv4Addr::new(10, 100, 0, 10));
+            ip.set_dst_addr(Ipv4Addr::new(8, 8, 8, 8));
+            ip.set_hop_limit(64);
+            ip.clear_flags();
+            ip.set_dont_frag(true);
+        }
+        buf[20..].copy_from_slice(&icmp);
+        {
+            use netstack_smoltcp::smoltcp::wire::Ipv4Packet;
+            let mut ip = Ipv4Packet::new_unchecked(&mut buf);
+            ip.fill_checksum();
+        }
+        buf
+    }
+
+    #[test]
+    fn parse_icmp_echo_request_roundtrip() {
+        let pkt = icmp_echo_ipv4(0x1234, 0x5678, b"hello");
+        let (id, seq, payload) = crate::serve::parse_icmp_echo_request(&pkt).unwrap();
+        assert_eq!(id, 0x1234);
+        assert_eq!(seq, 0x5678);
+        assert_eq!(payload, b"hello");
+    }
+
+    #[test]
+    fn parse_icmp_echo_request_rejects_non_echo() {
+        // A UDP IPv4 packet is not an ICMP echo.
+        let mut udp = vec![0u8; 28];
+        {
+            use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet};
+            let mut ip = Ipv4Packet::new_unchecked(&mut udp);
+            ip.set_version(4);
+            ip.set_header_len(20);
+            ip.set_total_len(28);
+            ip.set_next_header(IpProtocol::Udp);
+            ip.set_src_addr(Ipv4Addr::new(10, 100, 0, 10));
+            ip.set_dst_addr(Ipv4Addr::new(8, 8, 8, 8));
+            ip.set_hop_limit(64);
+            ip.clear_flags();
+        }
+        assert!(crate::serve::parse_icmp_echo_request(&udp).is_none());
+    }
+
+    #[test]
+    fn build_icmp_reply_ipv4_layout() {
+        let reply = build_icmp_reply_ipv4(
+            Ipv4Addr::new(8, 8, 8, 8),
+            Ipv4Addr::new(10, 100, 0, 10),
+            0x1234,
+            0x5678,
+            b"payload",
+        );
+        use netstack_smoltcp::smoltcp::wire::{Icmpv4Message, Icmpv4Packet, Ipv4Packet};
+        let ip = Ipv4Packet::new_checked(&reply).unwrap();
+        assert_eq!(ip.src_addr(), Ipv4Addr::new(8, 8, 8, 8));
+        assert_eq!(ip.dst_addr(), Ipv4Addr::new(10, 100, 0, 10));
+        assert!(ip.verify_checksum());
+        let ic = Icmpv4Packet::new_checked(ip.payload()).unwrap();
+        assert_eq!(ic.msg_type(), Icmpv4Message::EchoReply);
+        assert_eq!(ic.echo_ident(), 0x1234);
+        assert_eq!(ic.echo_seq_no(), 0x5678);
+        assert_eq!(ic.data(), b"payload");
+        assert!(ic.verify_checksum());
+    }
 
     #[test]
     fn acl_blocks_loopback() {

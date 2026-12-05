@@ -48,18 +48,17 @@ apt-get update && apt-get install -y sstp-client ppp
 modprobe ppp            # または ppp_generic / ppp_synctty 等、環境に合わせる
 ls -l /dev/ppp          # 存在確認（pppd が使用）
 
-# 2) 試験用 CA をシステム信頼ストアへ（root）
-cp /path/to/test-ca.crt /usr/local/share/ca-certificates/sstp-usernet-test.crt
-update-ca-certificates
-
-# 3) sstp-usernet を非特権で起動（別ユーザー/シェル）
+# 2) sstp-usernet を非特権で起動（別ユーザー/シェル）
 ./sstp-usernet init --output-dir ./config        # 初回: test モードで CA/サーバー証明書生成
 ./sstp-usernet check-config --config ./config/config.toml
 ./sstp-usernet serve --config ./config/config.toml   # 既定 127.0.0.1:8443
 
-# 4) pppd 用ピア設定（MPPE 不要・MS-CHAPv2 必須）
+# 3) 8443 へは sstpc が 443 固定のためローカル redirect（ユーザー空間）
+socat TCP-LISTEN:443,fork,reuseaddr TCP:127.0.0.1:8443 &
+#   ※ または sstp-usernet の listen を 443 にする（root 必要）
+
+# 4) pppd 用ピア設定（MPPE 不要・MS-CHAPv2 必須・DNS/ルート変更なし）
 cat > /etc/ppp/peers/sstp-usernet <<'EOF'
-usepeerdns
 require-mschap-v2
 refuse-pap
 refuse-eap
@@ -69,13 +68,17 @@ noauth
 lock
 nobsdcomp
 nodeflate
+nodefaultroute
+noipdefault
 EOF
+#   nodefaultroute / noipdefault で試験環境のルート変更を防ぐ。
 
-# 5) sstpc 接続（root）。サーバー名は証明書 SAN と一致させる（既定 localhost）
-sstpc --log-level 4 --log-stderr --ipparam sstp-usernet \
-      --user alice --password 'clientPass' \
+# 5) sstpc 接続（root）。--ca-cert で試験 CA を個別指定、--tls-ext で SNI
+sstpc --log-level 4 --log-stderr --ca-cert ./config/test-ca.crt --tls-ext \
+      --ipparam sstp-usernet --user alice --password 'clientPass' \
       localhost call sstp-usernet
-#   ※ パスワードは本来 chap-secrets 経由が望ましい（コマンドライン平文は試験専用）
+#   ※ パスワードは本来 chap-secrets 経由が望ましい（試験専用）。
+#   ※ --ca-cert によりシステム CA ストア変更（root）は不要。
 
 # 6) 疎通確認（別シェル）
 ip addr show ppp0        # IPv4 が 10.100.0.0/24 から割当されているか

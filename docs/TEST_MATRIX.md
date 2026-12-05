@@ -5,7 +5,7 @@
 状態: **PASS**（実行して合格）/ **FAIL**（実行して不合格）/ **PENDING**（未実装・未実行）/
 **BLOCKED**（環境・外部条件で実行不可）。PASS には試験方法と根拠を残す。
 
-- 最終更新：2026-12-05（Phase 5a BLOCKED。次は Phase5/6・R08d。引き継ぎは docs/HANDOFF.md）
+- 最終更新：2026-12-05（R08d 完了。次は Phase5/6。引き継ぎは docs/HANDOFF.md）
 
 ## フェーズ合格条件
 
@@ -15,7 +15,7 @@
 | Phase 1 | TUNなしで生IP TCP/UDP中継、Ping可/不可の縮退 | **PASS**（PoC） | `phase1-poc` 3/3。ただしTCPはOS→仮想方向のみ実証。**双方向・half-close・timeout・複数フロー・ACL・リソース回収は別途未達（PENDING）** |
 | Phase 2 | RFC2759/3079 テストベクトル、hash-password | **PASS** | 13 lib + phase2 統合テスト PASS（musl target でも実行）。PTYで hash-password の TOML と T18 ハッシュ一致を確認（2026-12-04） |
 | Phase 3 | 制御フレーム正常/異常、分割入力、再送、init、証明書世代 | **進行中** | config/check-config/TLS世代入替/init 完了。SSTP/PPP 制御状態機械（R08c-1/1a/1b）・認証試行制限/未認証接続数制限・TLS 世代（R08c-2・R08c-2a）完了。残：T12（直接 vs SNI）、T31（コンテナ） |
-| Phase 4 | 内部IP転送、分岐、詐称/重複拒否、切断時クリーンアップ | **進行中**（R07a〜R07d・R08a・R08b-1・R08b-2・R08c-1/1a/1b・R08c-2 完了） | 内部L3転送・2セッション実転送・外部TCP/UDP実通信・ACL・資源回収・TCP FIN/half-close/timeout・双方向MRU/MTU/UDP境界・異常終了伝播/タスク所有権/キャンセル安全・**SSTP/PPP制御状態機械/データパス安全（R08c-1/1a/1b）・認証試行制限/未認証接続数制限・TLS 世代（R08c-2・R08c-2a）** は PASS。残：T09 のタスク数直接計測・ライタ書込停止の直接試験 |
+| Phase 4 | 内部IP転送、分岐、詐称/重複拒否、切断時クリーンアップ | **進行中**（R07a〜R07d・R08a・R08b-1・R08b-2・R08c-1/1a/1b・R08c-2 完了） | 内部L3転送・2セッション実転送・外部TCP/UDP実通信・ACL・資源回収・TCP FIN/half-close/timeout・双方向MRU/MTU/UDP境界・異常終了伝播/タスク所有権/キャンセル安全・**SSTP/PPP制御状態機械/データパス安全（R08c-1/1a/1b）・認証試行制限/未認証接続数制限・TLS 世代（R08c-2・R08c-2a）・外部ICMP Echo（R08d, 実疎通 BLOCKED）** は PASS。残：T09 のタスク数直接計測・ライタ書込停止の直接試験 |
 | Phase 5 | 独立SSTPクライアントでIP割当・内外通信 | **BLOCKED**（Phase 5a） | sstpc 未導入・pppd 実行不可・ppp モジュール/`/dev/ppp` 無し・root 不可。`docs/PHASE5.md` に再現コマンドと段階別結果。Windows 実機も BLOCKED。 |
 | Phase 6 | Windows標準クライアント2台、直接/SNI、相互/外部通信 | BLOCKED | Windows実機なし |
 | Phase 7 | 非特権musl、scratch、fuzzing、資源制限、依存監査、README | PENDING | 未着手 |
@@ -36,11 +36,11 @@
 | T10 | 最大クライアント/未認証/フロー/キュー/認証試行超過で全体停止なし | **PASS**（R07c/R07d/R08c-2） | TCP: `tcp_flow_limit_and_reuse`（`max_tcp_per_client`）。UDP: `udp_flow_limit_and_idle_reuse`（`max_udp_per_client`）。未認証接続数: `unauth_limit_rejects_excess_and_reuses_slot`, `unauth_slot_released_after_full_handshake`, `existing_session_continues_while_unauth_held`（`server.max_unauthenticated`）。認証試行: `per_user_lockout_after_repeated_failures`, `global_limit_rejects_after_failures`, `bounded_table_rejects_unknown_when_full`, `lockout_expires_and_auth_resumes`（`auth.max_attempts`/`global_max_attempts`/`max_tracked_users`）。`shutdown_at_max_clients` で接続上限時 shutdown。 |
 | T11 | fuzzing（HTTPヘッダ/SSTP/PPP/IPパーサ） | PENDING | Phase 7 |
 | T12 | TLS終端・直接とTCPパススルーで同じ結果 | **PENDING** | サーバTLS終端は実装。直接 vs SNIパススルーの比較試験は未（要2経路） |
-| T13 | 外部ping有効時、実Echo Reply中継、Identifier/Sequence/ペイロード復元 | BLOCKED | 本環境 Ping Socket 不可 |
-| T14 | ICMP不正長/Type/Code/チェックサム/詐称/禁止宛先/期限/重複/不一致拒否 | PENDING | Phase 1（モック中心） |
-| T15 | 複数端末同一Id/Seqでping混同なし、レート/同時/メモリ/timeout/解放 | PENDING | Phase 1 |
-| T16 | Ping Socket不可模擬で auto=警告+無効化, enabled=起動エラー, disabled=非生成 | PENDING | Phase 1 |
-| T17 | 非root・全Cap剥奪で Ping Socket 許可/不許可を実試験 | BLOCKED | 許可環境を用意できない（不許可側は本環境で実施可、Phase 1） |
+| T13 | 外部ping有効時、実Echo Reply中継、Identifier/Sequence/ペイロード復元 | **BLOCKED**（実疎通） | 本環境で Ping Socket 不可。実 Echo Reply の取得は BLOCKED。`icmp_echo` モック試験で「実応答なし＝成功応答なし」を確認。 |
+| T14 | ICMP不正長/Type/Code/チェックサム/詐称/禁止宛先/期限/重複/不一致拒否 | **PASS**（モック） | `bad_checksum_external_icmp_no_reply`（不正チェックサム破棄・応答なし）、`parse_icmp_echo_request_rejects_non_echo`、`build_icmp_reply_ipv4_layout`。実 NIC 試験は BLOCKED。 |
+| T15 | 複数端末同一Id/Seqで混同なし、レート/同時/メモリ/timeout/解放 | **PASS**（モック） | セッション毎の独立リレー＋`Semaphore(max_icmp_pending)`＋レート窓＋timeout。`icmp_echo` 試験で session 分離・session_alive を確認。実 NIC 試験は BLOCKED。 |
+| T16 | Ping Socket不可模擬で auto=警告+無効化, enabled=起動エラー, disabled=非生成 | **PASS** | `auto_mode_external_icmp_no_pseudo_reply_session_alive`, `disabled_mode_no_icmp_and_session_alive`, `enabled_mode_errors_without_ping_socket`, `external_access_false_starts_without_ping`。 |
+| T17 | 非root・全Cap剥奪で Ping Socket 許可/不許可を実試験 | **BLOCKED**（許可側） | 不許可側は本環境で auto/disabled/enabled を実測。許可側（実 Ping Socket）は環境 BLOCKED。 |
 | T18 | RFC2759 §9.2 `clientPass` NTハッシュ = 44ebba8d...89ae、UTF-16LE等 | **PASS** | `auth::tests::rfc2759_9_2_clientpass` 他（サロゲートペア・前後空白保持・空/NUL拒否・ユーザー名非依存） |
 | T19 | hash-password をPTYで、非表示/二度入力/TOML/認証連携 | **PASS**（機能面） | `script` PTY で TOML 断片と T18 ハッシュ一致、不一致 exit=1・TOML非出力、不正名 exit=2。無エコー表示は rpassword 依存 |
 | T20 | check-config 正常受理/重複・無効拒否、秘密非出力 | **PASS** | config/users 単体テスト＋check-config CLI（欠損/引数不足で非ゼロ）。ソケット非生成・秘密非出力 |

@@ -244,6 +244,9 @@ pub struct ResolvedConfig {
     pub server_ip: Ipv4Addr,
     pub pool_start: Ipv4Addr,
     pub pool_end: Ipv4Addr,
+    /// Resolved at server start (not by `check-config`): whether the external
+    /// ICMP Echo relay is available (non-privileged Ping Socket probe).
+    pub icmp_echo_enabled: bool,
 }
 
 impl ResolvedConfig {
@@ -347,6 +350,7 @@ impl ResolvedConfig {
             server_ip,
             pool_start,
             pool_end,
+            icmp_echo_enabled: false,
         })
     }
 }
