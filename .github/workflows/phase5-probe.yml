@@ -61,6 +61,9 @@ jobs:
             echo "clientPass"
             echo "yes"
           } | script -qec "./target/x86_64-unknown-linux-musl/release/sstp-usernet init --output-dir /tmp/cfg" /dev/null
+          # Add a second user (bob) for the two-client internal test.
+          printf 'clientPass2\nclientPass2\n' | script -qec "./target/x86_64-unknown-linux-musl/release/sstp-usernet hash-password --user bob" /dev/null > /tmp/bob.toml
+          cat /tmp/bob.toml >> /tmp/cfg/users.toml
           openssl x509 -inform DER -in /tmp/cfg/test-ca.crt -out /tmp/cfg/test-ca.pem
           chmod 755 /tmp/cfg; chmod 644 /tmp/cfg/*
           cat /tmp/cfg/config.toml
@@ -175,6 +178,32 @@ jobs:
           fi
           echo "PASS: Phase 5 data path"
           sudo kill "$SSTPC_PID" 2>/dev/null || true
+      - name: Two-client internal communication
+        run: |
+          set -e
+          sudo env OPENSSL_CONF=/tmp/tls12.cnf sstpc --ca-cert /tmp/cfg/test-ca.pem --user bob --password clientPass2 \
+            --ipparam sstpc2 --tls-ext --log-stderr --log-level debug \
+            --priv-user root --priv-group root --priv-dir /tmp \
+            --host localhost "127.0.0.1:18443" -- \
+            noauth nobsdcomp nodeflate nopcomp noaccomp \
+            debug logfile /tmp/pppd2.log \
+            >/tmp/sstpc2.log 2>&1 &
+          BOB_PID=$!
+          ok=0
+          for _ in $(seq 1 60); do
+            if ip -4 addr show ppp1 2>/dev/null | grep -q 'inet 10.100.0.'; then ok=1; break; fi
+            sleep 0.5
+          done
+          echo "--- ip addr ppp1 ---"; ip addr show ppp1 || true
+          if [ "$ok" != 1 ]; then
+            echo "FAIL: bob ppp1 has no IPv4"; cat /tmp/sstpc2.log || true; exit 1
+          fi
+          # Route Bob's VPN address via Alice's ppp0 so Alice can reach him.
+          sudo ip route replace 10.100.0.101/32 dev ppp0
+          echo "=== Alice -> Bob internal ping (10.100.0.101) ==="
+          ping -c1 -W2 10.100.0.101
+          echo "PASS: two-client internal communication"
+          sudo kill "$BOB_PID" 2>/dev/null || true
       - name: Cleanup
         if: always()
         run: |
