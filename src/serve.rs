@@ -897,10 +897,12 @@ async fn run_session(
                 next_hello = tokio::time::Instant::now() + hello_interval;
                 match frame {
                     Frame::Data(data) => {
+                        tracing::info!(len = data.len(), "run_session: data frame");
                         let (proto, payload) = match crate::ppp::split(&data) {
                             Ok(v) => v,
                             Err(_) => continue,
                         };
+                        tracing::info!(proto, "run_session: data proto");
                         match proto {
                             crate::ppp::PROTO_IPV4 => {
                                 // Input boundary: refuse new IPv4 input once the
