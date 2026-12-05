@@ -94,6 +94,7 @@ jobs:
             --priv-user root --priv-group root --priv-dir /tmp \
             --host localhost "127.0.0.1:18443" -- \
             noauth nobsdcomp nodeflate nopcomp noaccomp defaultroute replacedefaultroute \
+            debug logfile /tmp/pppd.log \
             >/tmp/sstpc.log 2>&1 &
           SSTPC_PID=$!
           ok=0
@@ -105,6 +106,7 @@ jobs:
           echo "--- docker ps -a ---"; docker ps -a || true
           echo "--- ip route ---"; ip route || true
           echo "--- sstpc.log ---"; cat /tmp/sstpc.log || true
+          echo "--- pppd.log ---"; cat /tmp/pppd.log || true
           echo "--- server log ---"; docker logs sstp-ci || true
           if [ "$ok" != 1 ]; then
             echo "FAIL: ppp0 has no IPv4 (IPCP did not complete)"
