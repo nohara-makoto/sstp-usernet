@@ -1663,6 +1663,7 @@ async fn lcp_negotiate(
             Err(()) => {
                 // Restart timer expired: retransmit our Configure-Request.
                 retries += 1;
+                tracing::debug!(retries, "LCP: restart timeout, resending ConfReq");
                 if retries > max_configure {
                     return Err("LCP restart timer expired".into());
                 }
@@ -1674,6 +1675,7 @@ async fn lcp_negotiate(
             Ok(Ok(d)) => d,
         };
         let (proto, payload) = p::split(&d)?;
+        tracing::debug!(proto, "LCP: received frame proto");
         if proto != p::PROTO_LCP {
             // Unsupported network protocol during LCP: Protocol-Reject it.
             if proto == p::PROTO_CCP || proto == p::PROTO_IPV6CP {
@@ -1691,6 +1693,7 @@ async fn lcp_negotiate(
             continue;
         }
         let l = p::parse_lcp(payload)?;
+        tracing::debug!(code = l.code, id = l.id, data_len = l.data.len(), "LCP: received");
         match l.code {
             c if c == p::LcpCode::ConfigureRequest as u8 => {
                 let copts = p::parse_options(&l.data)?;
