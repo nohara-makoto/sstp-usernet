@@ -89,7 +89,7 @@ jobs:
         run: |
           set -e
           echo "=== direct internet check (before VPN, via eth0) ==="
-          python3 -c "import socket; s=socket.socket(2,2); s.settimeout(5); s.sendto(bytes([0,1,0,0,0,0,0,0,0,0,0,0]),('1.1.1.1',53)); print('direct UDP reply', s.recvfrom(512)[1])" || echo "direct UDP FAIL"
+          python3 -c "import socket; q=b'\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01'; s=socket.socket(2,2); s.settimeout(5); s.sendto(q,('8.8.8.8',53)); print('direct UDP reply', s.recvfrom(512)[1])" || echo "direct UDP FAIL"
           python3 -c "import socket; t=socket.create_connection(('1.1.1.1',443),5); print('direct TCP ok'); t.close()" || echo "direct TCP FAIL"
           printf 'openssl_conf = openssl_init\n[openssl_init]\nssl_conf = ssl_sect\n[ssl_sect]\nsystem_default = system_default_sect\n[system_default_sect]\nMinProtocol = TLSv1.2\nMaxProtocol = TLSv1.2\n' > /tmp/tls12.cnf
           sudo env OPENSSL_CONF=/tmp/tls12.cnf sstpc --ca-cert /tmp/cfg/test-ca.pem --user alice --password clientPass \
@@ -117,6 +117,7 @@ jobs:
           fi
           # Route only the external test target via the VPN; keep the host
           # default via eth0 so the server container's NAT can reach the internet.
+          sudo ip route replace 8.8.8.8/32 dev ppp0
           sudo ip route replace 1.1.1.1/32 dev ppp0
           echo "=== internal ping (server virtual IP) ==="
           ping -c1 -W2 10.100.0.1
@@ -125,9 +126,8 @@ jobs:
           import socket
           s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
           s.settimeout(5)
-          # valid 12-byte DNS header (ID=1, all counts 0); 1.1.1.1 replies (FORMERR)
-          q = bytes([0,1,0,0,0,0,0,0,0,0,0,0])
-          s.sendto(q, ('1.1.1.1', 53))
+          q = b'\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01'
+          s.sendto(q, ('8.8.8.8', 53))
           data, addr = s.recvfrom(512)
           print('UDP reply from', addr, 'len', len(data))
           PY
