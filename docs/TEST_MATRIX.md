@@ -5,7 +5,7 @@
 状態: **PASS**（実行して合格）/ **FAIL**（実行して不合格）/ **PENDING**（未実装・未実行）/
 **BLOCKED**（環境・外部条件で実行不可）。PASS には試験方法と根拠を残す。
 
-- 最終更新：2026-12-05（Phase 7a-3b-1 完了：CLI安全性の限定残修正。次は Phase7a-3c。引き継ぎは docs/HANDOFF.md）
+- 最終更新：2026-12-05（新VPS移行・CI 構築。CI run `47529747740` で 7/7 ジョブ PASS。`init` test証明書のDN欠陥を修正。次は Phase7a-3c 資源計測/長時間/OCI）
 
 ## フェーズ合格条件
 
@@ -87,9 +87,9 @@
 | コンパイル（host, `cargo test --locked --no-run`） | **PASS** | exit 0 / 0 warnings / 0 errors、22テストターゲット。 |
 | 実行試験（host, 自動検出） | **PASS** | `external_udp_and_tcp_via_sstp` が `SSTP_TEST_EGRESS_IP` 未設定で自動検出→外部中継成功。 |
 | 実行試験（host, 明示不正値） | **FAIL**（期待どおり） | `SSTP_TEST_EGRESS_IP=10.255.255.1` で「通信先として使用不能」→設定エラーで FAIL（BLOCKED とは区別）。 |
-| 全回帰（host/musl）・musl静的ビルド | **未実施** | 低メモリのため CI へ移管（§6b）。 |
-| 非特権コンテナ実通信 | **未実施**（CI 構成は提示） | `container` ジョブで scratch・非root・全Cap剥奪・read-only・実TLSハンドシェイクまで実行する構成。CI 実行結果は次項。 |
-| GitHub Actions 構成 | **未実施** | `/.github/workflows/ci.yml` を提示（fmt/clippy×2/test-host/test-musl/fault-injection/release-musl/container）。まだ実行していない。 |
-| 非特権コンテナ試験 | **未実施**（CI）/ **BLOCKED**（ローカル） | `Dockerfile` + CI `container` ジョブを提示。ローカルは docker/podman ランタイムなし。 |
+| 全回帰（host/musl）・musl静的ビルド | **PASS**（CI run `47529747740`） | `tests (host / gnu)`・`tests (musl)`・`release musl static build + verify`（PT_INTERP/DT_NEEDED 無・sha256・phase0 11/11・phase1 3/3）すべて成功。 |
+| 非特権コンテナ実通信 | **PASS**（CI run `47529747740`） | `container` ジョブで scratch・非root・全Cap剥奪・read-only・`check-config`・**実TLSハンドシェイク**（Verify return code 0）まで成功。 |
+| GitHub Actions 構成 | **PASS** | `/.github/workflows/ci.yml` を push して実行。7/7 ジョブ成功（fmt / clippy×2 / test-host / test-musl / fault-injection / release-musl / container）。 |
+| 非特権コンテナ試験 | **PASS**（CI）/ **BLOCKED**（ローカル） | CI で scratch・非root・全Cap剥奪・read-only の実通信まで成功。ローカルは docker/podman ランタイムなしで BLOCKED。 |
 | Ping Socket 利用不可時の縮退 | **PASS**（既存試験） / 実疎通 **BLOCKED** | `icmp_echo=auto` で外部pingのみ無効化、TCP/UDP・内部ping継続。sysctl変更・Capability追加は製品条件にしない。 |
 | 製品仕様・安全性・試験内容の緩和 | **なし**（意図的に維持） | 低メモリを理由にテストを削除・スキップ・検証省略しない。 |

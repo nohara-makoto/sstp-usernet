@@ -190,7 +190,7 @@ SSTP_TEST_EGRESS_IP=<新環境のIP> \
   - `container`: `release-musl` の artifact を使い `FROM scratch` イメージをビルドし、`--cap-drop=ALL --security-opt=no-new-privileges --read-only` で `--version` と `phase0-selftest` を実行（非特権コンテナ試験）
 - 低メモリのため `CARGO_BUILD_JOBS=2` / `RUST_TEST_THREADS=2` で並列度を抑える。ローカル VPS の1GiB制約はテスト要件・安全性・仕様の緩和に使わない。
 - 秘密情報・APIキー・トークンは CI に設定・記録しない。Ping Socket は `icmp_echo=auto` の縮退を維持し、CI で sysctl 変更・Capability 追加を要求しない。
-- 状態: **未実施**（ワークフローは提示のみ。実行結果は次回以降に記録）。
+- 状態: **PASS**（run `47529747740` で 7/7 ジョブ成功。fmt / clippy×2 / test-host / test-musl / fault-injection / release-musl / container）。
 
 ## 7. 参照先
 
@@ -203,7 +203,7 @@ SSTP_TEST_EGRESS_IP=<新環境のIP> \
 
 各作業は合格条件を満たすまで次へ進まない。未達は PENDING/BLOCKED として `docs/TEST_MATRIX.md` に記録。T07/T09/T10 は全体を PASS に変更しない（部分PASSのまま、全条件充足時のみ更新）。
 
-1. **CI 構築**: GitHub Actions で fmt/clippy/test（host+musl）/fault-injection/release musl 静的リンク/PT_INTERP・DT_NEEDED・SHA 検証/非特権コンテナ試験を自動化（§6b、`/.github/workflows/ci.yml`）。**構成提示済み・未実施**（CI 実行結果は次回以降に記録）。低メモリ設定は CI に反映済み。
+1. **CI 構築**: GitHub Actions で fmt/clippy/test（host+musl）/fault-injection/release musl 静的リンク/PT_INTERP・DT_NEEDED・SHA 検証/非特権コンテナ実通信を自動化（§6b、`/.github/workflows/ci.yml`）。**PASS**（run `47529747740`、7/7）。低メモリ設定は CI に反映済み。
 2. **資源直接計測**: アイドル RSS、同時接続数とメモリ、TCP/UDP スループット、ICMP 中継遅延・同時要求数、異常切断後の資源回収を実測（T09 のタスク数直接計測・ライタ書込停止の直接試験を含む）。
 3. **長時間運転**: 24 時間以上の連続稼働でリーク・FD 増加・世代リーク・性能劣化がないことを確認。
 4. **TLS 運用品質残修正**: 実クライアント A/B 分離の完全版、監視の同期 I/O 影響、ログ頻度制限の運用実証。
@@ -227,7 +227,7 @@ SSTP_TEST_EGRESS_IP=<新環境のIP> \
 ## 10. 環境起因で恒常的に BLOCKED な項目
 
 - Windows 標準 SSTP クライアント相互運用（Windows 実機なし）。
-- コンテナ試験: ローカルは **BLOCKED**（docker/podman ランタイムなし）。CI に `FROM scratch`・非特権・全Capability剥奪・読取専用での試験を提示済み（**未実施**）。
+- コンテナ試験: ローカルは **BLOCKED**（docker/podman ランタイムなし）。CI で `FROM scratch`・非root・全Capability剥奪・読取専用・**実TLSハンドシェイク**まで **PASS**（run `47529747740`）。
 - Ping Socket 実疎通（新環境の `ping_group_range` を再確認。空なら BLOCKED）。
 - 外部実通信試験は非ループバック IPv4 が必要（新環境の IP を `SSTP_TEST_EGRESS_IP` に設定）。無い環境では BLOCKED 記録し、本番 ACL を緩めない。
 - 本来の coverage-guided fuzzing（cargo-fuzz/nightly 不可）。
