@@ -1,10 +1,10 @@
 # sstp-usernet — 開発引き継ぎ文書 (HANDOFF)
 
 - 作成: 2026-12-04（第1開発セッション終了時）
-- 更新: 2026-12-05（R08d-1a 完了。基準コミットは R08d-1a）
+- 更新: 2026-12-05（Phase 7a-1 完了。基準コミットは Phase 7a-1）
 - 対象: v0.1（`AGENTS.md`）。**v0.1 は未完了**。
-- 次: **Phase 7a（残存品質保証）・Phase 5/6（独立クライアント・Windows 実機）** から再開する。
-- 状態: R08c-1 で SSTP/PPP 制御状態機械とデータパス安全を実装。R08c-1a で独立レビューを反映（RFC 1661 §5.8/§6.4、§4.6、RFC 1332/1877、MS-SSTP §2.2）。R08c-1b で交渉状態と結果の整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限を handshake のみに分離、AuthLimiter、per-session inbound MRU、TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。R08d で外部 ICMP Echo 中継を実装（実疎通は環境 BLOCKED）。R08d-1 で ICMP チェックサム検証・専用経路・外部 seq・`verify_icmp_reply`・絶対期限・try_send・起動前 resolve・範囲検証を修正。R08d-1a で Router Echo Code 確認とレート純粋関数を追加。v0.1 は未完了。
+- 次: **Phase 7a-2（残存品質保証）・Phase 5/6（独立クライアント・Windows 実機）** から再開する。
+- 状態: R08c-1 で SSTP/PPP 制御状態機械とデータパス安全を実装。R08c-1a で独立レビューを反映（RFC 1661 §5.8/§6.4、§4.6、RFC 1332/1877、MS-SSTP §2.2）。R08c-1b で交渉状態と結果の整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限を handshake のみに分離、AuthLimiter、per-session inbound MRU、TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。R08d で外部 ICMP Echo 中継を実装（実疎通は環境 BLOCKED）。R08d-1 で ICMP チェックサム検証・専用経路・外部 seq・`verify_icmp_reply`・絶対期限・try_send・起動前 resolve・範囲検証を修正。R08d-1a で Router Echo Code 確認とレート純粋関数を追加。Phase 7a-1 で ICMP 絶対期限・I/O エラー区別・再接続リーク試験を追加。v0.1 は未完了。
 
 ## 1. プロジェクトの目的と設計原則
 
@@ -138,14 +138,14 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 - `SSTP_FAULT_SLOW_WRITER=alice`: UDP writer を遅延させ応答キュー Full を誘発（フロー維持）。
 - 6試験: `panic_user_is_reaped_and_server_survives`, `runner_death_closes_only_that_session`, `base_panic_closes_only_that_session`, `udp_writer_panic_closes_only_that_session`, `udp_flow_panic_reuses_slot_and_bob_continues`, `udp_response_full_keeps_flow`。
 
-### 最新ビルド実測（基準コミット R08d-1a）
+### 最新ビルド実測（基準コミット Phase 7a-1）
 - release バイナリ: `target/x86_64-unknown-linux-musl/release/sstp-usernet`
-- サイズ: **7,400,768 bytes**
-- SHA-256: **`9be5d015c76963d136ba570dfd147d381fad3a9dfd42138c0a2b14f2cd206dbe`**（R08d-1a）
+- サイズ: **7,400,832 bytes**
+- SHA-256: **`13a44247845486061afdd1df7d4078d237bf6e0b1d3bab0ddf4a5e36d629b77f`**（Phase 7a-1）
 - 形式: ELF 64-bit LSB pie executable, static-pie linked, stripped
 - PT_INTERP: なし / DT_NEEDED: なし
 - `phase0-selftest` 11/11・`phase1-poc` 3/3 PASS
-- 直近の基準 SHA: R08d-1 `6c663a90…455` / R08d `f9fa9130…18c` / R08c-2a-1 `16bea9a5…fdbf`
+- 直近の基準 SHA: R08d-1a `9be5d015…6db` / R08d-1 `6c663a90…455` / R08d `f9fa9130…18c`
 
 ## 7. 参照先
 
@@ -187,4 +187,4 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 
 ---
 
-**次工程は Phase 7a（残存品質保証）。Phase 5/6（独立クライアント実接続・Windows 実機）は環境 BLOCKED。v0.1 は未完了。**
+**次工程は Phase 7a-2（残存品質保証）。Phase 5/6（独立クライアント実接続・Windows 実機）は環境 BLOCKED。v0.1 は未完了。**

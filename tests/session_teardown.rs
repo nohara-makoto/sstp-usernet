@@ -13,7 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{
-    handshake, ipv4_udp_ext, open_external_tcp, ppp, read_ppp, send_data, setup, setup_max, Client,
+    handshake, ipv4_udp_ext, open_external_tcp, ppp, read_ppp, send_ctrl, send_data, setup,
+    setup_max, Client,
 };
 use sstp_usernet::sstp::{build_control, MessageType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -469,5 +470,49 @@ async fn nat_stopped_no_new_external_socket() {
         after,
         "no new external socket after NAT stop"
     );
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+/// Count open file descriptors for this process (Linux /proc).
+fn open_fd_count() -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .map(|d| d.count())
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn repeated_reconnect_does_not_leak_fds_or_ips() {
+    // Repeatedly connect and tear down; file descriptors (sockets) and the
+    // virtual IP must be reclaimed each time (no leak), and the server must
+    // survive. Uses a real TCP/TLS/SSTP/PPP session per cycle.
+    let (env, handle) = setup(false, &[]).await;
+    // Warm up once so one-time allocations are not counted.
+    {
+        let (tls, _ip) = handshake(&env, "alice", "clientPass").await;
+        drop(tls);
+    }
+    let baseline = open_fd_count();
+    let mut last_ip = None;
+    for i in 0..5 {
+        let (mut tls, ip) = handshake(&env, "alice", "clientPass").await;
+        // Same user, single connection: the dynamic IP must be reused.
+        if let Some(prev) = last_ip {
+            assert_eq!(ip, prev, "cycle {i}: virtual IP must be reused");
+        }
+        last_ip = Some(ip);
+        // Normal disconnect and wait for the server to close.
+        send_ctrl(&mut tls, MessageType::CallDisconnect, &[]).await;
+        let _ = common::try_read_ctrl(&mut tls, 3).await;
+        drop(tls);
+    }
+    // Allow a small delta for unrelated runtime fds, but no per-cycle growth.
+    let after = open_fd_count();
+    assert!(
+        after <= baseline + 4,
+        "fd leak: baseline {baseline}, after {after}"
+    );
+    // Server still alive: a new connection succeeds.
+    let (_tls, _ip) = handshake(&env, "alice", "clientPass").await;
+    handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&env.dir);
 }

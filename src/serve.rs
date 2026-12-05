@@ -637,6 +637,7 @@ async fn run_session(
     };
     #[cfg(not(feature = "fault-injection"))]
     let fault = crate::usernet::FaultFlags::none();
+    let icmp_timeout = Duration::from_secs(cfg.raw.limits.icmp_echo_timeout_sec.max(1));
     let icmp = crate::usernet::IcmpConfig {
         enabled: cfg.icmp_echo_enabled && cfg.raw.network.external_access,
         max_pending: cfg.raw.limits.max_icmp_pending_per_client,
@@ -787,6 +788,8 @@ async fn run_session(
                                                                     ident,
                                                                     seq,
                                                                     payload,
+                                                                    deadline: tokio::time::Instant::now()
+                                                                        + icmp_timeout,
                                                                 };
                                                                 if let Err(e) =
                                                                     nat.inject_icmp_echo(req)

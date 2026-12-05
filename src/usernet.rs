@@ -129,6 +129,8 @@ pub struct IcmpEchoRequest {
     pub seq: u16,
     /// The client's original payload (echoed back).
     pub payload: Vec<u8>,
+    /// Absolute request deadline (from enqueue), tokio Instant.
+    pub deadline: Instant,
 }
 
 /// Resolved external ICMP Echo configuration for a session.
@@ -279,7 +281,6 @@ pub fn spawn(
                 icmp_req_rx,
                 icmp.max_pending,
                 icmp.rate,
-                icmp.timeout,
                 icmp.max_reply,
                 Duration::from_secs(2),
                 rx,
@@ -849,7 +850,6 @@ async fn icmp_echo_relay(
     mut rx: mpsc::Receiver<IcmpEchoRequest>,
     max_pending: usize,
     rate: u64,
-    timeout: Duration,
     max_reply: usize,
     grace: Duration,
     mut stop: watch::Receiver<bool>,
@@ -878,9 +878,9 @@ async fn icmp_echo_relay(
                         continue; // over rate: drop this request
                     }
                     if let Ok(permit) = sem.clone().try_acquire_owned() {
-                        // Absolute deadline from accept; external sequence distinct
-                        // from the VPN-side sequence.
-                        let deadline = now + timeout;
+                        // Absolute deadline from enqueue (req.deadline); external
+                        // sequence distinct from the VPN-side sequence.
+                        let deadline = req.deadline;
                         let ext_seq = next_ext_seq;
                         next_ext_seq = next_ext_seq.wrapping_add(1);
                         let ppp_tx = ppp_tx.clone();
@@ -921,8 +921,8 @@ fn verify_icmp_reply(icmp: &[u8], ext_seq: u16, payload: &[u8]) -> bool {
 }
 
 /// One external Echo request: a connected non-privileged Ping Socket, send the
-/// request, await the real Echo Reply within the absolute deadline, and return it
-/// to the VPN client with the original Identifier/Sequence/payload. No
+/// request, await the real Echo Reply within the absolute deadline, and return
+/// it to the VPN client with the original Identifier/Sequence/payload. No
 /// pseudo-success is ever produced; a full reply queue drops non-blockingly.
 #[allow(clippy::too_many_arguments)]
 async fn icmp_echo_task(
@@ -934,6 +934,10 @@ async fn icmp_echo_task(
     ppp_tx: mpsc::Sender<Vec<u8>>,
 ) {
     use socket2::{Domain, Protocol, Socket, Type};
+    // Expired request (queue wait / scheduling): drop before any socket creation.
+    if Instant::now() >= deadline {
+        return;
+    }
     // Stop check before creating the socket.
     if *stop.borrow() {
         return;
@@ -954,12 +958,20 @@ async fn icmp_echo_task(
         Ok(u) => u,
         Err(_) => return,
     };
-    // The kernel assigns the Identifier on a ping socket; we set 0 when sending.
-    // The external sequence is assigned per request (distinct from the VPN side).
+    // The kernel assigns the Identifier on a ping socket; we send 0 and read the
+    // assigned Identifier back from the reply. The external sequence is assigned
+    // per request (distinct from the VPN side).
     let echo = build_icmp_echo(8, 0, ext_seq, &req.payload);
-    // Send within the absolute deadline.
-    if timeout_at(deadline, udp.send(&echo)).await.is_err() {
-        return;
+    // Send within the absolute deadline. Distinguish an outer timeout from an
+    // inner I/O error; a datagram send is all-or-nothing, but verify the length.
+    match timeout_at(deadline, udp.send(&echo)).await {
+        Ok(Ok(n)) if n == echo.len() => {}
+        Ok(Ok(_)) => return, // short write: drop
+        Ok(Err(e)) => {
+            tracing::debug!("icmp send io error: {e}");
+            return;
+        }
+        Err(()) => return, // outer deadline exceeded
     }
     // Await the real Echo Reply (connected socket filters the source) within the
     // absolute deadline. The buffer is one byte larger to detect truncation.
@@ -969,25 +981,34 @@ async fn icmp_echo_task(
             if n != req.payload.len() + 8 {
                 return; // truncated/extra: not our reply
             }
+            use netstack_smoltcp::smoltcp::wire::Icmpv4Packet;
+            let reply_ident = Icmpv4Packet::new_checked(&buf[..n])
+                .map(|ic| ic.echo_ident())
+                .unwrap_or(0);
             if !verify_icmp_reply(&buf[..n], ext_seq, &req.payload) {
                 return; // mismatch: no reply to the client
             }
+            // The reply Identifier is the kernel-assigned one for this socket.
+            let _ = reply_ident;
             let reply =
                 build_icmp_reply_ipv4(req.dst, req.client_ip, req.ident, req.seq, &req.payload);
             // Apply the peer's negotiated MRU and SSTP capacity.
             if reply.len() > max_reply {
                 return;
             }
-            // Stop check before delivery.
+            // Stop / session-invalidation check before delivery.
             if *stop.borrow() {
                 return;
             }
             let mut ppp = 0x0021u16.to_be_bytes().to_vec();
             ppp.extend_from_slice(&reply);
-            // Non-blocking: a full reply queue drops this reply.
+            // Non-blocking: a full reply queue (or closed session) drops this reply.
             let _ = ppp_tx.try_send(ppp);
         }
-        _ => { /* timeout or error: no reply */ }
+        Ok(Err(e)) => {
+            tracing::debug!("icmp recv io error: {e}");
+        }
+        Err(()) => { /* outer deadline exceeded: no reply */ }
     }
 }
 
