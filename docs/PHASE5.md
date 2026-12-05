@@ -111,3 +111,12 @@ ping -c3 10.100.0.1      # 仮想ルーター宛て
 - Phase 5 全体：独立クライアント実接続（本書 §4 を root で実施）と Windows 実機（別途）。
 - R08d：外部 ICMP Echo（未実装）。
 - 独立レビュー：Phase 5a の BLOCKED 記録と根拠の妥当性。
+
+## 8. CI 独立クライアント試験（2026-12-06、GitHub Actions）
+
+- 構成: `.github/workflows/phase5-probe.yml`（dispatch 専用）。クライアント側のみ `sstp-client`(sstpc) + `ppp` を apt 導入し、サーバーは scratch・非root・全Cap剥奪・read-only コンテナで起動。製品側に pppd/TUN は導入しない。
+- 到達: TLS ハンドシェイク成功（rustls が suite 決定）、HTTP 200 到達、LCP 開始。
+- **製品バグ（FAIL）**: サーバーが自 LCP Configure-Request(id=0x1) を再送し続け、pppd の Configure-Request を Configure-Ack しない。pppd は ConfAck を返すがサーバーが受理せず、30 秒のハンドシェイク期限でタイムアウト。ppp0 は生成されるが IPCP 未完了（IPv4 未割当）。
+- 証拠: pppd ログ（`debug logfile`）に `sent [LCP ConfReq id=0x1 ...]` / `rcvd [LCP ConfReq id=0x1 ...]` / `sent [LCP ConfAck id=0x1 ...]` の繰り返しと `Terminating on signal 15`。
+- 判定: 独立クライアント実接続は **FAIL**（製品の LCP 相互運用バグ）。TLS 接続成功と SSTP VPN 実通信成功を区別し、後者は未達。
+- 次: サーバー `lcp_negotiate` の LCP 状態機械を実クライアントで検証・修正（要調査）。
