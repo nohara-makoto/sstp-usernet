@@ -88,7 +88,17 @@ jobs:
       - name: Connect independent client and verify data path
         run: |
           set -e
-          sudo sstpc --ca-cert /tmp/cfg/test-ca.pem --user alice --password clientPass \
+          cat > /tmp/tls12.cnf <<'EOF'
+openssl_conf = openssl_init
+[openssl_init]
+ssl_conf = ssl_sect
+[ssl_sect]
+system_default = system_default_sect
+[system_default_sect]
+MinProtocol = TLSv1.2
+MaxProtocol = TLSv1.2
+EOF
+          sudo env OPENSSL_CONF=/tmp/tls12.cnf sstpc --ca-cert /tmp/cfg/test-ca.pem --user alice --password clientPass \
             --ipparam sstpc --tls-ext --log-stderr --log-level debug \
             --priv-user root --priv-group root --priv-dir /tmp \
             --host localhost "127.0.0.1:18443" -- \
