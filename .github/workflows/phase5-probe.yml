@@ -183,6 +183,15 @@ jobs:
       - name: Two-client internal communication
         run: |
           set -e
+          # Start both clients in this step (background jobs end with the step).
+          sudo env OPENSSL_CONF=/tmp/tls12.cnf sstpc --ca-cert /tmp/cfg/test-ca.pem --user alice --password clientPass \
+            --ipparam sstpc1 --tls-ext --log-stderr --log-level debug \
+            --priv-user root --priv-group root --priv-dir /tmp \
+            --host localhost "127.0.0.1:18443" -- \
+            noauth nobsdcomp nodeflate nopcomp noaccomp unit 0 \
+            debug logfile /tmp/pppd1.log \
+            >/tmp/sstpc1.log 2>&1 &
+          ALICE_PID=$!
           sudo env OPENSSL_CONF=/tmp/tls12.cnf sstpc --ca-cert /tmp/cfg/test-ca.pem --user bob --password clientPass2 \
             --ipparam sstpc2 --tls-ext --log-stderr --log-level debug \
             --priv-user root --priv-group root --priv-dir /tmp \
@@ -193,16 +202,18 @@ jobs:
           BOB_PID=$!
           ok=0
           for _ in $(seq 1 60); do
-            if ip -4 addr show ppp1 2>/dev/null | grep -q 'inet 10.100.0.'; then ok=1; break; fi
+            if ip -4 addr show ppp0 2>/dev/null | grep -q 'inet 10.100.0.' \
+               && ip -4 addr show ppp1 2>/dev/null | grep -q 'inet 10.100.0.'; then ok=1; break; fi
             sleep 0.5
           done
-          echo "--- ip addr ppp1 ---"; ip addr show ppp1 || true
+          echo "--- ppp0 ---"; ip addr show ppp0 || true
+          echo "--- ppp1 ---"; ip addr show ppp1 || true
           if [ "$ok" != 1 ]; then
-            echo "FAIL: bob ppp1 has no IPv4"
+            echo "FAIL: two clients did not both get IPv4"
+            echo "--- sstpc1.log ---"; cat /tmp/sstpc1.log || true
             echo "--- sstpc2.log ---"; cat /tmp/sstpc2.log || true
+            echo "--- pppd1.log ---"; cat /tmp/pppd1.log || true
             echo "--- pppd2.log ---"; cat /tmp/pppd2.log || true
-            echo "--- ip addr ---"; ip -4 addr show | grep -E 'ppp|inet 10.100' || true
-            echo "--- server log ---"; docker logs sstp-ci 2>&1 | tail -20 || true
             exit 1
           fi
           # Route Bob's VPN address via Alice's ppp0 so Alice can reach him.
@@ -210,7 +221,7 @@ jobs:
           echo "=== Alice -> Bob internal ping (10.100.0.101) ==="
           ping -c1 -W2 10.100.0.101
           echo "PASS: two-client internal communication"
-          sudo kill "$BOB_PID" 2>/dev/null || true
+          sudo kill "$ALICE_PID" "$BOB_PID" 2>/dev/null || true
       - name: Cleanup
         if: always()
         run: |
