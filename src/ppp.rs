@@ -340,7 +340,9 @@ pub fn build_chap_success(id: u8, auth_response: &[u8; 20], message: &str) -> Ve
         .map(|b| format!("{b:02X}"))
         .collect::<String>();
     let msg = if message.is_empty() {
-        format!("S={hex} ")
+        // RFC 2759 §5.2: Success is exactly "S=<40 hex>". A trailing space
+        // makes real peers (pppd) reject it as a malformed MS-CHAPv2 Success.
+        format!("S={hex}")
     } else {
         format!("S={hex} M={message}")
     };
