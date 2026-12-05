@@ -5,7 +5,7 @@
 状態: **PASS**（実行して合格）/ **FAIL**（実行して不合格）/ **PENDING**（未実装・未実行）/
 **BLOCKED**（環境・外部条件で実行不可）。PASS には試験方法と根拠を残す。
 
-- 最終更新：2026-12-05（Phase 7a-3a 完了：TLS世代管理と証明書更新の最終品質保証。次は Phase7a-3b。引き継ぎは docs/HANDOFF.md）
+- 最終更新：2026-12-05（Phase 7a-3b 完了：CLI・初期設定・設定検証の品質保証。次は Phase7a-3c。引き継ぎは docs/HANDOFF.md）
 
 ## フェーズ合格条件
 
@@ -42,13 +42,13 @@
 | T16 | Ping Socket不可模擬で auto=警告+無効化, enabled=起動エラー, disabled=非生成 | **PASS** | `auto_mode_external_icmp_no_pseudo_reply_session_alive`, `disabled_mode_no_icmp_and_session_alive`, `enabled_mode_errors_without_ping_socket`, `external_access_false_starts_without_ping`。 |
 | T17 | 非root・全Cap剥奪で Ping Socket 許可/不許可を実試験 | **BLOCKED**（許可側） | 不許可側は本環境で auto/disabled/enabled を実測。許可側（実 Ping Socket）は環境 BLOCKED。 |
 | T18 | RFC2759 §9.2 `clientPass` NTハッシュ = 44ebba8d...89ae、UTF-16LE等 | **PASS** | `auth::tests::rfc2759_9_2_clientpass` 他（サロゲートペア・前後空白保持・空/NUL拒否・ユーザー名非依存） |
-| T19 | hash-password をPTYで、非表示/二度入力/TOML/認証連携 | **PASS**（機能面） | `script` PTY で TOML 断片と T18 ハッシュ一致、不一致 exit=1・TOML非出力、不正名 exit=2。無エコー表示は rpassword 依存 |
-| T20 | check-config 正常受理/重複・無効拒否、秘密非出力 | **PASS** | config/users 単体テスト＋check-config CLI（欠損/引数不足で非ゼロ）。ソケット非生成・秘密非出力 |
+| T19 | hash-password をPTYで、非表示/二度入力/TOML/認証連携 | **PASS**（自動PTY） | `tests/cli_pty.rs::hash_password_pty_happy`（実バイナリPTY・非表示・TOML・生成NTハッシュが実MS-CHAPv2検証通過）、`hash_password_rejects_bad_inputs`（不一致/無効名exit2/TTYなし非ゼロ）、`hash_password_too_long_rejected`。秘密非出力 |
+| T20 | check-config 正常受理/重複・無効拒否、秘密非出力 | **PASS** | `check_config_rejects_bad_users`（正常受理・重複IP・不正nt_hash拒否・秘密非出力）、`config_rejects_bad_virtual_ips`（unspecified/multicast/broadcast/loopback仮想IP・pool禁止範囲拒否）。ソケット非生成 |
 | T21 | Windows標準SSTPでCLI生成認証、誤パスワード拒否、変更後失効 | BLOCKED | Windows実機なし |
-| T22 | init 全既定+必須のみで完全生成、既定一致、秘密非表示 | **PASS** | PTY で既定＋alice/clientPass → 5ファイル生成・check-config OK・秘密非表示・ネットワーク非使用 |
-| T23 | init 出力先既存/空/リンク/書込不可/途中失敗/取消で安全終了 | **PENDING**（部分PASS） | 既存dir拒否・既存ファイル不変・最小権限は PASS。残：書込不可/取消/中断/途中I/O失敗 |
-| T24 | testモードCA/サーバー証明書 別鍵・SAN・EKU・期間・連鎖 | **PENDING**（部分PASS） | 別鍵・鍵一致・SAN/ServerAuth EKU/有効期間・通常検証クライアント・実リーフCrypto Bindingは確認。残：未信頼CA/名前不一致/期限切れの各拒否と実クライアントでのA/B分離 |
-| T25 | existingモード 有効PEM読込/コピー/元不変/秘密最小権限 | **PASS** | `existing_mode_copies_pair`。元不変・0600 |
+| T22 | init 全既定+必須のみで完全生成、既定一致、秘密非表示 | **PASS**（自動PTY） | `init_defaults_pty`（実バイナリPTY・空Enterで5ファイル生成・dir0700/secret0600/公開0644・check-config OK・生成nt_hashが実認証で有効・秘密非表示） |
+| T23 | init 出力先既存/空/リンク/書込不可/途中失敗/取消で安全終了 | **PASS（主要部）** | `init_rejects_existing_and_no_tty`（既存dir拒否・既存ファイル不変・TTYなし非ゼロ・dir未作成）。EOF無限ループを本体修正（`ask!`でEOF拒否）。残：書込不可/取消/途中I/O失敗は PENDING |
+| T24 | testモードCA/サーバー証明書 別鍵・SAN・EKU・期間・連鎖 | **PASS（主要部）** | `tls_test_mode_chain_and_handshake`（CA秘密鍵非出力・SAN localhost・ServerAuth EKU・有効期間・鍵一致・**生成CA信頼で実TLS成功・未信頼/名前不一致で失敗**）。残：実クライアントA/B分離の完全版は PENDING |
+| T25 | existingモード 有効PEM読込/コピー/元不変/秘密最小権限 | **PASS** | `init_existing_mode_copies_pair`（実バイナリPTY・正常コピー・元不変・秘密鍵0600・test-ca非生成） |
 | T26 | 生成構成でWindows接続、既存信頼CA必須、テストCA結果記録 | BLOCKED | Windows実機なし |
 | T27 | 証明書A→B更新で新規=B, 既存=A継続, Crypto Binding分離, 再開拒否 | **PASS**（R08c-2＋7a-3a） | `tls_generation_a_to_b_live`（新規=B, stale CB は実クローズ拒否）、`established_session_survives_reload_with_tcp_udp`（**実 UDP/TCP 中継継続**）、`reload_during_ppp_auth_binds_crypto_to_a`（認証中更新→A で CB 成功）。再開無効・0-RTT 無効は `tls` 単体。 |
 | T28 | 証明書のみ/鍵のみ/不一致/破損/消失/サイズ/期限/名前/途中 で旧世代維持 | **PASS**（R08c-2＋7a-3a） | `one_sided_and_missing_reloads_keep_old_then_recover`（cert/key 片側・鍵消失・不一致で旧維持→回復）、`invalid_reload_keeps_old_then_recovers`（破損鍵）。期限切れ/未有効・名前不一致・サイズ・鍵破損は `tls` 単体。 |
@@ -56,17 +56,18 @@
 | T30 | 有効組なし初回拒否, 期限切れで新規拒否, 更新後再接続, init/checkは監視非起動 | **PASS**（7a-3a） | `no_valid_pair_fails_initial_load`、`reload_keeps_old_on_expired_candidate`、`TlsGeneration::is_valid_at`（接続毎期限, serve が `is_valid_at` で新規拒否）、`reloader_ends_on_shutdown`。init/check-config は監視非起動（既存構造）。 |
 | T31 | scratch非root・全Cap剥奪・読取専用で外部PEM置換→新規接続反映 | BLOCKED | コンテナランタイムなし |
 
-## Phase 7a-3a の判定
+## Phase 7a-3b の判定
 
-- Phase 7a-3a は **完了**（TLS世代管理と証明書更新の最終品質保証）。
-  - **T27**: `established_session_survives_reload_with_tcp_udp`（A→B 更新で確立済みセッションの実 UDP/TCP 中継継続、新規=B）、`reload_during_ppp_auth_binds_crypto_to_a`（PPP 認証中に B 更新→A の leaf ハッシュで CB 成功）、`tls_generation_a_to_b_live`（新規=B, stale CB 拒否）。
-  - **T28**: `one_sided_and_missing_reloads_keep_old_then_recover`（cert/key 片側・鍵消失・不一致で旧維持→回復）、`invalid_reload_keeps_old_then_recovers`（破損鍵）、`tls` 単体（期限切れ/未有効/名前不一致/サイズ/鍵不一致）。
-  - **T29**: `rename_replacement_reload`、`symlink_switch_reload`（ローカル FS の Secret 相当リンク切替; 実 K8s は BLOCKED）、`tls::same_mtime_content_change_applies`（同一 mtime 内容変更検出）、`tls::no_change_cycles_no_regeneration`（変更なしで世代非増加）。
-  - **T30/監視品質**: `tls::no_valid_pair_fails_initial_load`、`tls::reload_keeps_old_on_expired_candidate`、`TlsGeneration::is_valid_at`（接続毎期限）、`tls::reloader_ends_on_shutdown`。init/check-config は監視非起動。
-  - **試験区分**: 単体（tls lib）／実 TLS 接続（tls_generation）／模擬 Secret（symlink）／実 K8s（BLOCKED）を区別。
-- T24: **PASS（主要部）**。T27/T28/T29: **PASS**。T30: **PASS（期限・初期拒否・監視非起動）**。T11: **PASS（smoke fuzz）**、coverage-guided fuzzing は **BLOCKED**。
+- Phase 7a-3b は **完了**（CLI・初期設定・設定検証の品質保証）。
+  - **T19**: `hash_password_pty_happy`（実バイナリPTY・非表示・二度入力・正しいTOML・生成NTハッシュが実MS-CHAPv2検証通過・秘密非出力）、`hash_password_rejects_bad_inputs`（不一致・無効名exit2・TTYなし非ゼロ）、`hash_password_too_long_rejected`。
+  - **T22/T23**: `init_defaults_pty`（空Enterで完全生成・7.1既定一致・dir0700/secret0600/公開0644・check-config OK・生成nt_hashが実認証で有効）、`init_rejects_existing_and_no_tty`（既存dir拒否・既存ファイル不変・TTYなし非ゼロ・dir未作成）。EOF無限ループを本体修正（`ask!`でEOF拒否）。
+  - **T24/T25**: `tls_test_mode_chain_and_handshake`（CA秘密鍵非出力・SAN・ServerAuth EKU・有効期間・鍵一致・生成CA信頼で実TLS成功・未信頼/名前不一致失敗）、`init_existing_mode_copies_pair`（正常コピー・元不変・秘密鍵0600・test-ca非生成）。
+  - **T20**: `check_config_rejects_bad_users`（正常受理・重複IP・不正nt_hash拒否・秘密非出力）、`config_rejects_bad_virtual_ips`（unspecified/multicast/broadcast/loopback仮想IP・pool禁止範囲拒否）。
+  - **本体修正（最小）**: init EOF拒否、config の server_ip/pool 特殊アドレス拒否、router 宛先 unspecified 拒否、`router_ab` をRAII所有へ。
+  - **試験区分**: 単体（config/users/tls）／実バイナリPTY（hash-password/init）／実TLS接続（生成CA）／実K8s（BLOCKED）を区別。
+- T19/T20/T22/T25: **PASS**。T23/T24: **PASS（主要部）**。T11: **PASS（smoke fuzz）**、coverage-guided fuzzing は **BLOCKED**。
 - T09 の残 PENDING: トキオタスク数の直接計測、ライタ書込停止の直接試験、回収未確認の決定的 fault。
-- T13/T17 の実外部疎通（実 Ping Socket）は **BLOCKED を維持**。次セッションは Phase 7a-3b（CLI・設定検証）。
+- T13/T17 の実外部疎通（実 Ping Socket）は **BLOCKED を維持**。次セッションは Phase 7a-3c（資源直接計測・長時間運転・TLS運用品質残修正）。
 
 ## 環境起因で恒常的に BLOCKED な項目
 

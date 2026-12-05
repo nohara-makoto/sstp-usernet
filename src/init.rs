@@ -270,10 +270,14 @@ pub fn run_interactive(output_dir: Option<PathBuf>) -> Result<GeneratedInfo, Str
             use std::io::Write;
             let _ = std::io::stdout().flush();
             line.clear();
-            stdin
+            let n = stdin
                 .lock()
                 .read_line(&mut line)
                 .map_err(|e| e.to_string())?;
+            if n == 0 {
+                // EOF (e.g. no TTY / closed stdin): reject instead of looping.
+                return Err("unexpected EOF".into());
+            }
             let t = line.trim();
             if t.is_empty() {
                 $default.to_string()

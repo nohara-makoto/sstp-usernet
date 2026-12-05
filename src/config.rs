@@ -407,7 +407,31 @@ fn validate_pool(
     if s == network || s == broadcast || e == network || e == broadcast {
         return Err("pool must not include the network or broadcast address".into());
     }
+    // Reject unspecified / multicast / loopback virtual addresses (RFC 1812
+    // §4.3.2.3/§4.3.2.8): a VPN tunnel address must be a unicast host.
+    if is_unspecified(server_ip) || is_multicast(server_ip) || is_loopback(server_ip) {
+        return Err("server_ip must be a unicast host address".into());
+    }
+    if is_unspecified(start)
+        || is_multicast(start)
+        || is_loopback(start)
+        || is_unspecified(end)
+        || is_multicast(end)
+        || is_loopback(end)
+    {
+        return Err("pool must be unicast host addresses".into());
+    }
     Ok(())
+}
+
+fn is_unspecified(ip: Ipv4Addr) -> bool {
+    u32::from(ip) == 0
+}
+fn is_multicast(ip: Ipv4Addr) -> bool {
+    (ip.octets()[0] & 0xf0) == 0xe0
+}
+fn is_loopback(ip: Ipv4Addr) -> bool {
+    ip.octets()[0] == 127
 }
 
 fn same_subnet(ip: Ipv4Addr, subnet: Ipv4Addr, prefix: u8) -> bool {

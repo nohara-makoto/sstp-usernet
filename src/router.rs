@@ -1307,10 +1307,14 @@ mod tests {
         assert!(rxb.try_recv().is_err());
     }
 
+    type Reg = crate::router::Registration;
+    #[allow(clippy::type_complexity)]
     fn router_ab() -> (
         Arc<Router>,
         mpsc::Receiver<Vec<u8>>,
         mpsc::Receiver<Vec<u8>>,
+        Reg,
+        Reg,
     ) {
         let router = router(true);
         let (txa, rxa) = mpsc::channel(64);
@@ -1321,15 +1325,14 @@ mod tests {
         let gb = router
             .register(2, B, 1400, 1400, txb, SessionGate::ready_for_test())
             .unwrap();
-        // Keep the registrations alive for the whole test (leak is fine here).
-        std::mem::forget(ga);
-        std::mem::forget(gb);
-        (router, rxa, rxb)
+        // Registrations are returned and bound by the caller (RAII): dropping
+        // them unregisters the sessions.
+        (router, rxa, rxb, ga, gb)
     }
 
     #[tokio::test]
     async fn special_source_and_dest_rejected() {
-        let (router, mut rxa, mut rxb) = router_ab();
+        let (router, mut rxa, mut rxb, _ga, _gb) = router_ab();
         // Multicast / broadcast / unspecified SOURCE.
         for src in [
             Ipv4Addr::new(224, 0, 0, 1),
@@ -1353,7 +1356,7 @@ mod tests {
 
     #[tokio::test]
     async fn icmp_error_rate_limited() {
-        let (router, mut rxa, _rxb) = router_ab();
+        let (router, mut rxa, _rxb, _ga, _gb) = router_ab();
         let mut delivered = 0;
         let mut last = Route::Dropped;
         for _ in 0..11 {
@@ -1390,7 +1393,7 @@ mod tests {
 
     #[tokio::test]
     async fn external_ttl_zero_and_one_relayed() {
-        let (router, mut rxa, _rxb) = router_ab();
+        let (router, mut rxa, _rxb, _ga, _gb) = router_ab();
         let ext = Ipv4Addr::new(8, 8, 8, 8);
         // External NAT uses a new OS socket: the original TTL is not a forwarding
         // TTL, so TTL 0/1 external packets are relayed (no ICMP error).

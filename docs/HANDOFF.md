@@ -1,7 +1,7 @@
 # sstp-usernet — 開発引き継ぎ文書 (HANDOFF)
 
 - 作成: 2026-12-04（第1開発セッション終了時）
-- 更新: 2026-12-05（Phase 7a-3a 完了。基準コミットは 85e69a2）
+- 更新: 2026-12-05（Phase 7a-3b 完了。基準コミットは 70cc743）
 - 対象: v0.1（`AGENTS.md`）。**v0.1 は未完了**。
 - 次: **Phase 7a-2（残存品質保証）から再開する。**（その後 Phase 5/6）
 - 状態: R08c-1 で SSTP/PPP 制御状態機械とデータパス安全を実装。R08c-1a で独立レビューを反映（RFC 1661 §5.8/§6.4、§4.6、RFC 1332/1877、MS-SSTP §2.2）。R08c-1b で交渉状態と結果の整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限を handshake のみに分離、AuthLimiter、per-session inbound MRU、TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。R08d で外部 ICMP Echo 中継を実装（実疎通は環境 BLOCKED）。R08d-1 で ICMP チェックサム検証・専用経路・外部 seq・`verify_icmp_reply`・絶対期限・try_send・起動前 resolve・範囲検証を修正。R08d-1a で Router Echo Code 確認とレート純粋関数を追加。Phase 7a-1 で ICMP 絶対期限・I/O エラー区別・再接続リーク試験を追加。Phase 7a-1b で Usernet 回収結果伝播（`JoinSet<bool>`）・Supervisor abort 後 join 確認・親子停止期限整合を実装。v0.1 は未完了。
@@ -66,7 +66,7 @@ Windows SSTP client
 - Phase 0/1 PoC: **PASS**（`phase0-selftest` 11/11, `phase1-poc` 3/3）。
 - MS-CHAPv2/MPPE/Crypto Binding: **PASS**（RFC 2759/3079, MS-SSTP ベクタ）。
 - TLS ホットリロード: **PASS**（世代交換・失敗維持・期限切れ新規拒否・**実 TCP/UDP 継続・認証中更新で A の CB・片側/消失/不一致・rename/symlink/同一mtime・監視品質**、T24/T27/T28/T29/T30）。
-- `init`/`check-config`/`hash-password`: **PASS**。
+- `init`/`check-config`/`hash-password`: **PASS（自動PTY）**（`tests/cli_pty.rs` 9件: hash-password 非表示/二度入力/TOML/実認証連携・不一致/無効名/TTYなし/長すぎ拒否、init 既定生成/権限/既存dir拒否/TTYなし/existing mode、check-config 重複IP/不正nt_hash/特殊仮想IP拒否、TLS生成CA実ハンドシェイク）。
 - SSTP HTTP/パケット: **PASS**（独立固定バイト列試験あり）。
 - PPP LCP/IPCP/CHAP: **PASS**。
 - 仮想ルーター（内部 L3・双方向 MRU）: **PASS**（router 単体＋2セッション実転送 `router_integration`、`tests/mru_mtu.rs`）。**Phase 7a-2a**: TTL 満了→Time Exceeded、DF+宛先 recv_mru 超過→Frag Needed、非DF超過ドロップ、エラー応答抑止、送信元 gate 検査（router 単体7件）。
@@ -93,7 +93,7 @@ R07a〜R08b-2a で解決済みの項目は §2・§3 に反映済み。ここに
 - **外部 ICMP Echo**: 実装完了（R08d・R08d-1）。実外部 Echo Reply の中継は環境 BLOCKED（`ping_group_range` 空）。`auto`/`enabled`/`disabled`・`external_access=false`・レート/同時上限・絶対期限・擬似成功禁止・ICMP 検証を試験。
 - **write/flush 期限・異常終了通知**: 部分。`WRITE_TIMEOUT`（10s）と writer 完了監視（`AbortOnDrop`）は実装済。個別の write/flush タイムアウト種別と異常終了の明示通知、ライタ書込停止の直接試験は未整備。
 - **全タスク終了の厳密検証**: 構造的担保＋fault-injection で主要異常を実証済。残：トキオタスク数の直接計測、Manager 子回収未確認の伝播、Supervisor `abort_all` 後の join 確認（§9）。
-- **ICMP エラー生成（TTL/MTU/DF）**: v0.1 は破棄のみ。規格準拠の ICMP エラー返送は未実装（§9-7、AGENTS §6.2 の未達条件として残す）。
+- **ICMP エラー生成（TTL/MTU/DF）**: **実装済み（Phase 7a-2a）**。ピア転送で TTL 満了→Time Exceeded(11/0)、DF+宛先 recv_mru 超過→Frag Needed(3/4, Next-Hop MTU)。元ヘッダ+8B 引用・チェックサム・宛先 recv_mru 制限・レート制限(10/秒)・エラー応答抑止。ローカル宛ては非エラー、外部 NAT は偽エラー非生成。
 
 ### Phase 7a-1b 完了と残課題（2026-12-05）
 
@@ -152,6 +152,17 @@ R07a〜R08b-2a で解決済みの項目は §2・§3 に反映済み。ここに
 - 実測: host/musl `cargo test` ok（lib 153 + tls_generation 8 + fuzz_smoke 7 + fault_injection 9）、musl fault-injection 9 ok、clippy -D warnings（default/feature）、fmt、musl static-pie no PT_INTERP/DT_NEEDED、**7,429,600 bytes sha256 d664d820…5ca（7a-2b と同一: test-only 変更のため本番バイナリ不変）**、phase0 11/11・phase1 3/3。
 - **残課題（次工程 Phase 7a-3b へ引き継ぎ）**: 実 Kubernetes クラスタ試験（BLOCKED）、本来の coverage-guided fuzzing（BLOCKED）、実 Ping Socket 疎通（BLOCKED）、TLS 残試験（実クライアント A/B 分離の完全版）、OCI 化、長時間運転、トキオタスク数直接計測・ライタ書込停止の直接試験、回収未確認の決定的 fault、T13/T17 実外部疎通、Phase 5/6、CLI 本体改修（次工程）。
 
+### Phase 7a-3b 完了（CLI・初期設定・設定検証の品質保証、2026-12-05）
+
+- **hash-password（T19, `tests/cli_pty.rs`）**: 実バイナリPTY（`script`）で `hash_password_pty_happy`（非表示・二度入力・正しいTOML・生成NTハッシュが実MS-CHAPv2検証通過・秘密非出力）、`hash_password_rejects_bad_inputs`（不一致・無効名exit2・TTYなし非ゼロ）、`hash_password_too_long_rejected`。
+- **init（T22/T23）**: `init_defaults_pty`（空Enterで完全生成・7.1既定一致・dir0700/secret0600/公開0644・check-config OK・生成nt_hashが実認証で有効）、`init_rejects_existing_and_no_tty`（既存dir拒否・既存ファイル不変・TTYなし非ゼロ・dir未作成）、`init_existing_mode_copies_pair`（T25）。
+- **TLS生成（T24, `tls_test_mode_chain_and_handshake`）**: CA秘密鍵非出力・SAN localhost・ServerAuth EKU・有効期間・鍵一致・**生成CA信頼で実TLSハンドシェイク成功・未信頼/名前不一致で失敗**（証明書検証は無効化しない）。
+- **check-config/設定境界（T20）**: `check_config_rejects_bad_users`（正常受理・重複IP・不正nt_hash拒否・秘密非出力）、`config_rejects_bad_virtual_ips`（unspecified/multicast/broadcast/loopback仮想IP・pool禁止範囲拒否）。
+- **本体修正（最小）**: `src/init.rs` の `ask!` でEOF（read_line=0）をErrで拒否（無限ループ防止）。`src/config.rs` に server_ip/pool の unspecified/multicast/loopback 拒否。`src/router.rs` の宛先 unspecified 拒否追加、`router_ab` 試験ヘルパーを `mem::forget` から通常のRAII所有へ修正。HANDOFF の TTL/MTU/DF 未実装という古い記述を訂正。
+- **試験区分**: 単体（config/users/tls）／実バイナリPTY（hash-password/init）／実TLS接続（生成CA）／実K8s（BLOCKED）を区別。
+- 実測: host/musl `cargo test` ok（lib 153 + cli_pty 9 + tls_generation 8 + fuzz_smoke 7 + fault_injection 9）、musl fault-injection 9 ok、clippy -D warnings（default/feature）、fmt、musl static-pie no PT_INTERP/DT_NEEDED、7,429,600 bytes sha256 20830fee…fb6、phase0 11/11・phase1 3/3。
+- **残課題（次工程 Phase 7a-3c へ引き継ぎ）**: 実 Kubernetes クラスタ試験（BLOCKED）、本来の coverage-guided fuzzing（BLOCKED）、実 Ping Socket 疎通（BLOCKED）、TLS 残試験、OCI 化、長時間運転、トキオタスク数直接計測・ライタ書込停止の直接試験、回収未確認の決定的 fault、T13/T17 実外部疎通、Phase 5/6、資源直接計測・TLS運用品質残修正（次工程）。
+
 ## 5. 失敗した実装と教訓（UDP フローテーブル）
 
 ### UDP フローテーブル版の回帰（第1セッション）
@@ -203,7 +214,7 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 - 形式: ELF 64-bit LSB pie executable, static-pie linked, stripped
 - PT_INTERP: なし / DT_NEEDED: なし
 - `phase0-selftest` 11/11・`phase1-poc` 3/3 PASS
-- 直近の基準 SHA: Phase 7a-2a `b61b6489…1fff` / Phase 7a-1d `410635e7…a566` / Phase 7a-1c `f568d9b9…2535`
+- 直近の基準 SHA: Phase 7a-3a `d664d820…5ca` / Phase 7a-2a `b61b6489…1fff` / Phase 7a-1d `410635e7…a566`
 
 ## 7. 参照先
 
@@ -216,7 +227,7 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 
 ## 8. 次セッションの作業順序
 
-各作業は合格条件を満たすまで次へ進まない。未達は PENDING/BLOCKED として `docs/TEST_MATRIX.md` に記録。T07/T09/T10 は全体を PASS に変更しない（部分PASSのまま、全条件充足時のみ更新）。**第3セッションで完了した R08a/R08b-1/R08b-2/R08b-2a と第4/5セッションで完了した R08c-1/1a/1b/R08c-2/R08c-2a/R08c-2a-1/R08d/Phase 7a-1b/Phase 7a-1c/Phase 7a-1d/Phase 7a-2a/Phase 7a-2b/Phase 7a-3a は再掲しない**（§3 参照）。
+各作業は合格条件を満たすまで次へ進まない。未達は PENDING/BLOCKED として `docs/TEST_MATRIX.md` に記録。T07/T09/T10 は全体を PASS に変更しない（部分PASSのまま、全条件充足時のみ更新）。**第3セッションで完了した R08a/R08b-1/R08b-2/R08b-2a と第4/5セッションで完了した R08c-1/1a/1b/R08c-2/R08c-2a/R08c-2a-1/R08d/Phase 7a-1b/Phase 7a-1c/Phase 7a-1d/Phase 7a-2a/Phase 7a-2b/Phase 7a-3a/Phase 7a-3b は再掲しない**（§3 参照）。
 
 - **Phase 5/6: 独立SSTPクライアント・Windows 実機（先行）**
   - Phase 5a（独立クライアント実接続）は本環境で **BLOCKED**（sstpc 未導入・pppd 実行不可・ppp モジュール/`/dev/ppp` 無し・root 不可）。`docs/PHASE5.md` に再現コマンドと段階別結果を記録。root での sstpc 実接続と Windows 実機（Phase 6）を待つ。
@@ -232,7 +243,7 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 4. **TCP/UDP 通信稼働中の基盤故障注入**: 確立・通信中のセッションへ base 故障を注入し、該当セッション資源回収と他セッション継続を確認する（現状は確立直後の注入が中心）。
 5. **PPP writer の書込停止とタスク数の直接計測**: ライタ書込停止の直接試験、トキオタスク数の直接計測。
 6. **connect timeout 実試験と BLOCKED 早期 return の区別**: `connect_timeout_releases_permit` は実 timeout 成立と BLOCKED 早期 return を区別して記録（現状は timeout 成立時のみ PASS、不成立時は BLOCKED return）。
-7. **AGENTS.md §6.2 の TTL/MTU/DF に関する ICMP エラー処理**: TTL 満了・MTU 超過・DF 付きパケットの ICMP エラー返送は未実装（v0.1 は破棄のみ）。独断で対象外に変更せず未達条件として残す。
+7. ~~**AGENTS.md §6.2 の TTL/MTU/DF に関する ICMP エラー処理**~~: **Phase 7a-2a で実装済み**（Time Exceeded / Frag Needed, Next-Hop MTU, レート制限, エラー応答抑止）。
 
 （第2セッションのレビュー項目 1〜4・6・8・9 と第3の 5(a)(b)・6 は R08a/R08b-1/R08b-2/R08b-2a で解決済み。詳細は §3・§8 と `docs/TEST_MATRIX.md` を参照。）
 
@@ -246,6 +257,8 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 
 **Phase 7a-3a で解決（第10回レビュー）**: TLS 世代管理の最終品質保証（T27 実 TCP/UDP 継続・認証中更新で A の CB、T28 片側/消失/不一致、T29 rename/symlink/同一mtime/非増加、T30 期限・監視終了）。実 K8s・本来の fuzzing・実 Ping Socket は BLOCKED。CLI 本体改修・OCI 化・長時間運転・直接資源計測は Phase 7a-3b 以降へ引き継ぐ。
 
+**Phase 7a-3b で解決（第11回レビュー）**: CLI・初期設定・設定検証の品質保証（T19 hash-password PTY、T22/T23 init、T24/T25 TLS生成、T20 check-config/設定境界）。init EOF無限ループ修正、config特殊仮想IP拒否、router 宛先 unspecified 拒否、`router_ab` RAII修正、HANDOFF の TTL/MTU/DF 古い記述訂正。実 K8s・本来の fuzzing・実 Ping Socket は BLOCKED。OCI 化・長時間運転・直接資源計測・TLS運用品質残修正は Phase 7a-3c へ引き継ぐ。
+
 ## 10. 環境起因で恒常的に BLOCKED な項目
 
 - Windows 標準 SSTP クライアント相互運用（Windows 実機なし）。
@@ -255,4 +268,4 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 
 ---
 
-**次工程は Phase 7a-2（残存品質保証）。Phase 5/6（独立クライアント実接続・Windows 実機）は環境 BLOCKED。v0.1 は未完了。**
+**次工程は Phase 7a-3c（資源直接計測・長時間運転・TLS運用品質残修正）。Phase 5/6（独立クライアント実接続・Windows 実機）は環境 BLOCKED。v0.1 は未完了。**
