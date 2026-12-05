@@ -93,6 +93,16 @@ impl AuthLimiter {
     pub fn try_begin(self: &Arc<Self>, username: &str) -> Option<AttemptGuard> {
         let now = Instant::now();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Reclaim inactive, expired entries so a bounded table cannot be held
+        // hostage by stale (e.g. unknown-user) records.
+        g.users.retain(|_, us| {
+            if us.pending > 0 {
+                return true;
+            }
+            let lockout_expired = us.lockout_until.map(|lu| now >= lu).unwrap_or(false);
+            let window_expired = now.duration_since(us.window_start) > self.lockout;
+            !lockout_expired && !window_expired
+        });
         if now.duration_since(g.global_window) > self.lockout {
             g.global_failures = 0;
             g.global_window = now;
@@ -108,7 +118,8 @@ impl AuthLimiter {
             }
             let expired = now.duration_since(us.window_start) > self.lockout;
             let failures = if expired { 0 } else { us.failures };
-            if failures >= self.max_attempts {
+            // Per-user limit counts failures plus in-flight (pending) attempts.
+            if failures.saturating_add(us.pending) >= self.max_attempts {
                 return None;
             }
         } else if g.users.len() >= self.max_tracked {
@@ -160,7 +171,15 @@ impl Drop for AttemptGuard {
                 .or_insert_with(|| UserState::new(now));
             e.pending = e.pending.saturating_sub(1);
             match outcome {
-                Outcome::Success => remove = true,
+                Outcome::Success => {
+                    // Reset failures, but keep the entry while other attempts
+                    // for this user are still in flight.
+                    if e.pending == 0 {
+                        remove = true;
+                    } else {
+                        e.failures = 0;
+                    }
+                }
                 Outcome::Failure => {
                     if now.duration_since(e.window_start) > lockout {
                         e.failures = 0;
@@ -172,7 +191,7 @@ impl Drop for AttemptGuard {
                     }
                 }
                 Outcome::Pending => {
-                    // Cancelled before an outcome: drop a now-empty entry.
+                    // Cancelled before an outcome: drop only a fully idle entry.
                     remove = e.failures == 0 && e.pending == 0 && e.lockout_until.is_none();
                 }
             }
@@ -238,6 +257,59 @@ mod tests {
         assert!(l.try_begin("c").is_none());
         drop(g1);
         drop(g2);
+    }
+
+    #[test]
+    fn per_user_limit_counts_pending() {
+        let l = AuthLimiter::new(2, Duration::from_secs(60), 1000, 1024);
+        let g1 = l.try_begin("a").unwrap(); // pending 1
+        let g2 = l.try_begin("a").unwrap(); // failures 0 + pending 1 < 2 -> ok, pending 2
+                                            // failures 0 + pending 2 >= 2 -> reject.
+        assert!(
+            l.try_begin("a").is_none(),
+            "pending attempts count toward the limit"
+        );
+        drop(g1);
+        drop(g2);
+    }
+
+    #[test]
+    fn success_with_pending_keeps_entry() {
+        let l = AuthLimiter::new(2, Duration::from_secs(60), 1000, 1024);
+        let g1 = l.try_begin("a").unwrap(); // pending 1
+        let g2 = l.try_begin("a").unwrap(); // pending 2
+        g1.success(); // one still pending -> entry kept, failures reset
+                      // pending (g2) = 1; a new attempt is allowed (0 + 1 < 2).
+        let g3 = l.try_begin("a").unwrap();
+        // pending (g2,g3) = 2; a further attempt must be rejected.
+        assert!(
+            l.try_begin("a").is_none(),
+            "entry must persist while a reservation is in flight"
+        );
+        drop(g2);
+        drop(g3);
+    }
+
+    #[test]
+    fn lockout_reclaimed_after_expiry() {
+        let l = AuthLimiter::new(1, Duration::from_millis(200), 1000, 1024);
+        l.try_begin("a").unwrap().failure(); // locked
+        assert!(l.try_begin("a").is_none());
+        std::thread::sleep(Duration::from_millis(300));
+        // Lockout expired: the inactive entry is reclaimed and the user may retry.
+        assert!(l.try_begin("a").is_some(), "expired lockout is reclaimed");
+    }
+
+    #[test]
+    fn global_window_recovers() {
+        let l = AuthLimiter::new(100, Duration::from_millis(200), 1, 1024);
+        l.try_begin("a").unwrap().failure(); // global limit reached
+        assert!(l.try_begin("fresh").is_none());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            l.try_begin("fresh").is_some(),
+            "global window recovers after expiry"
+        );
     }
 
     #[test]

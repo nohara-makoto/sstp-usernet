@@ -366,10 +366,10 @@ async fn handle_connection(
     limiter: Arc<crate::auth_limit::AuthLimiter>,
 ) {
     let deadline = Instant::now() + Duration::from_secs(cfg.raw.limits.handshake_timeout_sec);
-    // Absolute handshake deadline: the whole handshake (TLS + HTTP + SSTP + PPP,
-    // including every write) is bounded by `deadline`, so a pile-up of per-write
-    // timeouts can never exceed it.
-    match timeout_at(
+    // Absolute HANDSHAKE deadline: only TLS + HTTP + SSTP + PPP/CHAP/CB/IPCP are
+    // bounded by `deadline` (so a pile-up of per-write timeouts can never exceed
+    // it). The established session (run_session) is NOT bounded by it.
+    let established = match timeout_at(
         deadline,
         connection(
             tcp,
@@ -388,9 +388,47 @@ async fn handle_connection(
     )
     .await
     {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => tracing::debug!("connection ended: {e}"),
-        Err(()) => tracing::debug!("handshake deadline exceeded"),
+        Ok(Ok(session)) => session,
+        Ok(Err(e)) => {
+            tracing::debug!("connection ended: {e}");
+            return;
+        }
+        Err(()) => {
+            tracing::debug!("handshake deadline exceeded");
+            return;
+        }
+    };
+    // Established session: no handshake deadline applies here.
+    if let Err(e) = established.run().await {
+        tracing::debug!("session ended: {e}");
+    }
+}
+
+/// An established (authenticated + Crypto Binding + IPCP) session, ready to run.
+struct EstablishedSession {
+    tls: tokio_rustls::server::TlsStream<TcpStream>,
+    buf: Vec<u8>,
+    router: Arc<crate::router::Router>,
+    reservation: crate::session::Reservation,
+    gate: crate::session::SessionGate,
+    mru: MruSet,
+    cfg: ResolvedConfig,
+    notify: Arc<Notify>,
+}
+
+impl EstablishedSession {
+    async fn run(self) -> Result<(), String> {
+        run_session(
+            self.tls,
+            self.buf,
+            self.router,
+            self.reservation,
+            self.gate,
+            self.mru,
+            &self.cfg,
+            self.notify,
+        )
+        .await
     }
 }
 
@@ -409,7 +447,7 @@ async fn connection(
     closing: Arc<AtomicBool>,
     notify: Arc<Notify>,
     limiter: Arc<crate::auth_limit::AuthLimiter>,
-) -> Result<(), String> {
+) -> Result<EstablishedSession, String> {
     let mut state = State::ReadingHttp;
 
     // TLS: per-connection immutable generation; reject new if expired.
@@ -491,7 +529,16 @@ async fn connection(
     drop(unauth_permit);
     state = State::Open;
     let _ = state;
-    run_session(tls, buf, router, reservation, gate, mru, cfg, notify).await
+    Ok(EstablishedSession {
+        tls,
+        buf,
+        router,
+        reservation,
+        gate,
+        mru,
+        cfg: cfg.clone(),
+        notify,
+    })
 }
 
 /// Established session: register with the router and forward IPv4 frames.
@@ -568,7 +615,7 @@ async fn run_session(
     let mut nat_fatal = nat.as_ref().map(|n| n.fatal_receiver());
     // The router enforces this session's advertised receive MRU (peer_recv_mru)
     // on every packet delivered to it.
-    let reg = router.register(sid, ip, mru.peer_recv_mru, ppp_tx)?;
+    let reg = router.register(sid, ip, mru.peer_recv_mru, mru.local_recv_mru, ppp_tx)?;
     // run_session -> writer: fully built SSTP frames (data or control).
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(64);
     let (mut rh, mut wh) = tokio::io::split(tls);
@@ -1045,24 +1092,21 @@ async fn ppp_negotiate(
             return Err("authentication locked".into());
         }
     };
-    // Verify the user (unknown users fail uniformly, without leaking existence).
-    let verified = (|| -> Result<bool, String> {
-        let user = match users.users.get(&username) {
-            Some(u) if u.enabled => u,
-            _ => return Ok(false),
-        };
-        let nt_hash = crate::auth::parse_nt_hash(&user.nt_hash)?;
-        let peer_challenge: [u8; 16] = cr.value[0..16].try_into().unwrap();
-        let mut nt_response = [0u8; 24];
-        nt_response.copy_from_slice(&cr.value[24..48]);
-        let challenge =
-            crate::mschapv2::challenge_hash(&peer_challenge, &server_challenge, &username);
-        Ok(crate::mschapv2::verify_nt_response(
-            &nt_hash,
-            &challenge,
-            &nt_response,
-        ))
-    })()?;
+    // Verify the user. Unknown/disabled users run the SAME MD4/DES work with a
+    // dummy hash so the response time does not reveal whether the user exists
+    // (timing side-channel suppression, best effort).
+    let known = matches!(users.users.get(&username), Some(u) if u.enabled);
+    let nt_hash = users
+        .users
+        .get(&username)
+        .filter(|u| u.enabled)
+        .and_then(|u| crate::auth::parse_nt_hash(&u.nt_hash).ok())
+        .unwrap_or([0u8; 16]);
+    let peer_challenge: [u8; 16] = cr.value[0..16].try_into().unwrap();
+    let mut nt_response = [0u8; 24];
+    nt_response.copy_from_slice(&cr.value[24..48]);
+    let challenge = crate::mschapv2::challenge_hash(&peer_challenge, &server_challenge, &username);
+    let verified = known && crate::mschapv2::verify_nt_response(&nt_hash, &challenge, &nt_response);
     if !verified {
         guard.failure();
         // Uniform MS-CHAPv2 Failure (E=691, retry allowed) for wrong password or

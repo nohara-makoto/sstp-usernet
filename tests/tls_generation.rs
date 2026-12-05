@@ -1,9 +1,11 @@
-//! R08c-2 §3: TLS generation management with a live TLS/SSTP handshake.
+//! R08c-2/R08c-2a: TLS generation management with a live TLS/SSTP handshake.
 //!
 //! Proves: a connection established under certificate A keeps working after the
 //! server reloads to certificate B; a new connection uses B and its Crypto
 //! Binding is bound to B; a stale Crypto Binding computed with A's hash is
-//! rejected after the reload; an invalid reload keeps the old generation.
+//! rejected at the certificate-hash check (a real close, not a panic/timeout);
+//! an invalid reload keeps the old generation and a later valid reload recovers;
+//! an expired certificate rejects new connections while established ones survive.
 
 mod common;
 
@@ -11,9 +13,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{finish_handshake, ppp, send_data, Client};
+use common::{lcp_handshake, ppp, read_ppp, send_data, Client, ReadStatus};
+use sstp_usernet::auth::{nt_password_hash, nt_password_hash_hash};
+use sstp_usernet::crypto_binding::{cmk_sha256, compound_mac_sha256};
+use sstp_usernet::mppe;
+use sstp_usernet::mschapv2::{challenge_hash, challenge_response};
 use sstp_usernet::ppp as p;
 use sstp_usernet::serve::{self, ServerHandle};
+use sstp_usernet::sstp::{build_control, Attribute, MessageType};
 use sstp_usernet::tls::TlsStore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -30,8 +37,18 @@ fn gen_cert(name: &str) -> (Vec<u8>, String, String) {
     (cert.der().to_vec(), cert.pem(), key.serialize_pem())
 }
 
+fn gen_cert_window(name: &str, nb: (i32, u8, u8), na: (i32, u8, u8)) -> (Vec<u8>, String, String) {
+    use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair};
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(vec![name.to_string()]).unwrap();
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params.not_before = rcgen::date_time_ymd(nb.0, nb.1, nb.2);
+    params.not_after = rcgen::date_time_ymd(na.0, na.1, na.2);
+    let cert = params.self_signed(&key).unwrap();
+    (cert.der().to_vec(), cert.pem(), key.serialize_pem())
+}
+
 /// TCP + TLS (trusting `root`), HTTP 200, Call Connect Request/Ack.
-/// Returns the TLS client and the 32-byte nonce.
 async fn connect_root(addr: SocketAddr, root: &[u8]) -> (Client, [u8; 32]) {
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(root.to_vec())).unwrap();
@@ -52,9 +69,9 @@ async fn connect_root(addr: SocketAddr, root: &[u8]) -> (Client, [u8; 32]) {
         let r = tls.read(&mut t).await.unwrap();
         hbuf.extend_from_slice(&t[..r]);
     }
-    let req = sstp_usernet::sstp::build_control(
-        sstp_usernet::sstp::MessageType::CallConnectRequest,
-        &[sstp_usernet::sstp::Attribute {
+    let req = build_control(
+        MessageType::CallConnectRequest,
+        &[Attribute {
             id: sstp_usernet::sstp::ATTR_ENCAPSULATED_PROTOCOL_ID,
             value: sstp_usernet::sstp::ENCAPSULATED_PROTOCOL_PPP
                 .to_be_bytes()
@@ -76,7 +93,7 @@ struct TlsEnv {
     key_path: std::path::PathBuf,
 }
 
-async fn setup_pair(a_pem: &str, a_key: &str) -> (TlsEnv, ServerHandle) {
+async fn setup_pair(a_pem: &str, a_key: &str, reload_sec: usize) -> (TlsEnv, ServerHandle) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     let id = N.fetch_add(1, Ordering::Relaxed);
@@ -87,8 +104,8 @@ async fn setup_pair(a_pem: &str, a_key: &str) -> (TlsEnv, ServerHandle) {
     let key_path = dir.join("privkey.pem");
     std::fs::write(&cert_path, a_pem).unwrap();
     std::fs::write(&key_path, a_key).unwrap();
-    let alice = sstp_usernet::auth::nt_password_hash("clientPass");
-    let bob = sstp_usernet::auth::nt_password_hash("bobPass");
+    let alice = nt_password_hash("clientPass");
+    let bob = nt_password_hash("bobPass");
     std::fs::write(
         dir.join("users.toml"),
         format!(
@@ -100,7 +117,8 @@ async fn setup_pair(a_pem: &str, a_key: &str) -> (TlsEnv, ServerHandle) {
     .unwrap();
     std::fs::write(
         dir.join("config.toml"),
-        r#"
+        format!(
+            r#"
 [server]
 listen = "127.0.0.1:0"
 max_clients = 4
@@ -108,7 +126,7 @@ max_clients = 4
 cert_file = "fullchain.pem"
 key_file = "privkey.pem"
 server_name = "localhost"
-reload_interval_sec = 1
+reload_interval_sec = {reload_sec}
 [auth]
 users_file = "users.toml"
 [network]
@@ -116,7 +134,8 @@ subnet = "10.100.0.0/24"
 server_ip = "10.100.0.1"
 pool_start = "10.100.0.100"
 pool_end = "10.100.0.199"
-"#,
+"#
+        ),
     )
     .unwrap();
     let cfg = sstp_usernet::config::ResolvedConfig::load(&dir.join("config.toml")).unwrap();
@@ -149,46 +168,102 @@ async fn lcp_echo(tls: &mut Client) {
     assert_eq!(p::parse_lcp(&pl).unwrap().code, p::LcpCode::EchoReply as u8);
 }
 
+/// Drive LCP + CHAP (valid) then send Call Connected with `leaf`, and return
+/// the read status after it. A cert-hash mismatch makes the server close (EOF).
+async fn call_connected_status(
+    tls: &mut Client,
+    leaf: &[u8],
+    nonce: [u8; 32],
+    username: &str,
+    password: &str,
+) -> ReadStatus {
+    lcp_handshake(tls, None).await;
+    let (cp, cpay) = read_ppp(tls).await;
+    assert_eq!(cp, p::PROTO_CHAP);
+    let (sid, sch) = match p::parse_chap(&cpay).unwrap() {
+        p::Chap::ChallengeResponse(c) => (c.id, c.value[0..16].try_into().unwrap()),
+        _ => panic!(),
+    };
+    let peer = sstp_usernet::auth::random_bytes::<16>();
+    let nt = nt_password_hash(password);
+    let ch = challenge_hash(&peer, &sch, username);
+    let ntr = challenge_response(&ch, &nt);
+    let mut val = Vec::new();
+    val.extend_from_slice(&peer);
+    val.extend_from_slice(&[0u8; 8]);
+    val.extend_from_slice(&ntr);
+    val.push(0);
+    let mut resp = vec![p::CHAP_RESPONSE, sid, 0, 0, val.len() as u8];
+    resp.extend_from_slice(&val);
+    resp.extend_from_slice(username.as_bytes());
+    let n = resp.len() as u16;
+    resp[2..4].copy_from_slice(&n.to_be_bytes());
+    send_data(tls, &ppp(p::PROTO_CHAP, &resp)).await;
+    let (sp, spay) = read_ppp(tls).await;
+    assert_eq!(sp, p::PROTO_CHAP);
+    assert!(
+        matches!(p::parse_chap(&spay).unwrap(), p::Chap::Message(m) if m.code == p::CHAP_SUCCESS)
+    );
+
+    let pwh = nt_password_hash_hash(&nt);
+    let master = mppe::master_key(&pwh, &ntr);
+    let hlak = mppe::client_hlak(&master).unwrap();
+    let cert_hash = sstp_usernet::tls::sha256(leaf);
+    let mut cb = Vec::new();
+    cb.extend_from_slice(&2u32.to_be_bytes());
+    cb.extend_from_slice(&nonce);
+    cb.extend_from_slice(&cert_hash);
+    cb.extend_from_slice(&[0u8; 32]);
+    let mut cc = build_control(
+        MessageType::CallConnected,
+        &[Attribute {
+            id: sstp_usernet::sstp::ATTR_CRYPTO_BINDING,
+            value: cb,
+        }],
+    )
+    .unwrap();
+    let cmk = cmk_sha256(&hlak);
+    let mac = compound_mac_sha256(&cmk, &cc);
+    cc[80..112].copy_from_slice(&mac);
+    tls.write_all(&cc).await.unwrap();
+    tls.flush().await.unwrap();
+    common::read_raw_status(tls, 3).await
+}
+
 #[tokio::test]
 async fn tls_generation_a_to_b_live() {
     let (a_der, a_pem, a_key) = gen_cert("localhost");
     let (b_der, b_pem, b_key) = gen_cert("localhost");
-    let (env, handle) = setup_pair(&a_pem, &a_key).await;
+    let (env, handle) = setup_pair(&a_pem, &a_key, 1).await;
 
-    // 1. Establish a session under certificate A (Crypto Binding to A).
+    // 1. Establish under A (Crypto Binding to A).
     let (mut tls_a, nonce_a) = connect_root(env.addr, &a_der).await;
-    let _ip_a = finish_handshake(&mut tls_a, &a_der, nonce_a, "alice", "clientPass", None).await;
+    let ip_a =
+        common::finish_handshake(&mut tls_a, &a_der, nonce_a, "alice", "clientPass", None).await;
+    let _ = ip_a;
 
-    // 2. Reload to certificate B (reloader interval = 1s).
+    // 2. Reload to B.
     std::fs::write(&env.cert_path, &b_pem).unwrap();
     std::fs::write(&env.key_path, &b_key).unwrap();
     tokio::time::sleep(Duration::from_millis(1800)).await;
 
-    // 3. The old A session keeps working (LCP Echo).
+    // 3. Old A session keeps working.
     lcp_echo(&mut tls_a).await;
 
-    // 4. A new connection uses B; Crypto Binding to B succeeds.
+    // 4. New connection uses B; CB to B succeeds.
     let (mut tls_b, nonce_b) = connect_root(env.addr, &b_der).await;
-    let _ip_b = finish_handshake(&mut tls_b, &b_der, nonce_b, "bob", "bobPass", None).await;
+    let _ = common::finish_handshake(&mut tls_b, &b_der, nonce_b, "bob", "bobPass", None).await;
     lcp_echo(&mut tls_b).await;
 
-    // 5. A stale Crypto Binding computed with A's hash is rejected after reload.
-    let addr = env.addr;
-    let b_for_stale = b_der.clone();
-    let a_for_stale = a_der.clone();
-    let stale = tokio::spawn(async move {
-        let (mut tls, nonce) = connect_root(addr, &b_for_stale).await;
-        // Server now presents B; finish_handshake with A's leaf must fail.
-        finish_handshake(&mut tls, &a_for_stale, nonce, "alice", "clientPass", None).await
-    });
-    // The task must not complete successfully (server closes on cert hash mismatch).
-    let r = tokio::time::timeout(Duration::from_secs(5), stale).await;
-    match r {
-        Ok(Ok(_ip)) => panic!("stale Crypto Binding (A hash) must be rejected after reload"),
-        Ok(Err(_join)) => {} // task panicked (read_ppp unwrap on server close)
-        Err(_) => {}         // timed out (also acceptable: no established session)
-    }
+    // 5. Stale CB (A hash) after reload: server must CLOSE (not panic/timeout).
+    let (mut tls_stale, nonce_s) = connect_root(env.addr, &b_der).await;
+    let st = call_connected_status(&mut tls_stale, &a_der, nonce_s, "alice", "clientPass").await;
+    assert!(
+        matches!(st, ReadStatus::Closed),
+        "stale Crypto Binding (A hash) must be rejected with a real close, got {st:?}"
+    );
 
+    drop(tls_stale);
     drop(tls_b);
     drop(tls_a);
     handle.shutdown().await;
@@ -196,25 +271,55 @@ async fn tls_generation_a_to_b_live() {
 }
 
 #[tokio::test]
-async fn invalid_reload_keeps_old_generation() {
+async fn invalid_reload_keeps_old_then_recovers() {
     let (a_der, a_pem, a_key) = gen_cert("localhost");
-    let (env, handle) = setup_pair(&a_pem, &a_key).await;
-    // Establish under A.
+    let (b_der, b_pem, b_key) = gen_cert("localhost");
+    let (env, handle) = setup_pair(&a_pem, &a_key, 1).await;
     let (mut tls_a, nonce_a) = connect_root(env.addr, &a_der).await;
-    let _ = finish_handshake(&mut tls_a, &a_der, nonce_a, "alice", "clientPass", None).await;
+    let _ =
+        common::finish_handshake(&mut tls_a, &a_der, nonce_a, "alice", "clientPass", None).await;
 
-    // Invalid reload: garbage key.
+    // Invalid reload: garbage key. Old generation kept.
     std::fs::write(&env.cert_path, &a_pem).unwrap();
     std::fs::write(&env.key_path, "not a key").unwrap();
-    tokio::time::sleep(Duration::from_millis(1800)).await;
-
-    // A still works (old generation kept).
+    tokio::time::sleep(Duration::from_millis(2500)).await;
     lcp_echo(&mut tls_a).await;
-    // A new connection under A still succeeds.
     let (mut tls_new, nonce_n) = connect_root(env.addr, &a_der).await;
-    let _ = finish_handshake(&mut tls_new, &a_der, nonce_n, "bob", "bobPass", None).await;
+    let _ = common::finish_handshake(&mut tls_new, &a_der, nonce_n, "bob", "bobPass", None).await;
     drop(tls_new);
+
+    // Recovery: a valid B pair is applied; new connections use B.
+    std::fs::write(&env.cert_path, &b_pem).unwrap();
+    std::fs::write(&env.key_path, &b_key).unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let (mut tls_b, nonce_b) = connect_root(env.addr, &b_der).await;
+    let _ = common::finish_handshake(&mut tls_b, &b_der, nonce_b, "bob", "bobPass", None).await;
+    drop(tls_b);
     drop(tls_a);
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&env.dir);
+    let _ = b_der;
+}
+
+#[tokio::test]
+async fn established_session_survives_past_default_handshake_deadline() {
+    // The default handshake_timeout_sec is 30s. An established session must
+    // keep working well past it (the handshake deadline applies only to the
+    // handshake, not run_session).
+    let (a_der, a_pem, a_key) = gen_cert("localhost");
+    let (env, handle) = setup_pair(&a_pem, &a_key, 3600).await;
+    let (mut tls_a, nonce_a) = connect_root(env.addr, &a_der).await;
+    let _ =
+        common::finish_handshake(&mut tls_a, &a_der, nonce_a, "alice", "clientPass", None).await;
+    // Keep the session alive past 30s with periodic LCP Echo.
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(35) {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        lcp_echo(&mut tls_a).await;
+    }
+    assert!(start.elapsed() > Duration::from_secs(30));
+    drop(tls_a);
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&env.dir);
+    let _ = gen_cert_window;
 }

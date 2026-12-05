@@ -218,3 +218,20 @@ async fn bounded_table_rejects_unknown_when_full() {
     handle.shutdown().await;
     cleanup(&env.dir);
 }
+
+#[tokio::test]
+async fn unauth_slot_released_on_handshake_timeout() {
+    // max_unauthenticated=1, handshake_timeout=1s. A stalled pre-auth
+    // connection must actually close within the deadline and free its slot.
+    let (env, handle) = common::setup_unauth_handshake(4, 1, 1, false, &[]).await;
+    let tls1 = connect_tls(&env).await; // holds the only unauth slot, stalls
+    assert!(try_connect_tls(&env).await.is_none());
+    // After the handshake deadline the stalled connection is closed.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    drop(tls1);
+    let tls2 = try_connect_tls(&env).await;
+    assert!(tls2.is_some(), "slot released after handshake timeout");
+    drop(tls2);
+    handle.shutdown().await;
+    cleanup(&env.dir);
+}

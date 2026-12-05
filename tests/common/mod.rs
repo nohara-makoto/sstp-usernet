@@ -939,3 +939,24 @@ pub async fn try_connect_tls(env: &Env) -> Option<Client> {
         .await
         .ok()
 }
+
+/// Override `server.max_clients`, `server.max_unauthenticated`, and
+/// `limits.handshake_timeout_sec`.
+pub async fn setup_unauth_handshake(
+    max_clients: usize,
+    max_unauthenticated: usize,
+    handshake_timeout_sec: usize,
+    external_access: bool,
+    allow_cidrs: &[&str],
+) -> (Env, ServerHandle) {
+    setup_patch(
+        &[
+            ("max_clients", max_clients),
+            ("max_unauthenticated", max_unauthenticated),
+            ("handshake_timeout_sec", handshake_timeout_sec),
+        ],
+        external_access,
+        allow_cidrs,
+    )
+    .await
+}

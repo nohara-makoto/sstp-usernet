@@ -5,7 +5,7 @@
 状態: **PASS**（実行して合格）/ **FAIL**（実行して不合格）/ **PENDING**（未実装・未実行）/
 **BLOCKED**（環境・外部条件で実行不可）。PASS には試験方法と根拠を残す。
 
-- 最終更新：2026-12-05（R08c-2 完了。次は R08d/Phase5。引き継ぎは docs/HANDOFF.md）
+- 最終更新：2026-12-05（R08c-2a 完了。次は Phase5/R08d。引き継ぎは docs/HANDOFF.md）
 
 ## フェーズ合格条件
 
@@ -14,8 +14,8 @@
 | Phase 0 | rustls標準暗号＋smoltcp系＋Ping Socket＋認証情報生成＋証明書生成を同一バイナリにリンクしmuslで実行。実APIを呼ぶ。 | **PASS** | `phase0-selftest` 11/11 PASS。static-pie, no PT_INTERP/DT_NEEDED, ldd=statically linked（2026-12-04） |
 | Phase 1 | TUNなしで生IP TCP/UDP中継、Ping可/不可の縮退 | **PASS**（PoC） | `phase1-poc` 3/3。ただしTCPはOS→仮想方向のみ実証。**双方向・half-close・timeout・複数フロー・ACL・リソース回収は別途未達（PENDING）** |
 | Phase 2 | RFC2759/3079 テストベクトル、hash-password | **PASS** | 13 lib + phase2 統合テスト PASS（musl target でも実行）。PTYで hash-password の TOML と T18 ハッシュ一致を確認（2026-12-04） |
-| Phase 3 | 制御フレーム正常/異常、分割入力、再送、init、証明書世代 | **進行中** | config/check-config/TLS世代入替/init 完了。SSTP/PPP 制御状態機械（R08c-1/1a/1b）・認証試行制限/未認証接続数制限・TLS 世代（R08c-2）完了。残：T12（直接 vs SNI）、T31（コンテナ） |
-| Phase 4 | 内部IP転送、分岐、詐称/重複拒否、切断時クリーンアップ | **進行中**（R07a〜R07d・R08a・R08b-1・R08b-2・R08c-1/1a/1b・R08c-2 完了） | 内部L3転送・2セッション実転送・外部TCP/UDP実通信・ACL・資源回収・TCP FIN/half-close/timeout・双方向MRU/MTU/UDP境界・異常終了伝播/タスク所有権/キャンセル安全・**SSTP/PPP制御状態機械/データパス安全（R08c-1/1a/1b）・認証試行制限/未認証接続数制限・TLS 世代（R08c-2）** は PASS。残：T09 のタスク数直接計測・ライタ書込停止の直接試験 |
+| Phase 3 | 制御フレーム正常/異常、分割入力、再送、init、証明書世代 | **進行中** | config/check-config/TLS世代入替/init 完了。SSTP/PPP 制御状態機械（R08c-1/1a/1b）・認証試行制限/未認証接続数制限・TLS 世代（R08c-2・R08c-2a）完了。残：T12（直接 vs SNI）、T31（コンテナ） |
+| Phase 4 | 内部IP転送、分岐、詐称/重複拒否、切断時クリーンアップ | **進行中**（R07a〜R07d・R08a・R08b-1・R08b-2・R08c-1/1a/1b・R08c-2 完了） | 内部L3転送・2セッション実転送・外部TCP/UDP実通信・ACL・資源回収・TCP FIN/half-close/timeout・双方向MRU/MTU/UDP境界・異常終了伝播/タスク所有権/キャンセル安全・**SSTP/PPP制御状態機械/データパス安全（R08c-1/1a/1b）・認証試行制限/未認証接続数制限・TLS 世代（R08c-2・R08c-2a）** は PASS。残：T09 のタスク数直接計測・ライタ書込停止の直接試験 |
 | Phase 5 | 独立SSTPクライアントでIP割当・内外通信 | PENDING | 未着手 |
 | Phase 6 | Windows標準クライアント2台、直接/SNI、相互/外部通信 | BLOCKED | Windows実機なし |
 | Phase 7 | 非特権musl、scratch、fuzzing、資源制限、依存監査、README | PENDING | 未着手 |
@@ -50,8 +50,8 @@
 | T24 | testモードCA/サーバー証明書 別鍵・SAN・EKU・期間・連鎖 | **PENDING**（部分PASS） | 別鍵・鍵一致・SAN/ServerAuth EKU/有効期間・通常検証クライアント・実リーフCrypto Bindingは確認。残：未信頼CA/名前不一致/期限切れの各拒否と実クライアントでのA/B分離 |
 | T25 | existingモード 有効PEM読込/コピー/元不変/秘密最小権限 | **PASS** | `existing_mode_copies_pair`。元不変・0600 |
 | T26 | 生成構成でWindows接続、既存信頼CA必須、テストCA結果記録 | BLOCKED | Windows実機なし |
-| T27 | 証明書A→B更新で新規=B, 既存=A継続, Crypto Binding分離, 再開拒否 | **PASS**（R08c-2） | `tls_generation::tls_generation_a_to_b_live`: A で確立→B へ reload→旧 A セッションの LCP Echo 継続、新規は B で CB 成功、A のハッシュによる stale CB は拒否。再開無効（`NoServerSessionStorage`）・0-RTT 無効は `tls` 単体。 |
-| T28 | 証明書のみ/鍵のみ/不一致/破損/消失/サイズ/期限/名前/途中 で旧世代維持 | **PASS**（R08c-2） | `tls_generation::invalid_reload_keeps_old_generation`（不正鍵で旧世代維持・A 新規接続継続）。期限切れ/未有効・名前不一致・サイズ・鍵破損は `tls` 単体で PASS。 |
+| T27 | 証明書A→B更新で新規=B, 既存=A継続, Crypto Binding分離, 再開拒否 | **PASS**（R08c-2） | `tls_generation::tls_generation_a_to_b_live`: A で確立→B へ reload→旧 A セッションの LCP Echo 継続、新規は B で CB 成功、A のハッシュによる stale CB は `ReadStatus::Closed`（実クローズ）で拒否。`established_session_survives_past_default_handshake_deadline`（35秒継続）。再開無効・0-RTT 無効は `tls` 単体。 |
+| T28 | 証明書のみ/鍵のみ/不一致/破損/消失/サイズ/期限/名前/途中 で旧世代維持 | **PASS**（R08c-2） | `tls_generation::invalid_reload_keeps_old_then_recovers`（不正鍵で旧世代維持→有効Bで回復）。期限切れ/未有効・名前不一致・サイズ・鍵破損は `tls` 単体で PASS。 |
 | T29 | 同一mtime/サイズ変更, 上書き, rename, リンク切替, 重複監視なし | **PENDING**（内容比較PASS） | 内容SHA-256比較（mtime非依存）・適用スナップショット追跡は PASS。残：rename/リンク切替/重複監視 |
 | T30 | 有効組なし初回拒否, 期限切れで新規拒否, 更新後再接続, init/checkは監視非起動 | **PENDING**（期限・初期拒否PASS） | 初期無効拒否・期限切れ/未有効拒否・期限切れ候補で旧世代維持・有効化で再開は PASS。残：接続ごとの期限評価の結合・監視非起動 |
 | T31 | scratch非root・全Cap剥奪・読取専用で外部PEM置換→新規接続反映 | BLOCKED | コンテナランタイムなし |

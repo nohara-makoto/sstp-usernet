@@ -4,9 +4,9 @@
 > 引き継ぎを想定し、フェーズごとに更新する。秘密情報（本番パスワード、NTハッシュ、
 > 秘密鍵）は絶対に記録しない。
 
-- 最終更新：2026-12-05（R08c-2）
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2 完了、残: R08d・Phase5・T09 全条件）**
-- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。**次は R08d（外部 ICMP Echo）・Phase 5（独立SSTPクライアント接続試験）**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R08c-2。
+- 最終更新：2026-12-05（R08c-2a）
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a 完了、残: Phase5・R08d・T09 全条件）**
+- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。**次は R08d（外部 ICMP Echo）・Phase 5（独立SSTPクライアント接続試験）**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R08c-2a。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -489,6 +489,17 @@ Phase 1の限界（次段階で解消）：
 - **試験**: `tests/ratelimit.rs` 9件（`unauth_limit_rejects_excess_and_reuses_slot`, `unauth_slot_released_after_full_handshake`, `existing_session_continues_while_unauth_held`, `handshake_uses_absolute_deadline`, `per_user_lockout_after_repeated_failures`, `lockout_expires_and_auth_resumes`, `unknown_user_failure_is_uniform`, `global_limit_rejects_after_failures`, `bounded_table_rejects_unknown_when_full`）。`tests/tls_generation.rs` 2件（`tls_generation_a_to_b_live`, `invalid_reload_keeps_old_generation`）。`auth_limit` 単体5件。sstp_ppp_control 40件（§0 回帰含む）。
 - 実測: host `cargo test` ok（lib 111 + ratelimit 9 + tls_generation 2 + sstp_ppp_control 40 + 他）、musl `cargo test` ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,335,136 bytes sha256 bb88cab8…f2c、phase0 11/11・phase1 3/3、fault-injection 6件 PASS。
 - **PENDING（次工程 R08d/Phase5）**: 外部 ICMP Echo（R08d）、Phase 5 独立SSTPクライアント接続試験、T09 のタスク数直接計測・ライタ書込停止の直接試験、Windows 実機相互運用（BLOCKED）。
+
+### 4ah. R08c-2a 接続寿命・認証制限の独立レビュー反映（2026-12-05）
+
+- **RFC/AGENTS確認**: AGENTS §5.4（network_ready）、§8.1（認証試行制限・有限上限）、RFC 1661 §5/§6.4、RFC 2759（MS-CHAPv2 Failure R ビット）。
+- **§1 ハンドシェイク期限の適用範囲（最優先）**: `handle_connection` の `timeout_at(deadline, connection(...))` が `connection` 末尾の `run_session` まで包み、確立済みVPN接続を既定30秒で強制終了していた。`connection` を `EstablishedSession` を返すハンドシェイク処理に変更し、`handle_connection` は `timeout_at(deadline, connection(...))` 成功後のみ `established.run()`（=run_session）を期限なしで実行。TLS/HTTP/SSTP/PPP/認証/CB/IPCP に絶対期限、run_session に期限なし。未認証枠の解放（`ppp_negotiate` 成功後 drop）と全接続枠の保持を維持。timeout 時は connection future の drop で `unauth_permit` が RAII 回収。
+- **§2 AuthLimiter 修正**: ユーザー別上限を `failures + pending` で判定。成功時は pending>0 のエントリーを削除せず failures をリセット（pending==0 の時のみ削除）。pending>0 のエントリーは不削除。`try_begin` 冒頭で非稼働・期限切れエントリーを sweep 回収（bounded table が未登録ユーザーで恒久占有されない）。全体上限は `global_window` 期限で回復。未登録・無効ユーザーと誤パスワードの処理時間差を、dummy NT ハッシュで verify_nt_response を実行して抑制。CHAP Failure の R ビットは実際の終了動作と整合（誤パスワード/未登録=R=1 再試行可、ロックアウト=R=0）。
+- **§3 MRU の残修正**: `Router` は従来 `self.local_recv_mru`（全体設定）で inbound を検証していた。`Endpoint` に `inbound_mru`（サーバー確定の per-session 受信 MRU）を追加し、`route()` は送信元セッションの `inbound_mru` で検証。`register(sid, ip, recv_mru, inbound_mru, tx)` に拡張し `run_session` は `mru.local_recv_mru` を渡す。設定上限・SSTP 容量（`SSTP_MAX_IPV4`）・MTU と矛盾しない。
+- **§4 TLS 試験補強**: `tests/tls_generation.rs` を強化。A→B live（旧A継続・新規B CB成功）、stale CB（A ハッシュ）は `call_connected_status` で `ReadStatus::Closed`（実クローズ）を確認し panic/timeout を成功扱いしない。`invalid_reload_keeps_old_then_recovers`（不正鍵で旧世代維持→有効Bで回復）。`established_session_survives_past_default_handshake_deadline`（既定30秒を超え35秒 LCP Echo 継続）。
+- **試験**: `tests/mru_session.rs` 1件（`server_side_nak_mru_is_applied_to_inbound`：サーバー側 MRU を 200 に Nak→250B inbound 破棄・150B 配送）。`tests/ratelimit.rs` 10件（`unauth_slot_released_on_handshake_timeout` 追加）。`tests/tls_generation.rs` 3件。`auth_limit` 単体9件（`per_user_limit_counts_pending`, `success_with_pending_keeps_entry`, `lockout_reclaimed_after_expiry`, `global_window_recovers` 追加）。`sstp_ppp_control.rs` 40件。
+- 実測: host `cargo test` ok（lib 115 + ratelimit 10 + tls_generation 3 + mru_session 1 + sstp_ppp_control 40 + 他）、musl `cargo test` ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,343,360 bytes sha256 2865ed62…51b0、phase0 11/11・phase1 3/3、fault-injection 6件 PASS。
+- **PENDING（次工程 Phase5/R08d）**: Phase 5 独立SSTPクライアント接続試験、R08d 外部ICMP、T09 のタスク数直接計測・ライタ書込停止の直接試験、Windows 実機相互運用（BLOCKED）。
 
 ## 5. 未検証・BLOCKED
 
