@@ -1,0 +1,110 @@
+# Phase 5a — 独立SSTPクライアント相互運用試験（R08c-2a 後）
+
+- 作成日：2026-12-05
+- 対象：`sstp-usernet` v0.1（`AGENTS.md`）
+- 状態：**BLOCKED**（独立クライアント `sstpc` + `pppd` を本環境で起動できないため）
+- 本試験は Phase 5 全体の PASS を意味しない。外部ICMP（R08d）未実装のため Phase 5 は未完了。
+
+## 1. 結論
+
+独立クライアント（`sstpc`）と `pppd` による実接続は、本開発環境の権限・カーネルモジュール・
+デバイスの制約により **BLOCKED** とした。ホストの既存ネットワーク設定・デフォルトルート・
+本番VPNは一切変更していない。独立クライアントのソース改変も行っていない。
+
+管理者権限を持つ運用者が下記 §4 のコマンドを実行すれば再現可能である。
+
+## 2. 環境（実測）
+
+| 項目 | 実測値 |
+| --- | --- |
+| OS / カーネル | Debian 13 (trixie) / 6.12.118+deb13-amd64 |
+| 実行ユーザー | uid=1001(makoto), 追加groupなし(dip 非所属) |
+| Capability | CapEff=0（非特権） |
+| sudo | 不可（パスワード要求） |
+| `sstpc` | **未インストール**（Debian 候補 1.0.20-1+b2） |
+| `pppd` | `/sbin/pppd` は setuid root・group `dip`（本ユーザーは非所属 → 実行不可） |
+| PPP カーネルモジュール | **無し**（`/lib/modules/.../drivers/net/ppp` 不在、`modprobe ppp` 失敗） |
+| `/dev/ppp` | **無し** |
+| `/dev/net/tun` | **無し** |
+| gcc / make | あり（ソースからのビルドは可能だが pppd が実行不可） |
+
+## 3. 独立クライアント（sstpc）の要件（upstream マニュアルより）
+
+- `sstpc` は単体では PPP リンクを張れず、**`pppd` を必ず伴う**（sstpc が pppd を起動するか、
+  pty 経由で pppd が sstpc を起動する）。MPPE 鍵は pppd から sstpc へコールバック
+  （`--ipparam` のソケット）で渡され、Crypto Binding の HLAK 導出に使う。
+  **MPPE を交渉しない場合、鍵は 0 埋めされる**（`--ipparam` の項）。
+- 認証は MS-CHAPv2 をサポート（`require-mschap-v2`）。MPPE は本サーバーでは非実装のため
+  `require-mppe` を付けない（`refuse-mppe` 相当）。
+- 証明書検証は **システム CA ストア**を用いる。試験用 CA を信頼させるには
+  `update-ca-certificates`（root）が必要。`--cert-warn` は検証を無効化するので使用しない。
+- 既定の待ち受けは `127.0.0.1:8443`。sstpc は TLS で接続し、SSTP_DUPLEX_POST を行う。
+
+## 4. 再現コマンド（管理者権限が必要）
+
+```bash
+# 1) 依存導入（root）
+apt-get update && apt-get install -y sstp-client ppp
+modprobe ppp            # または ppp_generic / ppp_synctty 等、環境に合わせる
+ls -l /dev/ppp          # 存在確認（pppd が使用）
+
+# 2) 試験用 CA をシステム信頼ストアへ（root）
+cp /path/to/test-ca.crt /usr/local/share/ca-certificates/sstp-usernet-test.crt
+update-ca-certificates
+
+# 3) sstp-usernet を非特権で起動（別ユーザー/シェル）
+./sstp-usernet init --output-dir ./config        # 初回: test モードで CA/サーバー証明書生成
+./sstp-usernet check-config --config ./config/config.toml
+./sstp-usernet serve --config ./config/config.toml   # 既定 127.0.0.1:8443
+
+# 4) pppd 用ピア設定（MPPE 不要・MS-CHAPv2 必須）
+cat > /etc/ppp/peers/sstp-usernet <<'EOF'
+usepeerdns
+require-mschap-v2
+refuse-pap
+refuse-eap
+refuse-chap
+refuse-mschap
+noauth
+lock
+nobsdcomp
+nodeflate
+EOF
+
+# 5) sstpc 接続（root）。サーバー名は証明書 SAN と一致させる（既定 localhost）
+sstpc --log-level 4 --log-stderr --ipparam sstp-usernet \
+      --user alice --password 'clientPass' \
+      localhost call sstp-usernet
+#   ※ パスワードは本来 chap-secrets 経由が望ましい（コマンドライン平文は試験専用）
+
+# 6) 疎通確認（別シェル）
+ip addr show ppp0        # IPv4 が 10.100.0.0/24 から割当されているか
+ping -c3 10.100.0.1      # 仮想ルーター宛て
+```
+
+## 5. 段階別 実証結果
+
+| 段階 | 状態 | 根拠 |
+| --- | --- | --- |
+| TLS 証明書検証 | **BLOCKED** | sstpc 未導入・CA 信頼登録に root が必要 |
+| SSTP Duplex HTTP | **BLOCKED** | 同上（sstpc 起動不可） |
+| Call Connect Request/Ack | **BLOCKED** | 同上 |
+| LCP 交渉 | **BLOCKED** | pppd 実行不可（group dip 非所属・setuid のみ） |
+| MS-CHAPv2 認証 | **BLOCKED** | 同上 |
+| Crypto Binding | **BLOCKED** | pppd→sstpc の MPPE 鍵コールバックが必要 |
+| IPCP 交渉 | **BLOCKED** | 同上 |
+| PPP インターフェースへの IPv4 割当 | **BLOCKED** | `/dev/ppp`・ppp モジュール無し |
+| 仮想ルーターへの ping | **BLOCKED** | 上記依存 |
+
+## 6. 代替的に検証済みの内容（独立クライアントではない）
+
+- `tests/serve_handshake.rs`：MS-SSTP §4.1 の固定バイト列 Call Connect Request を手動解析し、
+  HTTP 200→Ack を独立に検証（サーバーの sstp モジュール不使用）。SSTP wire の独立検証。
+- 本リポジトリの全自動試験（host/musl）、fault-injection、clippy、fmt、release static-pie。
+- これらは Windows 標準クライアント相互運用や sstpc 実接続の代替とはしない。
+
+## 7. 次工程
+
+- Phase 5 全体：独立クライアント実接続（本書 §4 を root で実施）と Windows 実機（別途）。
+- R08d：外部 ICMP Echo（未実装）。
+- 独立レビュー：Phase 5a の BLOCKED 記録と根拠の妥当性。

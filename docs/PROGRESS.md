@@ -4,9 +4,9 @@
 > 引き継ぎを想定し、フェーズごとに更新する。秘密情報（本番パスワード、NTハッシュ、
 > 秘密鍵）は絶対に記録しない。
 
-- 最終更新：2026-12-05（R08c-2a）
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a 完了、残: Phase5・R08d・T09 全条件）**
-- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。**次は R08d（外部 ICMP Echo）・Phase 5（独立SSTPクライアント接続試験）**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R08c-2a。
+- 最終更新：2026-12-05（Phase 5a）
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a・R08c-2a-1 完了、Phase 5a BLOCKED、残: Phase5/6・R08d・T09 全条件）**
+- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。**次は R08d（外部 ICMP Echo）・Phase 5（独立SSTPクライアント接続試験）**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R08c-2a-1（Phase 5a BLOCKED）。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -498,8 +498,17 @@ Phase 1の限界（次段階で解消）：
 - **§3 MRU の残修正**: `Router` は従来 `self.local_recv_mru`（全体設定）で inbound を検証していた。`Endpoint` に `inbound_mru`（サーバー確定の per-session 受信 MRU）を追加し、`route()` は送信元セッションの `inbound_mru` で検証。`register(sid, ip, recv_mru, inbound_mru, tx)` に拡張し `run_session` は `mru.local_recv_mru` を渡す。設定上限・SSTP 容量（`SSTP_MAX_IPV4`）・MTU と矛盾しない。
 - **§4 TLS 試験補強**: `tests/tls_generation.rs` を強化。A→B live（旧A継続・新規B CB成功）、stale CB（A ハッシュ）は `call_connected_status` で `ReadStatus::Closed`（実クローズ）を確認し panic/timeout を成功扱いしない。`invalid_reload_keeps_old_then_recovers`（不正鍵で旧世代維持→有効Bで回復）。`established_session_survives_past_default_handshake_deadline`（既定30秒を超え35秒 LCP Echo 継続）。
 - **試験**: `tests/mru_session.rs` 1件（`server_side_nak_mru_is_applied_to_inbound`：サーバー側 MRU を 200 に Nak→250B inbound 破棄・150B 配送）。`tests/ratelimit.rs` 10件（`unauth_slot_released_on_handshake_timeout` 追加）。`tests/tls_generation.rs` 3件。`auth_limit` 単体9件（`per_user_limit_counts_pending`, `success_with_pending_keeps_entry`, `lockout_reclaimed_after_expiry`, `global_window_recovers` 追加）。`sstp_ppp_control.rs` 40件。
-- 実測: host `cargo test` ok（lib 115 + ratelimit 10 + tls_generation 3 + mru_session 1 + sstp_ppp_control 40 + 他）、musl `cargo test` ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,343,360 bytes sha256 2865ed62…51b0、phase0 11/11・phase1 3/3、fault-injection 6件 PASS。
+- 実測: host `cargo test` ok（lib 115 + ratelimit 10 + tls_generation 3 + mru_session 1 + sstp_ppp_control 40 + 他）、musl `cargo test` ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,343,360 bytes sha256 16bea9a5…fdbf（R08c-2a-1）、phase0 11/11・phase1 3/3、fault-injection 6件 PASS。
 - **PENDING（次工程 Phase5/R08d）**: Phase 5 独立SSTPクライアント接続試験、R08d 外部ICMP、T09 のタスク数直接計測・ライタ書込停止の直接試験、Windows 実機相互運用（BLOCKED）。
+
+### 4ai. Phase 5a 独立SSTPクライアント相互運用試験（2026-12-05, BLOCKED）
+
+- **目的**: 独立クライアント（sstpc + pppd）による実接続で TLS 検証・SSTP・LCP・MS-CHAPv2・Crypto Binding・IPCP・IPv4 割当・ping を段階的に実証。
+- **環境（実測）**: 非特権 uid=1001、CapEff=0、sudo 不可。`sstpc` 未インストール（Debian 候補 1.0.20）。`pppd` は setuid root・group `dip`（本ユーザー非所属 → 実行不可）。ppp カーネルモジュール無し、`/dev/ppp`・`/dev/net/tun` 無し。gcc/make あり。
+- **upstream 確認**: sstpc は pppd を必須とし、MPPE 鍵は pppd→sstpc コールバックで渡る（MPPE 非交渉時は 0 埋め）。MS-CHAPv2 対応。証明書はシステム CA ストア（試験 CA 信頼に root）。
+- **結果**: 独立クライアント実接続は **BLOCKED**。`docs/PHASE5.md` に再現コマンド（root: apt install sstp-client ppp・modprobe ppp・CA 信頼登録・peers 設定・sstpc 起動）と段階別 PASS/FAIL/BLOCKED 表を記録。ホストのネットワーク設定・デフォルトルート・本番VPNは不変更。独立クライアントのソース改変なし。
+- **代替検証**: `tests/serve_handshake.rs`（固定バイト列の独立 SSTP wire 検証）と全自動試験は PASS だが、独立クライアント実接続の代替とはしない。
+- **次**: Phase 5（root での sstpc 実接続・Windows 実機）先行、その後 R08d。
 
 ## 5. 未検証・BLOCKED
 

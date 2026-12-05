@@ -1,7 +1,7 @@
 # sstp-usernet — 開発引き継ぎ文書 (HANDOFF)
 
 - 作成: 2026-12-04（第1開発セッション終了時）
-- 更新: 2026-12-05（R08c-2a 完了。基準コミットは R08c-2a）
+- 更新: 2026-12-05（Phase 5a BLOCKED。基準コミットは R08c-2a-1）
 - 対象: v0.1（`AGENTS.md`）。**v0.1 は未完了**。
 - 次: **Phase 5（独立SSTPクライアント接続試験）・R08d（外部 ICMP Echo）** から再開する。
 - 状態: R08c-1 で SSTP/PPP 制御状態機械とデータパス安全を実装。R08c-1a で独立レビューを反映（RFC 1661 §5.8/§6.4、§4.6、RFC 1332/1877、MS-SSTP §2.2）。R08c-1b で交渉状態と結果の整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限を handshake のみに分離（確立セッションは期限なし）、AuthLimiter（failures+pending・sweep・global 回復・timing 抑制）、per-session inbound MRU、TLS 試験（実クローズ確認・回復・35秒継続）を修正。v0.1 は未完了。
@@ -138,14 +138,14 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 - `SSTP_FAULT_SLOW_WRITER=alice`: UDP writer を遅延させ応答キュー Full を誘発（フロー維持）。
 - 6試験: `panic_user_is_reaped_and_server_survives`, `runner_death_closes_only_that_session`, `base_panic_closes_only_that_session`, `udp_writer_panic_closes_only_that_session`, `udp_flow_panic_reuses_slot_and_bob_continues`, `udp_response_full_keeps_flow`。
 
-### 最新ビルド実測（基準コミット R08c-2a）
+### 最新ビルド実測（基準コミット R08c-2a-1 / Phase 5a）
 - release バイナリ: `target/x86_64-unknown-linux-musl/release/sstp-usernet`
 - サイズ: **7,343,360 bytes**
-- SHA-256: **`2865ed62b3f65256f061a3c7ce26d1f6bcd98cbfb889ce89f391b07998a051b0`**（R08c-2a）
+- SHA-256: **`16bea9a5143fbea76d87264a80b48862ded986001afb4cc38db5b8456a40fdbf`**（R08c-2a-1）
 - 形式: ELF 64-bit LSB pie executable, static-pie linked, stripped
 - PT_INTERP: なし / DT_NEEDED: なし
 - `phase0-selftest` 11/11・`phase1-poc` 3/3 PASS
-- 直近の基準 SHA: R08c-2 `bb88cab8…f2c` / R08c-1b `26e3625c…04fd` / R08c-1a `4b0c8cb3…171d`
+- 直近の基準 SHA: R08c-2a `2865ed62…51b0` / R08c-2 `bb88cab8…f2c` / R08c-1b `26e3625c…04fd`
 
 ## 7. 参照先
 
@@ -160,9 +160,10 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 
 各作業は合格条件を満たすまで次へ進まない。未達は PENDING/BLOCKED として `docs/TEST_MATRIX.md` に記録。T07/T09/T10 は全体を PASS に変更しない（部分PASSのまま、全条件充足時のみ更新）。**第3セッションで完了した R08a/R08b-1/R08b-2/R08b-2a と第4/5セッションで完了した R08c-1/R08c-1a/R08c-1b/R08c-2 は再掲しない**（§3 参照）。
 
+- **Phase 5: 独立SSTPクライアントによる結合試験（先行）**
+  - Phase 5a（独立クライアント実接続）は本環境で **BLOCKED**（sstpc 未導入・pppd 実行不可・ppp モジュール/`/dev/ppp` 無し・root 不可）。`docs/PHASE5.md` に再現コマンドと段階別結果を記録。root での実施と Windows 実機（Phase 6）を待つ。
 - **R08d: 外部 ICMP Echo と利用不可環境での縮退**
   - 非特権 Ping Socket、auto/enabled/disabled、擬似成功禁止、非許可環境で TCP/UDP・内部ping 継続（T13〜T17）。
-- **Phase 5: 独立SSTPクライアントによる結合試験**（既存の独立クライアントで実接続）。
 - **Phase 6: Windows標準SSTPクライアント実証**（Windows 実機。現状 BLOCKED）。
 - **Phase 7: 残る品質保証条件・OCI・fuzzing・依存監査**（scratch 非特権コンテナ、fuzzing、依存監査、README、SBOM、資源回収の未達条件解消）。
 
@@ -189,4 +190,4 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 
 ---
 
-**第3開発セッションはここで終了する。次セッション（第4）は R08c-1 から再開する。v0.1 は未完了。**
+**次工程は Phase 5（独立クライアント実接続・Windows 実機）先行、その後 R08d（外部 ICMP）。v0.1 は未完了。**
