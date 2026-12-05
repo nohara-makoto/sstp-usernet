@@ -23,9 +23,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{handshake, ipv4_udp_ext_sport, ppp, read_ppp, send_data, setup, setup_udp};
+use common::{
+    handshake, ipv4_udp_ext_sport, ppp, read_ppp, send_ctrl, send_data, setup, setup_udp,
+};
+use sstp_usernet::sstp::MessageType;
 use tokio::io::AsyncReadExt;
-use tokio::net::UdpSocket;
+use tokio::net::{TcpStream, UdpSocket};
 
 /// RAII env-var guard so a fault var is always cleared, even on panic.
 struct EnvVar(&'static str);
@@ -351,6 +354,84 @@ async fn udp_response_full_keeps_flow() {
         Some(&b"r0"[..]),
         "flow survives a full queue"
     );
+
+    tokio::time::timeout(Duration::from_secs(9), server.shutdown())
+        .await
+        .expect("server shutdown timeout");
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+/// After the supervisor is aborted (or finishes) the listener is dropped, so a
+/// new TCP connection is refused or times out. Polls briefly to let the runtime
+/// process the abort.
+async fn server_stops(env: &common::Env) -> bool {
+    for _ in 0..60 {
+        let r =
+            tokio::time::timeout(Duration::from_millis(100), TcpStream::connect(env.addr)).await;
+        match r {
+            Err(_) => return true,     // timeout: listener gone
+            Ok(Err(_)) => return true, // refused: listener gone
+            Ok(Ok(_)) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
+    false
+}
+
+/// A session that does not observe the close signal within the shutdown grace
+/// forces the supervisor past its cooperative deadline. The supervisor must then
+/// abort the survivor and confirm its reaping (bounded), so shutdown still
+/// completes, the listener is dropped, and the runtime stays usable.
+#[tokio::test]
+async fn supervisor_aborts_after_deadline_and_confirms_reaping() {
+    let _g = EnvVar::set("SSTP_FAULT_SLOW_SESSION", "alice");
+    let (env, server) = setup(true, &[]).await;
+    // Establish a session that will ignore the shutdown past the grace period.
+    let _keep = handshake(&env, "alice", "clientPass").await;
+
+    // Must finish even though the cooperative drain times out: the supervisor
+    // aborts the stuck session and confirms reaping within the abort grace.
+    tokio::time::timeout(Duration::from_secs(12), server.shutdown())
+        .await
+        .expect("supervisor did not finish after abort+confirm");
+    assert!(
+        server_stops(&env).await,
+        "listener must be dropped after the supervisor aborts the stuck session"
+    );
+    // Runtime still works after the server is gone.
+    assert_eq!(tokio::spawn(async { 11 }).await.unwrap(), 11);
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+/// An unconfirmed child reclamation in one session's NAT is reported as a failed
+/// teardown (never a clean reclamation) but does not abort the process: the
+/// session still closes, its virtual IP is freed, and another user keeps working.
+/// (The propagation to `Usernet::shutdown`'s return value is asserted directly
+/// in `usernet::tests::shutdown_propagates_child_reclaim_failure`.)
+#[tokio::test]
+async fn child_reclaim_failure_propagates_without_regression() {
+    let _g = EnvVar::set("SSTP_FAULT_FAIL_CHILD_RECLAIM", "alice");
+    let bind_ip = egress_ip();
+    let cidr = format!("{bind_ip}/32");
+    let (env, server) = setup(true, &[cidr.as_str()]).await;
+    let Some(port) = udp_echo(bind_ip).await else {
+        return;
+    };
+
+    let (mut alice, ip_a) = handshake(&env, "alice", "clientPass").await;
+    // Alice relays normally; the fault only affects teardown reclamation.
+    assert!(udp_roundtrip(&mut alice, ip_a, bind_ip, port).await);
+
+    // Disconnect Alice: teardown completes and the IP is released.
+    send_ctrl(&mut alice, MessageType::CallDisconnect, &[]).await;
+    let _ = common::try_read_ctrl(&mut alice, 3).await;
+
+    // Bob (no fault) reuses Alice's virtual IP and keeps relaying.
+    let (mut bob, ip_b) = handshake(&env, "bob", "bobPass").await;
+    assert_eq!(
+        ip_b, ip_a,
+        "alice's virtual IP must be reused after teardown"
+    );
+    assert!(udp_roundtrip(&mut bob, ip_b, bind_ip, port).await);
 
     tokio::time::timeout(Duration::from_secs(9), server.shutdown())
         .await

@@ -48,14 +48,22 @@ enum State {
     Closed,
 }
 
-/// Bounded grace period for session teardown during server shutdown.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 /// Bounded grace period for a single session's NAT/writer teardown.
 const SESSION_TEARDOWN_GRACE: Duration = Duration::from_secs(2);
 /// Finite deadline for a single PPP writer write+flush.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Hard deadline for the supervisor to finish during server shutdown.
-const SUPERVISOR_HARD: Duration = Duration::from_secs(6);
+/// Cooperative drain for the supervisor during server shutdown. Aligned to
+/// **exceed** the worst-case per-session teardown (NAT + writer, each bounded by
+/// [`SESSION_TEARDOWN_GRACE`]) so a child session can finish its own bounded
+/// shutdown before the parent stops waiting.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// Bounded join to confirm reaping of the connection tasks the supervisor had to
+/// abort after [`SHUTDOWN_GRACE`] elapsed.
+const SUPERVISOR_ABORT_GRACE: Duration = Duration::from_secs(2);
+/// Hard deadline for the supervisor to finish during server shutdown. Must
+/// exceed `SHUTDOWN_GRACE + SUPERVISOR_ABORT_GRACE` so the abort-confirm step is
+/// not cut short by the enclosing [`ServerHandle::shutdown`] timeout.
+const SUPERVISOR_HARD: Duration = Duration::from_secs(9);
 
 /// A JoinHandle that aborts its task on drop. Used for the PPP writer so that
 /// cancelling or panicking the session task can never leave the writer behind.
@@ -169,19 +177,56 @@ async fn supervisor(
         m.closing.store(true, Ordering::SeqCst);
         m.notify.notify_one();
     }
+    // Cooperative drain within SHUTDOWN_GRACE (aligned to exceed the worst-case
+    // per-session teardown so a child can finish its own bounded shutdown).
     let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
+    let mut drained = true;
     loop {
         match tokio::time::timeout_at(deadline, set.join_next()).await {
             Ok(Some(Ok(id))) => {
                 metas.remove(&id);
             }
-            Ok(Some(Err(_))) => { /* aborted task; its meta is dropped with the set */ }
+            Ok(Some(Err(join_err))) => {
+                // Panic/cancellation: recover the session meta via the task map
+                // so it is not leaked.
+                let task_id = join_err.id();
+                if let Some(sid) = task_to_session.remove(&task_id) {
+                    metas.remove(&sid);
+                }
+            }
             Ok(None) => break,
             Err(_) => {
-                set.abort_all();
+                drained = false;
                 break;
             }
         }
+    }
+    if !drained {
+        // Grace elapsed: force-abort the survivors, then confirm their reaping
+        // within a bounded deadline. An unconfirmed reaping is reported
+        // explicitly and never treated as a clean shutdown.
+        set.abort_all();
+        let abort_deadline = tokio::time::Instant::now() + SUPERVISOR_ABORT_GRACE;
+        let mut reaped = true;
+        loop {
+            match tokio::time::timeout_at(abort_deadline, set.join_next()).await {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    reaped = false;
+                    break;
+                }
+            }
+        }
+        if !reaped {
+            tracing::error!(
+                "supervisor: aborted connection tasks did not confirm reaping within {:?}",
+                SUPERVISOR_ABORT_GRACE
+            );
+        }
+        // The remaining tasks are aborted; drop their bookkeeping.
+        metas.clear();
+        task_to_session.clear();
     }
 }
 
@@ -602,6 +647,16 @@ async fn run_session(
     if !gate.network_ready() {
         return Err("network not ready".into());
     }
+    // Test-only fault injection (never compiled without the feature): simulate a
+    // session that does not observe the server shutdown within the grace period
+    // (stuck past SHUTDOWN_GRACE), so the supervisor must abort it and confirm
+    // reaping. The sleep is abortable, so the abort path reaps it promptly.
+    #[cfg(feature = "fault-injection")]
+    if let Ok(u) = std::env::var("SSTP_FAULT_SLOW_SESSION") {
+        if u == reservation.username {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    }
     // Test-only fault injection (never compiled without the feature): panic for
     // a chosen user to exercise supervisor JoinError recovery.
     #[cfg(feature = "fault-injection")]
@@ -633,6 +688,7 @@ async fn run_session(
             panic_writer: eq("SSTP_FAULT_PANIC_UDP_WRITER"),
             panic_flow: eq("SSTP_FAULT_PANIC_UDP_FLOW"),
             slow_writer: eq("SSTP_FAULT_SLOW_WRITER"),
+            fail_child_reclaim: eq("SSTP_FAULT_FAIL_CHILD_RECLAIM"),
         }
     };
     #[cfg(not(feature = "fault-injection"))]

@@ -5,12 +5,20 @@
 //! ordinary OS sockets; replies are emitted as IPv4 to the session's PPP queue.
 //! Internal traffic is handled by the Router and never reaches here.
 //!
-//! Task ownership (R07b2/R07c/R07d): a single [`JoinSet`] owns the stack
-//! runner, the stack <-> channel pumps, and the TCP/UDP managers. Each manager
-//! owns its own child set and, on the cooperative stop signal, aborts **and
-//! joins** those children before returning. [`Usernet::shutdown`] signals the
-//! stop (watch `send(true)`), awaits every manager within a bound, then aborts
-//! any survivor.
+//! Task ownership (R07b2/R07c/R07d/7a-1b): a single [`JoinSet<bool>`] owns the
+//! stack runner, the stack <-> channel pumps, and the TCP/UDP managers. Each
+//! base task returns `true` only when it ended **cleanly** (cooperative stop
+//! with every child confirmed reaped); a manager abnormal end, an unconfirmed
+//! child reclamation, a panic, or a forced abort all yield `false`.
+//! [`spawn_base`] reports a non-clean end via the shared `fatal` channel (for
+//! the live session) **and** preserves the flag as the task's return value, so
+//! [`Usernet::shutdown`] can aggregate it. Each manager owns its own child set
+//! and, on the cooperative stop signal, aborts **and** joins those children
+//! before returning. [`Usernet::shutdown`] signals the stop (watch
+//! `send(true)`), awaits every manager within a bound, then aborts any survivor
+//! and confirms their reaping. It returns `true` only when every manager ended
+//! cleanly and was reaped; an unconfirmed reclamation, a manager abnormal end, a
+//! panic, or a forced abort is never reported as a clean reclamation.
 //!
 //! UDP (R07d): one OS UDP socket + one owner task per flow (never shared, never
 //! a parallel `recv`). The UDP manager keys flows by (client src, external dst)
@@ -71,6 +79,10 @@ pub struct FaultFlags {
     pub panic_writer: bool,
     pub panic_flow: bool,
     pub slow_writer: bool,
+    /// Test-only: force the UDP manager to report its child reclamation as
+    /// unconfirmed (after really aborting the children), so the manager ends
+    /// abnormally and the failure must propagate to [`Usernet::shutdown`].
+    pub fail_child_reclaim: bool,
 }
 
 impl FaultFlags {
@@ -79,20 +91,24 @@ impl FaultFlags {
     }
 }
 
-/// Spawn a base NAT task that reports an unexpected end as fatal. A normal stop
-/// (`Ok(Ok(()))`) is silent; an unexpected end (`Ok(Err(()))`) or a panic is
-/// reported via the shared `fatal` channel. `catch_unwind` keeps a panicking
-/// base task from escaping as a bare `JoinError` and lets us classify it.
-fn spawn_base<F>(managers: &mut JoinSet<()>, fatal: watch::Sender<bool>, fut: F)
+/// Spawn a base NAT task that reports its outcome as a `bool`: `true` only for a
+/// clean cooperative stop (`Ok(Ok(()))`). A manager abnormal end
+/// (`Ok(Err(()))`) or a panic (`Err(_)`) yields `false` and is reported via the
+/// shared `fatal` channel (for the live session). `catch_unwind` keeps a
+/// panicking base task from escaping as a bare `JoinError` and lets us classify
+/// it. The returned flag is preserved as the task's value so
+/// [`Usernet::shutdown`] can aggregate reclamation results.
+fn spawn_base<F>(managers: &mut JoinSet<bool>, fatal: watch::Sender<bool>, fut: F)
 where
     F: std::future::Future<Output = Result<(), ()>> + Send + 'static,
 {
     managers.spawn(async move {
         let outcome = std::panic::AssertUnwindSafe(fut).catch_unwind().await;
-        let fatal_end = !matches!(outcome, Ok(Ok(())));
-        if fatal_end {
+        let clean = matches!(outcome, Ok(Ok(())));
+        if !clean {
             let _ = fatal.send(true);
         }
+        clean
     });
 }
 
@@ -102,7 +118,7 @@ where
 pub struct Usernet {
     inject: mpsc::Sender<Vec<u8>>,
     stop: watch::Sender<bool>,
-    managers: JoinSet<()>,
+    managers: JoinSet<bool>,
     shutdown_result: Option<bool>,
     /// Kept alive so the `fatal` channel stays open while managers run; never
     /// read directly (the receiver is cloned out via `fatal_receiver`).
@@ -184,7 +200,7 @@ pub fn spawn(
         .map_err(|e| format!("stack build: {e}"))?;
     let (stop_tx, stop_rx) = watch::channel(false);
     let (fatal_tx, fatal_rx) = watch::channel(false);
-    let mut managers: JoinSet<()> = JoinSet::new();
+    let mut managers: JoinSet<bool> = JoinSet::new();
 
     // Test-only fault injection (the caller only sets these under the feature):
     // simulate a base task ending unexpectedly (kill_runner) or panicking
@@ -333,9 +349,14 @@ impl Usernet {
     }
 
     /// Stop the NAT: signal cooperative stop, await every manager (each drains
-    /// its children) within `grace`, then abort+reap any survivor. Returns
-    /// `true` only if all managers were reaped within `grace` (never reports an
-    /// unconfirmed reclamation as success). Idempotent.
+    /// its children) within `grace`, then abort+confirm-reap any survivor.
+    ///
+    /// Returns `true` **only** when every manager ended cleanly (a cooperative
+    /// stop with its children confirmed reaped) **and** was itself reaped within
+    /// `grace`. A manager abnormal end, an unconfirmed child reclamation, a
+    /// panic, or a forced abort all yield `false` — an unconfirmed reclamation
+    /// is never reported as a clean one. Idempotent: a repeat call returns the
+    /// first (accurate) result rather than masking it.
     pub async fn shutdown(&mut self, grace: Duration) -> bool {
         // Idempotent: return the first (accurate) result on re-call rather than
         // masking an unconfirmed reclamation as success.
@@ -344,15 +365,35 @@ impl Usernet {
         }
         let _ = self.stop.send(true);
         let deadline = Instant::now() + grace;
+        // `all_clean` tracks whether every manager ended cleanly; `forced` is set
+        // if we had to abort survivors (a forced abort is not a clean stop).
+        let mut all_clean = true;
+        let mut forced = false;
         loop {
             match tokio::time::timeout_at(deadline, self.managers.join_next()).await {
-                Ok(Some(_)) => {}
-                Ok(None) => break,
-                Err(_) => break,
+                Ok(Some(Ok(clean))) => {
+                    // Manager return value: true only for a clean cooperative end.
+                    if !clean {
+                        all_clean = false;
+                    }
+                }
+                Ok(Some(Err(_))) => {
+                    // A base task was aborted/panicked outside `catch_unwind`
+                    // (e.g. an external abort). Not a clean reclamation.
+                    all_clean = false;
+                }
+                Ok(None) => break, // every manager reaped cooperatively
+                Err(_) => {
+                    // Grace elapsed: force-abort the survivors, then confirm
+                    // their reaping within the same bound.
+                    forced = true;
+                    self.managers.abort_all();
+                    let _ = abort_and_join(&mut self.managers, grace).await;
+                    break;
+                }
             }
         }
-        self.managers.abort_all();
-        let result = abort_and_join(&mut self.managers, grace).await;
+        let result = all_clean && !forced;
         self.shutdown_result = Some(result);
         result
     }
@@ -498,6 +539,9 @@ async fn udp_relay(
     let (mut r, w) = udp.split();
     let (wtx, mut wrx) = mpsc::channel::<(Vec<u8>, SocketAddr, SocketAddr)>(64);
     let mut children: JoinSet<FlowEnd> = JoinSet::new();
+    // Test-only: `fail_child_reclaim` forces the child reclamation to be
+    // reported as unconfirmed (see the drain below), so the manager ends
+    // abnormally and the failure propagates to `Usernet::shutdown`.
     // UDP writer (owns the stack write half). A key-less FlowEnd; `fatal` is set
     // only if the stack write half fails (an unexpected end), not when the write
     // half simply closes because every flow has ended. Its task id is tracked so
@@ -699,6 +743,9 @@ async fn udp_relay(
     // Reclaim all children. A child that cannot be confirmed within the grace
     // period is a fatal (unconfirmed) result, never a clean reclamation.
     let drained = abort_and_join(&mut children, grace).await;
+    // Test-only: simulate a reclamation that could not be confirmed within the
+    // grace period (the children are still really aborted above).
+    let drained = drained && !fault.fail_child_reclaim;
     if fatal || !drained {
         Err(())
     } else {
@@ -1197,5 +1244,84 @@ allow_public = false
         let cfg = ResolvedConfig::load(&p).unwrap();
         let acl = Arc::new(Acl::new(&cfg).unwrap());
         assert!(!acl.is_external_allowed(std::net::Ipv4Addr::new(127, 0, 0, 1)));
+    }
+
+    /// Build a NAT with the given fault flags. Returns the NAT and the receiver
+    /// for its outbound PPP queue (kept alive so the stack-output task does not
+    /// see a closed channel during the test).
+    fn test_nat(fault: FaultFlags) -> (Usernet, mpsc::Receiver<Vec<u8>>) {
+        let dir = std::env::temp_dir().join(format!(
+            "sstp-unet-shut-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("config.toml");
+        std::fs::write(
+            &p,
+            r#"
+[server]
+listen = "127.0.0.1:8443"
+max_clients = 4
+[tls]
+cert_file = "c.pem"
+key_file = "k.pem"
+[auth]
+users_file = "users.toml"
+[network]
+subnet = "10.100.0.0/24"
+server_ip = "10.100.0.1"
+pool_start = "10.100.0.100"
+pool_end = "10.100.0.199"
+[egress]
+allow_public = false
+"#,
+        )
+        .unwrap();
+        let cfg = ResolvedConfig::load(&p).unwrap();
+        let acl = Arc::new(Acl::new(&cfg).unwrap());
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(16);
+        let icmp = IcmpConfig {
+            enabled: false,
+            max_pending: 1,
+            rate: 1,
+            timeout: Duration::from_secs(1),
+            max_reply: 1400,
+        };
+        let nat = super::spawn(&cfg, acl, tx, 1400, 1400, fault, icmp).unwrap();
+        (nat, rx)
+    }
+
+    /// A clean cooperative teardown reports success, and a repeat call preserves
+    /// that result (idempotent).
+    #[tokio::test]
+    async fn shutdown_clean_is_true_and_idempotent() {
+        let (mut nat, _rx) = test_nat(FaultFlags::none());
+        assert!(
+            nat.shutdown(Duration::from_secs(2)).await,
+            "a clean teardown must report success"
+        );
+        assert!(
+            nat.shutdown(Duration::from_secs(2)).await,
+            "a repeat shutdown must preserve the first (clean) result"
+        );
+    }
+
+    /// An unconfirmed child reclamation (manager abnormal end) propagates to
+    /// [`Usernet::shutdown`] as `false`, and a repeat call does not lose it.
+    #[tokio::test]
+    async fn shutdown_propagates_child_reclaim_failure() {
+        let (mut nat, _rx) = test_nat(FaultFlags {
+            fail_child_reclaim: true,
+            ..FaultFlags::none()
+        });
+        assert!(
+            !nat.shutdown(Duration::from_secs(2)).await,
+            "an unconfirmed child reclamation must propagate as a failed shutdown"
+        );
+        assert!(
+            !nat.shutdown(Duration::from_secs(2)).await,
+            "a repeat shutdown must not lose the earlier failure result"
+        );
     }
 }

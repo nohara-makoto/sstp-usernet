@@ -4,9 +4,9 @@
 > 引き継ぎを想定し、フェーズごとに更新する。秘密情報（本番パスワード、NTハッシュ、
 > 秘密鍵）は絶対に記録しない。
 
-- 最終更新：2026-12-05（Phase 7a-1 部分完了）
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a・R08c-2a-1・R08d/R08d-1/R08d-1a・Phase 7a-1 部分完了、Phase 5a BLOCKED、残: Phase7a-1b・Phase5/6・T09 全条件）**
-- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。R08d で外部 ICMP Echo を実装（実疎通は BLOCKED）。**次は Phase 7a-1b（資源回収の本体コード改修）**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは 06821d1（Phase 7a-1 部分完了）。
+- 最終更新：2026-12-05（Phase 7a-1b 完了：子タスク回収結果の伝播・Supervisor 停止処理）
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a・R08c-2a-1・R08d/R08d-1/R08d-1a・Phase 7a-1b 完了、Phase 5a BLOCKED、残: Phase7a-2・Phase5/6・T09 全条件）**
+- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。R08d で外部 ICMP Echo を実装（実疎通は BLOCKED）。**Phase 7a-1b（子タスク回収結果の伝播・Supervisor 停止処理）完了。次は Phase 7a-2**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは 06821d1 に続く docs コミット。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -561,6 +561,17 @@ Phase 1の限界（次段階で解消）：
 - ICMP の外部 Identifier 取得値は照合されていない。
 - FD リーク試験（repeated_reconnect_does_not_leak_fds_or_ips）は簡易試験であり、完全な資源回収証明ではない。
 - 次セッションは Phase 7a-1b から再開する。従来の未達条件・BLOCKED 条件は維持。
+
+### 4ao. Phase 7a-1b 子タスク回収結果の伝播と Supervisor 停止処理（2026-12-05）
+
+- **Usernet 回収結果の伝播（`src/usernet.rs`）**: トップ `JoinSet<()>` を `JoinSet<bool>` に変更。`spawn_base` は各ベースタスクの終了を `true`（clean＝協調停止で子タスク回収確認済）／`false`（マネージャ異常終了・子タスク回収未確認・panic・強制 abort）に分類して返す。`false` は従来どおり `fatal` チャンネルへも通知（稼働中セッション用）。`Usernet::shutdown` は各マネージャの `bool` を集約し、`all_clean && !forced` の時のみ `true` を返す。期限超過で `abort_all` した場合は `forced=true` とし、回収未確認・異常終了・強制 abort を正常回収と混同しない。`shutdown_result` による冪等性は維持（再呼び出しで初回結果を保持）。
+- **Supervisor 停止処理（`src/serve.rs`）**: `SHUTDOWN_GRACE` を 3s→5s に延長し、worst-case のセッション teardown（NAT 2s＋writer 2s＝4s）を**超える**よう親子期限を整合。新たに `SUPERVISOR_ABORT_GRACE`（2s）を導入。協調ドレインが `SHUTDOWN_GRACE` を超えた場合は `abort_all()` 後、**有限期限内で `join_next` により回収確認**を実施。回収未確認時は `tracing::error!` で明示（成功として扱わない）。`SUPERVISOR_HARD` を 6s→9s（`SHUTDOWN_GRACE + SUPERVISOR_ABORT_GRACE` を包含）に整合。panic/abort タスクの SessionMeta は `task_to_session` から回収。
+- **fault-injection フック（test-only, `#[cfg(feature = "fault-injection")]`）**: `SSTP_FAULT_FAIL_CHILD_RECLAIM`（UDP マネージャの子タスク回収を未確認として報告）、`SSTP_FAULT_SLOW_SESSION`（セッションを SHUTDOWN_GRACE 超過まで停止に応答させず supervisor の abort 経路を強制）。本番バイナリには影響しない。
+- **試験**:
+  - `usernet` 単体2件（`shutdown_clean_is_true_and_idempotent`, `shutdown_propagates_child_reclaim_failure`）：clean 時 `true`・冪等、子タスク回収未確認が `Usernet::shutdown` の戻り値 `false` へ伝播し再呼び出しでも失われないことを直接検証。
+  - `tests/fault_injection.rs` 8件（既存6＋`supervisor_aborts_after_deadline_and_confirms_reaping`, `child_reclaim_failure_propagates_without_regression`）：停止期限超過時に abort 後の回収確認で shutdown が完了し listener 破棄・ランタイム生存、子タスク回収失敗が他セッション・既存 UDP 通信に回帰しないことを実証。
+- 実測: host `cargo test` ok（lib 129 + fault_injection 8(feature) + 他）、musl `cargo test` ok、musl fault-injection 8件 ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,409,056 bytes sha256 5d006aba…c2af、phase0 11/11・phase1 3/3。
+- **PENDING/BLOCKED**: トキオタスク数の直接計測・ライタ書込停止の直接試験（T09 の残）、回収未確認（unconfirmed reaping）の決定的 fault（unabortable タスクは current-thread runtime で deadlock するため構造実装＋ログで担保、決定的試験は PENDING）、T13/T17 実外部疎通、Phase 5/6、Phase 7a-2。
 
 ## 5. 未検証・BLOCKED
 
