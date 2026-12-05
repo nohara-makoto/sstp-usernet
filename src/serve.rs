@@ -1693,7 +1693,12 @@ async fn lcp_negotiate(
             continue;
         }
         let l = p::parse_lcp(payload)?;
-        tracing::debug!(code = l.code, id = l.id, data_len = l.data.len(), "LCP: received");
+        tracing::debug!(
+            code = l.code,
+            id = l.id,
+            data_len = l.data.len(),
+            "LCP: received"
+        );
         match l.code {
             c if c == p::LcpCode::ConfigureRequest as u8 => {
                 let copts = p::parse_options(&l.data)?;
