@@ -120,3 +120,18 @@ ping -c3 10.100.0.1      # 仮想ルーター宛て
 - 証拠: pppd ログ（`debug logfile`）に `sent [LCP ConfReq id=0x1 ...]` / `rcvd [LCP ConfReq id=0x1 ...]` / `sent [LCP ConfAck id=0x1 ...]` の繰り返しと `Terminating on signal 15`。
 - 判定: 独立クライアント実接続は **FAIL**（製品の LCP 相互運用バグ）。TLS 接続成功と SSTP VPN 実通信成功を区別し、後者は未達。
 - 次: サーバー `lcp_negotiate` の LCP 状態機械を実クライアントで検証・修正（要調査）。
+
+### 8.1 修正内容と現状（2026-12-06）
+
+独立クライアント試験で検出した製品バグを修正:
+
+1. **PPP Address/Control プレフィックス（`src/ppp.rs::split`）**: ACFC 未交渉時、pppd は `FF 03` を先頭に付ける。`split` がこれをプロトコルフィールドと誤認し、サーバーが pppd の LCP ConfReq を認識できなかった。`FF 03` をスキップするよう修正（単体試験 `split_skips_address_control_prefix`）。
+2. **CHAP Success の末尾スペース（`src/ppp.rs::build_chap_success`）**: `S=<hex> ` を pppd が「badly formed」と拒否。RFC 2759 §5.2 の `S=<40hex>`（末尾スペースなし）に修正。
+3. **Router の IPv4 判定（`src/router.rs::route`）**: 先頭2バイトを `0x0021` と直接比較し、`FF 03` 付き IPv4 を Drop していた。`ppp::split` を使うよう修正。
+
+結果:
+- LCP 完了 → CHAP 成功 → IPCP 完了 → **ppp0 = 10.100.0.100 / peer 10.100.0.1**。
+- **内部ping（10.100.0.1）: 0% 損失で成功**（実通信）。
+- 直接 8.8.8.8:53 UDP はホストから成功（宛先到達性あり）。
+- **外部UDP（VPN経由 8.8.8.8:53）: タイムアウト（未達）**。サーバー NAT 中継経路の更なる調査が必要。
+- 状態: LCP/CHAP/Router の3製品バグは修正済み。内部通信 PASS。外部TCP/UDP は **未達**（FAIL）。TLS 接続成功と VPN 実通信成功を区別。

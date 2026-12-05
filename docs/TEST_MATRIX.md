@@ -92,7 +92,7 @@
 | 非特権コンテナ: SSTP VPN実通信（認証・内部・外部TCP/UDP） | **未実施** | Phase 5 独立クライアント（sstpc/pppd）で検証予定。TLS接続成功をVPN実通信成功と混同しない。 |
 | CI 厳格BLOCKED判定 | **PASS**（実装） | test-host/test-musl/fault-injection で `--nocapture` 出力に `BLOCKED(mandatory):` があればジョブを失敗（必須試験のBLOCKEDを成功扱いしない）。任意機能（Ping Socket実疎通）の `BLOCKED(optional):` は失敗させず BLOCKED として記録。 |
 | 任意機能BLOCKED（Ping Socket実疎通） | **BLOCKED**（任意） | `src/usernet.rs` の `real_ping_socket_identifier_matches` が `BLOCKED(optional):` を出力。必須試験ではないため CI は失敗しないが、PASS とは記録しない。 |
-| Phase 5 独立クライアント結合（sstpc+pppd） | **FAIL**（製品バグ） | CI で TLS 成功・HTTP 200 到達・LCP 開始するも、サーバーが pppd の LCP Configure-Request を Ack せず自 ConfReq を再送し続け 30 秒タイムアウト。ppp0 生成・IPCP 未完了。TLS 接続成功と VPN 実通信成功を区別。詳細は `docs/PHASE5.md` §8。 |
+| Phase 5 独立クライアント結合（sstpc+pppd） | **部分PASS**（内部ping） / 外部**未達** | 3製品バグ修正（PPP AC prefix・CHAP Success・Router IPv4）で LCP/CHAP/IPCP 完了・ppp0=10.100.0.100・内部ping 0%損失。外部UDP（VPN経由）はタイムアウトで未達。TLS 接続成功と VPN 実通信成功を区別。詳細は `docs/PHASE5.md` §8/§8.1。 |
 | GitHub Actions 構成 | **PASS** | `/.github/workflows/ci.yml` を push して実行。7/7 ジョブ成功（fmt / clippy×2 / test-host / test-musl / fault-injection / release-musl / container）。 |
 | 非特権コンテナ試験 | **PASS**（CI）/ **BLOCKED**（ローカル） | CI で scratch・非root・全Cap剥奪・read-only の実通信まで成功。ローカルは docker/podman ランタイムなしで BLOCKED。 |
 | Ping Socket 利用不可時の縮退 | **PASS**（既存試験） / 実疎通 **BLOCKED** | `icmp_echo=auto` で外部pingのみ無効化、TCP/UDP・内部ping継続。sysctl変更・Capability追加は製品条件にしない。 |
