@@ -26,6 +26,13 @@ pub struct Config {
 pub struct Server {
     pub listen: String,
     pub max_clients: usize,
+    /// Maximum concurrent unauthenticated (pre-auth) connections. 1..=4096.
+    #[serde(default = "default_max_unauth")]
+    pub max_unauthenticated: usize,
+}
+
+fn default_max_unauth() -> usize {
+    32
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -47,6 +54,32 @@ fn default_reload_interval() -> u64 {
 #[serde(deny_unknown_fields)]
 pub struct Auth {
     pub users_file: String,
+    /// Per-user MS-CHAPv2 failures before a temporary lockout. 1..=100.
+    #[serde(default = "default_max_attempts")]
+    pub max_attempts: u32,
+    /// Lockout duration (seconds) after exceeding max_attempts. 1..=86400.
+    #[serde(default = "default_lockout_sec")]
+    pub lockout_sec: u64,
+    /// Global failures within lockout_sec before new attempts are rejected.
+    #[serde(default = "default_global_max_attempts")]
+    pub global_max_attempts: u32,
+    /// Cap on tracked usernames (known + unknown) so the table cannot grow
+    /// without bound. 1..=100000.
+    #[serde(default = "default_max_tracked_users")]
+    pub max_tracked_users: usize,
+}
+
+fn default_max_attempts() -> u32 {
+    5
+}
+fn default_lockout_sec() -> u64 {
+    300
+}
+fn default_global_max_attempts() -> u32 {
+    1000
+}
+fn default_max_tracked_users() -> usize {
+    1024
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -235,6 +268,21 @@ impl ResolvedConfig {
             .map_err(|_| format!("invalid listen address '{}'", raw.server.listen))?;
         if raw.server.max_clients == 0 {
             return Err("server.max_clients must be > 0".into());
+        }
+        if raw.server.max_unauthenticated < 1 || raw.server.max_unauthenticated > 4096 {
+            return Err("server.max_unauthenticated must be 1..=4096".into());
+        }
+        if raw.auth.max_attempts < 1 || raw.auth.max_attempts > 100 {
+            return Err("auth.max_attempts must be 1..=100".into());
+        }
+        if raw.auth.lockout_sec < 1 || raw.auth.lockout_sec > 86400 {
+            return Err("auth.lockout_sec must be 1..=86400".into());
+        }
+        if raw.auth.global_max_attempts < 1 {
+            return Err("auth.global_max_attempts must be > 0".into());
+        }
+        if raw.auth.max_tracked_users < 1 || raw.auth.max_tracked_users > 100000 {
+            return Err("auth.max_tracked_users must be 1..=100000".into());
         }
         if raw.tls.reload_interval_sec < 1 || raw.tls.reload_interval_sec > 3600 {
             return Err("tls.reload_interval_sec must be 1..=3600".into());

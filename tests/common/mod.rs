@@ -817,3 +817,125 @@ pub async fn read_raw_status(tls: &mut Client, secs: u64) -> ReadStatus {
         }
     }
 }
+
+/// TCP + TLS only (normal verification), without HTTP/SSTP. Used to hold a
+/// connection in the unauthenticated state.
+pub async fn connect_tls(env: &Env) -> Client {
+    let ca = std::fs::read(&env.ca).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from(ca)).unwrap();
+    let ccfg = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tcp = TcpStream::connect(env.addr).await.unwrap();
+    TlsConnector::from(Arc::new(ccfg))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap()
+}
+
+/// Outcome of a single MS-CHAPv2 authentication attempt.
+#[derive(Debug)]
+pub enum AuthOutcome {
+    Success,
+    /// A CHAP Failure was received; `retry` reflects the R bit.
+    Failure {
+        retry: bool,
+    },
+}
+
+/// Drive LCP then one MS-CHAPv2 attempt; return the server's Success/Failure.
+pub async fn lcp_and_auth_attempt(tls: &mut Client, username: &str, password: &str) -> AuthOutcome {
+    lcp_handshake(tls, None).await;
+    let (cp, cpay) = read_ppp(tls).await;
+    assert_eq!(cp, p::PROTO_CHAP);
+    let (sid, sch) = match p::parse_chap(&cpay).unwrap() {
+        p::Chap::ChallengeResponse(c) => (c.id, c.value[0..16].try_into().unwrap()),
+        _ => panic!("expected challenge"),
+    };
+    let peer = sstp_usernet::auth::random_bytes::<16>();
+    let nt = nt_password_hash(password);
+    let ch = challenge_hash(&peer, &sch, username);
+    let ntr = challenge_response(&ch, &nt);
+    let mut val = Vec::new();
+    val.extend_from_slice(&peer);
+    val.extend_from_slice(&[0u8; 8]);
+    val.extend_from_slice(&ntr);
+    val.push(0);
+    let mut resp = vec![p::CHAP_RESPONSE, sid, 0, 0, val.len() as u8];
+    resp.extend_from_slice(&val);
+    resp.extend_from_slice(username.as_bytes());
+    let n = resp.len() as u16;
+    resp[2..4].copy_from_slice(&n.to_be_bytes());
+    send_data(tls, &ppp(p::PROTO_CHAP, &resp)).await;
+    let (sp, spay) = read_ppp(tls).await;
+    assert_eq!(sp, p::PROTO_CHAP);
+    match p::parse_chap(&spay).unwrap() {
+        p::Chap::Message(m) if m.code == p::CHAP_SUCCESS => AuthOutcome::Success,
+        p::Chap::Message(m) if m.code == p::CHAP_FAILURE => {
+            let s = String::from_utf8_lossy(&m.message);
+            let retry = s.contains("R=1");
+            AuthOutcome::Failure { retry }
+        }
+        _ => panic!("unexpected CHAP result"),
+    }
+}
+
+/// Override `server.max_clients` and `server.max_unauthenticated`.
+pub async fn setup_unauth(
+    max_clients: usize,
+    max_unauthenticated: usize,
+    external_access: bool,
+    allow_cidrs: &[&str],
+) -> (Env, ServerHandle) {
+    setup_patch(
+        &[
+            ("max_clients", max_clients),
+            ("max_unauthenticated", max_unauthenticated),
+        ],
+        external_access,
+        allow_cidrs,
+    )
+    .await
+}
+
+/// Override the auth attempt-limit knobs.
+#[allow(clippy::too_many_arguments)]
+pub async fn setup_auth(
+    max_clients: usize,
+    max_attempts: usize,
+    lockout_sec: usize,
+    global_max_attempts: usize,
+    max_tracked_users: usize,
+    external_access: bool,
+    allow_cidrs: &[&str],
+) -> (Env, ServerHandle) {
+    setup_patch(
+        &[
+            ("max_clients", max_clients),
+            ("max_attempts", max_attempts),
+            ("lockout_sec", lockout_sec),
+            ("global_max_attempts", global_max_attempts),
+            ("max_tracked_users", max_tracked_users),
+        ],
+        external_access,
+        allow_cidrs,
+    )
+    .await
+}
+
+/// Like [`connect_tls`], but returns `None` if the server rejects the
+/// connection (e.g. the unauthenticated limit is reached).
+pub async fn try_connect_tls(env: &Env) -> Option<Client> {
+    let ca = std::fs::read(&env.ca).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from(ca)).unwrap();
+    let ccfg = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tcp = TcpStream::connect(env.addr).await.ok()?;
+    TlsConnector::from(Arc::new(ccfg))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .ok()
+}

@@ -19,6 +19,9 @@ pub mod poc_phase1;
 /// NT password hashing and credential validation (RFC 2759).
 pub mod auth;
 
+/// Authentication attempt limiting (AGENTS.md §8.1, R08c-2).
+pub mod auth_limit;
+
 /// MS-CHAPv2 NT response and authenticator response (RFC 2759).
 pub mod mschapv2;
 

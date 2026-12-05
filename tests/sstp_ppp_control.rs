@@ -646,8 +646,14 @@ async fn lcp_reject_optional_mru_is_removed_and_resent() {
     let (env, handle) = common::setup(false, &[]).await;
     let (mut tls, _leaf, _nonce) = connect(&env).await;
     let lcp1 = server_config_req(&mut tls).await;
-    // Reject the (optional) MRU option: type 1, len 2.
-    let rej = p::build_options(&[(p::LCP_OPT_MRU, vec![0x05, 0xDC])]).unwrap();
+    // Reject the (optional) MRU option, echoing the exact bytes received.
+    let mru_opt = p::parse_options(&lcp1.data)
+        .unwrap()
+        .iter()
+        .find(|(t, _)| *t == p::LCP_OPT_MRU)
+        .cloned()
+        .unwrap();
+    let rej = p::build_options(&[mru_opt]).unwrap();
     send_data(
         &mut tls,
         &ppp(
@@ -901,8 +907,14 @@ async fn lcp_reject_does_not_resurrect() {
     let (env, handle) = common::setup(false, &[]).await;
     let (mut tls, _leaf, _nonce) = connect(&env).await;
     let lcp1 = server_config_req(&mut tls).await; // id = 1, MRU+Auth+Magic
-                                                  // Reject MRU.
-    let rej_mru = p::build_options(&[(p::LCP_OPT_MRU, vec![0x05, 0xDC])]).unwrap();
+                                                  // Reject MRU (echo the exact bytes).
+    let mru_opt = p::parse_options(&lcp1.data)
+        .unwrap()
+        .iter()
+        .find(|(t, _)| *t == p::LCP_OPT_MRU)
+        .cloned()
+        .unwrap();
+    let rej_mru = p::build_options(&[mru_opt]).unwrap();
     send_data(
         &mut tls,
         &ppp(
@@ -920,9 +932,13 @@ async fn lcp_reject_does_not_resurrect() {
         o2.iter().any(|(t, _)| *t == p::LCP_OPT_AUTH_PROTOCOL),
         "Auth kept"
     );
-    // Reject Magic too.
-    let rej_magic =
-        p::build_options(&[(p::LCP_OPT_MAGIC_NUMBER, vec![0x11, 0x22, 0x33, 0x44])]).unwrap();
+    // Reject Magic too (echo the exact bytes from lcp2).
+    let magic_opt = o2
+        .iter()
+        .find(|(t, _)| *t == p::LCP_OPT_MAGIC_NUMBER)
+        .cloned()
+        .unwrap();
+    let rej_magic = p::build_options(&[magic_opt]).unwrap();
     send_data(
         &mut tls,
         &ppp(
@@ -1170,6 +1186,200 @@ async fn lcp_renegotiation_during_ipcp_fails() {
     assert!(
         try_read_raw(&mut tls, 3).await.is_none(),
         "LCP renegotiation during IPCP must close the connection"
+    );
+    drop(tls);
+    handle.shutdown().await;
+    cleanup(&env.dir);
+}
+
+// ---------------------------------------------- R08c-2 §0: PPP option/result fixes
+
+#[tokio::test]
+async fn lcp_nak_invalid_mru_not_adopted() {
+    let (env, handle) = common::setup(false, &[]).await;
+    let (mut tls, _leaf, _nonce) = connect(&env).await;
+    let lcp1 = server_config_req(&mut tls).await;
+    let mru1 = p::parse_options(&lcp1.data)
+        .unwrap()
+        .iter()
+        .find(|(t, _)| *t == p::LCP_OPT_MRU)
+        .map(|(_, v)| u16::from_be_bytes(v[..2].try_into().unwrap()))
+        .unwrap();
+    // Nak with an invalid (zero) MRU: must not be adopted.
+    let nak = p::build_options(&[(p::LCP_OPT_MRU, 0u16.to_be_bytes().to_vec())]).unwrap();
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureNak as u8, lcp1.id, &nak).unwrap(),
+        ),
+    )
+    .await;
+    let (_p, pl) = read_ppp(&mut tls).await;
+    let lcp2 = p::parse_lcp(&pl).unwrap();
+    let mru2 = p::parse_options(&lcp2.data)
+        .unwrap()
+        .iter()
+        .find(|(t, _)| *t == p::LCP_OPT_MRU)
+        .map(|(_, v)| u16::from_be_bytes(v[..2].try_into().unwrap()))
+        .unwrap();
+    assert_eq!(mru2, mru1, "invalid (zero) MRU must not be adopted");
+    drop(tls);
+    handle.shutdown().await;
+    cleanup(&env.dir);
+}
+
+#[tokio::test]
+async fn lcp_nak_non_mschapv2_auth_fails() {
+    let (env, handle) = common::setup(false, &[]).await;
+    let (mut tls, _leaf, _nonce) = connect(&env).await;
+    let lcp1 = server_config_req(&mut tls).await;
+    // Nak offering PAP (non-MS-CHAPv2): must fail.
+    let nak = p::build_options(&[(p::LCP_OPT_AUTH_PROTOCOL, vec![0xC0, 0x23, 0x00])]).unwrap();
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureNak as u8, lcp1.id, &nak).unwrap(),
+        ),
+    )
+    .await;
+    assert!(
+        try_read_raw(&mut tls, 3).await.is_none(),
+        "a Nak offering a non-MS-CHAPv2 auth protocol must close the connection"
+    );
+    drop(tls);
+    handle.shutdown().await;
+    cleanup(&env.dir);
+}
+
+#[tokio::test]
+async fn lcp_reject_value_mismatch_fails() {
+    let (env, handle) = common::setup(false, &[]).await;
+    let (mut tls, _leaf, _nonce) = connect(&env).await;
+    let lcp1 = server_config_req(&mut tls).await;
+    // Reject the MRU option but with a wrong value (not the one we sent).
+    let rej = p::build_options(&[(p::LCP_OPT_MRU, vec![0x00, 0x01])]).unwrap();
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureReject as u8, lcp1.id, &rej).unwrap(),
+        ),
+    )
+    .await;
+    assert!(
+        try_read_raw(&mut tls, 3).await.is_none(),
+        "a Reject whose value differs from the sent option must close the connection"
+    );
+    drop(tls);
+    handle.shutdown().await;
+    cleanup(&env.dir);
+}
+
+#[tokio::test]
+async fn lcp_nak_mru_reflected_in_confirmed_local_mru() {
+    let (env, handle) = common::setup(false, &[]).await;
+    let (mut tls, _leaf, _nonce) = connect(&env).await;
+    let lcp1 = server_config_req(&mut tls).await;
+    // Nak the server's MRU to a small value; the server must adopt it.
+    let nak = p::build_options(&[(p::LCP_OPT_MRU, 200u16.to_be_bytes().to_vec())]).unwrap();
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureNak as u8, lcp1.id, &nak).unwrap(),
+        ),
+    )
+    .await;
+    let (_p, pl) = read_ppp(&mut tls).await;
+    let lcp2 = p::parse_lcp(&pl).unwrap();
+    assert_ne!(lcp2.id, lcp1.id);
+    let mru2 = p::parse_options(&lcp2.data)
+        .unwrap()
+        .iter()
+        .find(|(t, _)| *t == p::LCP_OPT_MRU)
+        .map(|(_, v)| u16::from_be_bytes(v[..2].try_into().unwrap()))
+        .unwrap();
+    assert_eq!(
+        mru2, 200,
+        "server adopts the Nak'd MRU (confirmed local MRU)"
+    );
+    drop(tls);
+    handle.shutdown().await;
+    cleanup(&env.dir);
+}
+
+#[tokio::test]
+async fn lcp_magic_reject_then_echo_uses_zero() {
+    let (env, handle) = common::setup(false, &[]).await;
+    let (mut tls, leaf, nonce) = connect(&env).await;
+    let lcp1 = server_config_req(&mut tls).await;
+    // Reject the Magic-Number option (echo exact bytes).
+    let magic_opt = p::parse_options(&lcp1.data)
+        .unwrap()
+        .iter()
+        .find(|(t, _)| *t == p::LCP_OPT_MAGIC_NUMBER)
+        .cloned()
+        .unwrap();
+    let rej = p::build_options(&[magic_opt]).unwrap();
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureReject as u8, lcp1.id, &rej).unwrap(),
+        ),
+    )
+    .await;
+    let (_p, pl) = read_ppp(&mut tls).await;
+    let lcp2 = p::parse_lcp(&pl).unwrap();
+    assert_eq!(lcp2.code, p::LcpCode::ConfigureRequest as u8);
+    assert!(
+        !p::parse_options(&lcp2.data)
+            .unwrap()
+            .iter()
+            .any(|(t, _)| *t == p::LCP_OPT_MAGIC_NUMBER),
+        "Magic removed"
+    );
+    // Complete handshake and verify Echo uses Magic-Number 0.
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureRequest as u8, 9, &[]).unwrap(),
+        ),
+    )
+    .await;
+    let (_p, pl) = read_ppp(&mut tls).await;
+    assert_eq!(
+        p::parse_lcp(&pl).unwrap().code,
+        p::LcpCode::ConfigureAck as u8
+    );
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureAck as u8, lcp2.id, &lcp2.data).unwrap(),
+        ),
+    )
+    .await;
+    let _ip = common::complete_after_lcp(&mut tls, &leaf, nonce, "alice", "clientPass").await;
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::EchoRequest as u8, 1, &[0, 0, 0, 0]).unwrap(),
+        ),
+    )
+    .await;
+    let (proto, pl) = common::try_read_ppp(&mut tls, 3).await.expect("echo reply");
+    assert_eq!(proto, p::PROTO_LCP);
+    let l = p::parse_lcp(&pl).unwrap();
+    assert_eq!(l.code, p::LcpCode::EchoReply as u8);
+    assert_eq!(
+        &l.data[0..4],
+        &[0, 0, 0, 0],
+        "unnegotiated Magic-Number is 0"
     );
     drop(tls);
     handle.shutdown().await;

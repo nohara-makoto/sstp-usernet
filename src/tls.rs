@@ -60,6 +60,12 @@ impl TlsStore {
         let cert_bytes = read_bounded(cert_path, MAX_CERT_BYTES)?;
         let key_bytes = read_bounded(key_path, MAX_KEY_BYTES)?;
         let gen = build_generation(&cert_bytes, &key_bytes, 0, server_name)?;
+        tracing::info!(
+            generation = gen.generation,
+            fingerprint = %hex::encode(gen.fingerprint_sha256),
+            not_after = ?gen.not_after,
+            "TLS certificate loaded"
+        );
         Ok(Self {
             inner: RwLock::new(Arc::new(gen)),
             reload_lock: Mutex::new(()),
@@ -296,11 +302,16 @@ pub fn spawn_reloader(
                 .await
             {
                 Ok(_) => {
+                    let recovered = failures > 0;
                     failures = 0;
                     // Update from the generation actually applied.
                     last = store.current().content_sha256;
+                    let g = store.current();
                     tracing::info!(
-                        generation = store.current().generation,
+                        generation = g.generation,
+                        fingerprint = %hex::encode(g.fingerprint_sha256),
+                        not_after = ?g.not_after,
+                        recovered = recovered,
                         "TLS certificate reloaded"
                     );
                 }

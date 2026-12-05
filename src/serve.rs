@@ -97,6 +97,8 @@ async fn supervisor(
     alloc: Arc<crate::session::IpAllocator>,
     users: Arc<UsersFile>,
     router: Arc<crate::router::Router>,
+    unauth: Arc<Semaphore>,
+    limiter: Arc<crate::auth_limit::AuthLimiter>,
 ) {
     tracing::info!(listen = %cfg.listen, max_clients = cfg.raw.server.max_clients, "sstp-usernet listening");
     loop {
@@ -127,6 +129,12 @@ async fn supervisor(
                         Ok(p) => p,
                         Err(_) => continue, // at max_clients: reject this connection
                     };
+                    // Non-blocking unauthenticated slot: reject if too many
+                    // pre-auth connections are outstanding.
+                    let unauth_permit = match unauth.clone().try_acquire_owned() {
+                        Ok(p) => p,
+                        Err(_) => continue,
+                    };
                     let id = next_id;
                     next_id = next_id.wrapping_add(1);
                     let closing = Arc::new(AtomicBool::new(false));
@@ -138,9 +146,11 @@ async fn supervisor(
                     let alloc = alloc.clone();
                     let users = users.clone();
                     let router = router.clone();
+                    let limiter = limiter.clone();
                     let abort = set.spawn(async move {
                         handle_connection(
-                            tcp, store, cfg, permit, reg, alloc, users, router, closing, notify,
+                            tcp, store, cfg, permit, unauth_permit, reg, alloc, users, router,
+                            closing, notify, limiter,
                         )
                         .await;
                         id
@@ -273,6 +283,13 @@ pub async fn run_on_managed(
     cfg: ResolvedConfig,
 ) -> Result<ServerHandle, String> {
     let sem = Arc::new(Semaphore::new(cfg.raw.server.max_clients.max(1)));
+    let unauth = Arc::new(Semaphore::new(cfg.raw.server.max_unauthenticated.max(1)));
+    let limiter = crate::auth_limit::AuthLimiter::new(
+        cfg.raw.auth.max_attempts,
+        Duration::from_secs(cfg.raw.auth.lockout_sec.max(1)),
+        cfg.raw.auth.global_max_attempts,
+        cfg.raw.auth.max_tracked_users,
+    );
     let users = Arc::new(UsersFile::load(&cfg.users_file)?);
     users.validate(&cfg)?;
     let reg = crate::session::SessionRegistry::new();
@@ -306,6 +323,8 @@ pub async fn run_on_managed(
         alloc,
         users,
         router,
+        unauth,
+        limiter,
     ));
     Ok(ServerHandle {
         supervisor: Some(supervisor),
@@ -337,20 +356,41 @@ async fn handle_connection(
     store: Arc<TlsStore>,
     cfg: ResolvedConfig,
     _permit: OwnedSemaphorePermit,
+    unauth_permit: OwnedSemaphorePermit,
     reg: Arc<crate::session::SessionRegistry>,
     alloc: Arc<crate::session::IpAllocator>,
     users: Arc<UsersFile>,
     router: Arc<crate::router::Router>,
     closing: Arc<AtomicBool>,
     notify: Arc<Notify>,
+    limiter: Arc<crate::auth_limit::AuthLimiter>,
 ) {
     let deadline = Instant::now() + Duration::from_secs(cfg.raw.limits.handshake_timeout_sec);
-    if let Err(e) = connection(
-        tcp, store, &cfg, deadline, reg, alloc, &users, router, closing, notify,
+    // Absolute handshake deadline: the whole handshake (TLS + HTTP + SSTP + PPP,
+    // including every write) is bounded by `deadline`, so a pile-up of per-write
+    // timeouts can never exceed it.
+    match timeout_at(
+        deadline,
+        connection(
+            tcp,
+            store,
+            &cfg,
+            deadline,
+            unauth_permit,
+            reg,
+            alloc,
+            &users,
+            router,
+            closing,
+            notify,
+            limiter,
+        ),
     )
     .await
     {
-        tracing::debug!("connection ended: {e}");
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::debug!("connection ended: {e}"),
+        Err(()) => tracing::debug!("handshake deadline exceeded"),
     }
 }
 
@@ -361,12 +401,14 @@ async fn connection(
     store: Arc<TlsStore>,
     cfg: &ResolvedConfig,
     deadline: Instant,
+    unauth_permit: OwnedSemaphorePermit,
     reg: Arc<crate::session::SessionRegistry>,
     alloc: Arc<crate::session::IpAllocator>,
     users: &UsersFile,
     router: Arc<crate::router::Router>,
     closing: Arc<AtomicBool>,
     notify: Arc<Notify>,
+    limiter: Arc<crate::auth_limit::AuthLimiter>,
 ) -> Result<(), String> {
     let mut state = State::ReadingHttp;
 
@@ -441,9 +483,12 @@ async fn connection(
     // ---- PPP LCP / MS-CHAPv2 / Crypto Binding / IPCP (R03-05) ----
     state = State::Ppp;
     let (gate, reservation, mru) = ppp_negotiate(
-        &mut tls, &mut buf, deadline, users, cfg, &gen, &nonce, &reg, &alloc, closing,
+        &mut tls, &mut buf, deadline, users, cfg, &gen, &nonce, &reg, &alloc, closing, &limiter,
     )
     .await?;
+    // Authenticated + Crypto Binding + IPCP complete: release the
+    // unauthenticated slot (RAII) so established sessions do not count against it.
+    drop(unauth_permit);
     state = State::Open;
     let _ = state;
     run_session(tls, buf, router, reservation, gate, mru, cfg, notify).await
@@ -929,6 +974,7 @@ async fn ppp_negotiate(
     reg: &Arc<crate::session::SessionRegistry>,
     alloc: &crate::session::IpAllocator,
     closing: Arc<AtomicBool>,
+    limiter: &Arc<crate::auth_limit::AuthLimiter>,
 ) -> Result<
     (
         crate::session::SessionGate,
@@ -952,7 +998,7 @@ async fn ppp_negotiate(
     let max_configure = cfg.raw.limits.max_configure_retries.max(1);
     let lcp = lcp_negotiate(tls, buf, deadline, local_recv_mru, restart, max_configure).await?;
     let mru = MruSet {
-        local_recv_mru,
+        local_recv_mru: lcp.local_recv_mru,
         peer_recv_mru: lcp.peer_recv_mru,
         our_magic: lcp.our_magic,
         peer_magic: lcp.peer_magic,
@@ -986,21 +1032,56 @@ async fn ppp_negotiate(
     }
     let username =
         String::from_utf8(cr.name.clone()).map_err(|_| "invalid username encoding".to_string())?;
+    // Reserve an attempt slot (per-user + global). If locked out or the limits
+    // are reached, send a CHAP Failure (E=691, no retry) and fail closed. This
+    // is independent of the source IP (works behind an SNI proxy).
+    let guard = match limiter.try_begin(&username) {
+        Some(g) => g,
+        None => {
+            let fail = p::build_chap_failure(cr.id, 691, false, &server_challenge, "");
+            let mut ff = p::PROTO_CHAP.to_be_bytes().to_vec();
+            ff.extend_from_slice(&fail);
+            write_data(tls, &ff).await?;
+            return Err("authentication locked".into());
+        }
+    };
+    // Verify the user (unknown users fail uniformly, without leaking existence).
+    let verified = (|| -> Result<bool, String> {
+        let user = match users.users.get(&username) {
+            Some(u) if u.enabled => u,
+            _ => return Ok(false),
+        };
+        let nt_hash = crate::auth::parse_nt_hash(&user.nt_hash)?;
+        let peer_challenge: [u8; 16] = cr.value[0..16].try_into().unwrap();
+        let mut nt_response = [0u8; 24];
+        nt_response.copy_from_slice(&cr.value[24..48]);
+        let challenge =
+            crate::mschapv2::challenge_hash(&peer_challenge, &server_challenge, &username);
+        Ok(crate::mschapv2::verify_nt_response(
+            &nt_hash,
+            &challenge,
+            &nt_response,
+        ))
+    })()?;
+    if !verified {
+        guard.failure();
+        // Uniform MS-CHAPv2 Failure (E=691, retry allowed) for wrong password or
+        // unknown user; do not reveal which.
+        let fail = p::build_chap_failure(cr.id, 691, true, &server_challenge, "");
+        let mut ff = p::PROTO_CHAP.to_be_bytes().to_vec();
+        ff.extend_from_slice(&fail);
+        write_data(tls, &ff).await?;
+        return Err("authentication failed".into());
+    }
+    guard.success();
     let user = users
         .users
         .get(&username)
         .ok_or_else(|| "unknown user".to_string())?;
-    if !user.enabled {
-        return Err("user disabled".into());
-    }
     let nt_hash = crate::auth::parse_nt_hash(&user.nt_hash)?;
     let peer_challenge: [u8; 16] = cr.value[0..16].try_into().unwrap();
     let mut nt_response = [0u8; 24];
     nt_response.copy_from_slice(&cr.value[24..48]);
-    let challenge = crate::mschapv2::challenge_hash(&peer_challenge, &server_challenge, &username);
-    if !crate::mschapv2::verify_nt_response(&nt_hash, &challenge, &nt_response) {
-        return Err("authentication failed".into());
-    }
     let auth = crate::mschapv2::generate_authenticator_response_from_hash(
         &nt_hash,
         &nt_response,
@@ -1113,8 +1194,10 @@ struct LcpNegotiated {
     /// The peer's Magic Number, if it advertised one (retained post-open).
     #[allow(dead_code)]
     peer_magic: Option<u32>,
-    /// Our own Magic Number (random, nonzero), retained for Echo-Reply.
+    /// Our own confirmed Magic Number (0 if the option was rejected/removed).
     our_magic: u32,
+    /// Our own confirmed receive MRU (the Ack'd value; RFC default 1500).
+    local_recv_mru: usize,
 }
 
 /// Our initial LCP Configure-Request option pairs for the given Magic-Number.
@@ -1412,9 +1495,24 @@ async fn lcp_negotiate(
                     return Err("LCP authentication protocol rejected".into());
                 }
                 if c == p::LcpCode::ConfigureReject as u8 {
-                    // Verify the Reject only names options we actually sent.
-                    for (t, _) in &ropts {
-                        if !our_opts.iter().any(|(ot, _)| ot == t) {
+                    // Verify the Reject is an in-order, verbatim copy of a
+                    // subset of the options we actually sent (type, value and
+                    // order must match; RFC 1661 §5.4).
+                    let mut oi = 0usize;
+                    for (rt, rv) in &ropts {
+                        let mut matched = false;
+                        while oi < our_opts.len() {
+                            let (ot, ov) = &our_opts[oi];
+                            oi += 1;
+                            if ot == rt && ov == rv {
+                                matched = true;
+                                break;
+                            }
+                            if ot == rt && ov != rv {
+                                return Err("LCP Reject value mismatch".into());
+                            }
+                        }
+                        if !matched {
                             return Err("LCP Reject of unsent option".into());
                         }
                     }
@@ -1423,10 +1521,29 @@ async fn lcp_negotiate(
                         opt_remove(&mut our_opts, *t);
                     }
                 } else {
-                    // Nak: adopt the offered value for options we sent.
+                    // Nak: adopt offered values, but never an invalid MRU or a
+                    // non-MS-CHAPv2 Authentication-Protocol.
                     for (t, v) in &ropts {
-                        if our_opts.iter().any(|(ot, _)| ot == t) {
-                            opt_set(&mut our_opts, *t, v.clone());
+                        if !our_opts.iter().any(|(ot, _)| ot == t) {
+                            continue; // only for options we sent
+                        }
+                        match *t {
+                            p::LCP_OPT_MRU => {
+                                if v.len() == 2 {
+                                    let m = u16::from_be_bytes([v[0], v[1]]);
+                                    if m != 0 {
+                                        opt_set(&mut our_opts, *t, v.clone());
+                                    }
+                                }
+                            }
+                            p::LCP_OPT_AUTH_PROTOCOL => {
+                                if v.as_slice() == [0xC2, 0x23, 0x81] {
+                                    opt_set(&mut our_opts, *t, v.clone());
+                                } else {
+                                    return Err("LCP Nak offered unsupported auth protocol".into());
+                                }
+                            }
+                            _ => opt_set(&mut our_opts, *t, v.clone()),
                         }
                     }
                 }
@@ -1475,10 +1592,36 @@ async fn lcp_negotiate(
             }
         }
     }
+    // Confirmed values come from the Ack'd option set (RFC 1661 defaults when
+    // an option was rejected/removed: MRU 1500, Magic-Number 0).
+    let confirmed_local_mru = our_opts
+        .iter()
+        .find(|(t, _)| *t == p::LCP_OPT_MRU)
+        .and_then(|(_, v)| {
+            if v.len() == 2 {
+                Some(u16::from_be_bytes([v[0], v[1]]) as usize)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(DEFAULT_PEER_MRU)
+        .min(crate::router::SSTP_MAX_IPV4);
+    let confirmed_magic = our_opts
+        .iter()
+        .find(|(t, _)| *t == p::LCP_OPT_MAGIC_NUMBER)
+        .and_then(|(_, v)| {
+            if v.len() == 4 {
+                Some(u32::from_be_bytes([v[0], v[1], v[2], v[3]]))
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
     Ok(LcpNegotiated {
         peer_recv_mru,
         peer_magic,
-        our_magic,
+        our_magic: confirmed_magic,
+        local_recv_mru: confirmed_local_mru,
     })
 }
 

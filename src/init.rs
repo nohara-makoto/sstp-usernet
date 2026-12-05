@@ -156,6 +156,7 @@ fn build_config(opts: &InitOptions) -> Config {
         server: crate::config::Server {
             listen: opts.listen.clone(),
             max_clients: 16,
+            max_unauthenticated: 32,
         },
         tls: crate::config::Tls {
             cert_file: "fullchain.pem".into(),
@@ -165,6 +166,10 @@ fn build_config(opts: &InitOptions) -> Config {
         },
         auth: crate::config::Auth {
             users_file: "users.toml".into(),
+            max_attempts: 5,
+            lockout_sec: 300,
+            global_max_attempts: 1000,
+            max_tracked_users: 1024,
         },
         network: crate::config::Network {
             subnet: "10.100.0.0/24".into(),
