@@ -90,7 +90,7 @@ Windows SSTP client
 - **FD リーク試験（`repeated_reconnect_does_not_leak_fds_or_ips`）は簡易試験**であり、完全な資源回収証明ではない。
 - **本来の coverage-guided fuzzing**: cargo-fuzz/libFuzzer は nightly 必要・offline で BLOCKED。
 - **実 Kubernetes クラスタ試験**: ランタイムなしで BLOCKED。
-- **Phase 5/6**: 独立 SSTP クライアント（sstpc/pppd/root）・Windows 実機が必要で BLOCKED。
+- **Phase 5**: **PASS**（独立 sstpc+pppd で TLS/CHAP/CB/IPCP・内部ping・外部UDP/TCP・2端末間通信・非特権 scratch コンテナ実通信、CI run `47581767175`）。**Phase 6**（Windows 実機 2 台）は **BLOCKED**（Windows 実機なし、手順は AGENTS §7.5／`docs/PHASE5.md`）。
 - **TLS 残試験**: 実クライアント A/B 分離の完全版は PENDING（主要部 PASS）。
 - **OCI 化・長時間運転・資源直接計測**: 未着手（Phase 7a-3c 以降）。
 
