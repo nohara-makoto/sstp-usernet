@@ -12,7 +12,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use rcgen::{
-    BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
 };
 
@@ -228,6 +228,14 @@ fn build_tls(opts: &InitOptions) -> Result<(String, String, Option<Vec<u8>>), St
             let ca_key = KeyPair::generate().map_err(|e| format!("ca key: {e}"))?;
             let mut ca_params = CertificateParams::new(Vec::<String>::new())
                 .map_err(|e| format!("ca params: {e}"))?;
+            // Distinct Subject DN so the chain is unambiguous to every verifier.
+            // With an empty DN, rcgen uses the same default subject for the CA
+            // and the leaf, and openssl then treats the leaf as self-signed
+            // (verify error 18) even though it is CA-issued. The CA key is not
+            // persisted.
+            ca_params
+                .distinguished_name
+                .push(DnType::CommonName, "sstp-usernet test CA");
             // Forbid intermediate CA issuance (pathlen 0) and set an explicit window.
             ca_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
             ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
@@ -241,6 +249,9 @@ fn build_tls(opts: &InitOptions) -> Result<(String, String, Option<Vec<u8>>), St
             let server_key = KeyPair::generate().map_err(|e| format!("server key: {e}"))?;
             let mut sp = CertificateParams::new(vec![opts.server_name.clone()])
                 .map_err(|e| format!("server params: {e}"))?;
+            // Server DN must differ from the CA DN (see above).
+            sp.distinguished_name
+                .push(DnType::CommonName, opts.server_name.clone());
             sp.key_usages = vec![
                 KeyUsagePurpose::DigitalSignature,
                 KeyUsagePurpose::KeyEncipherment,
