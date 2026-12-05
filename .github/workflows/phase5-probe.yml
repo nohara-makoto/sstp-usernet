@@ -61,7 +61,7 @@ jobs:
           docker rm -f sstp-ci >/dev/null 2>&1 || true
           docker run -d --name sstp-ci --cap-drop=ALL \
             --security-opt=no-new-privileges --read-only \
-            -e RUST_LOG=info \
+            -e RUST_LOG=debug \
             -p 127.0.0.1:18443:8443/tcp -v /tmp/cfg:/config:ro \
             sstp-usernet:ci
           sleep 2
@@ -89,7 +89,7 @@ jobs:
         run: |
           set -e
           sudo sstpc --ca-cert /tmp/cfg/test-ca.pem --user alice --password clientPass \
-            --ipparam sstpc --tls-ext --log-stderr --log-level debug --save-server-route \
+            --ipparam sstpc --tls-ext --log-stderr --log-level debug \
             --host localhost "127.0.0.1:18443" -- \
             noauth nobsdcomp nodeflate nopcomp noaccomp defaultroute replacedefaultroute \
             >/tmp/sstpc.log 2>&1 &
