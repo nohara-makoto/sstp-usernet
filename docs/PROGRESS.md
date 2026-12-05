@@ -6,7 +6,7 @@
 
 - 最終更新：2026-12-05（Phase 7a-3b-1 完了：CLI安全性の限定残修正）
 - 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a・R08c-2a-1・R08d/R08d-1/R08d-1a・Phase 7a-3b-1 完了、Phase 5a BLOCKED、残: Phase7a-3c・Phase5/6・T09 全条件）**
-- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。R08d で外部 ICMP Echo を実装（実疎通は BLOCKED）。**Phase 7a-3b-1（CLI安全性の限定残修正）完了。次は Phase 7a-3c**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは 06821d1 に続く docs コミット。
+- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。R08d で外部 ICMP Echo を実装（実疎通は BLOCKED）。**Phase 7a-3b-1（CLI安全性の限定残修正）完了。次は Phase 7a-3c**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは cc39e04（Phase 7a-3b-1）以降の docs コミット。開発環境は新VPSへ移行済み（詳細・新環境の値は `docs/HANDOFF.md` §6.1。旧環境の IP・パス・Ping Socket 可否を新環境へ引き継がない）。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -25,6 +25,8 @@
 | Ping Socket | `/proc/sys/net/ipv4/ping_group_range = 1 0`（空範囲 → **この環境では Ping Socket 不可**） |
 | ネットワーク | crates.io / static.crates.io 到達可 |
 | Git | プロジェクトルートに `git init` 済（ローカルのみ） |
+
+> **注記（2026-12-05 環境移行）**: 上表は旧開発環境（Debian 13、8 GiB RAM）の実測値。開発環境は新VPS（Ubuntu 24.04 系、RAM 約 1 GiB、Swap 2 GiB、Rust 1.100.1）へ移行した。新環境の値・低メモリ設定・再確認手順は `docs/HANDOFF.md` §6.1 を参照。旧環境の非ループバック IP（外部実通信用 `SSTP_TEST_EGRESS_IP`）と `ping_group_range` は新環境で再確認し、引き継がない。
 
 ## 2. 採用ライブラリ（Phase 0 実測でリンク・実行確認済）
 
