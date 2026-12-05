@@ -283,12 +283,18 @@ pub fn spawn(
     // inject channel -> stack
     {
         let mut rx = stop_rx.clone();
+        let gate2 = gate.clone();
         spawn_base(&mut managers, fatal_tx.clone(), async move {
             loop {
                 tokio::select! {
                     _ = rx.changed() => return Ok(()),
                     pkt = inject_rx.recv() => match pkt {
                         Some(pkt) => {
+                            // Input boundary: do not feed the stack once the
+                            // session is no longer ready.
+                            if !gate2.network_ready() {
+                                return Ok(());
+                            }
                             if stack_sink.send(pkt).await.is_err() {
                                 return Err(());
                             }
@@ -750,6 +756,11 @@ async fn udp_relay(
                         continue;
                     }
                     let key = (src, dst);
+                    // SessionGate boundary: no new datagram is injected into an
+                    // existing flow once the session is no longer ready.
+                    if !gate.network_ready() {
+                        continue;
+                    }
                     if let Some(e) = flows.get(&key) {
                         // Existing flow: enqueue. Distinguish a full queue (drop
                         // only this datagram, keep the flow) from a closed one
@@ -786,6 +797,11 @@ async fn udp_relay(
                             continue;
                         }
                         if sock.connect(dst).await.is_err() {
+                            continue;
+                        }
+                        // Re-check the gate after connect, before the flow starts
+                        // relaying, so an invalidation during connect stops it.
+                        if !gate.network_ready() {
                             continue;
                         }
                         let gen = next_gen;
@@ -1049,7 +1065,7 @@ async fn icmp_echo_relay(
 /// Verify an external Echo Reply against the request's external sequence and payload.
 /// The source is already filtered by the connected socket; the kernel validates the
 /// ICMP checksum on receive. Returns `true` only for a matching real reply.
-fn verify_icmp_reply(icmp: &[u8], ext_seq: u16, payload: &[u8]) -> bool {
+fn verify_icmp_reply(icmp: &[u8], ident: u16, ext_seq: u16, payload: &[u8]) -> bool {
     use netstack_smoltcp::smoltcp::wire::{Icmpv4Message, Icmpv4Packet};
     let ic = match Icmpv4Packet::new_checked(icmp) {
         Ok(p) => p,
@@ -1057,6 +1073,7 @@ fn verify_icmp_reply(icmp: &[u8], ext_seq: u16, payload: &[u8]) -> bool {
     };
     ic.msg_type() == Icmpv4Message::EchoReply
         && ic.msg_code() == 0
+        && ic.echo_ident() == ident
         && ic.echo_seq_no() == ext_seq
         && ic.data() == payload
 }
@@ -1100,15 +1117,28 @@ async fn icmp_echo_task(
     if sock.connect(&dst).is_err() {
         return;
     }
+    // The kernel assigns the ICMP Identifier for a ping socket (exposed as the
+    // local "port" via getsockname). Read it so the reply can be matched against
+    // the exact Identifier this socket sends with. If it cannot be read, do not
+    // relay (no pseudo-success).
+    let assigned_ident = match sock
+        .local_addr()
+        .ok()
+        .as_ref()
+        .and_then(|a| a.as_socket_ipv4())
+        .map(|s| s.port())
+    {
+        Some(id) => id,
+        None => return,
+    };
     let std_sock: std::net::UdpSocket = sock.into();
     let udp = match tokio::net::UdpSocket::from_std(std_sock) {
         Ok(u) => u,
         Err(_) => return,
     };
-    // The kernel assigns the Identifier on a ping socket; we send 0 and read the
-    // assigned Identifier back from the reply. The external sequence is assigned
-    // per request (distinct from the VPN side).
-    let echo = build_icmp_echo(8, 0, ext_seq, &req.payload);
+    // Send with the assigned Identifier; the external sequence is assigned per
+    // request (distinct from the VPN side).
+    let echo = build_icmp_echo(8, assigned_ident, ext_seq, &req.payload);
     // Send within the absolute deadline. Distinguish an outer timeout from an
     // inner I/O error; a datagram send is all-or-nothing, but verify the length.
     match timeout_at(deadline, udp.send(&echo)).await {
@@ -1128,15 +1158,9 @@ async fn icmp_echo_task(
             if n != req.payload.len() + 8 {
                 return; // truncated/extra: not our reply
             }
-            use netstack_smoltcp::smoltcp::wire::Icmpv4Packet;
-            let reply_ident = Icmpv4Packet::new_checked(&buf[..n])
-                .map(|ic| ic.echo_ident())
-                .unwrap_or(0);
-            if !verify_icmp_reply(&buf[..n], ext_seq, &req.payload) {
-                return; // mismatch: no reply to the client
+            if !verify_icmp_reply(&buf[..n], assigned_ident, ext_seq, &req.payload) {
+                return; // Identifier/seq/payload mismatch: no reply to the client
             }
-            // The reply Identifier is the kernel-assigned one for this socket.
-            let _ = reply_ident;
             let reply =
                 build_icmp_reply_ipv4(req.dst, req.client_ip, req.ident, req.seq, &req.payload);
             // Apply the peer's negotiated MRU and SSTP capacity.
@@ -1145,6 +1169,11 @@ async fn icmp_echo_task(
             }
             // Stop / session-invalidation check before delivery.
             if *stop.borrow() {
+                return;
+            }
+            // SessionGate boundary: do not deliver the reply once the session is
+            // no longer ready.
+            if !gate.network_ready() {
                 return;
             }
             let mut ppp = 0x0021u16.to_be_bytes().to_vec();
@@ -1279,10 +1308,17 @@ mod tests {
     #[test]
     fn verify_icmp_reply_matching() {
         let reply = build_icmp_echo(0, 0x55, 0x6677, b"payload");
-        assert!(verify_icmp_reply(&reply, 0x6677, b"payload"));
-        assert!(!verify_icmp_reply(&reply, 0x9999, b"payload"), "wrong seq");
+        assert!(verify_icmp_reply(&reply, 0x55, 0x6677, b"payload"));
         assert!(
-            !verify_icmp_reply(&reply, 0x6677, b"other"),
+            !verify_icmp_reply(&reply, 0x99, 0x6677, b"payload"),
+            "wrong ident"
+        );
+        assert!(
+            !verify_icmp_reply(&reply, 0x55, 0x9999, b"payload"),
+            "wrong seq"
+        );
+        assert!(
+            !verify_icmp_reply(&reply, 0x55, 0x6677, b"other"),
             "wrong payload"
         );
     }
@@ -1466,5 +1502,71 @@ allow_public = false
         );
         // Idempotent: the re-run result is stable.
         assert!(!nat.shutdown(Duration::from_secs(1)).await);
+    }
+
+    /// A reply whose Identifier differs from the socket's assigned Identifier is
+    /// rejected (no pseudo-success).
+    #[test]
+    fn verify_icmp_reply_rejects_wrong_ident() {
+        let reply = build_icmp_echo(0, 0x1234, 0x5678, b"payload");
+        assert!(verify_icmp_reply(&reply, 0x1234, 0x5678, b"payload"));
+        assert!(
+            !verify_icmp_reply(&reply, 0x9999, 0x5678, b"payload"),
+            "mismatched Identifier must be rejected"
+        );
+    }
+
+    /// On a real non-privileged Ping Socket, the kernel-assigned Identifier
+    /// (read back via local_addr/getsockname) must match the received Echo
+    /// Reply. If the Ping Socket is unavailable or no reply arrives, the test
+    /// records BLOCKED (never a pseudo-success).
+    #[tokio::test]
+    async fn real_ping_socket_identifier_matches() {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let sock = match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4)) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("BLOCKED: ping socket unavailable: {e}");
+                return;
+            }
+        };
+        if sock.set_nonblocking(true).is_err() {
+            return;
+        }
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 0);
+        if sock.connect(&socket2::SockAddr::from(dst)).is_err() {
+            eprintln!("BLOCKED: ping socket connect failed");
+            return;
+        }
+        let ident = match sock
+            .local_addr()
+            .ok()
+            .as_ref()
+            .and_then(|a| a.as_socket_ipv4())
+            .map(|s| s.port())
+        {
+            Some(i) => i,
+            None => {
+                eprintln!("BLOCKED: no assigned identifier");
+                return;
+            }
+        };
+        let echo = build_icmp_echo(8, ident, 1, b"ping");
+        let std_sock: std::net::UdpSocket = sock.into();
+        let udp = tokio::net::UdpSocket::from_std(std_sock).unwrap();
+        if udp.send(&echo).await.is_err() {
+            eprintln!("BLOCKED: ping send failed");
+            return;
+        }
+        let mut buf = vec![0u8; 8 + 4 + 1];
+        match tokio::time::timeout(Duration::from_secs(2), udp.recv(&mut buf)).await {
+            Ok(Ok(n)) => {
+                assert!(
+                    verify_icmp_reply(&buf[..n], ident, 1, b"ping"),
+                    "real Echo Reply Identifier/Sequence/payload must match"
+                );
+            }
+            _ => eprintln!("BLOCKED: no real echo reply (loopback/ping filtered)"),
+        }
     }
 }

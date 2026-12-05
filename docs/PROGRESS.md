@@ -4,9 +4,9 @@
 > 引き継ぎを想定し、フェーズごとに更新する。秘密情報（本番パスワード、NTハッシュ、
 > 秘密鍵）は絶対に記録しない。
 
-- 最終更新：2026-12-05（Phase 7a-1d 完了：SessionGate 失効とデータパス停止）
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a・R08c-2a-1・R08d/R08d-1/R08d-1a・Phase 7a-1d 完了、Phase 5a BLOCKED、残: Phase7a-2・Phase5/6・T09 全条件）**
-- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。R08d で外部 ICMP Echo を実装（実疎通は BLOCKED）。**Phase 7a-1d（SessionGate 失効とデータパス停止）完了。次は Phase 7a-2**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは 06821d1 に続く docs コミット。
+- 最終更新：2026-12-05（Phase 7a-2a 完了：IPv4ルーティング境界とICMPの完成）
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a・R08c-2a-1・R08d/R08d-1/R08d-1a・Phase 7a-2a 完了、Phase 5a BLOCKED、残: Phase7a-2b・Phase5/6・T09 全条件）**
+- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。R08d で外部 ICMP Echo を実装（実疎通は BLOCKED）。**Phase 7a-2a（IPv4ルーティング境界とICMP）完了。次は Phase 7a-2b**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは 06821d1 に続く docs コミット。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -593,6 +593,18 @@ Phase 1の限界（次段階で解消）：
   - TCP/UDP 切断回収・他セッション継続・同一仮想IP再割当時の旧応答非混入は既存 `session_teardown`/`fault_injection`/`udp_flow_limit` で維持（回帰なし）。
 - 実測: host `cargo test` ok（lib 133 + fault_injection 9(feature) + 他）、musl `cargo test` ok、musl fault-injection 9件 ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,429,600 bytes sha256 410635e7…a566、phase0 11/11・phase1 3/3。
 - **PENDING/BLOCKED（次工程へ引き継ぎ、削除しない）**: ICMP 外部 Identifier 照合、TTL/MTU/DF エラー、fuzzing、TLS 残試験、OCI 化、トキオタスク数直接計測・ライタ書込停止の直接試験（構造試験で担保）、回収未確認の決定的 fault、T13/T17 実外部疎通、Phase 5/6、Phase 7a-2。
+
+### 4ar. Phase 7a-2a IPv4ルーティング境界とICMPの完成（2026-12-05）
+
+- **SessionGate 限定残修正（`src/router.rs`, `src/usernet.rs`）**: `Router::route` の送信元セッション gate 検査、`inject` キュー→stack 投入前、既存 UDP フローへのデータ投入前、UDP bind/connect 後、ICMP Echo Reply 配送直前で `network_ready()` 検査。開始済み I/O と失効後の新規処理を区別（既存送信は取消不能、新規は拒否）。
+- **ICMP 外部 Identifier 照合（`src/usernet.rs`）**: Linux Ping Socket の Identifier は getsockname（socket2 `local_addr().as_socket_ipv4().port()`）で取得。送信・受信とも取得した Identifier を使用し、`verify_icmp_reply(icmp, ident, ext_seq, payload)` で Identifier を照合（不一致は拒否）。Identifier 取得不可時は中継しない（擬似成功なし）。Raw Socket・権限昇格なし。
+- **TTL/MTU/DF の ICMP エラー（`src/router.rs`）**: ピア転送時、TTL 満了（hop<=1）で ICMP Time Exceeded（Type 11 Code 0）、DF 付きで宛先 recv_mru（=next-hop MTU、既知値）超過で ICMP Destination Unreachable / Fragmentation Needed（Type 3 Code 4, Next-Hop MTU）。元 IPv4 ヘッダ+8B を引用、IPv4/ICMP チェックサム計算、宛先セッション recv_mru 制限（`deliver`）。ローカル宛て（server_ip）は TTL 非減算・エラー非生成、外部 NAT は新 OS ソケット方式のため TTL/MTU を推測した偽エラーを返さない。ICMP エラーへのエラー応答（type 3/4/5/11/12）は抑止。フラグメント再構成・汎用 ICMP プロキシなし。
+- **試験**:
+  - router 単体（実 IPv4 バイト列・チェックサム検証）: `ttl_one_forwarded_sends_time_exceeded`, `ttl_two_forwarded_normally`, `df_over_next_hop_mtu_sends_frag_needed`, `df_at_next_hop_mtu_forwarded`, `non_df_over_mtu_dropped`, `icmp_error_in_response_to_error_suppressed`, `source_gate_not_ready_dropped`（既存 `per_session_recv_mru_forward`/`invalid_external_packets_dropped_before_nat` を新 TTL/DF 意味に更新）。
+  - usernet 単体: `verify_icmp_reply_rejects_wrong_ident`, `real_ping_socket_identifier_matches`（Ping Socket 利用不可環境では BLOCKED 記録、擬似成功なし）。
+  - 既存 TCP/UDP/内部 ping 回帰なし（host/musl 全回帰）。
+- 実測: host `cargo test` ok（lib 140 + fault_injection 9(feature) + 他）、musl `cargo test` ok、musl fault-injection 9件 ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,429,600 bytes sha256 b61b6489…1fff、phase0 11/11・phase1 3/3。
+- **PENDING/BLOCKED（次工程 Phase 7a-2b へ引き継ぎ）**: 実 Ping Socket 疎通（`ping_group_range` 空で BLOCKED）、fuzzing、TLS 残試験、OCI 化、トキオタスク数直接計測・ライタ書込停止の直接試験、回収未確認の決定的 fault、T13/T17 実外部疎通、Phase 5/6。
 
 ## 5. 未検証・BLOCKED
 

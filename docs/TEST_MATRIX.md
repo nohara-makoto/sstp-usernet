@@ -5,7 +5,7 @@
 状態: **PASS**（実行して合格）/ **FAIL**（実行して不合格）/ **PENDING**（未実装・未実行）/
 **BLOCKED**（環境・外部条件で実行不可）。PASS には試験方法と根拠を残す。
 
-- 最終更新：2026-12-05（Phase 7a-1d 完了：SessionGate 失効とデータパス停止。次は Phase7a-2。引き継ぎは docs/HANDOFF.md）
+- 最終更新：2026-12-05（Phase 7a-2a 完了：IPv4ルーティング境界とICMPの完成。次は Phase7a-2b。引き継ぎは docs/HANDOFF.md）
 
 ## フェーズ合格条件
 
@@ -28,7 +28,7 @@
 | T02 | RFC3079 鍵導出、MS-SSTP Compound MAC | **PASS** | `mppe` が RFC3079 §3.5.3（MasterKey/SendStartKey）一致。`crypto_binding` が MS-SSTP 例の SHA256/SHA1 Compound MAC 一致 |
 | T03 | 誤パスワード/無効ユーザー/認証前IPv4/誤Nonce・証明書・MAC拒否 | **PASS**（R08c-1） | `verify_nt_response`/`verify_authenticator_response_from_hash`/`verify_compound_mac_*` の改竄・誤鍵拒否は PASS。**認証前IPv4拒否**は `ipv4_before_ipcp_is_not_forwarded_but_after_is`（IPCP 成立前の IPv4 は転送されず、成立後に転送）。**状態順序**は `sstp_unexpected_control_triggers_abort`, `sstp_duplicate_call_connected_triggers_abort`, `lcp_wrong_identifier_is_ignored_then_correct_ack_opens`。R08c-1a: `lcp_restart_timer_retransmits_then_expires`, `sstp_invalid_attribute_triggers_abort_with_status_info`。R08c-1b: `lcp_old_ack_after_nak_ignored`, `ipcp_nak_server_ip_fails`, `lcp_renegotiation_during_chap_fails`, `lcp_renegotiation_during_ipcp_fails`, `lcp_renegotiation_blocks_ipv4`。 |
 | T04 | HTTP/SSTP/PPP 分割・結合・短文・長さ矛盾・状態違反でpanicなし | **PASS**（R08c-1） | パーサ異常（短文/長さ矛盾/属性 overrun/HTTP）は sstp 単体で PASS。**状態違反**（Call Connected 先行・重複・未知制御・LCP 再交渉・未知プロトコル）は `tests/sstp_ppp_control.rs` で panic せずクローズ/Abort を確認。分割・結合は `http_leftover_preserved`, `multiple_frames_in_one_buffer`。R08c-1a: `lcp_echo_with_bad_magic_length_is_discarded`, `lcp_echo_before_open_is_discarded`, `lcp_magic_collision_is_nakd_with_new_magic`, `lcp_reject_optional_mru_is_removed_and_resent`, `queue_full_does_not_block_shutdown`。R08c-1b: `lcp_bad_request_after_ack_invalidates`, `lcp_reject_does_not_resurrect`, `negotiated_mru_reflected_to_router`, `lcp_magic_nak_then_echo`。 |
-| T05 | 仮想IP重複/詐称/未割当/TTL/フラグメント/MTU/内部無効化 | **PASS**（R07a＋R08b-1） | 重複/詐称/未割当/TTL/フラグメント/内部無効化は router 単体で PASS（`spoofed_source_rejected`, `unassigned_dst_dropped`, `client_to_client_disabled_drops`, `invalid_external_packets_dropped_before_nat`）。**MTU/モード境界**は `per_session_recv_mru_forward`, `local_recv_mru_inbound_boundary`, `sstp_max_ipv4_boundary`（router 単体）と `tests/mru_mtu.rs`（`udp_max_payload_boundary`, `internal_forward_respects_dest_mru`, `sstp_max_ipv4_roundtrip`）で実証。2セッション実転送は `router_integration`。 |
+| T05 | 仮想IP重複/詐称/未割当/TTL/フラグメント/MTU/内部無効化 | **PASS**（R07a＋R08b-1） | 重複/詐称/未割当/TTL/フラグメント/内部無効化は router 単体で PASS（`spoofed_source_rejected`, `unassigned_dst_dropped`, `client_to_client_disabled_drops`, `invalid_external_packets_dropped_before_nat`）。**MTU/モード境界**は `per_session_recv_mru_forward`, `local_recv_mru_inbound_boundary`, `sstp_max_ipv4_boundary`（router 単体）と `tests/mru_mtu.rs`（`udp_max_payload_boundary`, `internal_forward_respects_dest_mru`, `sstp_max_ipv4_roundtrip`）で実証。2セッション実転送は `router_integration`。**Phase 7a-2a**: TTL 満了→Time Exceeded、DF+宛先 recv_mru 超過→Frag Needed(Next-Hop MTU)、非DF超過ドロップ、エラーへのエラー応答抑止、送信元 gate 検査を `ttl_one_forwarded_sends_time_exceeded`, `ttl_two_forwarded_normally`, `df_over_next_hop_mtu_sends_frag_needed`, `df_at_next_hop_mtu_forwarded`, `non_df_over_mtu_dropped`, `icmp_error_in_response_to_error_suppressed`, `source_gate_not_ready_dropped`（router 単体, 実バイト列・チェックサム）で実証。 |
 | T06 | 内部TCP/UDP/ICMP Echoが外部ソケット非生成で目的端末へ | **PENDING**（R07a部分PASS） | 内部転送で外部ソケット非生成は router 単体・`router_integration` で確認。残：アプリ実転送の隔離試験。 |
 | T07 | 外部TCP connect/転送/half-close/拒否/timeout、UDP複数フロー/期限 | **PASS**（R07c＋R07d＋R08a＋R08b-1） | TCP: connect/転送/拒否/枠再利用（`external_tcp_via_sstp`, `tcp_flow_limit_and_reuse`, `tcp_connect_refused_reuses_permit`）。**half-close（client/server両方向）・graceful FIN・connect timeout・上限超過の完全ハンドシェイク**は `tests/tcp_close.rs`（`client_half_close_graceful_fin_reuses_permit`, `external_os_half_close_then_client_fin`, `connect_timeout_releases_permit`, `limit_blocks_full_handshake_third_flow`, `graceful_fin_isolated_and_reclaimed_on_disconnect`）で実証。UDP: 同一フロー複数データグラム・ソケット再利用・複数応答・独立フロー・idle回収（`udp_flow_limit_and_reuse`, `udp_same_flow_socket_reuse`, `udp_multiple_responses`, `udp_independent_flows`, `external_udp_and_tcp_via_sstp`）・**idle期限延長**（`mru_mtu::udp_idle_extension`）。 |
 | T08 | 許可通信のみ外部ソケット生成、禁止宛先へconnect/sendしない | **PASS**（R07a） | 許可時ソケット生成は外部TCP/UDP実通信で確認。禁止宛先は `denied_invalid_and_disabled_external_create_no_socket` と `loopback_destination_creates_no_socket` で「サーバ受信カウンタ=0」を確認。特殊用途拒否は `acl::tests::iana_special_purpose_denied`。**注意：サーバ受信ゼロは「通信が到達しない」証拠であり、ソケット非生成の直接証拠とは区別する**（ソケット非生成は external_access=false で `Usernet` 非生成＝OSソケット非生成の構造と ACL 単体で担保）。 |
@@ -37,7 +37,7 @@
 | T11 | fuzzing（HTTPヘッダ/SSTP/PPP/IPパーサ） | PENDING | Phase 7 |
 | T12 | TLS終端・直接とTCPパススルーで同じ結果 | **PENDING** | サーバTLS終端は実装。直接 vs SNIパススルーの比較試験は未（要2経路） |
 | T13 | 外部ping有効時、実Echo Reply中継、Identifier/Sequence/ペイロード復元 | **BLOCKED**（実疎通） | 本環境で Ping Socket 不可。実 Echo Reply の取得は BLOCKED。`icmp_echo` モック試験で「実応答なし＝成功応答なし」を確認。 |
-| T14 | ICMP不正長/Type/Code/チェックサム/詐称/禁止宛先/期限/重複/不一致拒否 | **PASS**（モック/純粋関数） | `parse_icmp_echo_request_rejects_bad_checksum`, `parse_icmp_echo_request_rejects_reply_type`, `parse_icmp_echo_request_rejects_non_echo`, `verify_icmp_reply_matching`, `bad_checksum_external_icmp_no_reply`。実 NIC 試験は BLOCKED。 |
+| T14 | ICMP不正長/Type/Code/チェックサム/詐称/禁止宛先/期限/重複/不一致拒否 | **PASS**（モック/純粋関数） | `parse_icmp_echo_request_rejects_bad_checksum`, `parse_icmp_echo_request_rejects_reply_type`, `parse_icmp_echo_request_rejects_non_echo`, `verify_icmp_reply_matching`, `bad_checksum_external_icmp_no_reply`。実 NIC 試験は BLOCKED。**Phase 7a-2a**: 外部 Identifier を socket2 `local_addr` で取得し `verify_icmp_reply` で照合（`verify_icmp_reply_rejects_wrong_ident`）、実 Ping Socket 試験 `real_ping_socket_identifier_matches` は環境 BLOCKED。 |
 | T15 | 複数端末同一Id/Seqで混同なし、レート/同時/メモリ/timeout/解放 | **PASS**（モック/純粋関数） | セッション毎の独立リレー＋外部 seq 採番＋`verify_icmp_reply`＋`Semaphore(max_icmp_pending)`＋レート窓＋絶対期限。`auto_mode_internal_router_ping_works` 等で session 分離・継続を確認。実 NIC 試験は BLOCKED。 |
 | T16 | Ping Socket不可模擬で auto=警告+無効化, enabled=起動エラー, disabled=非生成 | **PASS** | `auto_mode_external_icmp_no_pseudo_reply_session_alive`, `disabled_mode_no_icmp_and_session_alive`, `enabled_mode_errors_without_ping_socket`, `external_access_false_starts_without_ping`。 |
 | T17 | 非root・全Cap剥奪で Ping Socket 許可/不許可を実試験 | **BLOCKED**（許可側） | 不許可側は本環境で auto/disabled/enabled を実測。許可側（実 Ping Socket）は環境 BLOCKED。 |
@@ -56,15 +56,16 @@
 | T30 | 有効組なし初回拒否, 期限切れで新規拒否, 更新後再接続, init/checkは監視非起動 | **PENDING**（期限・初期拒否PASS） | 初期無効拒否・期限切れ/未有効拒否・期限切れ候補で旧世代維持・有効化で再開は PASS。残：接続ごとの期限評価の結合・監視非起動 |
 | T31 | scratch非root・全Cap剥奪・読取専用で外部PEM置換→新規接続反映 | BLOCKED | コンテナランタイムなし |
 
-## Phase 7a-1d の判定
+## Phase 7a-2a の判定
 
-- Phase 7a-1d は **完了**（SessionGate 失効とデータパス停止）。
-  - **SessionGate 適用**: 通常 IPv4 入力（route 直前）、Router→宛先配送（`Router::deliver` で宛先 gate 検査）、Usernet 入力/応答配送、外部 TCP/UDP/ICMP ソケット生成直前、Writer 通常データ送信直前で `network_ready()` 検査。失効後の新規処理を拒否。`Endpoint` に gate 保持。ロック保持中 `.await` なし。
-  - **Writer 終了処理**: 通常データと終了制御フレームを別キューに分離、`biased` select で term 優先（満杯 data キューに非阻害）。Gate 失効後は未送信通常データを破棄、term は常に送信後 writer 終了（連結なし）。書込エラー/期限切れは `Err` で writer 終了し接続閉鎖。
-  - **試験**: `serve` 単体4件（`writer_discards_data_after_gate_close`, `writer_sends_terminate_after_gate_close`, `writer_terminate_not_blocked_by_full_data_queue`, `writer_stalled_write_ends_in_finite_time`：実 duplex I/O）。`fault_injection` 9件（`stalled_writer_ends_session_and_bob_continues`）。TCP/UDP 切断回収・他セッション継続・同一仮想IP再割当の旧応答非混入は既存試験で維持。
-- T09 の残 PENDING: トキオタスク数の直接計測、ライタ書込停止の直接試験（構造＋fault で担保）、回収未確認（unconfirmed reaping）の決定的 fault（unabortable タスクは current-thread runtime で deadlock するため構造実装＋ログで担保）。
-- T14/T15/T16 は実証済み（純粋関数/モック）範囲のみ PASS。T13/T17 の実外部疎通は **BLOCKED を維持**。
-- FD リーク試験は簡易試験であり、完全な資源回収証明ではない。次セッションは Phase 7a-2。
+- Phase 7a-2a は **完了**（IPv4ルーティング境界とICMPの完成）。
+  - **SessionGate 限定残**: `Router::route` 送信元 gate、`inject`→stack、既存 UDP フロー投入、UDP bind/connect 後、ICMP Echo Reply 配送直前で `network_ready()` 検査。開始済み I/O と失効後新規を区別。
+  - **ICMP 外部 Identifier 照合**: socket2 `local_addr().as_socket_ipv4().port()` で kernel 割当 Identifier を取得、送受信とも使用、`verify_icmp_reply(icmp, ident, ext_seq, payload)` で照合（不一致拒否）。取得不可時は中継しない。実 Ping Socket 試験は環境 BLOCKED（`ping_group_range` 空）。
+  - **TTL/MTU/DF ICMP エラー**: ピア転送で TTL 満了→Time Exceeded(11/0)、DF+宛先 recv_mru 超過→Frag Needed(3/4, Next-Hop MTU)。元ヘッダ+8B 引用、IPv4/ICMP チェックサム、宛先 recv_mru 制限。ローカル宛ては非減算・非エラー、外部 NAT は偽エラー非生成、エラーへのエラー応答抑止。
+  - **試験**: router 単体7件（`ttl_one_forwarded_sends_time_exceeded`, `ttl_two_forwarded_normally`, `df_over_next_hop_mtu_sends_frag_needed`, `df_at_next_hop_mtu_forwarded`, `non_df_over_mtu_dropped`, `icmp_error_in_response_to_error_suppressed`, `source_gate_not_ready_dropped`）。usernet 単体2件（`verify_icmp_reply_rejects_wrong_ident`, `real_ping_socket_identifier_matches`）。既存 TCP/UDP/内部 ping 回帰なし。
+- T05（TTL/フラグメント/MTU）: **PASS**（ICMP エラー生成含む、router 単体）。T14: Identifier 不一致拒否を追加（PASS）。
+- T09 の残 PENDING: トキオタスク数の直接計測、ライタ書込停止の直接試験（構造＋fault で担保）、回収未確認の決定的 fault。
+- T13/T17 の実外部疎通（実 Ping Socket）は **BLOCKED を維持**。次セッションは Phase 7a-2b（パーサー・入力境界・fuzzing）。
 
 ## 環境起因で恒常的に BLOCKED な項目
 

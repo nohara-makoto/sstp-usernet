@@ -1,7 +1,7 @@
 # sstp-usernet — 開発引き継ぎ文書 (HANDOFF)
 
 - 作成: 2026-12-04（第1開発セッション終了時）
-- 更新: 2026-12-05（Phase 7a-1d 完了。基準コミットは 9183ccd）
+- 更新: 2026-12-05（Phase 7a-2a 完了。基準コミットは 854797f）
 - 対象: v0.1（`AGENTS.md`）。**v0.1 は未完了**。
 - 次: **Phase 7a-2（残存品質保証）から再開する。**（その後 Phase 5/6）
 - 状態: R08c-1 で SSTP/PPP 制御状態機械とデータパス安全を実装。R08c-1a で独立レビューを反映（RFC 1661 §5.8/§6.4、§4.6、RFC 1332/1877、MS-SSTP §2.2）。R08c-1b で交渉状態と結果の整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限を handshake のみに分離、AuthLimiter、per-session inbound MRU、TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。R08d で外部 ICMP Echo 中継を実装（実疎通は環境 BLOCKED）。R08d-1 で ICMP チェックサム検証・専用経路・外部 seq・`verify_icmp_reply`・絶対期限・try_send・起動前 resolve・範囲検証を修正。R08d-1a で Router Echo Code 確認とレート純粋関数を追加。Phase 7a-1 で ICMP 絶対期限・I/O エラー区別・再接続リーク試験を追加。Phase 7a-1b で Usernet 回収結果伝播（`JoinSet<bool>`）・Supervisor abort 後 join 確認・親子停止期限整合を実装。v0.1 は未完了。
@@ -44,7 +44,7 @@ Windows SSTP client
 - `src/session.rs`: `SessionGate`（転送許可の論理積・共有 closing）、`IpAllocator`、`SessionRegistry`（ユーザー/IP 一意、`Reservation` RAII）。
 - `src/router.rs`: 仮想 IPv4 L3 転送。送信元詐称拒否、IPv4/checksum/TTL/frag 検証、`Route{Internal,External,Dropped}`、client_to_client、ルーター自身 ICMP Echo、TTL 減算+checksum 更新、未割当/予約 dst の外部流出防止、セッション毎 `recv_mru` の入/出検証、`SSTP_MAX_IPV4=4089`。
 - `src/acl.rs`: 外部宛先 ACL（loopback/link-local/unspecified/broadcast/multicast/仮想サブネット/server_ip 常時禁止、`NEVER_RELAY_RANGES` 常時拒否、`PRIVATE_RANGES` は明示 allow、deny_cidrs 優先、allow_public=グローバルユニキャストのみ）。
-- `src/usernet.rs`: セッション単位 netstack-smoltcp。TCP Semaphore・UDP フローテーブル・外部中継・応答を raw IPv4 で返す。`fatal` 伝播・`task_to_flow`・`catch_unwind`・Full/Closed・`shutdown_result`。
+- `src/usernet.rs`: セッション単位 netstack-smoltcp。TCP Semaphore・UDP フローテーブル・外部中継・応答を raw IPv4 で返す。`fatal` 伝播・`task_to_flow`・`catch_unwind`・Full/Closed・`shutdown_result`。Phase 7a-2a: `inject`→stack・既存 UDP フロー投入・UDP bind/connect 後・ICMP Echo Reply 配送前に gate 検査、外部 Identifier を socket2 `local_addr` で取得し `verify_icmp_reply` で照合（不一致拒否）。
 - `src/sstp.rs`: HTTP ヘッド解析、SSTP 4B ヘッダ+制御/データパケット、属性、Crypto Binding 検証。
 - `src/ppp.rs`: PPP フレーミング（LCP/IPCP/CHAP）。
 - `src/tls.rs`: 証明書読込・検証・世代交換・ホットリロード。
@@ -69,16 +69,16 @@ Windows SSTP client
 - `init`/`check-config`/`hash-password`: **PASS**。
 - SSTP HTTP/パケット: **PASS**（独立固定バイト列試験あり）。
 - PPP LCP/IPCP/CHAP: **PASS**。
-- 仮想ルーター（内部 L3・双方向 MRU）: **PASS**（router 単体＋2セッション実転送 `router_integration`、`tests/mru_mtu.rs`）。
+- 仮想ルーター（内部 L3・双方向 MRU）: **PASS**（router 単体＋2セッション実転送 `router_integration`、`tests/mru_mtu.rs`）。**Phase 7a-2a**: TTL 満了→Time Exceeded、DF+宛先 recv_mru 超過→Frag Needed、非DF超過ドロップ、エラー応答抑止、送信元 gate 検査（router 単体7件）。
 - 外部 TCP 中継: **PASS（基本通信＋フロー上限・枠再利用＋FIN/half-close/connect timeout/上限超過の完全ハンドシェイク）**（`external_tcp_via_sstp`, `tcp_flow_limit_and_reuse`, `tcp_connect_refused_reuses_permit`, `tests/tcp_close.rs` 5件）。
 - 外部 UDP 中継: **PASS（基本通信＋フローテーブル・再利用・複数応答・idle 延長・回収・Full/Closed）**（`external_udp_and_tcp_via_sstp`, `udp_*`, `mru_mtu::udp_*`, `fault_injection::udp_response_full_keeps_flow`）。
-- セッション終了・全タスク所有権: **PASS（部分）** — `tests/session_teardown.rs` 9件＋`tests/teardown_cancel.rs` 2件＋fault-injection 8件で、supervisor 常時回収・JoinError メタ回収（SessionMeta＋UDP FlowEntry）・base タスク異常/panic 伝播・UDP writer 即時伝播・`ServerHandle` キャンセル安全・終了結果の正確な集約を実証。**Phase 7a-1b**: トップ `JoinSet<bool>` 化で Manager の子タスク回収未確認・異常終了・panic・強制 abort を `Usernet::shutdown` の戻り値へ伝播（`usernet` 単体2件）、Supervisor は `SHUTDOWN_GRACE`(5s) 超過で `abort_all` 後 `SUPERVISOR_ABORT_GRACE`(2s) 以内に join 回収確認（`supervisor_aborts_after_deadline_and_confirms_reaping`）、子回収失敗が他セッション・既存 UDP 通信に回帰なし（`child_reclaim_failure_propagates_without_regression`）。**Phase 7a-1c**: 停止期限を各段階明示＋導出で親子整合（`serve::tests::shutdown_deadlines_are_aligned`）、abort 後 join に有限期限（writer/supervisor/reloader）、`Usernet::shutdown` の `shutdown_all_clean`/`shutdown_forced` を `self` 保持でキャンセル安全性（`usernet::tests::shutdown_cancel_preserves_failure_result`）、test-only `fault_counters` で abort 経路進入と abort 後 join を実証（`supervisor_aborts_after_deadline_and_confirms_reaping`）。**Phase 7a-1d**: SessionGate を通常 IPv4 入力・Router 宛先配送・Usernet 入出力・外部ソケット生成直前・Writer 送信直前に適用、Writer で通常データと終了制御を別キュー化（term 優先・満杯非阻害・失効後データ破棄・書込停止で有限終了）（`serve::tests::writer_*` 4件, `stalled_writer_ends_session_and_bob_continues`）。**PENDING**: トキオタスク数の直接計測、ライタ書込停止の直接試験（構造＋fault で担保）、回収未確認の決定的 fault（§9）。
+- セッション終了・全タスク所有権: **PASS（部分）** — `tests/session_teardown.rs` 9件＋`tests/teardown_cancel.rs` 2件＋fault-injection 8件で、supervisor 常時回収・JoinError メタ回収（SessionMeta＋UDP FlowEntry）・base タスク異常/panic 伝播・UDP writer 即時伝播・`ServerHandle` キャンセル安全・終了結果の正確な集約を実証。**Phase 7a-1b**: トップ `JoinSet<bool>` 化で Manager の子タスク回収未確認・異常終了・panic・強制 abort を `Usernet::shutdown` の戻り値へ伝播（`usernet` 単体2件）、Supervisor は `SHUTDOWN_GRACE`(5s) 超過で `abort_all` 後 `SUPERVISOR_ABORT_GRACE`(2s) 以内に join 回収確認（`supervisor_aborts_after_deadline_and_confirms_reaping`）、子回収失敗が他セッション・既存 UDP 通信に回帰なし（`child_reclaim_failure_propagates_without_regression`）。**Phase 7a-1c**: 停止期限を各段階明示＋導出で親子整合（`serve::tests::shutdown_deadlines_are_aligned`）、abort 後 join に有限期限（writer/supervisor/reloader）、`Usernet::shutdown` の `shutdown_all_clean`/`shutdown_forced` を `self` 保持でキャンセル安全性（`usernet::tests::shutdown_cancel_preserves_failure_result`）、test-only `fault_counters` で abort 経路進入と abort 後 join を実証（`supervisor_aborts_after_deadline_and_confirms_reaping`）。**Phase 7a-1d**: SessionGate を通常 IPv4 入力・Router 宛先配送・Usernet 入出力・外部ソケット生成直前・Writer 送信直前に適用、Writer で通常データと終了制御を別キュー化（term 優先・満杯非阻害・失効後データ破棄・書込停止で有限終了）（`serve::tests::writer_*` 4件, `stalled_writer_ends_session_and_bob_continues`）。**Phase 7a-2a**: 送信元 gate・inject→stack・既存 UDP フロー・bind/connect 後・ICMP Reply 配送前に gate 検査、ICMP 外部 Identifier 照合（`verify_icmp_reply_rejects_wrong_ident`, `real_ping_socket_identifier_matches`）。**PENDING**: トキオタスク数の直接計測、ライタ書込停止の直接試験（構造＋fault で担保）、回収未確認の決定的 fault（§9）。
 - TCP FIN/half-close・connect timeout: **PASS**（R08a。`tests/tcp_close.rs` 5件）。
 - 双方向 MRU・宛先 MRU・SSTP 最大フレーム長整合: **PASS**（R08b-1。`MruSet`・Router 毎 `recv_mru`・MTU-28・4089。`tests/mru_mtu.rs` 6件＋router 単体3件）。
 - SSTP/PPP 制御（Echo/Disconnect/Abort/LCP Terminate/Echo/Code-Reject/Protocol-Reject、Identifier/再送/重複、キープアライブ、Magic-Number、Restart Timer、SSTP 制御属性）: **PASS（R08c-1/1a/1b・R08c-2・R08c-2a）**（`tests/sstp_ppp_control.rs` 40件, `tests/ratelimit.rs` 10件, `tests/tls_generation.rs` 3件, `tests/mru_session.rs` 1件、host/musl）。
 - 認証試行制限・未認証接続数制限: **PENDING（未実装）**。
 - TLS 世代分離の完全版（接続毎期限評価・再開分離）: **PENDING（主要部 PASS）**。
-- 外部 ICMP Echo: **PENDING（未実装）**。
+- 外部 ICMP Echo: **PASS（実装済、実疎通 BLOCKED）**（R08d/R08d-1/R08d-1a・Phase 7a-2a で Identifier 照合追加。実 Ping Socket 疎通は `ping_group_range` 空で BLOCKED）。
 - Windows 標準クライアント相互運用: **BLOCKED**（Windows 実機なし）。
 - コンテナ試験: **BLOCKED**（ランタイムなし）。
 - Ping Socket 実疎通: **BLOCKED**（`ping_group_range` 空）。
@@ -123,6 +123,15 @@ R07a〜R08b-2a で解決済みの項目は §2・§3 に反映済み。ここに
 - **試験**: `serve` 単体4件（`writer_discards_data_after_gate_close`, `writer_sends_terminate_after_gate_close`, `writer_terminate_not_blocked_by_full_data_queue`, `writer_stalled_write_ends_in_finite_time`：実 duplex I/O 境界）。`tests/fault_injection.rs` 9件（`stalled_writer_ends_session_and_bob_continues`：実 SSTP/UDP 通信中の書込停止→有限終了、Bob 継続）。TCP/UDP 切断回収・他セッション継続・同一仮想IP再割当の旧応答非混入は既存 `session_teardown`/`udp_flow_limit`/`fault_injection` で維持（回帰なし）。
 - 実測: host/musl `cargo test` ok（lib 133 + fault_injection 9）、musl fault-injection 9 ok、clippy -D warnings（default/feature）、fmt、musl static-pie no PT_INTERP/DT_NEEDED、7,429,600 bytes sha256 410635e7…a566、phase0 11/11・phase1 3/3。
 - **残課題（次工程へ引き継ぎ、削除しない）**: ICMP 外部 Identifier 照合、TTL/MTU/DF エラー、fuzzing、TLS 残試験、OCI 化、トキオタスク数直接計測・ライタ書込停止の直接試験（構造＋fault で担保）、回収未確認の決定的 fault、T13/T17 実外部疎通、Phase 5/6、Phase 7a-2。
+
+### Phase 7a-2a 完了（IPv4ルーティング境界とICMP、2026-12-05）
+
+- **SessionGate 限定残（`src/router.rs`, `src/usernet.rs`）**: `Router::route` 送信元 gate、`inject`→stack 投入前、既存 UDP フロー投入前、UDP bind/connect 後、ICMP Echo Reply 配送直前で `network_ready()` 検査。開始済み I/O（取消不能）と失効後の新規処理（拒否）を区別。
+- **ICMP 外部 Identifier 照合（`src/usernet.rs`）**: socket2 `local_addr().as_socket_ipv4().port()` で kernel 割当 Identifier を取得、送信・受信とも使用、`verify_icmp_reply(icmp, ident, ext_seq, payload)` で照合（不一致拒否）。取得不可時は中継しない（擬似成功なし）。Raw Socket・権限昇格なし。実 Ping Socket 試験は `ping_group_range` 空で BLOCKED。
+- **TTL/MTU/DF ICMP エラー（`src/router.rs`）**: ピア転送で TTL 満了（hop<=1）→ICMP Time Exceeded(11/0)、DF+宛先 recv_mru（next-hop MTU, 既知値）超過→ICMP Frag Needed(3/4, Next-Hop MTU)。元 IPv4 ヘッダ+8B 引用、IPv4/ICMP チェックサム、宛先 recv_mru 制限（deliver）。ローカル宛て（server_ip）は TTL 非減算・非エラー、外部 NAT は新 OS ソケット方式で偽エラー非生成、ICMP エラーへのエラー応答（type 3/4/5/11/12）抑止。フラグメント再構成・汎用 ICMP プロキシなし。
+- **試験**: router 単体7件（`ttl_one_forwarded_sends_time_exceeded`, `ttl_two_forwarded_normally`, `df_over_next_hop_mtu_sends_frag_needed`, `df_at_next_hop_mtu_forwarded`, `non_df_over_mtu_dropped`, `icmp_error_in_response_to_error_suppressed`, `source_gate_not_ready_dropped`）。usernet 単体2件（`verify_icmp_reply_rejects_wrong_ident`, `real_ping_socket_identifier_matches`）。既存 TCP/UDP/内部 ping 回帰なし。
+- 実測: host/musl `cargo test` ok（lib 140 + fault_injection 9）、musl fault-injection 9 ok、clippy -D warnings（default/feature）、fmt、musl static-pie no PT_INTERP/DT_NEEDED、7,429,600 bytes sha256 b61b6489…1fff、phase0 11/11・phase1 3/3。
+- **残課題（次工程 Phase 7a-2b へ引き継ぎ）**: 実 Ping Socket 疎通（BLOCKED）、fuzzing、TLS 残試験、OCI 化、トキオタスク数直接計測・ライタ書込停止の直接試験、回収未確認の決定的 fault、T13/T17 実外部疎通、Phase 5/6。
 
 ## 5. 失敗した実装と教訓（UDP フローテーブル）
 
@@ -171,11 +180,11 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 ### 最新ビルド実測（基準コミット Phase 7a-1）
 - release バイナリ: `target/x86_64-unknown-linux-musl/release/sstp-usernet`
 - サイズ: **7,429,600 bytes**
-- SHA-256: **`410635e7f40f2a5b1d35e0614ed0f0144820443eb6c198f60cc17e725fd2a566`**（Phase 7a-1d）
+- SHA-256: **`b61b6489bdf32d649fd9efbed939e8a41cd459b38cfa146af27bdf9493321fff`**（Phase 7a-2a）
 - 形式: ELF 64-bit LSB pie executable, static-pie linked, stripped
 - PT_INTERP: なし / DT_NEEDED: なし
 - `phase0-selftest` 11/11・`phase1-poc` 3/3 PASS
-- 直近の基準 SHA: Phase 7a-1c `f568d9b9…2535` / Phase 7a-1b `5d006aba…c2af` / Phase 7a-1 `13a44247…77f`
+- 直近の基準 SHA: Phase 7a-1d `410635e7…a566` / Phase 7a-1c `f568d9b9…2535` / Phase 7a-1b `5d006aba…c2af`
 
 ## 7. 参照先
 
@@ -188,7 +197,7 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 
 ## 8. 次セッションの作業順序
 
-各作業は合格条件を満たすまで次へ進まない。未達は PENDING/BLOCKED として `docs/TEST_MATRIX.md` に記録。T07/T09/T10 は全体を PASS に変更しない（部分PASSのまま、全条件充足時のみ更新）。**第3セッションで完了した R08a/R08b-1/R08b-2/R08b-2a と第4/5セッションで完了した R08c-1/1a/1b/R08c-2/R08c-2a/R08c-2a-1/R08d/Phase 7a-1b/Phase 7a-1c/Phase 7a-1d は再掲しない**（§3 参照）。
+各作業は合格条件を満たすまで次へ進まない。未達は PENDING/BLOCKED として `docs/TEST_MATRIX.md` に記録。T07/T09/T10 は全体を PASS に変更しない（部分PASSのまま、全条件充足時のみ更新）。**第3セッションで完了した R08a/R08b-1/R08b-2/R08b-2a と第4/5セッションで完了した R08c-1/1a/1b/R08c-2/R08c-2a/R08c-2a-1/R08d/Phase 7a-1b/Phase 7a-1c/Phase 7a-1d/Phase 7a-2a は再掲しない**（§3 参照）。
 
 - **Phase 5/6: 独立SSTPクライアント・Windows 実機（先行）**
   - Phase 5a（独立クライアント実接続）は本環境で **BLOCKED**（sstpc 未導入・pppd 実行不可・ppp モジュール/`/dev/ppp` 無し・root 不可）。`docs/PHASE5.md` に再現コマンドと段階別結果を記録。root での sstpc 実接続と Windows 実機（Phase 6）を待つ。
@@ -211,6 +220,8 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 **Phase 7a-1c で解決（第6回レビュー）**: 停止期限の親子整合（各段階明示＋導出、abort 後 join に有限期限、無期限待機排除）、`Usernet::shutdown` のキャンセル安全性（`shutdown_all_clean`/`shutdown_forced` を `self` 保持）、Supervisor abort 経路の証拠強化（test-only `fault_counters`）。上記 3〜7 の残課題は削除せず次工程へ引き継ぐ。
 
 **Phase 7a-1d で解決（第7回レビュー）**: SessionGate をデータパス全境界（入力・配送・Usernet 入出力・外部ソケット生成・Writer 送信）に適用、Writer の通常データ/終了制御分離（term 優先・満杯非阻害・失効後破棄・書込停止で有限終了）。ICMP Identifier 照合・TTL/MTU/DF・fuzzing・TLS 残・OCI 化は次工程へ引き継ぐ。
+
+**Phase 7a-2a で解決（第8回レビュー）**: SessionGate 限定残（送信元・inject→stack・既存 UDP フロー・bind/connect 後・ICMP Reply 配送前）、ICMP 外部 Identifier 照合（socket2 local_addr）、TTL/MTU/DF ICMP エラー（Time Exceeded / Frag Needed, エラー応答抑止）。実 Ping Socket 疎通は BLOCKED。fuzzing・TLS 残・OCI 化・直接資源計測は Phase 7a-2b へ引き継ぐ。
 
 ## 10. 環境起因で恒常的に BLOCKED な項目
 
