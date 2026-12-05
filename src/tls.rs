@@ -475,4 +475,97 @@ mod tests {
             .unwrap());
         assert_eq!(store.current().generation, gen0 + 1);
     }
+
+    /// Unchanged files across many monitor cycles must NOT regenerate the
+    /// TLS config or increase the generation.
+    #[tokio::test]
+    async fn no_change_cycles_no_regeneration() {
+        let dir = std::env::temp_dir().join(format!("sstp-tls-nochange-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_der, pem, key) = gen_cert("localhost");
+        let (cert_path, key_path) = write_pair(&dir, &pem, &key);
+        let store = Arc::new(TlsStore::load(&cert_path, &key_path, Some("localhost")).unwrap());
+        let h = spawn_reloader(
+            store.clone(),
+            cert_path.clone(),
+            key_path.clone(),
+            Some("localhost".into()),
+            Duration::from_millis(40),
+        );
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            store.current().generation,
+            0,
+            "unchanged files must not regenerate the generation"
+        );
+        store.shutdown();
+        h.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The monitor task ends when the store is shut down and the handle aborted
+    /// (ServerHandle does the abort); it must not linger.
+    #[tokio::test]
+    async fn reloader_ends_on_shutdown() {
+        let dir = std::env::temp_dir().join(format!("sstp-tls-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_der, pem, key) = gen_cert("localhost");
+        let (cert_path, key_path) = write_pair(&dir, &pem, &key);
+        let store = Arc::new(TlsStore::load(&cert_path, &key_path, Some("localhost")).unwrap());
+        let h = spawn_reloader(
+            store.clone(),
+            cert_path,
+            key_path,
+            Some("localhost".into()),
+            Duration::from_secs(3600),
+        );
+        store.shutdown();
+        h.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(1), h)
+            .await
+            .expect("reloader task must end on shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reload is content-based: a content change with the SAME mtime is still
+    /// detected and applied (mtime/size are not used).
+    #[tokio::test]
+    async fn same_mtime_content_change_applies() {
+        use std::fs::FileTimes;
+        let dir = std::env::temp_dir().join(format!("sstp-tls-mtime-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a_der, a_pem, a_key) = gen_cert("localhost");
+        let (cert_path, key_path) = write_pair(&dir, &a_pem, &a_key);
+        let fixed = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        for p in [&cert_path, &key_path] {
+            let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+            f.set_times(FileTimes::new().set_modified(fixed)).unwrap();
+        }
+        let store = TlsStore::load(&cert_path, &key_path, Some("localhost")).unwrap();
+        assert_eq!(store.current().generation, 0);
+        assert_eq!(store.current().leaf_der, a_der);
+
+        // New content (B) with the SAME mtime.
+        let (b_der, b_pem, b_key) = gen_cert("localhost");
+        std::fs::write(&cert_path, &b_pem).unwrap();
+        std::fs::write(&key_path, &b_key).unwrap();
+        for p in [&cert_path, &key_path] {
+            let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+            f.set_times(FileTimes::new().set_modified(fixed)).unwrap();
+        }
+        assert!(
+            store
+                .reload(&cert_path, &key_path, Some("localhost"))
+                .await
+                .unwrap(),
+            "same-mtime content change must be detected (content hash)"
+        );
+        assert_eq!(store.current().generation, 1);
+        assert_eq!(store.current().leaf_der, b_der);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

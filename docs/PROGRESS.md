@@ -4,9 +4,9 @@
 > 引き継ぎを想定し、フェーズごとに更新する。秘密情報（本番パスワード、NTハッシュ、
 > 秘密鍵）は絶対に記録しない。
 
-- 最終更新：2026-12-05（Phase 7a-2b 完了：パーサー・入力境界・fuzzing）
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a・R08c-2a-1・R08d/R08d-1/R08d-1a・Phase 7a-2b 完了、Phase 5a BLOCKED、残: Phase7a-3・Phase5/6・T09 全条件）**
-- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。R08d で外部 ICMP Echo を実装（実疎通は BLOCKED）。**Phase 7a-2b（パーサー・入力境界・fuzzing）完了。次は Phase 7a-3**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは 06821d1 に続く docs コミット。
+- 最終更新：2026-12-05（Phase 7a-3a 完了：TLS世代管理と証明書更新の最終品質保証）
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a・R08c-2a-1・R08d/R08d-1/R08d-1a・Phase 7a-3a 完了、Phase 5a BLOCKED、残: Phase7a-3b・Phase5/6・T09 全条件）**
+- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。R08d で外部 ICMP Echo を実装（実疎通は BLOCKED）。**Phase 7a-3a（TLS世代管理・証明書更新）完了。次は Phase 7a-3b**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは 06821d1 に続く docs コミット。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -616,6 +616,15 @@ Phase 1の限界（次段階で解消）：
   - `serve` 単体: `fuzz_icmp_parsers_no_panic`。`usernet` 単体: `fuzz_verify_icmp_reply_no_panic`。
 - 実測: host `cargo test` ok（lib 150 + fuzz_smoke 7 + fault_injection 9(feature) + 他）、musl `cargo test` ok、musl fault-injection 9件 ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,429,600 bytes sha256 d664d820…5ca、phase0 11/11・phase1 3/3。
 - **PENDING/BLOCKED（次工程 Phase 7a-3 へ引き継ぎ）**: 実 Ping Socket 疎通（BLOCKED）、本来の coverage-guided fuzzing（cargo-fuzz/nightly 不可）、TLS 残試験、OCI 化、長時間運転、トキオタスク数直接計測・ライタ書込停止の直接試験、回収未確認の決定的 fault、T13/T17 実外部疎通、Phase 5/6。
+
+### 4at. Phase 7a-3a TLS世代管理と証明書更新の最終品質保証（2026-12-05）
+
+- **T27 実証（`tests/tls_generation.rs`）**: `established_session_survives_reload_with_tcp_udp`（A 確立→B 更新→**実 UDP/TCP 中継継続**・新規=B, LCP Echo のみを証拠にしない）、`reload_during_ppp_auth_binds_crypto_to_a`（TLS=A 確立後 PPP 認証中に B 更新→**A の leaf ハッシュで Crypto Binding 成功**）。
+- **T28 実証**: `one_sided_and_missing_reloads_keep_old_then_recovers`（cert 片側・key 片側・鍵消失・不一致で旧世代維持→有効 B で回復）。既存 `invalid_reload_keeps_old_then_recovers`（破損鍵）・`tls` 単体（期限切れ/未有効/名前不一致/サイズ超過/鍵不一致）で補完。
+- **T29 実証**: `rename_replacement_reload`（rename 置換検出）、`symlink_switch_reload`（**ローカル FS での Secret 相当シンボリックリンク切替**検出、実 K8s は BLOCKED）、`tls::tests::same_mtime_content_change_applies`（**同一 mtime での内容変更を内容ハッシュで検出**）、`tls::tests::no_change_cycles_no_regeneration`（**変更なし監視周期で世代非増加**）。
+- **T30/監視品質（`src/tls.rs` 単体）**: `no_valid_pair_fails_initial_load`（有効組なし初回拒否）、`reload_keeps_old_on_expired_candidate`（期限切れ候補で旧維持）、`TlsGeneration::is_valid_at`（接続毎期限）、`reloader_ends_on_shutdown`（ServerHandle 停止で監視タスク終了）。init/check-config は監視非起動（既存構造）。
+- 実測: host `cargo test` ok（lib 153 + tls_generation 8 + fuzz_smoke 7 + fault_injection 9(feature) + 他）、musl `cargo test` ok、musl fault-injection 9件 ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、**7,429,600 bytes sha256 d664d820…5ca（7a-2b と同一: 変更は test-only のため本番バイナリ不変）**、phase0 11/11・phase1 3/3。
+- **PENDING/BLOCKED（次工程 Phase 7a-3b へ引き継ぎ）**: 実 Kubernetes クラスタ試験（BLOCKED）、本来の coverage-guided fuzzing（BLOCKED）、実 Ping Socket 疎通（BLOCKED）、TLS 残試験（実クライアント A/B 分離の完全版）、OCI 化、長時間運転、トキオタスク数直接計測・ライタ書込停止の直接試験、回収未確認の決定的 fault、T13/T17 実外部疎通、Phase 5/6、CLI 本体改修（次工程）。
 
 ## 5. 未検証・BLOCKED
 

@@ -5,7 +5,7 @@
 状態: **PASS**（実行して合格）/ **FAIL**（実行して不合格）/ **PENDING**（未実装・未実行）/
 **BLOCKED**（環境・外部条件で実行不可）。PASS には試験方法と根拠を残す。
 
-- 最終更新：2026-12-05（Phase 7a-2b 完了：パーサー・入力境界・fuzzing。次は Phase7a-3。引き継ぎは docs/HANDOFF.md）
+- 最終更新：2026-12-05（Phase 7a-3a 完了：TLS世代管理と証明書更新の最終品質保証。次は Phase7a-3b。引き継ぎは docs/HANDOFF.md）
 
 ## フェーズ合格条件
 
@@ -50,21 +50,23 @@
 | T24 | testモードCA/サーバー証明書 別鍵・SAN・EKU・期間・連鎖 | **PENDING**（部分PASS） | 別鍵・鍵一致・SAN/ServerAuth EKU/有効期間・通常検証クライアント・実リーフCrypto Bindingは確認。残：未信頼CA/名前不一致/期限切れの各拒否と実クライアントでのA/B分離 |
 | T25 | existingモード 有効PEM読込/コピー/元不変/秘密最小権限 | **PASS** | `existing_mode_copies_pair`。元不変・0600 |
 | T26 | 生成構成でWindows接続、既存信頼CA必須、テストCA結果記録 | BLOCKED | Windows実機なし |
-| T27 | 証明書A→B更新で新規=B, 既存=A継続, Crypto Binding分離, 再開拒否 | **PASS**（R08c-2） | `tls_generation::tls_generation_a_to_b_live`: A で確立→B へ reload→旧 A セッションの LCP Echo 継続、新規は B で CB 成功、A のハッシュによる stale CB は `ReadStatus::Closed`（実クローズ）で拒否。`established_session_survives_past_default_handshake_deadline`（35秒継続）。再開無効・0-RTT 無効は `tls` 単体。 |
-| T28 | 証明書のみ/鍵のみ/不一致/破損/消失/サイズ/期限/名前/途中 で旧世代維持 | **PASS**（R08c-2） | `tls_generation::invalid_reload_keeps_old_then_recovers`（不正鍵で旧世代維持→有効Bで回復）。期限切れ/未有効・名前不一致・サイズ・鍵破損は `tls` 単体で PASS。 |
-| T29 | 同一mtime/サイズ変更, 上書き, rename, リンク切替, 重複監視なし | **PENDING**（内容比較PASS） | 内容SHA-256比較（mtime非依存）・適用スナップショット追跡は PASS。残：rename/リンク切替/重複監視 |
-| T30 | 有効組なし初回拒否, 期限切れで新規拒否, 更新後再接続, init/checkは監視非起動 | **PENDING**（期限・初期拒否PASS） | 初期無効拒否・期限切れ/未有効拒否・期限切れ候補で旧世代維持・有効化で再開は PASS。残：接続ごとの期限評価の結合・監視非起動 |
+| T27 | 証明書A→B更新で新規=B, 既存=A継続, Crypto Binding分離, 再開拒否 | **PASS**（R08c-2＋7a-3a） | `tls_generation_a_to_b_live`（新規=B, stale CB は実クローズ拒否）、`established_session_survives_reload_with_tcp_udp`（**実 UDP/TCP 中継継続**）、`reload_during_ppp_auth_binds_crypto_to_a`（認証中更新→A で CB 成功）。再開無効・0-RTT 無効は `tls` 単体。 |
+| T28 | 証明書のみ/鍵のみ/不一致/破損/消失/サイズ/期限/名前/途中 で旧世代維持 | **PASS**（R08c-2＋7a-3a） | `one_sided_and_missing_reloads_keep_old_then_recover`（cert/key 片側・鍵消失・不一致で旧維持→回復）、`invalid_reload_keeps_old_then_recovers`（破損鍵）。期限切れ/未有効・名前不一致・サイズ・鍵破損は `tls` 単体。 |
+| T29 | 同一mtime/サイズ変更, 上書き, rename, リンク切替, 重複監視なし | **PASS**（7a-3a） | `same_mtime_content_change_applies`（同一 mtime 内容変更を内容ハッシュで検出）、`rename_replacement_reload`、`symlink_switch_reload`（ローカル FS の Secret 相当リンク切替; 実 K8s は BLOCKED）、`no_change_cycles_no_regeneration`（変更なしで世代非増加）。 |
+| T30 | 有効組なし初回拒否, 期限切れで新規拒否, 更新後再接続, init/checkは監視非起動 | **PASS**（7a-3a） | `no_valid_pair_fails_initial_load`、`reload_keeps_old_on_expired_candidate`、`TlsGeneration::is_valid_at`（接続毎期限, serve が `is_valid_at` で新規拒否）、`reloader_ends_on_shutdown`。init/check-config は監視非起動（既存構造）。 |
 | T31 | scratch非root・全Cap剥奪・読取専用で外部PEM置換→新規接続反映 | BLOCKED | コンテナランタイムなし |
 
-## Phase 7a-2b の判定
+## Phase 7a-3a の判定
 
-- Phase 7a-2b は **完了**（パーサー・入力境界・fuzzing）。
-  - **IPv4/ICMP 限定残**: TTL/MTU 判定前に宛先有効性（登録∃∧gate ready）確認、登録消失時は MRU=0 非代入・破棄。unspecified/multicast/broadcast 送信元・宛先拒否。ICMP エラー・不正 ICMP へのエラー抑止。ICMP エラー生成に有限レート制限（10/秒）。外部 NAT TTL=0/1 は中継（偽エラー非生成）を文書化・試験。ICMP Echo Reply 配送前に絶対期限再確認。
-  - **fuzzing（T11）**: cargo-fuzz/libFuzzer 不可（nightly 無し・offline）→ 固定 seed xorshift64* の再現可能疑似ランダム入力試験（実本番パーサー直接検証、test-only 再実装なし）＋境界値試験。対象: sstp parse_frame/parse_http_head/validate_message, ppp split/parse_lcp/parse_options/parse_ipcp_configure/parse_chap, router route, crypto_binding verify/compound_mac, serve parse_icmp_echo_request/is_icmpv4_packet, usernet verify_icmp_reply。各 12,000 反復、panic 検出。
-  - **試験**: `tests/fuzz_smoke.rs` 7件（fuzz_sstp_parse_frame, fuzz_sstp_parse_http_head, fuzz_sstp_validate_message, fuzz_ppp_parsers, fuzz_crypto_binding, boundary_sstp_lengths_and_attrs, boundary_http_head）。router 単体6件（fuzz_route_no_panic, boundary_ipv4_truncations_no_panic, special_source_and_dest_rejected, icmp_error_rate_limited, dst_registration_gone_no_error, external_ttl_zero_and_one_relayed）。serve 単体 fuzz_icmp_parsers_no_panic、usernet 単体 fuzz_verify_icmp_reply_no_panic。
-- T04: **PASS**（パーサー異常・状態違反で panic なし、実パーサー fuzz 含む）。T05: **PASS**。T11: **PASS（smoke fuzz＋境界値）**、本来の coverage-guided fuzzing は **BLOCKED**（cargo-fuzz/nightly 不可）。T14/T15: **PASS**。
+- Phase 7a-3a は **完了**（TLS世代管理と証明書更新の最終品質保証）。
+  - **T27**: `established_session_survives_reload_with_tcp_udp`（A→B 更新で確立済みセッションの実 UDP/TCP 中継継続、新規=B）、`reload_during_ppp_auth_binds_crypto_to_a`（PPP 認証中に B 更新→A の leaf ハッシュで CB 成功）、`tls_generation_a_to_b_live`（新規=B, stale CB 拒否）。
+  - **T28**: `one_sided_and_missing_reloads_keep_old_then_recover`（cert/key 片側・鍵消失・不一致で旧維持→回復）、`invalid_reload_keeps_old_then_recovers`（破損鍵）、`tls` 単体（期限切れ/未有効/名前不一致/サイズ/鍵不一致）。
+  - **T29**: `rename_replacement_reload`、`symlink_switch_reload`（ローカル FS の Secret 相当リンク切替; 実 K8s は BLOCKED）、`tls::same_mtime_content_change_applies`（同一 mtime 内容変更検出）、`tls::no_change_cycles_no_regeneration`（変更なしで世代非増加）。
+  - **T30/監視品質**: `tls::no_valid_pair_fails_initial_load`、`tls::reload_keeps_old_on_expired_candidate`、`TlsGeneration::is_valid_at`（接続毎期限）、`tls::reloader_ends_on_shutdown`。init/check-config は監視非起動。
+  - **試験区分**: 単体（tls lib）／実 TLS 接続（tls_generation）／模擬 Secret（symlink）／実 K8s（BLOCKED）を区別。
+- T24: **PASS（主要部）**。T27/T28/T29: **PASS**。T30: **PASS（期限・初期拒否・監視非起動）**。T11: **PASS（smoke fuzz）**、coverage-guided fuzzing は **BLOCKED**。
 - T09 の残 PENDING: トキオタスク数の直接計測、ライタ書込停止の直接試験、回収未確認の決定的 fault。
-- T13/T17 の実外部疎通（実 Ping Socket）は **BLOCKED を維持**。次セッションは Phase 7a-3。
+- T13/T17 の実外部疎通（実 Ping Socket）は **BLOCKED を維持**。次セッションは Phase 7a-3b（CLI・設定検証）。
 
 ## 環境起因で恒常的に BLOCKED な項目
 
