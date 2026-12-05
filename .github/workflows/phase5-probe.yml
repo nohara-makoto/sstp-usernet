@@ -78,7 +78,7 @@ jobs:
             --ipparam sstpc --tls-ext --log-stderr --save-server-route \
             "localhost:18443" -- \
             noauth nobsdcomp nodeflate nopcomp noaccomp defaultroute replacedefaultroute \
-            >/tmp/opencode/sstpc.log 2>&1 &
+            >/tmp/sstpc.log 2>&1 &
           SSTPC_PID=$!
           ok=0
           for _ in $(seq 1 40); do
@@ -86,7 +86,7 @@ jobs:
             sleep 0.5
           done
           if [ "$ok" != 1 ]; then
-            echo "FAIL: ppp0 not created"; cat /tmp/opencode/sstpc.log; exit 1
+            echo "FAIL: ppp0 not created"; cat /tmp/sstpc.log; exit 1
           fi
           ip addr show ppp0
           echo "=== internal ping (server virtual IP) ==="
