@@ -75,7 +75,7 @@ jobs:
         run: |
           set -e
           sudo sstpc --ca-cert /tmp/cfg/test-ca.pem --user alice --password clientPass \
-            --ipparam sstpc --tls-ext --log-stderr --save-server-route \
+            --ipparam sstpc --tls-ext --log-stderr --log-level debug --save-server-route \
             "localhost:18443" -- \
             noauth nobsdcomp nodeflate nopcomp noaccomp defaultroute replacedefaultroute \
             >/tmp/sstpc.log 2>&1 &
@@ -86,7 +86,10 @@ jobs:
             sleep 0.5
           done
           if [ "$ok" != 1 ]; then
-            echo "FAIL: ppp0 not created"; cat /tmp/sstpc.log; exit 1
+            echo "FAIL: ppp0 not created"
+            echo "--- sstpc.log ---"; cat /tmp/sstpc.log || true
+            echo "--- server log ---"; docker logs sstp-ci || true
+            exit 1
           fi
           ip addr show ppp0
           echo "=== internal ping (server virtual IP) ==="
