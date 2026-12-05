@@ -93,7 +93,7 @@ jobs:
             --ipparam sstpc --tls-ext --log-stderr --log-level debug \
             --priv-user root --priv-group root --priv-dir /tmp \
             --host localhost "127.0.0.1:18443" -- \
-            noauth nobsdcomp nodeflate nopcomp noaccomp defaultroute replacedefaultroute \
+            noauth nobsdcomp nodeflate nopcomp noaccomp \
             debug logfile /tmp/pppd.log \
             >/tmp/sstpc.log 2>&1 &
           SSTPC_PID=$!
@@ -112,6 +112,9 @@ jobs:
             echo "FAIL: ppp0 has no IPv4 (IPCP did not complete)"
             exit 1
           fi
+          # Route only the external test target via the VPN; keep the host
+          # default via eth0 so the server container's NAT can reach the internet.
+          sudo ip route replace 1.1.1.1/32 dev ppp0
           echo "=== internal ping (server virtual IP) ==="
           ping -c1 -W2 10.100.0.1
           echo "=== external UDP (1.1.1.1:53) ==="
