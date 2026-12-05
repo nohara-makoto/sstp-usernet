@@ -4,9 +4,9 @@
 > 引き継ぎを想定し、フェーズごとに更新する。秘密情報（本番パスワード、NTハッシュ、
 > 秘密鍵）は絶対に記録しない。
 
-- 最終更新：2026-12-05（Phase 7a-1b 完了：子タスク回収結果の伝播・Supervisor 停止処理）
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a・R08c-2a-1・R08d/R08d-1/R08d-1a・Phase 7a-1b 完了、Phase 5a BLOCKED、残: Phase7a-2・Phase5/6・T09 全条件）**
-- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。R08d で外部 ICMP Echo を実装（実疎通は BLOCKED）。**Phase 7a-1b（子タスク回収結果の伝播・Supervisor 停止処理）完了。次は Phase 7a-2**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは 06821d1 に続く docs コミット。
+- 最終更新：2026-12-05（Phase 7a-1c 完了：停止期限整合とキャンセル安全性）
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a・R08c-2a-1・R08d/R08d-1/R08d-1a・Phase 7a-1c 完了、Phase 5a BLOCKED、残: Phase7a-2・Phase5/6・T09 全条件）**
+- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。R08d で外部 ICMP Echo を実装（実疎通は BLOCKED）。**Phase 7a-1c（停止期限整合・キャンセル安全性）完了。次は Phase 7a-2**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは 06821d1 に続く docs コミット。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -572,6 +572,16 @@ Phase 1の限界（次段階で解消）：
   - `tests/fault_injection.rs` 8件（既存6＋`supervisor_aborts_after_deadline_and_confirms_reaping`, `child_reclaim_failure_propagates_without_regression`）：停止期限超過時に abort 後の回収確認で shutdown が完了し listener 破棄・ランタイム生存、子タスク回収失敗が他セッション・既存 UDP 通信に回帰しないことを実証。
 - 実測: host `cargo test` ok（lib 129 + fault_injection 8(feature) + 他）、musl `cargo test` ok、musl fault-injection 8件 ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,409,056 bytes sha256 5d006aba…c2af、phase0 11/11・phase1 3/3。
 - **PENDING/BLOCKED**: トキオタスク数の直接計測・ライタ書込停止の直接試験（T09 の残）、回収未確認（unconfirmed reaping）の決定的 fault（unabortable タスクは current-thread runtime で deadlock するため構造実装＋ログで担保、決定的試験は PENDING）、T13/T17 実外部疎通、Phase 5/6、Phase 7a-2。
+
+### 4ap. Phase 7a-1c 停止期限整合とキャンセル安全性（2026-12-05）
+
+- **停止期限の整合（`src/serve.rs`）**: 各段階の最大待機時間を明示定数化。`SESSION_TEARDOWN_GRACE`(2s: NAT 協調/writer 協調/NAT abort-join)、`WRITER_ABORT_JOIN_GRACE`(2s: writer abort-join)。`SESSION_TEARDOWN_MAX` を各段階の**和**（=8s）として導出。`SHUTDOWN_GRACE` を `SESSION_TEARDOWN_MAX+1`(=9s) と**導出**し親子期限を整合（単なる延長ではなく子 worst-case を包含）。`SUPERVISOR_HARD` を `SHUTDOWN_GRACE+SUPERVISOR_ABORT_GRACE+1`(=12s) と導出。`SUPERVISOR_ABORT_JOIN_GRACE`(2s) を新設。
+- **無期限待機の排除**: PPP writer の abort 後 join に `WRITER_ABORT_JOIN_GRACE` を適用（未確認は debug ログ、正常終了扱いしない）。`ServerHandle::shutdown` の `SUPERVISOR_HARD` 超過後の supervisor abort join と reloader abort join に `SUPERVISOR_ABORT_JOIN_GRACE` を適用（未確認は error/debug ログ）。`AbortOnDrop` によるキャンセル安全性は維持。
+- **Usernet::shutdown のキャンセル安全性（`src/usernet.rs`）**: `all_clean`/`forced` を関数ローカルから `self.shutdown_all_clean`/`self.shutdown_forced` に移し、協調ドレイン中に取得した失敗結果・強制フェーズ突入がキャンセルで失われないようにした。再呼び出しは `shutdown_result` 未設定なら `self` の状態から再開。`slow_manager` テストフック（stack-output マネージャが停止時に 5s  lingering）を追加。
+- **停止試験の証拠強化（`src/serve.rs` の `fault_counters`, test-only）**: `SUPERVISOR_ABORT_PATH`（abort 経路進入回数）と `SUPERVISOR_REAPED_AFTER_ABORT`（abort 後 join された接続タスク数）を `#[cfg(feature = "fault-injection")]` で公開。`supervisor_aborts_after_deadline_and_confirms_reaping` で listener 消失に加え `abort_path()==1` と `reaped_after_abort()>=1` を検証（実行不能な故障でランタイムをデッドロックさせない）。
+- **試験**: `usernet` 単体3件（`shutdown_clean_is_true_and_idempotent`, `shutdown_propagates_child_reclaim_failure`, `shutdown_cancel_preserves_failure_result`：失敗取得→別マネージャ待機中にキャンセル→再実行で `false`）。`serve` 単体1件（`shutdown_deadlines_are_aligned`：各段階和＝SESSION_TEARDOWN_MAX、SHUTDOWN_GRACE>MAX、SUPERVISOR_HARD>SHUTDOWN+ABORT）。`tests/fault_injection.rs` 8件（強化版 `supervisor_aborts_after_deadline_and_confirms_reaping` 含む）。
+- 実測: host `cargo test` ok（lib 129 + fault_injection 8(feature) + 他）、musl `cargo test` ok、musl fault-injection 8件 ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,413,216 bytes sha256 f568d9b9…2535、phase0 11/11・phase1 3/3。
+- **PENDING/BLOCKED（次工程へ引き継ぎ）**: SessionGate 失効後の通常データ配送停止、ICMP 外部 Identifier 照合、トキオタスク数直接計測・ライタ書込停止の直接試験、回収未確認の決定的 fault、T13/T17 実外部疎通、Phase 5/6、Phase 7a-2。
 
 ## 5. 未検証・BLOCKED
 

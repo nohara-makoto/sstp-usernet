@@ -1,7 +1,7 @@
 # sstp-usernet — 開発引き継ぎ文書 (HANDOFF)
 
 - 作成: 2026-12-04（第1開発セッション終了時）
-- 更新: 2026-12-05（Phase 7a-1b 完了。基準コミットは 06821d1 に続く docs コミット）
+- 更新: 2026-12-05（Phase 7a-1c 完了。基準コミットは 5cbb9ba）
 - 対象: v0.1（`AGENTS.md`）。**v0.1 は未完了**。
 - 次: **Phase 7a-2（残存品質保証）から再開する。**（その後 Phase 5/6）
 - 状態: R08c-1 で SSTP/PPP 制御状態機械とデータパス安全を実装。R08c-1a で独立レビューを反映（RFC 1661 §5.8/§6.4、§4.6、RFC 1332/1877、MS-SSTP §2.2）。R08c-1b で交渉状態と結果の整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限を handshake のみに分離、AuthLimiter、per-session inbound MRU、TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。R08d で外部 ICMP Echo 中継を実装（実疎通は環境 BLOCKED）。R08d-1 で ICMP チェックサム検証・専用経路・外部 seq・`verify_icmp_reply`・絶対期限・try_send・起動前 resolve・範囲検証を修正。R08d-1a で Router Echo Code 確認とレート純粋関数を追加。Phase 7a-1 で ICMP 絶対期限・I/O エラー区別・再接続リーク試験を追加。Phase 7a-1b で Usernet 回収結果伝播（`JoinSet<bool>`）・Supervisor abort 後 join 確認・親子停止期限整合を実装。v0.1 は未完了。
@@ -32,8 +32,8 @@ Windows SSTP client
 ```
 
 タスク所有構造（R07b2〜R08b-2a で確立）:
-- **サーバ側**: 単一 `supervisor()` が 1 つの `JoinSet<u64>` と `task_to_session: HashMap<task::Id,u64>` で全接続タスクを所有。select に `join_next_with_id()`（`if !set.is_empty()` で busy loop 回避）を置き常時回収。正常終了は `Ok((task_id,session_id))` で meta 除去、panic/abort は `Err(JoinError).id()` と `task_to_session` で SessionMeta を回収。停止は accept 停止→全 session に closing+notify→`SHUTDOWN_GRACE`(5s) で `join_next` ドレイン。期限超過時は `abort_all()` 後、**`SUPERVISOR_ABORT_GRACE`(2s) 以内で `join_next` により回収確認**し、未確認は `tracing::error!` で明示（正常回収と混同しない）。親子期限は worst-case セッション teardown(4s) を親が超えるよう整合。`ServerHandle` は `Drop` で abort、`shutdown()/wait()` は take した `JoinHandle` を `AbortOnDrop` で包み await 中キャンセルでも supervisor を abort（detach 防止）、`SUPERVISOR_HARD`(9s) 期限付き。
-- **セッション側 (`Usernet`)**: `watch` 協調停止を全マネージャへ配布。トップは `JoinSet<bool>`。base タスクは `spawn_base` で `AssertUnwindSafe(fut).catch_unwind()` に包み、clean（通常停止 `Ok(Ok(()))`）を `true`、異常終了 `Ok(Err(()))`・panic `Err(_)` を `false` として返し、非 clean は `fatal` チャンネルでも通知（稼働中セッション用）。各マネージャは停止時に自らの子 `JoinSet` を `abort_and_join`（全回収確認時のみ `true`）してから return。`Usernet::shutdown` は各マネージャの `bool` を集約し `all_clean && !forced` の時のみ `true`（子回収未確認・異常終了・panic・強制 abort を正常回収と混同しない）。`shutdown_result: Option<bool>` で初回結果を保持し再呼び出しで失わない。停止要求（watch `send(true)`）と停止完了（supervisor future 完了）を区別。
+- **サーバ側**: 単一 `supervisor()` が 1 つの `JoinSet<u64>` と `task_to_session: HashMap<task::Id,u64>` で全接続タスクを所有。select に `join_next_with_id()`（`if !set.is_empty()` で busy loop 回避）を置き常時回収。正常終了は `Ok((task_id,session_id))` で meta 除去、panic/abort は `Err(JoinError).id()` と `task_to_session` で SessionMeta を回収。停止は accept 停止→全 session に closing+notify→`SHUTDOWN_GRACE`(9s) で `join_next` ドレイン。期限超過時は `abort_all()` 後、**`SUPERVISOR_ABORT_GRACE`(2s) 以内で `join_next` により回収確認**し、未確認は `tracing::error!` で明示（正常回収と混同しない）。親子期限は worst-case セッション teardown(8s) を親が超えるよう導出で整合。`ServerHandle` は `Drop` で abort、`shutdown()/wait()` は take した `JoinHandle` を `AbortOnDrop` で包み await 中キャンセルでも supervisor を abort（detach 防止）、`SUPERVISOR_HARD`(12s) 期限付き。Phase 7a-1c で `SHUTDOWN_GRACE`(9s) は `SESSION_TEARDOWN_MAX`(各段階の和=8s) を導出で包含、abort 後 join に `SUPERVISOR_ABORT_GRACE`(2s)、`SUPERVISOR_HARD` 超過後の supervisor/reloader abort join に `SUPERVISOR_ABORT_JOIN_GRACE`(2s) を適用（無期限待機なし）。
+- **セッション側 (`Usernet`)**: `watch` 協調停止を全マネージャへ配布。トップは `JoinSet<bool>`。base タスクは `spawn_base` で `AssertUnwindSafe(fut).catch_unwind()` に包み、clean（通常停止 `Ok(Ok(()))`）を `true`、異常終了 `Ok(Err(()))`・panic `Err(_)` を `false` として返し、非 clean は `fatal` チャンネルでも通知（稼働中セッション用）。各マネージャは停止時に自らの子 `JoinSet` を `abort_and_join`（全回収確認時のみ `true`）してから return。`Usernet::shutdown` は各マネージャの `bool` を集約し `all_clean && !forced` の時のみ `true`（子回収未確認・異常終了・panic・強制 abort を正常回収と混同しない）。`shutdown_result: Option<bool>` で初回結果を保持し再呼び出しで失わない。停止要求（watch `send(true)`）と停止完了（supervisor future 完了）を区別。Phase 7a-1c で `shutdown_all_clean`/`shutdown_forced` を `self` に保持し、協調ドレイン中に取得した失敗結果・強制フェーズがキャンセルで失われない（再呼び出しで再開）。
 - **PPP writer**: `AbortOnDrop<JoinHandle>` で親タスクのキャンセル・panic 時も writer を abort。`WRITE_TIMEOUT`（10s）で write/flush に期限。`run_session` の select が writer 完了を監視して reader 待ちを解除（二重 poll 防止に `writer_finished` フラグ）。R08c-1 でライタ入力を「完全な SSTP フレーム」に変更し、Router/NAT からの PPP フレームと SSTP 制御フレーム（Echo/Disconnect Ack/Abort/Protocol-Reject）を run_session 経由で単一ライタに集約（順序保証）。SSTP キープアライブ（Hello Timer、`limits.sstp_hello_interval_sec`/`sstp_echo_timeout_sec`）を select に追加。
 - **終了順序（run_session）**: ① `gate.close()`（共有 closing）② `drop(reg)`（Router 解除・配送停止・router tx 破棄）③ `nat.shutdown(2s)`（NAT 全タスク・外部OSソケット回収、未確認は debug ログ）④ writer を 2s 期限で停止・回収 ⑤ `drop(reservation)`（仮想IP・session id 解放）。各段有界。
 - **TCP (R07c)**: セッション単位 `Semaphore(max_tcp_per_client)` を `try_acquire_owned` で非ブロッキング取得。`OwnedSemaphorePermit` を中継タスクが生存期間中保持し、成功/失敗/異常/abort で RAII 解放。超過時は仮想 `TcpStream` を `drop`。`tcp_relay` は `pending`→ループ先頭で `spawn`、select は `tcp.next`/`children.join_next`（`if has_children`）/`stop`。`tcp_conn` の接続期限は `limits.connect_timeout_sec`、`copy_bidirectional` の `Err` は呼び出し側で `debug` ログ（個別フロー失敗でセッション全体は終了しない）。`abort_and_join` の成否を `Result` で返し、未確認は fatal 扱い。
@@ -72,7 +72,7 @@ Windows SSTP client
 - 仮想ルーター（内部 L3・双方向 MRU）: **PASS**（router 単体＋2セッション実転送 `router_integration`、`tests/mru_mtu.rs`）。
 - 外部 TCP 中継: **PASS（基本通信＋フロー上限・枠再利用＋FIN/half-close/connect timeout/上限超過の完全ハンドシェイク）**（`external_tcp_via_sstp`, `tcp_flow_limit_and_reuse`, `tcp_connect_refused_reuses_permit`, `tests/tcp_close.rs` 5件）。
 - 外部 UDP 中継: **PASS（基本通信＋フローテーブル・再利用・複数応答・idle 延長・回収・Full/Closed）**（`external_udp_and_tcp_via_sstp`, `udp_*`, `mru_mtu::udp_*`, `fault_injection::udp_response_full_keeps_flow`）。
-- セッション終了・全タスク所有権: **PASS（部分）** — `tests/session_teardown.rs` 9件＋`tests/teardown_cancel.rs` 2件＋fault-injection 8件で、supervisor 常時回収・JoinError メタ回収（SessionMeta＋UDP FlowEntry）・base タスク異常/panic 伝播・UDP writer 即時伝播・`ServerHandle` キャンセル安全・終了結果の正確な集約を実証。**Phase 7a-1b**: トップ `JoinSet<bool>` 化で Manager の子タスク回収未確認・異常終了・panic・強制 abort を `Usernet::shutdown` の戻り値へ伝播（`usernet` 単体2件）、Supervisor は `SHUTDOWN_GRACE`(5s) 超過で `abort_all` 後 `SUPERVISOR_ABORT_GRACE`(2s) 以内に join 回収確認（`supervisor_aborts_after_deadline_and_confirms_reaping`）、子回収失敗が他セッション・既存 UDP 通信に回帰なし（`child_reclaim_failure_propagates_without_regression`）。**PENDING**: トキオタスク数の直接計測、ライタ書込停止の直接試験、回収未確認の決定的 fault（§9）。
+- セッション終了・全タスク所有権: **PASS（部分）** — `tests/session_teardown.rs` 9件＋`tests/teardown_cancel.rs` 2件＋fault-injection 8件で、supervisor 常時回収・JoinError メタ回収（SessionMeta＋UDP FlowEntry）・base タスク異常/panic 伝播・UDP writer 即時伝播・`ServerHandle` キャンセル安全・終了結果の正確な集約を実証。**Phase 7a-1b**: トップ `JoinSet<bool>` 化で Manager の子タスク回収未確認・異常終了・panic・強制 abort を `Usernet::shutdown` の戻り値へ伝播（`usernet` 単体2件）、Supervisor は `SHUTDOWN_GRACE`(5s) 超過で `abort_all` 後 `SUPERVISOR_ABORT_GRACE`(2s) 以内に join 回収確認（`supervisor_aborts_after_deadline_and_confirms_reaping`）、子回収失敗が他セッション・既存 UDP 通信に回帰なし（`child_reclaim_failure_propagates_without_regression`）。**Phase 7a-1c**: 停止期限を各段階明示＋導出で親子整合（`serve::tests::shutdown_deadlines_are_aligned`）、abort 後 join に有限期限（writer/supervisor/reloader）、`Usernet::shutdown` の `shutdown_all_clean`/`shutdown_forced` を `self` 保持でキャンセル安全性（`usernet::tests::shutdown_cancel_preserves_failure_result`）、test-only `fault_counters` で abort 経路進入と abort 後 join を実証（`supervisor_aborts_after_deadline_and_confirms_reaping`）。**PENDING**: トキオタスク数の直接計測、ライタ書込停止の直接試験、回収未確認の決定的 fault（§9）。
 - TCP FIN/half-close・connect timeout: **PASS**（R08a。`tests/tcp_close.rs` 5件）。
 - 双方向 MRU・宛先 MRU・SSTP 最大フレーム長整合: **PASS**（R08b-1。`MruSet`・Router 毎 `recv_mru`・MTU-28・4089。`tests/mru_mtu.rs` 6件＋router 単体3件）。
 - SSTP/PPP 制御（Echo/Disconnect/Abort/LCP Terminate/Echo/Code-Reject/Protocol-Reject、Identifier/再送/重複、キープアライブ、Magic-Number、Restart Timer、SSTP 制御属性）: **PASS（R08c-1/1a/1b・R08c-2・R08c-2a）**（`tests/sstp_ppp_control.rs` 40件, `tests/ratelimit.rs` 10件, `tests/tls_generation.rs` 3件, `tests/mru_session.rs` 1件、host/musl）。
@@ -99,7 +99,7 @@ R07a〜R08b-2a で解決済みの項目は §2・§3 に反映済み。ここに
 - **Phase 7a-1b は完了**（資源回収の本体コード改修）。以下を実装・実証:
   - **spawn_base → Usernet::shutdown の子タスク回収結果の伝播**: トップ `JoinSet<bool>` 化＋`shutdown` 集約で、子タスク回収未確認・Manager 異常終了・panic・強制 abort を戻り値 `false` へ伝播（`usernet` 単体2件）。
   - **Supervisor の `abort_all` 後の join 確認**: `SHUTDOWN_GRACE`(5s) 超過で `abort_all` 後 `SUPERVISOR_ABORT_GRACE`(2s) 以内に `join_next` 回収確認、未確認は `tracing::error!`。
-  - **親子タスクの停止期限整合**: `SHUTDOWN_GRACE` を worst-case セッション teardown(4s) 超の 5s に、`SUPERVISOR_HARD` を 9s に整合。
+  - **親子タスクの停止期限整合**: `SHUTDOWN_GRACE` を worst-case セッション teardown(4s) 超の 5s に、`SUPERVISOR_HARD` を 9s に整合（※ Phase 7a-1c でさらに厳密化）。
 - **残課題（PENDING）**:
   - **SessionGate 失効後の通常データ配送停止**（R08c-1 で一部、完全版は未）。
   - **ICMP の外部 Identifier 取得値は照合されていない**（Reply ヘッダから取得しているが照合に用いていない）。
@@ -107,6 +107,14 @@ R07a〜R08b-2a で解決済みの項目は §2・§3 に反映済み。ここに
   - **FD リーク試験（`repeated_reconnect_does_not_leak_fds_or_ips`）は簡易試験**であり、完全な資源回収証明ではない。
   - トキオタスク数の直接計測・ライタ書込停止の直接試験。
 - 次セッションは **Phase 7a-2** から再開する。
+
+### Phase 7a-1c 完了（停止期限整合とキャンセル安全性、2026-12-05）
+
+- **停止期限の明示と導出（`src/serve.rs`）**: `SESSION_TEARDOWN_GRACE`(2s), `WRITER_ABORT_JOIN_GRACE`(2s) を明示。`SESSION_TEARDOWN_MAX`(=8s) を各段階の和として導出、`SHUTDOWN_GRACE`(=9s) と `SUPERVISOR_HARD`(=12s) を導出で親子整合（単なる延長を回避）。`SUPERVISOR_ABORT_JOIN_GRACE`(2s) 新設。PPP writer・supervisor・reloader の abort 後 join に有限期限を適用し無期限待機を排除、未確認はログで明示。`serve::tests::shutdown_deadlines_are_aligned` で構造を検証。
+- **Usernet::shutdown キャンセル安全性（`src/usernet.rs`）**: `all_clean`/`forced` を `self.shutdown_all_clean`/`self.shutdown_forced` に移して保持。協調ドレイン中に取得した失敗結果・強制フェーズが future キャンセルで失われない。`usernet::tests::shutdown_cancel_preserves_failure_result`（失敗取得→別マネージャ待機中にキャンセル→再実行で `false`）。`slow_manager` テストフック追加。
+- **証拠強化（test-only `fault_counters`）**: `SUPERVISOR_ABORT_PATH`/`SUPERVISOR_REAPED_AFTER_ABORT` を `#[cfg(feature="fault-injection")]` で公開。`supervisor_aborts_after_deadline_and_confirms_reaping` で `abort_path()==1`・`reaped_after_abort()>=1` を検証（デッドロックを起こさない）。
+- 実測: host/musl `cargo test` ok（lib 129 + fault_injection 8）、musl fault-injection 8 ok、clippy -D warnings（default/feature）、fmt、musl static-pie no PT_INTERP/DT_NEEDED、7,413,216 bytes sha256 f568d9b9…2535、phase0 11/11・phase1 3/3。
+- **残課題（次工程へ引き継ぎ、削除しない）**: SessionGate 失効後の通常データ配送停止、ICMP 外部 Identifier 照合、トキオタスク数直接計測・ライタ書込停止の直接試験、回収未確認の決定的 fault、T13/T17 実外部疎通、Phase 5/6、Phase 7a-2。
 
 ## 5. 失敗した実装と教訓（UDP フローテーブル）
 
@@ -154,12 +162,12 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 
 ### 最新ビルド実測（基準コミット Phase 7a-1）
 - release バイナリ: `target/x86_64-unknown-linux-musl/release/sstp-usernet`
-- サイズ: **7,409,056 bytes**
-- SHA-256: **`5d006aba2135c129d4e2173ad53892d9d9f6083f723a54a114b73f5e2254c2af`**（Phase 7a-1b）
+- サイズ: **7,413,216 bytes**
+- SHA-256: **`f568d9b91825722940eb0463b4660b5469edbbb34bef0ecc18ba1f59fdfb2535`**（Phase 7a-1c）
 - 形式: ELF 64-bit LSB pie executable, static-pie linked, stripped
 - PT_INTERP: なし / DT_NEEDED: なし
 - `phase0-selftest` 11/11・`phase1-poc` 3/3 PASS
-- 直近の基準 SHA: Phase 7a-1 `13a44247…77f` / R08d-1a `9be5d015…6db` / R08d-1 `6c663a90…455`
+- 直近の基準 SHA: Phase 7a-1b `5d006aba…c2af` / Phase 7a-1 `13a44247…77f` / R08d-1a `9be5d015…6db`
 
 ## 7. 参照先
 
@@ -172,7 +180,7 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 
 ## 8. 次セッションの作業順序
 
-各作業は合格条件を満たすまで次へ進まない。未達は PENDING/BLOCKED として `docs/TEST_MATRIX.md` に記録。T07/T09/T10 は全体を PASS に変更しない（部分PASSのまま、全条件充足時のみ更新）。**第3セッションで完了した R08a/R08b-1/R08b-2/R08b-2a と第4/5セッションで完了した R08c-1/1a/1b/R08c-2/R08c-2a/R08c-2a-1/R08d/Phase 7a-1b は再掲しない**（§3 参照）。
+各作業は合格条件を満たすまで次へ進まない。未達は PENDING/BLOCKED として `docs/TEST_MATRIX.md` に記録。T07/T09/T10 は全体を PASS に変更しない（部分PASSのまま、全条件充足時のみ更新）。**第3セッションで完了した R08a/R08b-1/R08b-2/R08b-2a と第4/5セッションで完了した R08c-1/1a/1b/R08c-2/R08c-2a/R08c-2a-1/R08d/Phase 7a-1b/Phase 7a-1c は再掲しない**（§3 参照）。
 
 - **Phase 5/6: 独立SSTPクライアント・Windows 実機（先行）**
   - Phase 5a（独立クライアント実接続）は本環境で **BLOCKED**（sstpc 未導入・pppd 実行不可・ppp モジュール/`/dev/ppp` 無し・root 不可）。`docs/PHASE5.md` に再現コマンドと段階別結果を記録。root での sstpc 実接続と Windows 実機（Phase 6）を待つ。
@@ -191,6 +199,8 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 7. **AGENTS.md §6.2 の TTL/MTU/DF に関する ICMP エラー処理**: TTL 満了・MTU 超過・DF 付きパケットの ICMP エラー返送は未実装（v0.1 は破棄のみ）。独断で対象外に変更せず未達条件として残す。
 
 （第2セッションのレビュー項目 1〜4・6・8・9 と第3の 5(a)(b)・6 は R08a/R08b-1/R08b-2/R08b-2a で解決済み。詳細は §3・§8 と `docs/TEST_MATRIX.md` を参照。）
+
+**Phase 7a-1c で解決（第6回レビュー）**: 停止期限の親子整合（各段階明示＋導出、abort 後 join に有限期限、無期限待機排除）、`Usernet::shutdown` のキャンセル安全性（`shutdown_all_clean`/`shutdown_forced` を `self` 保持）、Supervisor abort 経路の証拠強化（test-only `fault_counters`）。上記 3〜7 の残課題は削除せず次工程へ引き継ぐ。
 
 ## 10. 環境起因で恒常的に BLOCKED な項目
 

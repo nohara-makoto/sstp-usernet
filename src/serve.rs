@@ -48,22 +48,65 @@ enum State {
     Closed,
 }
 
-/// Bounded grace period for a single session's NAT/writer teardown.
+/// Per-stage cooperative teardown bound for a session's NAT and PPP writer, and
+/// the bound on the NAT's post-abort join (`Usernet::shutdown` uses this same
+/// value for both its cooperative drain and its abort-confirm join).
 const SESSION_TEARDOWN_GRACE: Duration = Duration::from_secs(2);
+/// Bounded join after aborting the PPP writer (no unbounded post-abort wait).
+const WRITER_ABORT_JOIN_GRACE: Duration = Duration::from_secs(2);
 /// Finite deadline for a single PPP writer write+flush.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Cooperative drain for the supervisor during server shutdown. Aligned to
-/// **exceed** the worst-case per-session teardown (NAT + writer, each bounded by
-/// [`SESSION_TEARDOWN_GRACE`]) so a child session can finish its own bounded
-/// shutdown before the parent stops waiting.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// Worst-case bounded teardown of a single session, derived from the per-stage
+/// bounds so the parent deadline can be aligned to it (not merely extended):
+/// NAT cooperative + NAT abort-join + writer cooperative + writer abort-join.
+const SESSION_TEARDOWN_MAX: Duration = Duration::from_secs(
+    SESSION_TEARDOWN_GRACE.as_secs() * 2  // NAT: cooperative + abort-confirm join
+        + SESSION_TEARDOWN_GRACE.as_secs() // writer: cooperative
+        + WRITER_ABORT_JOIN_GRACE.as_secs(), // writer: abort-confirm join
+);
+/// Cooperative drain for the supervisor. Derived to **exceed**
+/// [`SESSION_TEARDOWN_MAX`] so a child session can always finish its own bounded
+/// teardown before the parent stops waiting (parent/child deadline alignment).
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(SESSION_TEARDOWN_MAX.as_secs() + 1);
 /// Bounded join to confirm reaping of the connection tasks the supervisor had to
 /// abort after [`SHUTDOWN_GRACE`] elapsed.
 const SUPERVISOR_ABORT_GRACE: Duration = Duration::from_secs(2);
-/// Hard deadline for the supervisor to finish during server shutdown. Must
-/// exceed `SHUTDOWN_GRACE + SUPERVISOR_ABORT_GRACE` so the abort-confirm step is
-/// not cut short by the enclosing [`ServerHandle::shutdown`] timeout.
-const SUPERVISOR_HARD: Duration = Duration::from_secs(9);
+/// Hard deadline for the supervisor to finish. Derived to exceed
+/// `SHUTDOWN_GRACE + SUPERVISOR_ABORT_GRACE` so the abort-confirm step is not cut
+/// short by the enclosing [`ServerHandle::shutdown`] timeout.
+const SUPERVISOR_HARD: Duration =
+    Duration::from_secs(SHUTDOWN_GRACE.as_secs() + SUPERVISOR_ABORT_GRACE.as_secs() + 1);
+/// Bounded join after the supervisor is aborted past [`SUPERVISOR_HARD`] (and for
+/// the reloader abort), so no unbounded wait remains after the hard deadline.
+const SUPERVISOR_ABORT_JOIN_GRACE: Duration = Duration::from_secs(2);
+
+/// Test-only counters (compiled only with `--features fault-injection`) so a
+/// test can observe that the supervisor actually entered the post-deadline abort
+/// path and joined the aborted connection tasks, not merely that the listener
+/// disappeared. Process-global; fault-injection tests run single-threaded.
+#[cfg(feature = "fault-injection")]
+pub mod fault_counters {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Times the supervisor entered the post-`SHUTDOWN_GRACE` abort path.
+    pub static SUPERVISOR_ABORT_PATH: AtomicUsize = AtomicUsize::new(0);
+    /// Connection tasks joined (reaped) after that abort.
+    pub static SUPERVISOR_REAPED_AFTER_ABORT: AtomicUsize = AtomicUsize::new(0);
+
+    /// Reset both counters (call at test start).
+    pub fn reset() {
+        SUPERVISOR_ABORT_PATH.store(0, Ordering::SeqCst);
+        SUPERVISOR_REAPED_AFTER_ABORT.store(0, Ordering::SeqCst);
+    }
+    /// Number of times the abort path was entered.
+    pub fn abort_path() -> usize {
+        SUPERVISOR_ABORT_PATH.load(Ordering::SeqCst)
+    }
+    /// Number of tasks confirmed reaped after the abort.
+    pub fn reaped_after_abort() -> usize {
+        SUPERVISOR_REAPED_AFTER_ABORT.load(Ordering::SeqCst)
+    }
+}
 
 /// A JoinHandle that aborts its task on drop. Used for the PPP writer so that
 /// cancelling or panicking the session task can never leave the writer behind.
@@ -206,11 +249,16 @@ async fn supervisor(
         // within a bounded deadline. An unconfirmed reaping is reported
         // explicitly and never treated as a clean shutdown.
         set.abort_all();
+        #[cfg(feature = "fault-injection")]
+        fault_counters::SUPERVISOR_ABORT_PATH.fetch_add(1, Ordering::SeqCst);
         let abort_deadline = tokio::time::Instant::now() + SUPERVISOR_ABORT_GRACE;
         let mut reaped = true;
         loop {
             match tokio::time::timeout_at(abort_deadline, set.join_next()).await {
-                Ok(Some(_)) => {}
+                Ok(Some(_)) => {
+                    #[cfg(feature = "fault-injection")]
+                    fault_counters::SUPERVISOR_REAPED_AFTER_ABORT.fetch_add(1, Ordering::SeqCst);
+                }
                 Ok(None) => break,
                 Err(_) => {
                     reaped = false;
@@ -271,13 +319,32 @@ impl ServerHandle {
                 .is_err()
             {
                 h.0.abort();
-                let _ = (&mut h.0).await;
+                // Bounded post-abort join: no unbounded wait after the hard
+                // deadline. An unconfirmed reaping is reported, not ignored.
+                if tokio::time::timeout(SUPERVISOR_ABORT_JOIN_GRACE, &mut h.0)
+                    .await
+                    .is_err()
+                {
+                    tracing::error!(
+                        "server: supervisor did not confirm reaping within {:?} after abort",
+                        SUPERVISOR_ABORT_JOIN_GRACE
+                    );
+                }
             }
         }
         if let Some(h) = self.reloader.take() {
             let mut h = AbortOnDrop(h);
             h.0.abort();
-            let _ = (&mut h.0).await;
+            // Bounded post-abort join (never unbounded).
+            if tokio::time::timeout(SUPERVISOR_ABORT_JOIN_GRACE, &mut h.0)
+                .await
+                .is_err()
+            {
+                tracing::debug!(
+                    "server: reloader did not confirm reaping within {:?} after abort",
+                    SUPERVISOR_ABORT_JOIN_GRACE
+                );
+            }
         }
     }
 
@@ -689,6 +756,7 @@ async fn run_session(
             panic_flow: eq("SSTP_FAULT_PANIC_UDP_FLOW"),
             slow_writer: eq("SSTP_FAULT_SLOW_WRITER"),
             fail_child_reclaim: eq("SSTP_FAULT_FAIL_CHILD_RECLAIM"),
+            slow_manager: eq("SSTP_FAULT_SLOW_MANAGER"),
         }
     };
     #[cfg(not(feature = "fault-injection"))]
@@ -1008,7 +1076,17 @@ async fn run_session(
             .is_err()
         {
             writer.0.abort();
-            let _ = (&mut writer.0).await;
+            // Bounded post-abort join: never wait indefinitely. An unconfirmed
+            // reaping is logged, not treated as a clean shutdown.
+            if tokio::time::timeout(WRITER_ABORT_JOIN_GRACE, &mut writer.0)
+                .await
+                .is_err()
+            {
+                tracing::debug!(
+                    "ppp writer did not confirm reaping within {:?} after abort",
+                    WRITER_ABORT_JOIN_GRACE
+                );
+            }
         }
     }
     // 5. release the virtual IP + session id (Reservation::drop).
@@ -2106,4 +2184,41 @@ async fn timeout_at<F: std::future::Future>(deadline: Instant, f: F) -> Result<F
     tokio::time::timeout(deadline - now, f)
         .await
         .map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The per-stage teardown bounds must be explicit and the parent (supervisor)
+    /// deadlines must be derived to contain the worst-case child teardown, not
+    /// merely extended past it. This guards the parent/child alignment.
+    #[test]
+    fn shutdown_deadlines_are_aligned() {
+        // Worst-case single-session teardown = NAT (coop + abort join) + writer
+        // (coop + abort join).
+        let session_max = SESSION_TEARDOWN_GRACE.as_secs() * 2
+            + SESSION_TEARDOWN_GRACE.as_secs()
+            + WRITER_ABORT_JOIN_GRACE.as_secs();
+        assert_eq!(
+            SESSION_TEARDOWN_MAX.as_secs(),
+            session_max,
+            "SESSION_TEARDOWN_MAX must equal the sum of the per-stage bounds"
+        );
+        // Parent cooperative drain must exceed the child's worst case.
+        assert!(
+            SHUTDOWN_GRACE > SESSION_TEARDOWN_MAX,
+            "SHUTDOWN_GRACE must exceed SESSION_TEARDOWN_MAX to align parent/child"
+        );
+        // The hard deadline must contain the cooperative drain + abort-confirm,
+        // and the post-hard abort join must itself be bounded.
+        assert!(
+            SUPERVISOR_HARD > SHUTDOWN_GRACE + SUPERVISOR_ABORT_GRACE,
+            "SUPERVISOR_HARD must exceed SHUTDOWN_GRACE + SUPERVISOR_ABORT_GRACE"
+        );
+        assert!(
+            SUPERVISOR_ABORT_JOIN_GRACE > Duration::ZERO,
+            "the post-hard abort join must be bounded (non-zero, finite)"
+        );
+    }
 }

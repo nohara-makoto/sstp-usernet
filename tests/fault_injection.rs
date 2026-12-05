@@ -383,16 +383,31 @@ async fn server_stops(env: &common::Env) -> bool {
 /// completes, the listener is dropped, and the runtime stays usable.
 #[tokio::test]
 async fn supervisor_aborts_after_deadline_and_confirms_reaping() {
+    sstp_usernet::serve::fault_counters::reset();
     let _g = EnvVar::set("SSTP_FAULT_SLOW_SESSION", "alice");
     let (env, server) = setup(true, &[]).await;
-    // Establish a session that will ignore the shutdown past the grace period.
+    // Establish a session that will ignore the close signal past the grace.
     let _keep = handshake(&env, "alice", "clientPass").await;
 
     // Must finish even though the cooperative drain times out: the supervisor
     // aborts the stuck session and confirms reaping within the abort grace.
-    tokio::time::timeout(Duration::from_secs(12), server.shutdown())
+    // SUPERVISOR_HARD (12s) bounds the whole stop; allow a margin.
+    tokio::time::timeout(Duration::from_secs(16), server.shutdown())
         .await
         .expect("supervisor did not finish after abort+confirm");
+
+    // Evidence beyond the listener disappearing: the supervisor actually took
+    // the forced-abort path and joined the aborted connection task.
+    assert_eq!(
+        sstp_usernet::serve::fault_counters::abort_path(),
+        1,
+        "supervisor must enter the post-deadline abort path exactly once"
+    );
+    assert!(
+        sstp_usernet::serve::fault_counters::reaped_after_abort() >= 1,
+        "the aborted connection task must be joined (reaped) after abort"
+    );
+
     assert!(
         server_stops(&env).await,
         "listener must be dropped after the supervisor aborts the stuck session"

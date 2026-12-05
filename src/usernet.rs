@@ -83,6 +83,10 @@ pub struct FaultFlags {
     /// unconfirmed (after really aborting the children), so the manager ends
     /// abnormally and the failure must propagate to [`Usernet::shutdown`].
     pub fail_child_reclaim: bool,
+    /// Test-only: make the stack-output base task linger on stop, so a
+    /// concurrent `shutdown` call is still awaiting another manager and can be
+    /// cancelled mid-flight (exercises cancel-safety of the accumulated result).
+    pub slow_manager: bool,
 }
 
 impl FaultFlags {
@@ -120,6 +124,13 @@ pub struct Usernet {
     stop: watch::Sender<bool>,
     managers: JoinSet<bool>,
     shutdown_result: Option<bool>,
+    /// Cancel-safe accumulation of the shutdown outcome. `shutdown_all_clean`
+    /// is set `false` as soon as any manager ends not-clean; `shutdown_forced`
+    /// is set once the cooperative grace elapses and survivors are aborted.
+    /// Persisting these on `self` (not on the future's stack) keeps an already
+    /// observed failure across a cancellation + re-call of `shutdown`.
+    shutdown_all_clean: bool,
+    shutdown_forced: bool,
     /// Kept alive so the `fatal` channel stays open while managers run; never
     /// read directly (the receiver is cloned out via `fatal_receiver`).
     #[allow(dead_code)]
@@ -228,10 +239,18 @@ pub fn spawn(
     // stack output -> session PPP queue
     {
         let mut rx = stop_rx.clone();
+        let slow_manager = fault.slow_manager;
         spawn_base(&mut managers, fatal_tx.clone(), async move {
             loop {
                 tokio::select! {
-                    _ = rx.changed() => return Ok(()),
+                    _ = rx.changed() => {
+                        // Test-only: linger on stop so a concurrent shutdown can
+                        // be cancelled while awaiting this manager.
+                        if slow_manager {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                        return Ok(());
+                    }
                     pkt = stack_stream.next() => match pkt {
                         Some(Ok(pkt)) => {
                             let mut ppp = 0x0021u16.to_be_bytes().to_vec();
@@ -310,6 +329,8 @@ pub fn spawn(
         stop: stop_tx,
         managers,
         shutdown_result: None,
+        shutdown_all_clean: true,
+        shutdown_forced: false,
         fatal: fatal_tx,
         fatal_rx,
         icmp_req: icmp_req_tx,
@@ -364,36 +385,41 @@ impl Usernet {
             return r;
         }
         let _ = self.stop.send(true);
-        let deadline = Instant::now() + grace;
-        // `all_clean` tracks whether every manager ended cleanly; `forced` is set
-        // if we had to abort survivors (a forced abort is not a clean stop).
-        let mut all_clean = true;
-        let mut forced = false;
-        loop {
-            match tokio::time::timeout_at(deadline, self.managers.join_next()).await {
-                Ok(Some(Ok(clean))) => {
-                    // Manager return value: true only for a clean cooperative end.
-                    if !clean {
-                        all_clean = false;
+        // Cooperative drain phase (resumable). The accumulated outcome lives on
+        // `self`, so a cancellation mid-await does not lose an already observed
+        // failure or the fact that we entered the forced phase.
+        if !self.shutdown_forced {
+            let deadline = Instant::now() + grace;
+            loop {
+                match tokio::time::timeout_at(deadline, self.managers.join_next()).await {
+                    Ok(Some(Ok(clean))) => {
+                        // Manager return value: true only for a clean cooperative end.
+                        if !clean {
+                            self.shutdown_all_clean = false;
+                        }
                     }
-                }
-                Ok(Some(Err(_))) => {
-                    // A base task was aborted/panicked outside `catch_unwind`
-                    // (e.g. an external abort). Not a clean reclamation.
-                    all_clean = false;
-                }
-                Ok(None) => break, // every manager reaped cooperatively
-                Err(_) => {
-                    // Grace elapsed: force-abort the survivors, then confirm
-                    // their reaping within the same bound.
-                    forced = true;
-                    self.managers.abort_all();
-                    let _ = abort_and_join(&mut self.managers, grace).await;
-                    break;
+                    Ok(Some(Err(_))) => {
+                        // A base task was aborted/panicked outside `catch_unwind`
+                        // (e.g. an external abort). Not a clean reclamation.
+                        self.shutdown_all_clean = false;
+                    }
+                    Ok(None) => break, // every manager reaped cooperatively
+                    Err(_) => {
+                        // Grace elapsed: enter the forced phase and abort survivors.
+                        self.shutdown_forced = true;
+                        self.managers.abort_all();
+                        break;
+                    }
                 }
             }
         }
-        let result = all_clean && !forced;
+        // Forced phase (entered now or on a previous, cancelled call): confirm
+        // reaping of any survivors within the bound. Bounded, never unbounded.
+        if self.shutdown_forced {
+            let _ = abort_and_join(&mut self.managers, grace).await;
+        }
+        // A forced abort is never a clean reclamation.
+        let result = self.shutdown_all_clean && !self.shutdown_forced;
         self.shutdown_result = Some(result);
         result
     }
@@ -1323,5 +1349,38 @@ allow_public = false
             !nat.shutdown(Duration::from_secs(2)).await,
             "a repeat shutdown must not lose the earlier failure result"
         );
+    }
+
+    /// If `shutdown` is cancelled after one manager has already reported a
+    /// failure but while another manager is still being awaited, the failure
+    /// must survive the cancellation and the re-run must still return `false`.
+    #[tokio::test]
+    async fn shutdown_cancel_preserves_failure_result() {
+        // UDP manager fails (fail_child_reclaim); the stack-output manager
+        // lingers 5s on stop (slow_manager) so the first shutdown is still
+        // awaiting it when we cancel.
+        let (mut nat, _rx) = test_nat(FaultFlags {
+            fail_child_reclaim: true,
+            slow_manager: true,
+            ..FaultFlags::none()
+        });
+        {
+            let mut fut = Box::pin(nat.shutdown(Duration::from_secs(2)));
+            // Poll the shutdown future (so the UDP failure is collected) but
+            // cancel it after a short delay, while the slow manager is pending.
+            tokio::select! {
+                _ = &mut fut => panic!("shutdown should not have completed yet"),
+                _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+            }
+            // fut is dropped here -> the in-flight shutdown is cancelled.
+        }
+        // Re-run with a grace long enough for the slow manager (5s) to finish.
+        let result = nat.shutdown(Duration::from_secs(7)).await;
+        assert!(
+            !result,
+            "a failure observed before cancellation must survive the re-run"
+        );
+        // Idempotent: the re-run result is stable.
+        assert!(!nat.shutdown(Duration::from_secs(1)).await);
     }
 }
