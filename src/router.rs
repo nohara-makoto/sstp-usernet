@@ -230,7 +230,10 @@ impl Router {
             if next_header == netstack_smoltcp::smoltcp::wire::IpProtocol::Icmp {
                 let body = ip.payload();
                 if let Ok(ic) = Icmpv4Packet::new_checked(body) {
-                    if ic.msg_type() == Icmpv4Message::EchoRequest && ic.verify_checksum() {
+                    if ic.msg_type() == Icmpv4Message::EchoRequest
+                        && ic.msg_code() == 0
+                        && ic.verify_checksum()
+                    {
                         let reply = build_icmp_echo_reply(src, dst, body);
                         return match self.deliver(from_sid, &reply) {
                             Ok(()) => Route::Internal,
@@ -451,6 +454,29 @@ mod tests {
         assert_eq!(ip.dst_addr(), Ipv4Addr::new(10, 100, 0, 10));
         let ic = Icmpv4Packet::new_checked(ip.payload()).unwrap();
         assert_eq!(ic.msg_type(), Icmpv4Message::EchoReply);
+    }
+
+    #[tokio::test]
+    async fn router_local_icmp_echo_bad_code_dropped() {
+        let router = router(true);
+        let (txa, mut rxa) = mpsc::channel(8);
+        let _ga = router
+            .register(1, Ipv4Addr::new(10, 100, 0, 10), 1400, 1400, txa)
+            .unwrap();
+        let mut req = ipv4_icmp_echo(Ipv4Addr::new(10, 100, 0, 10), SERVER, 64);
+        // Set a nonzero ICMP code and fix the checksum.
+        {
+            let mut ic = Icmpv4Packet::new_unchecked(&mut req[20..]);
+            ic.set_msg_code(1);
+            ic.set_checksum(0);
+            ic.fill_checksum();
+        }
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut req);
+            ip.fill_checksum();
+        }
+        assert!(matches!(router.route(1u64, &ppp(&req)), Route::Dropped));
+        assert!(rxa.try_recv().is_err(), "no reply for code!=0");
     }
 
     #[tokio::test]

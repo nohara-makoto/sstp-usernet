@@ -826,6 +826,24 @@ fn build_icmp_reply_ipv4(
 
 /// Per-session external ICMP Echo relay. Owns a bounded set of per-request tasks
 /// (one connected non-privileged Ping Socket each) and enforces a per-client rate.
+/// Rate-window check: record `now` and return whether the request is allowed
+/// (at most `rate` requests in the trailing 1-second window). Pure for testing.
+fn rate_allow(recent: &mut VecDeque<Instant>, now: Instant, rate: u64) -> bool {
+    let rate = rate.max(1);
+    while let Some(t) = recent.front() {
+        if now.duration_since(*t) > Duration::from_secs(1) {
+            recent.pop_front();
+        } else {
+            break;
+        }
+    }
+    if recent.len() as u64 >= rate {
+        return false;
+    }
+    recent.push_back(now);
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn icmp_echo_relay(
     mut rx: mpsc::Receiver<IcmpEchoRequest>,
@@ -856,18 +874,10 @@ async fn icmp_echo_relay(
                 Some(req) => {
                     // Rate limit: allow at most `rate` requests per second.
                     let now = Instant::now();
-                    while let Some(t) = recent.front() {
-                        if now.duration_since(*t) > Duration::from_secs(1) {
-                            recent.pop_front();
-                        } else {
-                            break;
-                        }
-                    }
-                    if recent.len() as u64 >= rate {
+                    if !rate_allow(&mut recent, now, rate) {
                         continue; // over rate: drop this request
                     }
                     if let Ok(permit) = sem.clone().try_acquire_owned() {
-                        recent.push_back(now);
                         // Absolute deadline from accept; external sequence distinct
                         // from the VPN-side sequence.
                         let deadline = now + timeout;
@@ -1122,6 +1132,19 @@ mod tests {
         // A max_reply smaller than the reply rejects it (task-side check).
         let max_reply = reply.len() - 1;
         assert!(reply.len() > max_reply);
+    }
+
+    #[test]
+    fn rate_allow_limits_per_window() {
+        let mut q: VecDeque<Instant> = VecDeque::new();
+        let t0 = Instant::now();
+        assert!(rate_allow(&mut q, t0, 3));
+        assert!(rate_allow(&mut q, t0, 3));
+        assert!(rate_allow(&mut q, t0, 3));
+        assert!(!rate_allow(&mut q, t0, 3), "4th in window is dropped");
+        // After the window elapses, requests are allowed again.
+        let t1 = t0 + Duration::from_millis(1100);
+        assert!(rate_allow(&mut q, t1, 3));
     }
 
     #[test]
