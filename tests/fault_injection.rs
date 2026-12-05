@@ -453,3 +453,45 @@ async fn child_reclaim_failure_propagates_without_regression() {
         .expect("server shutdown timeout");
     let _ = std::fs::remove_dir_all(&env.dir);
 }
+
+/// A writer whose write never completes must end the session within a finite
+/// time (not hang), and another user's real TCP/UDP communication must continue.
+#[tokio::test]
+async fn stalled_writer_ends_session_and_bob_continues() {
+    let _g = EnvVar::set("SSTP_FAULT_STALL_WRITER", "alice");
+    let bind_ip = egress_ip();
+    let cidr = format!("{bind_ip}/32");
+    let (env, server) = setup(true, &[cidr.as_str()]).await;
+    let Some(port) = udp_echo(bind_ip).await else {
+        return;
+    };
+
+    let (mut alice, ip_a) = handshake(&env, "alice", "clientPass").await;
+    // Trigger a server->client write (an external UDP response); the writer
+    // stalls and the finite write deadline must end the session.
+    send_udp(&mut alice, ip_a, bind_ip, 1234, port, b"x").await;
+    let mut closed = false;
+    for _ in 0..60 {
+        let mut b = [0u8; 16];
+        match tokio::time::timeout(Duration::from_millis(100), alice.read(&mut b)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {
+                closed = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        closed,
+        "a stalled writer must end the session in finite time"
+    );
+
+    // Bob (no fault) continues real communication (server + runtime alive).
+    let (mut bob, ip_b) = handshake(&env, "bob", "bobPass").await;
+    assert!(udp_roundtrip(&mut bob, ip_b, bind_ip, port).await);
+
+    tokio::time::timeout(Duration::from_secs(9), server.shutdown())
+        .await
+        .expect("server shutdown timeout");
+    let _ = std::fs::remove_dir_all(&env.dir);
+}

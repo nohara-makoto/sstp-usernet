@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 
+use crate::session::SessionGate;
 use netstack_smoltcp::smoltcp::wire::{Icmpv4Message, Icmpv4Packet, Ipv4Packet};
 use tokio::sync::mpsc;
 
@@ -38,6 +39,9 @@ struct Endpoint {
     /// Largest IPv4 packet this session can receive from a peer (the peer's
     /// advertised MRU). Outbound delivery is validated against this.
     recv_mru: usize,
+    /// The destination session's gate. Delivery is refused once it is no longer
+    /// ready (session invalidated / closing), so no new packet is enqueued.
+    gate: SessionGate,
 }
 
 struct Inner {
@@ -131,6 +135,7 @@ impl Router {
         recv_mru: usize,
         inbound_mru: usize,
         tx: mpsc::Sender<Vec<u8>>,
+        gate: SessionGate,
     ) -> Result<Registration, String> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.by_ip.contains_key(&ip) {
@@ -147,6 +152,7 @@ impl Router {
                 tx,
                 recv_mru: recv_mru.min(SSTP_MAX_IPV4),
                 inbound_mru: inbound_mru.min(SSTP_MAX_IPV4),
+                gate,
             },
         );
         Ok(Registration {
@@ -283,12 +289,19 @@ impl Router {
     /// Deliver an IPv4 packet to a session, enforcing that session's advertised
     /// receive MRU. The packet is wrapped in a PPP Protocol Field (0x0021).
     fn deliver(&self, sid: u64, ip_packet: &[u8]) -> Result<(), String> {
-        let tx = {
+        let ep = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.eps.get(&sid).map(|e| (e.tx.clone(), e.recv_mru))
+            g.eps
+                .get(&sid)
+                .map(|e| (e.tx.clone(), e.recv_mru, e.gate.clone()))
         };
-        match tx {
-            Some((tx, recv_mru)) => {
+        match ep {
+            Some((tx, recv_mru, gate)) => {
+                // Refuse delivery once the destination session is no longer ready
+                // (invalidated / closing): no new packet is enqueued for it.
+                if !gate.network_ready() {
+                    return Err("destination session not ready".into());
+                }
                 // The destination must be able to receive this packet.
                 if ip_packet.len() > recv_mru {
                     return Err("packet exceeds session recv mru".into());
@@ -416,10 +429,24 @@ mod tests {
         let (txa, rxa) = mpsc::channel(8);
         let (txb, mut rxb) = mpsc::channel(8);
         let _ga = router
-            .register(1, Ipv4Addr::new(10, 100, 0, 10), 1400, 1400, txa)
+            .register(
+                1,
+                Ipv4Addr::new(10, 100, 0, 10),
+                1400,
+                1400,
+                txa,
+                SessionGate::ready_for_test(),
+            )
             .unwrap();
         let _gb = router
-            .register(2, Ipv4Addr::new(10, 100, 0, 11), 1400, 1400, txb)
+            .register(
+                2,
+                Ipv4Addr::new(10, 100, 0, 11),
+                1400,
+                1400,
+                txb,
+                SessionGate::ready_for_test(),
+            )
             .unwrap();
         let sid_a = 1u64;
         // Alice -> Bob UDP, TTL 64.
@@ -444,7 +471,14 @@ mod tests {
         let router = router(true);
         let (txa, mut rxa) = mpsc::channel(8);
         let _ga = router
-            .register(1, Ipv4Addr::new(10, 100, 0, 10), 1400, 1400, txa)
+            .register(
+                1,
+                Ipv4Addr::new(10, 100, 0, 10),
+                1400,
+                1400,
+                txa,
+                SessionGate::ready_for_test(),
+            )
             .unwrap();
         let req = ipv4_icmp_echo(Ipv4Addr::new(10, 100, 0, 10), SERVER, 64);
         assert!(matches!(router.route(1u64, &ppp(&req)), Route::Internal));
@@ -461,7 +495,14 @@ mod tests {
         let router = router(true);
         let (txa, mut rxa) = mpsc::channel(8);
         let _ga = router
-            .register(1, Ipv4Addr::new(10, 100, 0, 10), 1400, 1400, txa)
+            .register(
+                1,
+                Ipv4Addr::new(10, 100, 0, 10),
+                1400,
+                1400,
+                txa,
+                SessionGate::ready_for_test(),
+            )
             .unwrap();
         let mut req = ipv4_icmp_echo(Ipv4Addr::new(10, 100, 0, 10), SERVER, 64);
         // Set a nonzero ICMP code and fix the checksum.
@@ -485,10 +526,24 @@ mod tests {
         let (txa, _rxa) = mpsc::channel(8);
         let (txb, mut rxb) = mpsc::channel(8);
         let _ga = router
-            .register(1, Ipv4Addr::new(10, 100, 0, 10), 1400, 1400, txa)
+            .register(
+                1,
+                Ipv4Addr::new(10, 100, 0, 10),
+                1400,
+                1400,
+                txa,
+                SessionGate::ready_for_test(),
+            )
             .unwrap();
         let _gb = router
-            .register(2, Ipv4Addr::new(10, 100, 0, 11), 1400, 1400, txb)
+            .register(
+                2,
+                Ipv4Addr::new(10, 100, 0, 11),
+                1400,
+                1400,
+                txb,
+                SessionGate::ready_for_test(),
+            )
             .unwrap();
         // Alice sends with a spoofed source 10.100.0.99.
         let pkt = ipv4_udp(
@@ -507,10 +562,24 @@ mod tests {
         let (txa, _rxa) = mpsc::channel(8);
         let (txb, mut rxb) = mpsc::channel(8);
         let _ga = router
-            .register(1, Ipv4Addr::new(10, 100, 0, 10), 1400, 1400, txa)
+            .register(
+                1,
+                Ipv4Addr::new(10, 100, 0, 10),
+                1400,
+                1400,
+                txa,
+                SessionGate::ready_for_test(),
+            )
             .unwrap();
         let _gb = router
-            .register(2, Ipv4Addr::new(10, 100, 0, 11), 1400, 1400, txb)
+            .register(
+                2,
+                Ipv4Addr::new(10, 100, 0, 11),
+                1400,
+                1400,
+                txb,
+                SessionGate::ready_for_test(),
+            )
             .unwrap();
         let pkt = ipv4_udp(
             Ipv4Addr::new(10, 100, 0, 10),
@@ -529,7 +598,14 @@ mod tests {
         let router = router(true);
         let (txa, _rxa) = mpsc::channel(8);
         let _ga = router
-            .register(1, Ipv4Addr::new(10, 100, 0, 10), 1400, 1400, txa)
+            .register(
+                1,
+                Ipv4Addr::new(10, 100, 0, 10),
+                1400,
+                1400,
+                txa,
+                SessionGate::ready_for_test(),
+            )
             .unwrap();
         // 10.100.0.200 is inside the virtual subnet but unassigned.
         let pkt = ipv4_udp(
@@ -546,7 +622,14 @@ mod tests {
         let router = router(true);
         let (txa, _rxa) = mpsc::channel(8);
         let _ga = router
-            .register(1, Ipv4Addr::new(10, 100, 0, 10), 1400, 1400, txa)
+            .register(
+                1,
+                Ipv4Addr::new(10, 100, 0, 10),
+                1400,
+                1400,
+                txa,
+                SessionGate::ready_for_test(),
+            )
             .unwrap();
         let pkt = ipv4_udp(
             Ipv4Addr::new(10, 100, 0, 10),
@@ -571,7 +654,14 @@ mod tests {
         let router = router(true);
         let (txa, _rxa) = mpsc::channel(8);
         let _ga = router
-            .register(1, Ipv4Addr::new(10, 100, 0, 10), 1400, 1400, txa)
+            .register(
+                1,
+                Ipv4Addr::new(10, 100, 0, 10),
+                1400,
+                1400,
+                txa,
+                SessionGate::ready_for_test(),
+            )
             .unwrap();
         let ext = Ipv4Addr::new(8, 8, 8, 8);
         let src = Ipv4Addr::new(10, 100, 0, 10);
@@ -618,7 +708,14 @@ mod tests {
         let router = router(true);
         let (txa, _rxa) = mpsc::channel(8);
         let _ga = router
-            .register(1, Ipv4Addr::new(10, 100, 0, 10), 1400, 1400, txa)
+            .register(
+                1,
+                Ipv4Addr::new(10, 100, 0, 10),
+                1400,
+                1400,
+                txa,
+                SessionGate::ready_for_test(),
+            )
             .unwrap();
         let sid = 1u64;
         drop(_ga);
@@ -633,7 +730,14 @@ mod tests {
         // IP can be re-registered by a new session.
         let (txb, _rxb) = mpsc::channel(8);
         assert!(router
-            .register(2, Ipv4Addr::new(10, 100, 0, 10), 1400, 1400, txb)
+            .register(
+                2,
+                Ipv4Addr::new(10, 100, 0, 10),
+                1400,
+                1400,
+                txb,
+                SessionGate::ready_for_test()
+            )
             .is_ok());
     }
 
@@ -645,10 +749,24 @@ mod tests {
         let (txa, _rxa) = mpsc::channel(8);
         let (txb, mut rxb) = mpsc::channel(8);
         let _ga = router
-            .register(1, Ipv4Addr::new(10, 100, 0, 10), 1400, 1400, txa)
+            .register(
+                1,
+                Ipv4Addr::new(10, 100, 0, 10),
+                1400,
+                1400,
+                txa,
+                SessionGate::ready_for_test(),
+            )
             .unwrap();
         let _gb = router
-            .register(2, Ipv4Addr::new(10, 100, 0, 11), 200, 1400, txb)
+            .register(
+                2,
+                Ipv4Addr::new(10, 100, 0, 11),
+                200,
+                1400,
+                txb,
+                SessionGate::ready_for_test(),
+            )
             .unwrap();
         let a = Ipv4Addr::new(10, 100, 0, 10);
         let b = Ipv4Addr::new(10, 100, 0, 11);
@@ -672,7 +790,14 @@ mod tests {
         let router = Router::new(SERVER, SUBNET, 24, true, 1400);
         let (txa, _rxa) = mpsc::channel(8);
         let _ga = router
-            .register(1, Ipv4Addr::new(10, 100, 0, 10), 1400, 1400, txa)
+            .register(
+                1,
+                Ipv4Addr::new(10, 100, 0, 10),
+                1400,
+                1400,
+                txa,
+                SessionGate::ready_for_test(),
+            )
             .unwrap();
         let ext = Ipv4Addr::new(8, 8, 8, 8);
         let src = Ipv4Addr::new(10, 100, 0, 10);
@@ -696,7 +821,14 @@ mod tests {
         let router = Router::new(SERVER, SUBNET, 24, true, 4095);
         let (txa, _rxa) = mpsc::channel(8);
         let _ga = router
-            .register(1, Ipv4Addr::new(10, 100, 0, 10), 4089, 4089, txa)
+            .register(
+                1,
+                Ipv4Addr::new(10, 100, 0, 10),
+                4089,
+                4089,
+                txa,
+                SessionGate::ready_for_test(),
+            )
             .unwrap();
         let ext = Ipv4Addr::new(8, 8, 8, 8);
         let src = Ipv4Addr::new(10, 100, 0, 10);

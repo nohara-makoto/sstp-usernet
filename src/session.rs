@@ -70,6 +70,19 @@ impl SessionGate {
         self.closing.store(true, Ordering::SeqCst);
     }
 
+    /// A gate with every condition satisfied, for tests that need a ready gate
+    /// without a real reservation (the alive flag is held by the gate itself).
+    #[cfg(test)]
+    pub(crate) fn ready_for_test() -> Self {
+        let alive = Arc::new(AtomicBool::new(true));
+        SessionGate::new()
+            .with_authenticated()
+            .with_crypto_binding_verified()
+            .with_lcp_opened()
+            .with_ipcp_opened()
+            .with_unique_ip_reserved(alive)
+    }
+
     /// The single source of truth for whether the data path may be used.
     pub fn network_ready(&self) -> bool {
         let reserved_ok = self

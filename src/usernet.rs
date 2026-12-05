@@ -42,6 +42,7 @@ use tokio::time::Instant;
 
 use crate::acl::Acl;
 use crate::config::ResolvedConfig;
+use crate::session::SessionGate;
 
 /// Await `f` until the absolute `deadline` (tokio Instant), mapping timeout to `Err(())`.
 async fn timeout_at<F: std::future::Future>(deadline: Instant, f: F) -> Result<F::Output, ()> {
@@ -87,6 +88,9 @@ pub struct FaultFlags {
     /// concurrent `shutdown` call is still awaiting another manager and can be
     /// cancelled mid-flight (exercises cancel-safety of the accumulated result).
     pub slow_manager: bool,
+    /// Test-only: make the PPP writer's write never complete within the (short)
+    /// write timeout, so the finite write deadline ends the session.
+    pub stall_writer: bool,
 }
 
 impl FaultFlags {
@@ -138,6 +142,9 @@ pub struct Usernet {
     fatal_rx: watch::Receiver<bool>,
     icmp_req: mpsc::Sender<IcmpEchoRequest>,
     icmp_on: bool,
+    /// The session gate. Input and response delivery refuse new work once the
+    /// session is no longer ready.
+    gate: SessionGate,
 }
 
 /// An external ICMP Echo request relayed from a VPN client (AGENTS.md §6.4).
@@ -187,6 +194,7 @@ impl Drop for Usernet {
 /// [`crate::router::SSTP_MAX_IPV4`]) so neither direction can emit a packet the
 /// peer cannot receive. The maximum UDP payload is the MTU minus the IPv4 (20)
 /// and UDP (8) headers.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     cfg: &ResolvedConfig,
     acl: Arc<Acl>,
@@ -195,6 +203,7 @@ pub fn spawn(
     peer_recv_mru: usize,
     fault: FaultFlags,
     icmp: IcmpConfig,
+    gate: SessionGate,
 ) -> Result<Usernet, String> {
     let mtu = local_recv_mru
         .min(peer_recv_mru)
@@ -240,6 +249,7 @@ pub fn spawn(
     {
         let mut rx = stop_rx.clone();
         let slow_manager = fault.slow_manager;
+        let gate2 = gate.clone();
         spawn_base(&mut managers, fatal_tx.clone(), async move {
             loop {
                 tokio::select! {
@@ -253,6 +263,11 @@ pub fn spawn(
                     }
                     pkt = stack_stream.next() => match pkt {
                         Some(Ok(pkt)) => {
+                            // Response delivery: refuse once the session is no
+                            // longer ready (no new response is forwarded).
+                            if !gate2.network_ready() {
+                                return Ok(());
+                            }
                             let mut ppp = 0x0021u16.to_be_bytes().to_vec();
                             ppp.extend_from_slice(&pkt);
                             if tx.send(ppp).await.is_err() {
@@ -291,8 +306,9 @@ pub fn spawn(
         let connect_timeout = Duration::from_secs(cfg.raw.limits.connect_timeout_sec);
         let grace = Duration::from_secs(2);
         let rx = stop_rx.clone();
+        let gate2 = gate.clone();
         spawn_base(&mut managers, fatal_tx.clone(), async move {
-            tcp_relay(tcp, acl2, max_tcp, connect_timeout, grace, rx).await
+            tcp_relay(tcp, acl2, max_tcp, connect_timeout, grace, rx, gate2).await
         });
     }
     // UDP manager (owns its own child set: writer + per-flow tasks)
@@ -302,8 +318,20 @@ pub fn spawn(
         let idle = Duration::from_secs(cfg.raw.limits.udp_idle_timeout_sec);
         let grace = Duration::from_secs(2);
         let rx = stop_rx.clone();
+        let gate2 = gate.clone();
         spawn_base(&mut managers, fatal_tx.clone(), async move {
-            udp_relay(udp, acl2, max_udp, idle, udp_payload_max, grace, rx, fault).await
+            udp_relay(
+                udp,
+                acl2,
+                max_udp,
+                idle,
+                udp_payload_max,
+                grace,
+                rx,
+                fault,
+                gate2,
+            )
+            .await
         });
     }
     // External ICMP Echo relay (per session). The channel is always created;
@@ -311,6 +339,7 @@ pub fn spawn(
     let (icmp_req_tx, icmp_req_rx) = mpsc::channel::<IcmpEchoRequest>(32);
     if icmp.enabled {
         let rx = stop_rx.clone();
+        let gate2 = gate.clone();
         spawn_base(&mut managers, fatal_tx.clone(), async move {
             icmp_echo_relay(
                 icmp_req_rx,
@@ -320,6 +349,7 @@ pub fn spawn(
                 Duration::from_secs(2),
                 rx,
                 icmp_ppp_tx,
+                gate2,
             )
             .await
         });
@@ -335,6 +365,7 @@ pub fn spawn(
         fatal_rx,
         icmp_req: icmp_req_tx,
         icmp_on: icmp.enabled,
+        gate,
     })
 }
 
@@ -342,6 +373,10 @@ impl Usernet {
     /// Feed an external-destined IPv4 packet (ACL already checked by caller).
     /// Non-blocking: a full queue drops the packet rather than stalling.
     pub fn inject(&self, ipv4: Vec<u8>) -> Result<(), String> {
+        // Input boundary: refuse new work once the session is no longer ready.
+        if !self.gate.network_ready() {
+            return Err("session not ready".into());
+        }
         self.inject
             .try_send(ipv4)
             .map_err(|_| "nat closed/full".to_string())
@@ -363,6 +398,10 @@ impl Usernet {
     pub fn inject_icmp_echo(&self, req: IcmpEchoRequest) -> Result<(), String> {
         if !self.icmp_on {
             return Err("icmp disabled".into());
+        }
+        // Input boundary: refuse new work once the session is no longer ready.
+        if !self.gate.network_ready() {
+            return Err("session not ready".into());
         }
         self.icmp_req
             .try_send(req)
@@ -434,6 +473,7 @@ async fn tcp_relay(
     connect_timeout: Duration,
     grace: Duration,
     mut stop: watch::Receiver<bool>,
+    gate: SessionGate,
 ) -> Result<(), ()> {
     use futures_util::StreamExt;
     let sem = Arc::new(Semaphore::new(max.max(1)));
@@ -454,10 +494,16 @@ async fn tcp_relay(
             if *stop.borrow() {
                 break;
             }
+            // SessionGate boundary: no new external socket once the session is
+            // no longer ready.
+            if !gate.network_ready() {
+                continue;
+            }
             let acl2 = acl.clone();
+            let gate2 = gate.clone();
             children.spawn(async move {
                 let _permit = permit;
-                if let Err(e) = tcp_conn(stream, remote, acl2, connect_timeout).await {
+                if let Err(e) = tcp_conn(stream, remote, acl2, connect_timeout, gate2).await {
                     tracing::debug!("tcp flow ended: {e}");
                 }
             });
@@ -501,6 +547,7 @@ async fn tcp_conn(
     local: SocketAddr,
     acl: Arc<Acl>,
     connect_timeout: Duration,
+    gate: SessionGate,
 ) -> Result<(), String> {
     let ip = match local.ip() {
         IpAddr::V4(v4) => v4,
@@ -508,6 +555,11 @@ async fn tcp_conn(
     };
     if !acl.is_external_allowed(ip) {
         return Err("acl".into());
+    }
+    // SessionGate boundary: refuse to create a new external socket once the
+    // session is no longer ready.
+    if !gate.network_ready() {
+        return Err("session not ready".into());
     }
     let mut os = tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(local))
         .await
@@ -561,6 +613,7 @@ async fn udp_relay(
     grace: Duration,
     mut stop: watch::Receiver<bool>,
     fault: FaultFlags,
+    gate: SessionGate,
 ) -> Result<(), ()> {
     let (mut r, w) = udp.split();
     let (wtx, mut wrx) = mpsc::channel::<(Vec<u8>, SocketAddr, SocketAddr)>(64);
@@ -715,6 +768,11 @@ async fn udp_relay(
                         // Re-confirm stop right before creating the OS socket,
                         // after the last .await point (R08b §5).
                         if *stop.borrow() {
+                            continue;
+                        }
+                        // SessionGate boundary: no new external socket once the
+                        // session is no longer ready.
+                        if !gate.network_ready() {
                             continue;
                         }
                         let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
@@ -927,6 +985,7 @@ async fn icmp_echo_relay(
     grace: Duration,
     mut stop: watch::Receiver<bool>,
     ppp_tx: mpsc::Sender<Vec<u8>>,
+    gate: SessionGate,
 ) -> Result<(), ()> {
     let sem = Arc::new(Semaphore::new(max_pending.max(1)));
     let rate = rate.max(1);
@@ -958,10 +1017,19 @@ async fn icmp_echo_relay(
                         next_ext_seq = next_ext_seq.wrapping_add(1);
                         let ppp_tx = ppp_tx.clone();
                         let mut stop2 = stop.clone();
+                        let gate2 = gate.clone();
                         children.spawn(async move {
                             let _permit = permit;
-                            icmp_echo_task(req, ext_seq, deadline, max_reply, &mut stop2, ppp_tx)
-                                .await;
+                            icmp_echo_task(
+                                req,
+                                ext_seq,
+                                deadline,
+                                max_reply,
+                                &mut stop2,
+                                ppp_tx,
+                                gate2,
+                            )
+                            .await;
                         });
                     } // at capacity: drop
                 }
@@ -1005,6 +1073,7 @@ async fn icmp_echo_task(
     max_reply: usize,
     stop: &mut watch::Receiver<bool>,
     ppp_tx: mpsc::Sender<Vec<u8>>,
+    gate: SessionGate,
 ) {
     use socket2::{Domain, Protocol, Socket, Type};
     // Expired request (queue wait / scheduling): drop before any socket creation.
@@ -1013,6 +1082,11 @@ async fn icmp_echo_task(
     }
     // Stop check before creating the socket.
     if *stop.borrow() {
+        return;
+    }
+    // SessionGate boundary: no new external socket once the session is no longer
+    // ready.
+    if !gate.network_ready() {
         return;
     }
     let sock = match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4)) {
@@ -1314,7 +1388,17 @@ allow_public = false
             timeout: Duration::from_secs(1),
             max_reply: 1400,
         };
-        let nat = super::spawn(&cfg, acl, tx, 1400, 1400, fault, icmp).unwrap();
+        let nat = super::spawn(
+            &cfg,
+            acl,
+            tx,
+            1400,
+            1400,
+            fault,
+            icmp,
+            SessionGate::ready_for_test(),
+        )
+        .unwrap();
         (nat, rx)
     }
 

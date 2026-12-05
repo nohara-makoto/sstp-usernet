@@ -4,9 +4,9 @@
 > 引き継ぎを想定し、フェーズごとに更新する。秘密情報（本番パスワード、NTハッシュ、
 > 秘密鍵）は絶対に記録しない。
 
-- 最終更新：2026-12-05（Phase 7a-1c 完了：停止期限整合とキャンセル安全性）
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a・R08c-2a-1・R08d/R08d-1/R08d-1a・Phase 7a-1c 完了、Phase 5a BLOCKED、残: Phase7a-2・Phase5/6・T09 全条件）**
-- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。R08d で外部 ICMP Echo を実装（実疎通は BLOCKED）。**Phase 7a-1c（停止期限整合・キャンセル安全性）完了。次は Phase 7a-2**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは 06821d1 に続く docs コミット。
+- 最終更新：2026-12-05（Phase 7a-1d 完了：SessionGate 失効とデータパス停止）
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a・R08c-2a-1・R08d/R08d-1/R08d-1a・Phase 7a-1d 完了、Phase 5a BLOCKED、残: Phase7a-2・Phase5/6・T09 全条件）**
+- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。R08d で外部 ICMP Echo を実装（実疎通は BLOCKED）。**Phase 7a-1d（SessionGate 失効とデータパス停止）完了。次は Phase 7a-2**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは 06821d1 に続く docs コミット。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -582,6 +582,17 @@ Phase 1の限界（次段階で解消）：
 - **試験**: `usernet` 単体3件（`shutdown_clean_is_true_and_idempotent`, `shutdown_propagates_child_reclaim_failure`, `shutdown_cancel_preserves_failure_result`：失敗取得→別マネージャ待機中にキャンセル→再実行で `false`）。`serve` 単体1件（`shutdown_deadlines_are_aligned`：各段階和＝SESSION_TEARDOWN_MAX、SHUTDOWN_GRACE>MAX、SUPERVISOR_HARD>SHUTDOWN+ABORT）。`tests/fault_injection.rs` 8件（強化版 `supervisor_aborts_after_deadline_and_confirms_reaping` 含む）。
 - 実測: host `cargo test` ok（lib 129 + fault_injection 8(feature) + 他）、musl `cargo test` ok、musl fault-injection 8件 ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,413,216 bytes sha256 f568d9b9…2535、phase0 11/11・phase1 3/3。
 - **PENDING/BLOCKED（次工程へ引き継ぎ）**: SessionGate 失効後の通常データ配送停止、ICMP 外部 Identifier 照合、トキオタスク数直接計測・ライタ書込停止の直接試験、回収未確認の決定的 fault、T13/T17 実外部疎通、Phase 5/6、Phase 7a-2。
+
+### 4aq. Phase 7a-1d SessionGate 失効とデータパス停止（2026-12-05）
+
+- **SessionGate 適用範囲の厳密化**: 通常 IPv4 入力（`router.route` 直前）、Router から宛先セッションへの配送（`Router::deliver` で宛先 `SessionGate` を検査）、Usernet 入力（`inject`/`inject_icmp_echo`）と応答配送（stack-output → PPP tx）、外部 TCP/UDP/ICMP の新規ソケット生成直前（`tcp_conn`/`udp_relay`/`icmp_echo_task`）、PPP Writer の通常データ送信直前、で `network_ready()` を検査。失効後の新規処理を拒否。`Router::Endpoint` に `SessionGate` を保持し配送前に検査。ロック保持中の `.await` なし。進行中 I/O は停止通知＋有限期限で終了（既存 OS 送信は取消不能）。
+- **Writer の終了処理（`src/serve.rs`）**: 通常データと終了制御フレームを**別キュー**に分離（data: 通常＋非終了制御、term: CallDisconnectAck/CallAbort/LCP TerminateAck）。`writer_loop` は `biased` select で term を優先し、満杯 data キューに阻害されない。Gate 失効後は未送信通常データを破棄（`continue`）。term は常に送信後 writer 終了（後続フレームを連結しない）。書込途中でエラー/期限切れなら `Err` で writer 終了し接続を閉じる（不完全フレームへの連結なし）。単一 Writer 所有を維持。`write_frame` に有限期限、test-only `stall_writer` で書込停止を 500ms で再現。
+- **試験**:
+  - `serve` 単体4件（`writer_discards_data_after_gate_close`, `writer_sends_terminate_after_gate_close`, `writer_terminate_not_blocked_by_full_data_queue`, `writer_stalled_write_ends_in_finite_time`：実 duplex I/O 境界で通常データ破棄・term 送信・満杯キュー非阻害・有限終了）。
+  - `tests/fault_injection.rs` 9件（`stalled_writer_ends_session_and_bob_continues` 追加：実 SSTP/UDP 通信中に書込停止→有限終了、Bob の実通信継続）。
+  - TCP/UDP 切断回収・他セッション継続・同一仮想IP再割当時の旧応答非混入は既存 `session_teardown`/`fault_injection`/`udp_flow_limit` で維持（回帰なし）。
+- 実測: host `cargo test` ok（lib 133 + fault_injection 9(feature) + 他）、musl `cargo test` ok、musl fault-injection 9件 ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,429,600 bytes sha256 410635e7…a566、phase0 11/11・phase1 3/3。
+- **PENDING/BLOCKED（次工程へ引き継ぎ、削除しない）**: ICMP 外部 Identifier 照合、TTL/MTU/DF エラー、fuzzing、TLS 残試験、OCI 化、トキオタスク数直接計測・ライタ書込停止の直接試験（構造試験で担保）、回収未確認の決定的 fault、T13/T17 実外部疎通、Phase 5/6、Phase 7a-2。
 
 ## 5. 未検証・BLOCKED
 

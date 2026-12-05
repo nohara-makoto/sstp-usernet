@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use crate::session::SessionGate;
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
@@ -757,6 +758,7 @@ async fn run_session(
             slow_writer: eq("SSTP_FAULT_SLOW_WRITER"),
             fail_child_reclaim: eq("SSTP_FAULT_FAIL_CHILD_RECLAIM"),
             slow_manager: eq("SSTP_FAULT_SLOW_MANAGER"),
+            stall_writer: eq("SSTP_FAULT_STALL_WRITER"),
         }
     };
     #[cfg(not(feature = "fault-injection"))]
@@ -778,6 +780,7 @@ async fn run_session(
             mru.peer_recv_mru,
             fault,
             icmp,
+            gate.clone(),
         )?)
     } else {
         None
@@ -787,23 +790,38 @@ async fn run_session(
     let mut nat_fatal = nat.as_ref().map(|n| n.fatal_receiver());
     // The router enforces this session's advertised receive MRU (peer_recv_mru)
     // on every packet delivered to it.
-    let reg = router.register(sid, ip, mru.peer_recv_mru, mru.local_recv_mru, ppp_tx)?;
-    // run_session -> writer: fully built SSTP frames (data or control).
-    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(64);
-    let (mut rh, mut wh) = tokio::io::split(tls);
+    let reg = router.register(
+        sid,
+        ip,
+        mru.peer_recv_mru,
+        mru.local_recv_mru,
+        ppp_tx,
+        gate.clone(),
+    )?;
+    // run_session -> writer: normal data and termination control frames use
+    // SEPARATE queues, so a full normal-data queue can never block a termination
+    // frame (CallDisconnectAck / CallAbort / LCP TerminateAck).
+    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (term_tx, term_rx) = mpsc::channel::<Vec<u8>>(8);
+    let (mut rh, wh) = tokio::io::split(tls);
+    // Test-only: a stalled write must still end in finite time (short deadline).
+    let stall_writer = fault.stall_writer;
+    let write_timeout = if stall_writer {
+        Duration::from_millis(500)
+    } else {
+        WRITE_TIMEOUT
+    };
+    let writer_gate = gate.clone();
     let mut writer = AbortOnDrop(tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
-            // Finite deadline so a stalled write cannot block teardown forever.
-            tokio::time::timeout(WRITE_TIMEOUT, wh.write_all(&frame))
-                .await
-                .map_err(|_| "write timeout".to_string())?
-                .map_err(|e| format!("write: {e}"))?;
-            tokio::time::timeout(WRITE_TIMEOUT, wh.flush())
-                .await
-                .map_err(|_| "flush timeout".to_string())?
-                .map_err(|e| format!("flush: {e}"))?;
-        }
-        Ok::<(), String>(())
+        writer_loop(
+            wh,
+            out_rx,
+            term_rx,
+            writer_gate,
+            write_timeout,
+            stall_writer,
+        )
+        .await
     }));
     let mut buf = buf;
     let mut writer_finished = false;
@@ -855,6 +873,11 @@ async fn run_session(
             ppp_frame = ppp_rx.recv() => {
                 match ppp_frame {
                     Some(p) => {
+                        // Response-delivery boundary: once the session is no
+                        // longer ready, stop forwarding new outbound data.
+                        if !gate.network_ready() {
+                            break Ok(());
+                        }
                         let frame = crate::sstp::build_data(&p)?;
                         if out_tx.try_send(frame).is_err() {
                             break Err("writer queue full".into());
@@ -880,6 +903,11 @@ async fn run_session(
                         };
                         match proto {
                             crate::ppp::PROTO_IPV4 => {
+                                // Input boundary: refuse new IPv4 input once the
+                                // session is no longer ready.
+                                if !gate.network_ready() {
+                                    break Ok(());
+                                }
                                 // Single classification path: Internal (already
                                 // delivered), Dropped (invalid/unassigned/spoof/
                                 // c2c-off), or a fully validated External dest.
@@ -973,7 +1001,7 @@ async fn run_session(
                                         crate::ppp::PROTO_LCP,
                                         &ack,
                                     ))?;
-                                    let _ = out_tx.try_send(frame);
+                                    let _ = term_tx.try_send(frame);
                                     break Ok(());
                                 } else {
                                     // Any other LCP frame after open is a
@@ -1014,7 +1042,7 @@ async fn run_session(
                                     crate::sstp::STATUS_ATTRIB_NOT_SUPPORTED_IN_MSG,
                                 )],
                             )?;
-                            let _ = out_tx.try_send(abort);
+                            let _ = term_tx.try_send(abort);
                             break Err("invalid sstp control message".into());
                         }
                         match c.msg_type {
@@ -1030,7 +1058,7 @@ async fn run_session(
                                     MessageType::CallDisconnectAck,
                                     &[],
                                 )?;
-                                let _ = out_tx.try_send(ack);
+                                let _ = term_tx.try_send(ack);
                                 break Ok(());
                             }
                             MessageType::CallAbort => break Ok(()),
@@ -1044,7 +1072,7 @@ async fn run_session(
                                         crate::sstp::STATUS_UNACCEPTED_FRAME_RECEIVED,
                                     )],
                                 )?;
-                                let _ = out_tx.try_send(abort);
+                                let _ = term_tx.try_send(abort);
                                 break Err("unexpected sstp control message".into());
                             }
                         }
@@ -1053,11 +1081,13 @@ async fn run_session(
             }
         }
     };
+    // ---- ordered teardown (bounded) ----
+    // 1. Invalidate the gate FIRST: the writer discards any queued normal data
+    //    from this point on, while a termination frame already queued is still
+    //    sent. Then drop the data sender so the writer's data queue closes.
+    gate.close(); // shared closing flag -> network_ready() == false for clones
     drop(out_tx);
     drop(ppp_rx);
-
-    // ---- ordered teardown (bounded) ----
-    gate.close(); // 1. shared closing flag -> network_ready() == false for clones
     drop(reg); // 2. unregister: stop router delivery, drop router's PPP sender
     if let Some(mut nat) = nat.take() {
         // 3. stop NAT: abort+reap runner, TCP/UDP children and OS sockets.
@@ -1092,6 +1122,83 @@ async fn run_session(
     // 5. release the virtual IP + session id (Reservation::drop).
     drop(reservation);
     res
+}
+
+/// Write one fully-built SSTP frame with a finite deadline. A stalled write
+/// (test-only) never completes, so the deadline fires and the caller ends the
+/// session rather than blocking forever. A partial write followed by an error
+/// returns `Err`; the writer then closes the connection and never concatenates
+/// another frame onto the incomplete one.
+async fn write_frame<W>(
+    wh: &mut W,
+    frame: &[u8],
+    write_timeout: Duration,
+    stall_writer: bool,
+) -> Result<(), String>
+where
+    W: AsyncWrite + Unpin,
+{
+    if stall_writer {
+        // Simulate a write that never completes: the finite deadline must fire.
+        let _ = tokio::time::timeout(write_timeout, std::future::pending::<()>()).await;
+        return Err("write timeout".into());
+    }
+    tokio::time::timeout(write_timeout, wh.write_all(frame))
+        .await
+        .map_err(|_| "write timeout".to_string())?
+        .map_err(|e| format!("write: {e}"))?;
+    tokio::time::timeout(write_timeout, wh.flush())
+        .await
+        .map_err(|_| "flush timeout".to_string())?
+        .map_err(|e| format!("flush: {e}"))?;
+    Ok(())
+}
+
+/// The single PPP writer. Normal data and termination control frames arrive on
+/// separate queues: termination frames have priority (biased select) and are
+/// never blocked by a full normal-data queue. Once the session gate is no longer
+/// ready, unsent normal data is discarded; a termination frame is always sent
+/// and then the writer closes the connection (no further frames are written).
+async fn writer_loop<W>(
+    mut wh: W,
+    mut data_rx: mpsc::Receiver<Vec<u8>>,
+    mut term_rx: mpsc::Receiver<Vec<u8>>,
+    gate: SessionGate,
+    write_timeout: Duration,
+    stall_writer: bool,
+) -> Result<(), String>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut term_open = true;
+    loop {
+        tokio::select! {
+            biased;
+            frame = async { term_rx.recv().await }, if term_open => {
+                match frame {
+                    Some(f) => {
+                        // Always send a termination frame (never gated), then end
+                        // the session without writing any further frame.
+                        write_frame(&mut wh, &f, write_timeout, stall_writer).await?;
+                        return Ok(());
+                    }
+                    None => term_open = false,
+                }
+            }
+            frame = data_rx.recv() => {
+                match frame {
+                    Some(f) => {
+                        // Discard unsent normal data once the session is closed.
+                        if !gate.network_ready() {
+                            continue;
+                        }
+                        write_frame(&mut wh, &f, write_timeout, stall_writer).await?;
+                    }
+                    None => return Ok(()),
+                }
+            }
+        }
+    }
 }
 
 async fn read_frame_async<R: tokio::io::AsyncRead + Unpin>(
@@ -2220,5 +2327,116 @@ mod tests {
             SUPERVISOR_ABORT_JOIN_GRACE > Duration::ZERO,
             "the post-hard abort join must be bounded (non-zero, finite)"
         );
+    }
+
+    /// After the gate is invalidated, unsent normal data is discarded (nothing
+    /// is written to the wire).
+    #[tokio::test]
+    async fn writer_discards_data_after_gate_close() {
+        let (mut client, server) = tokio::io::duplex(64);
+        let (data_tx, data_rx) = mpsc::channel::<Vec<u8>>(8);
+        let (term_tx, term_rx) = mpsc::channel::<Vec<u8>>(8);
+        let gate = SessionGate::new(); // not ready
+        let w = tokio::spawn(writer_loop(
+            server,
+            data_rx,
+            term_rx,
+            gate,
+            Duration::from_secs(1),
+            false,
+        ));
+        data_tx.send(b"data".to_vec()).await.unwrap();
+        drop(data_tx);
+        drop(term_tx);
+        assert!(w.await.unwrap().is_ok());
+        let mut buf = Vec::new();
+        client.read_to_end(&mut buf).await.unwrap();
+        assert!(
+            buf.is_empty(),
+            "no normal data written after gate close: {buf:?}"
+        );
+    }
+
+    /// A termination control frame is always sent, even after the gate is
+    /// invalidated.
+    #[tokio::test]
+    async fn writer_sends_terminate_after_gate_close() {
+        let (mut client, server) = tokio::io::duplex(64);
+        let (data_tx, data_rx) = mpsc::channel::<Vec<u8>>(8);
+        let (term_tx, term_rx) = mpsc::channel::<Vec<u8>>(8);
+        let gate = SessionGate::new(); // not ready
+        let w = tokio::spawn(writer_loop(
+            server,
+            data_rx,
+            term_rx,
+            gate,
+            Duration::from_secs(1),
+            false,
+        ));
+        term_tx.send(b"BYE".to_vec()).await.unwrap();
+        drop(data_tx);
+        drop(term_tx);
+        assert!(w.await.unwrap().is_ok());
+        let mut buf = Vec::new();
+        client.read_to_end(&mut buf).await.unwrap();
+        assert_eq!(buf, b"BYE", "termination frame must not be gated");
+    }
+
+    /// A termination frame is not blocked by a full normal-data queue: it uses a
+    /// separate queue and is prioritised (biased select).
+    #[tokio::test]
+    async fn writer_terminate_not_blocked_by_full_data_queue() {
+        let (mut client, server) = tokio::io::duplex(64);
+        let (data_tx, data_rx) = mpsc::channel::<Vec<u8>>(2);
+        let (term_tx, term_rx) = mpsc::channel::<Vec<u8>>(2);
+        let gate = SessionGate::ready_for_test();
+        // Fill the normal-data queue to capacity.
+        data_tx.try_send(b"d1".to_vec()).unwrap();
+        data_tx.try_send(b"d2".to_vec()).unwrap();
+        assert!(data_tx.try_send(b"d3".to_vec()).is_err(), "data queue full");
+        // The termination frame enqueue must NOT be blocked by the full data queue.
+        term_tx
+            .try_send(b"BYE".to_vec())
+            .expect("term enqueue must not be blocked by a full data queue");
+        let w = tokio::spawn(writer_loop(
+            server,
+            data_rx,
+            term_rx,
+            gate,
+            Duration::from_secs(1),
+            false,
+        ));
+        drop(data_tx);
+        drop(term_tx);
+        assert!(w.await.unwrap().is_ok());
+        let mut buf = Vec::new();
+        client.read_to_end(&mut buf).await.unwrap();
+        // Term is prioritised and ends the writer; queued data is not written.
+        assert_eq!(buf, b"BYE");
+    }
+
+    /// A stalled write ends the writer within the finite write deadline.
+    #[tokio::test]
+    async fn writer_stalled_write_ends_in_finite_time() {
+        let (_client, server) = tokio::io::duplex(64);
+        let (data_tx, data_rx) = mpsc::channel::<Vec<u8>>(8);
+        let (term_tx, term_rx) = mpsc::channel::<Vec<u8>>(8);
+        let gate = SessionGate::ready_for_test();
+        let w = tokio::spawn(writer_loop(
+            server,
+            data_rx,
+            term_rx,
+            gate,
+            Duration::from_millis(300),
+            true,
+        ));
+        data_tx.send(b"data".to_vec()).await.unwrap();
+        drop(data_tx);
+        drop(term_tx);
+        let r = tokio::time::timeout(Duration::from_secs(2), w)
+            .await
+            .expect("writer must end within a finite time")
+            .unwrap();
+        assert!(r.is_err(), "a stalled write must report a write timeout");
     }
 }
