@@ -31,38 +31,64 @@ pub type Client = tokio_rustls::client::TlsStream<TcpStream>;
 /// Resolve the non-loopback IPv4 address used by external-relay tests.
 ///
 /// Resolution order (never hardcodes a host-specific address):
-/// 1. `SSTP_TEST_EGRESS_IP` when set: it must parse as IPv4 and be bindable on
-///    this host; an invalid or unbindable value is a hard error (never ignored).
+/// 1. `SSTP_TEST_EGRESS_IP` when set: it must parse as IPv4 and be usable as a
+///    test peer (bindable + locally reachable). An invalid or unusable explicit
+///    value is a hard error (configuration FAIL, never ignored).
 /// 2. Otherwise auto-detect the primary outbound non-loopback IPv4 via a UDP
-///    `connect()` (no packets are sent) and verify it is bindable.
+///    `connect()` (no packets are sent) and verify it is usable as a test peer.
 ///
-/// Panics with an actionable message when no usable address exists, so tests
-/// fail loudly instead of silently skipping (no test weakening). CI always has
-/// a non-loopback address; a bare local run without one is reported as BLOCKED
-/// by the harness, not as PASS.
-pub fn egress_ipv4() -> Ipv4Addr {
+/// Returns `None` only when auto-detection finds no usable address. Callers
+/// must treat `None` as BLOCKED (environment cannot run the test) and return
+/// without failing — this is distinct from an actual test FAIL. CI always has a
+/// non-loopback address, so these tests really run there.
+pub fn egress_ipv4_opt() -> Option<Ipv4Addr> {
     if let Ok(raw) = std::env::var("SSTP_TEST_EGRESS_IP") {
         let raw = raw.trim();
         if !raw.is_empty() {
-            return match raw.parse::<Ipv4Addr>() {
-                Ok(ip) => {
-                    assert!(
-                        is_bindable(ip),
-                        "SSTP_TEST_EGRESS_IP={ip} is not bindable on this host"
-                    );
-                    ip
-                }
-                Err(_) => panic!("SSTP_TEST_EGRESS_IP={raw:?} is not a valid IPv4 address"),
-            };
+            let ip = raw.parse::<Ipv4Addr>().unwrap_or_else(|_| {
+                panic!("SSTP_TEST_EGRESS_IP={raw:?} is not a valid IPv4 address")
+            });
+            assert!(
+                is_usable_test_peer(ip),
+                "SSTP_TEST_EGRESS_IP={ip} is not usable as a test peer \
+                 (bind or self-connect failed)"
+            );
+            return Some(ip);
         }
     }
-    auto_detect_egress_ipv4().unwrap_or_else(|| {
+    let ip = auto_detect_egress_ipv4()?;
+    if !is_usable_test_peer(ip) {
+        return None;
+    }
+    Some(ip)
+}
+
+/// Convenience wrapper that panics (FAIL) when no address is available.
+/// Prefer [`egress_ipv4_opt`] in tests so absence is reported as BLOCKED.
+pub fn egress_ipv4() -> Ipv4Addr {
+    egress_ipv4_opt().unwrap_or_else(|| {
         panic!("no usable non-loopback IPv4 found; set SSTP_TEST_EGRESS_IP=<ip>")
     })
 }
 
 fn is_bindable(ip: Ipv4Addr) -> bool {
     std::net::UdpSocket::bind((ip, 0)).is_ok() && std::net::TcpListener::bind((ip, 0)).is_ok()
+}
+
+/// A usable test peer must be bindable AND locally reachable (the relay
+/// connects to it from the same host). This proves the address is assigned to
+/// a local interface and can actually carry the test's TCP/UDP traffic.
+fn is_usable_test_peer(ip: Ipv4Addr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() || !is_bindable(ip) {
+        return false;
+    }
+    let Ok(listener) = std::net::TcpListener::bind((ip, 0)) else {
+        return false;
+    };
+    let Ok(addr) = listener.local_addr() else {
+        return false;
+    };
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
 }
 
 fn auto_detect_egress_ipv4() -> Option<Ipv4Addr> {
@@ -74,7 +100,7 @@ fn auto_detect_egress_ipv4() -> Option<Ipv4Addr> {
         std::net::IpAddr::V4(v4) => v4,
         std::net::IpAddr::V6(_) => return None,
     };
-    if ip.is_loopback() || ip.is_unspecified() || !is_bindable(ip) {
+    if ip.is_loopback() || ip.is_unspecified() {
         return None;
     }
     Some(ip)

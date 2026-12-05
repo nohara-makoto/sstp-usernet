@@ -21,10 +21,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Notify;
 
-fn egress_ip() -> Ipv4Addr {
-    common::egress_ipv4()
-}
-
 /// External TCP echo server that tracks the number of *active* connections and
 /// notifies `closed` whenever one closes. Returns None (skip) if the egress IP
 /// is unavailable.
@@ -109,7 +105,13 @@ async fn read_udp_payload(tls: &mut Client) -> Vec<u8> {
 /// be shut down and awaited.
 #[tokio::test]
 async fn tcp_open_then_disconnect_reclaims_all() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let active = Arc::new(AtomicUsize::new(0));
     let closed = Arc::new(Notify::new());
     let Some(port) = tcp_echo_counted(bind_ip, active.clone(), closed.clone()).await else {
@@ -149,7 +151,13 @@ async fn tcp_open_then_disconnect_reclaims_all() {
 /// socket.
 #[tokio::test]
 async fn call_abort_reclaims_all() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let active = Arc::new(AtomicUsize::new(0));
     let closed = Arc::new(Notify::new());
     let Some(port) = tcp_echo_counted(bind_ip, active.clone(), closed.clone()).await else {
@@ -180,7 +188,13 @@ async fn call_abort_reclaims_all() {
 /// external socket.
 #[tokio::test]
 async fn tls_eof_reclaims_all() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let active = Arc::new(AtomicUsize::new(0));
     let closed = Arc::new(Notify::new());
     let Some(port) = tcp_echo_counted(bind_ip, active.clone(), closed.clone()).await else {
@@ -211,7 +225,13 @@ async fn tls_eof_reclaims_all() {
 /// own reply, never the stale one.
 #[tokio::test]
 async fn udp_pending_then_disconnect_no_stale_reply() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let udp = match UdpSocket::bind((bind_ip, 0)).await {
         Ok(s) => s,
         Err(_) => return,
@@ -273,7 +293,13 @@ async fn udp_pending_then_disconnect_no_stale_reply() {
 /// is still usable afterwards.
 #[tokio::test]
 async fn server_shutdown_reclaims_session() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let active = Arc::new(AtomicUsize::new(0));
     let closed = Arc::new(Notify::new());
     let Some(port) = tcp_echo_counted(bind_ip, active.clone(), closed.clone()).await else {
@@ -302,7 +328,13 @@ async fn server_shutdown_reclaims_session() {
 /// closed, shutdown completes within the bound, and the runtime stays alive.
 #[tokio::test]
 async fn multiple_sessions_then_server_shutdown() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let active = Arc::new(AtomicUsize::new(0));
     let closed = Arc::new(Notify::new());
     let Some(port) = tcp_echo_counted(bind_ip, active.clone(), closed.clone()).await else {
@@ -333,7 +365,13 @@ async fn multiple_sessions_then_server_shutdown() {
 /// connection arrives during shutdown (no register/deregister deadlock).
 #[tokio::test]
 async fn shutdown_at_max_clients() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let active = Arc::new(AtomicUsize::new(0));
     let closed = Arc::new(Notify::new());
     let Some(port) = tcp_echo_counted(bind_ip, active.clone(), closed.clone()).await else {
@@ -374,7 +412,13 @@ async fn shutdown_at_max_clients() {
 /// still completes and the runtime stays alive.
 #[tokio::test]
 async fn new_connection_vs_shutdown_race() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     // Only need the egress IP present to exercise the real accept path.
     if TcpListener::bind((bind_ip, 0)).await.is_err() {
         return;
@@ -405,7 +449,13 @@ async fn new_connection_vs_shutdown_race() {
 /// created: the external server sees no further connections.
 #[tokio::test]
 async fn nat_stopped_no_new_external_socket() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let active = Arc::new(AtomicUsize::new(0));
     let closed = Arc::new(Notify::new());
     let accepts = Arc::new(AtomicUsize::new(0));

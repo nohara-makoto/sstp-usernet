@@ -130,15 +130,16 @@ CARGO_PROFILE_TEST_DEBUG=0
   musl 静的リンクが新規チェックアウト（新VPS・CI・コンテナ）で再現可能。
   host (gnu) ビルドには影響しない。
 
-**外部実通信用 IPv4 の解決（`tests/common/mod.rs::egress_ipv4()`、追加済み）**:
+**外部実通信用 IPv4 の解決（`tests/common/mod.rs::egress_ipv4_opt()`、追加済み）**:
 - テストコードに新VPS固有のIPをハードコードしない。解決順:
   1. `SSTP_TEST_EGRESS_IP`（明示指定）が設定されていれば、IPv4として妥当かつ
-     本ホストで bind 可能であることを検証して使用（不正値はハードエラー）。
-  2. 未設定なら非ループバックの主 outbound IPv4 を UDP `connect()`（パケットは
-     送らない、TEST-NET-3 203.0.113.1 宛）で自動検出し、bind 可能を検証。
-- 利用可能な IPv4 が無い場合は明確なメッセージで panic（テストを黙って
-  スキップしない＝弱めない）。CI は常に非ループバック IPv4 を持つ。
-  ローカルで無い場合は harness が BLOCKED として記録し、PASS とはしない。
+     **通信先として使用可能**（bind 可能＋同一ホストから self-connect で到達可能）を
+     検証して使用。明示値が不正/使用不能なら**設定エラーとして FAIL**（panic）。
+  2. 未設定なら非ループバックの主 outbound IPv4 を UDP `connect()`（パケット非送信、
+     TEST-NET-3 203.0.113.1 宛）で自動検出し、**通信先として使用可能**を検証。
+- **自動検出不能時のみ `None` を返し、各テストは `BLOCKED:` を出力して return する**
+  （環境要因で実行不能＝BLOCKED であり FAIL ではない）。CI は常に非ループバック IPv4 を
+  明示設定するので実通信が本当に走る。明示不正値＝FAIL、自動検出不能＝BLOCKED と区別する。
 
 > **注意（旧環境の値を無条件に引き継がない）**: 旧環境の IP アドレス（例: 外部実通信用の `192.168.3.230`）、パス、Ping Socket 利用可否（`ping_group_range`）は新環境へ**そのまま引き継がない**。新環境で `ip -4 addr` / `cat /proc/sys/net/ipv4/ping_group_range` 等を再確認し、外部実通信試験の宛先 IP は新環境の非ループバック IPv4 を `SSTP_TEST_EGRESS_IP` に設定する。Ping Socket が使えるかは新環境で実測する。
 

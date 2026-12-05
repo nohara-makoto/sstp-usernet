@@ -329,10 +329,6 @@ async fn established_session_survives_past_default_handshake_deadline() {
 use std::net::Ipv4Addr;
 use tokio::net::UdpSocket;
 
-fn egress_ip() -> Ipv4Addr {
-    common::egress_ipv4()
-}
-
 async fn udp_echo(bind_ip: Ipv4Addr) -> Option<u16> {
     let s = UdpSocket::bind((bind_ip, 0)).await.ok()?;
     let port = s.local_addr().unwrap().port();
@@ -494,7 +490,13 @@ async fn read_tcp_payload(tls: &mut Client, want: &[u8]) -> bool {
 /// reload (not just LCP Echo); a new connection uses B.
 #[tokio::test]
 async fn established_session_survives_reload_with_tcp_udp() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let cidr = format!("{bind_ip}/32");
     let (a_der, a_pem, a_key) = gen_cert("localhost");
     let (b_der, b_pem, b_key) = gen_cert("localhost");

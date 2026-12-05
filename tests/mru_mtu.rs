@@ -22,10 +22,6 @@ use common::{
 };
 use tokio::net::UdpSocket;
 
-fn egress_ip() -> Ipv4Addr {
-    common::egress_ipv4()
-}
-
 /// UDP echo server recording the OS source port of every received datagram.
 async fn udp_echo_counted(bind_ip: Ipv4Addr, src_ports: Arc<Mutex<Vec<u16>>>) -> Option<u16> {
     let s = UdpSocket::bind((bind_ip, 0)).await.ok()?;
@@ -115,7 +111,13 @@ const SPORT: u16 = 1234;
 /// produces no reply.
 #[tokio::test]
 async fn udp_max_payload_boundary() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let src_ports = Arc::new(Mutex::new(Vec::new()));
     let Some(port) = udp_echo_counted(bind_ip, src_ports.clone()).await else {
         return;
@@ -161,7 +163,13 @@ async fn udp_max_payload_boundary() {
 /// truncated datagram; a reply exactly at the max is delivered intact.
 #[tokio::test]
 async fn udp_over_max_reply_not_truncated() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let Some(port) = udp_reply_sized(bind_ip).await else {
         return;
     };
@@ -196,7 +204,13 @@ async fn udp_over_max_reply_not_truncated() {
 /// reclaims the flow and the next datagram uses a new OS socket.
 #[tokio::test]
 async fn udp_idle_extension() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let src_ports = Arc::new(Mutex::new(Vec::new()));
     let Some(port) = udp_echo_counted(bind_ip, src_ports.clone()).await else {
         return;
@@ -234,7 +248,13 @@ async fn udp_idle_extension() {
 /// that fits Bob's advertised MRU is delivered; a larger one is dropped.
 #[tokio::test]
 async fn internal_forward_respects_dest_mru() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let cidr = format!("{bind_ip}/32");
     // client_to_client is on by default; external access is irrelevant here.
     let (env, server) = setup_udp(4, 8, 60, true, &[cidr.as_str()]).await;
@@ -271,7 +291,13 @@ async fn internal_forward_respects_dest_mru() {
 /// dropped, a 172-byte reply is delivered.
 #[tokio::test]
 async fn external_reply_respects_client_mru() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let Some(port) = udp_reply_sized(bind_ip).await else {
         return;
     };
@@ -305,7 +331,13 @@ async fn external_reply_respects_client_mru() {
 /// enough MRU; 4090 bytes is dropped (would exceed an SSTP data frame).
 #[tokio::test]
 async fn sstp_max_ipv4_roundtrip() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let src_ports = Arc::new(Mutex::new(Vec::new()));
     let Some(port) = udp_echo_counted(bind_ip, src_ports.clone()).await else {
         return;

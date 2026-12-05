@@ -82,10 +82,13 @@
 | --- | --- | --- |
 | 新VPS 環境差分の把握 | **PASS** | Ubuntu 24.04 / カーネル7.0 / 2コア / ~952MiB RAM / 2GiB swap / 22GiB空き / Rust 1.100.1 / musl導入済 / Ping Socket不可（`ping_group_range`空） / 非ループバックIPv4 192.168.0.158 |
 | muslビルド設定のリポジトリ管理 | **PASS**（設定追加） | `/.cargo/config.toml`（linker=musl-gcc, CC/AR_x86_64_unknown_linux_musl）。新規チェックアウトで再現可能。 |
-| `SSTP_TEST_EGRESS_IP` の自動検出/明示/検証 | **PASS**（実装） | `tests/common/mod.rs::egress_ipv4()`。ハードコードIPを排除、不正値はハードエラー、検出不能時は panic（スキップしない）。 |
-| 新VPS での host ビルド | **PASS** | `cargo test --locked --no-run` exit 0（0 warnings / 0 errors）。全22テストターゲットのコンパイル成功。 |
-| 新VPS での host 試験（1件） | **PASS** | `external_udp_and_tcp_via_sstp`（`SSTP_TEST_EGRESS_IP` 未設定で自動検出→外部中継成功）。全回帰は低メモリのため CI へ移管（未実施）。 |
-| 新VPS での musl 静的ビルド | **未実施** | 重い最終ビルドは CI へ移管（§6b）。 |
+| `SSTP_TEST_EGRESS_IP` の自動検出/明示/検証 | **PASS**（実装・実測） | `tests/common/mod.rs::egress_ipv4_opt()`。ハードコードIP排除。明示値は bind＋self-connect の**通信先妥当性**を検証（不正は FAIL）。自動検出不能時のみ `None`→各テストが `BLOCKED:` を出して return（FAIL と区別）。 |
+| `cargo fmt --all -- --check` | **PASS** | clean。 |
+| コンパイル（host, `cargo test --locked --no-run`） | **PASS** | exit 0 / 0 warnings / 0 errors、22テストターゲット。 |
+| 実行試験（host, 自動検出） | **PASS** | `external_udp_and_tcp_via_sstp` が `SSTP_TEST_EGRESS_IP` 未設定で自動検出→外部中継成功。 |
+| 実行試験（host, 明示不正値） | **FAIL**（期待どおり） | `SSTP_TEST_EGRESS_IP=10.255.255.1` で「通信先として使用不能」→設定エラーで FAIL（BLOCKED とは区別）。 |
+| 全回帰（host/musl）・musl静的ビルド | **未実施** | 低メモリのため CI へ移管（§6b）。 |
+| 非特権コンテナ実通信 | **未実施**（CI 構成は提示） | `container` ジョブで scratch・非root・全Cap剥奪・read-only・実TLSハンドシェイクまで実行する構成。CI 実行結果は次項。 |
 | GitHub Actions 構成 | **未実施** | `/.github/workflows/ci.yml` を提示（fmt/clippy×2/test-host/test-musl/fault-injection/release-musl/container）。まだ実行していない。 |
 | 非特権コンテナ試験 | **未実施**（CI）/ **BLOCKED**（ローカル） | `Dockerfile` + CI `container` ジョブを提示。ローカルは docker/podman ランタイムなし。 |
 | Ping Socket 利用不可時の縮退 | **PASS**（既存試験） / 実疎通 **BLOCKED** | `icmp_echo=auto` で外部pingのみ無効化、TCP/UDP・内部ping継続。sysctl変更・Capability追加は製品条件にしない。 |

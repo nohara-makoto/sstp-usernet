@@ -25,10 +25,6 @@ use tokio::net::TcpListener;
 
 const CLIENT_ISN: u32 = 1000;
 
-fn egress_ip() -> Ipv4Addr {
-    common::egress_ipv4()
-}
-
 /// A single raw TCP packet received from the peer (already matched to our port).
 struct Recv {
     payload: Vec<u8>,
@@ -281,7 +277,13 @@ async fn wait_active(active: &AtomicUsize, want: usize, within: Duration) -> boo
 /// freed permit lets a new flow complete a full handshake (max_tcp = 1).
 #[tokio::test]
 async fn client_half_close_graceful_fin_reuses_permit() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let active = Arc::new(AtomicUsize::new(0));
     let accepts = Arc::new(AtomicUsize::new(0));
     let Some(port) = tcp_echo_counted(bind_ip, active.clone(), accepts.clone()).await else {
@@ -340,7 +342,13 @@ async fn client_half_close_graceful_fin_reuses_permit() {
 /// server still reads), then closes with FIN. The connection ends gracefully.
 #[tokio::test]
 async fn external_os_half_close_then_client_fin() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let active = Arc::new(AtomicUsize::new(0));
     let accepts = Arc::new(AtomicUsize::new(0));
     let post_fin = Arc::new(Mutex::new(Vec::new()));
@@ -400,7 +408,13 @@ async fn external_os_half_close_then_client_fin() {
 /// a real leak and fails.
 #[tokio::test]
 async fn connect_timeout_releases_permit() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let active = Arc::new(AtomicUsize::new(0));
     let accepts = Arc::new(AtomicUsize::new(0));
     let Some(port) = tcp_echo_counted(bind_ip, active.clone(), accepts.clone()).await else {
@@ -490,7 +504,13 @@ async fn connect_timeout_releases_permit() {
 /// flows keep working; a graceful FIN frees a permit for a new flow.
 #[tokio::test]
 async fn limit_blocks_full_handshake_third_flow() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let active = Arc::new(AtomicUsize::new(0));
     let accepts = Arc::new(AtomicUsize::new(0));
     let Some(port) = tcp_echo_counted(bind_ip, active.clone(), accepts.clone()).await else {
@@ -571,7 +591,13 @@ async fn limit_blocks_full_handshake_third_flow() {
 /// reclaimed for a fresh connection.
 #[tokio::test]
 async fn graceful_fin_isolated_and_reclaimed_on_disconnect() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let active = Arc::new(AtomicUsize::new(0));
     let accepts = Arc::new(AtomicUsize::new(0));
     let Some(port) = tcp_echo_counted(bind_ip, active.clone(), accepts.clone()).await else {

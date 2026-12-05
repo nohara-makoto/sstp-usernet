@@ -15,10 +15,6 @@ use sstp_usernet::sstp::MessageType;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UdpSocket;
 
-fn egress_ip() -> Ipv4Addr {
-    common::egress_ipv4()
-}
-
 /// UDP echo server: records per-destination-port counts and the OS source port
 /// of every received datagram, then echoes.
 async fn udp_echo_counted(
@@ -96,7 +92,13 @@ async fn send_udp(
 /// B + C: multiple datagrams on one flow reuse one OS socket (same source port).
 #[tokio::test]
 async fn udp_same_flow_socket_reuse() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let counts = Arc::new(Mutex::new(HashMap::new()));
     let src_ports = Arc::new(Mutex::new(Vec::new()));
     let Some(port) = udp_echo_counted(bind_ip, counts.clone(), src_ports.clone()).await else {
@@ -129,7 +131,13 @@ async fn udp_same_flow_socket_reuse() {
 /// D: one request yields multiple responses.
 #[tokio::test]
 async fn udp_multiple_responses() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let Some(port) = udp_echo_multi(bind_ip, 3).await else {
         return;
     };
@@ -153,7 +161,13 @@ async fn udp_multiple_responses() {
 /// E: independent flows (different client source ports) do not mix.
 #[tokio::test]
 async fn udp_independent_flows() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let counts = Arc::new(Mutex::new(HashMap::new()));
     let src_ports = Arc::new(Mutex::new(Vec::new()));
     let Some(port) = udp_echo_counted(bind_ip, counts.clone(), src_ports.clone()).await else {
@@ -182,7 +196,13 @@ async fn udp_independent_flows() {
 /// F: max_udp_per_client limit + idle reclamation + slot reuse.
 #[tokio::test]
 async fn udp_flow_limit_and_idle_reuse() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let counts = Arc::new(Mutex::new(HashMap::new()));
     let src_ports = Arc::new(Mutex::new(Vec::new()));
     let Some(port) = udp_echo_counted(bind_ip, counts.clone(), src_ports.clone()).await else {
@@ -226,7 +246,13 @@ async fn udp_flow_limit_and_idle_reuse() {
 /// G: Alice and Bob using the same client port are not mixed.
 #[tokio::test]
 async fn udp_alice_bob_same_port_isolated() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let counts = Arc::new(Mutex::new(HashMap::new()));
     let src_ports = Arc::new(Mutex::new(Vec::new()));
     let Some(port) = udp_echo_counted(bind_ip, counts.clone(), src_ports.clone()).await else {

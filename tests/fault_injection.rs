@@ -44,10 +44,6 @@ impl Drop for EnvVar {
     }
 }
 
-fn egress_ip() -> Ipv4Addr {
-    common::egress_ipv4()
-}
-
 async fn udp_echo(bind_ip: Ipv4Addr) -> Option<u16> {
     let s = UdpSocket::bind((bind_ip, 0)).await.ok()?;
     let port = s.local_addr().unwrap().port();
@@ -131,7 +127,13 @@ async fn udp_roundtrip(tls: &mut common::Client, ip: Ipv4Addr, dst: Ipv4Addr, po
 #[tokio::test]
 async fn panic_user_is_reaped_and_server_survives() {
     let _g = EnvVar::set("SSTP_FAULT_PANIC_USER", "alice");
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let cidr = format!("{bind_ip}/32");
     let (env, server) = setup(true, &[cidr.as_str()]).await;
     let Some(port) = udp_echo(bind_ip).await else {
@@ -155,7 +157,13 @@ async fn panic_user_is_reaped_and_server_survives() {
 #[tokio::test]
 async fn runner_death_closes_only_that_session() {
     let _g = EnvVar::set("SSTP_FAULT_KILL_RUNNER", "alice");
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let cidr = format!("{bind_ip}/32");
     let (env, server) = setup(true, &[cidr.as_str()]).await;
     let Some(port) = udp_echo(bind_ip).await else {
@@ -189,7 +197,13 @@ async fn runner_death_closes_only_that_session() {
 #[tokio::test]
 async fn base_panic_closes_only_that_session() {
     let _g = EnvVar::set("SSTP_FAULT_PANIC_BASE", "alice");
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let cidr = format!("{bind_ip}/32");
     let (env, server) = setup(true, &[cidr.as_str()]).await;
     let Some(port) = udp_echo(bind_ip).await else {
@@ -223,7 +237,13 @@ async fn base_panic_closes_only_that_session() {
 #[tokio::test]
 async fn udp_writer_panic_closes_only_that_session() {
     let _g = EnvVar::set("SSTP_FAULT_PANIC_UDP_WRITER", "alice");
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let cidr = format!("{bind_ip}/32");
     let (env, server) = setup(true, &[cidr.as_str()]).await;
     let Some(port) = udp_echo(bind_ip).await else {
@@ -260,7 +280,13 @@ async fn udp_writer_panic_closes_only_that_session() {
 #[tokio::test]
 async fn udp_flow_panic_reuses_slot_and_bob_continues() {
     let _g = EnvVar::set("SSTP_FAULT_PANIC_UDP_FLOW", "alice");
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let src_ports = Arc::new(Mutex::new(Vec::<u16>::new()));
     let sport_count = Arc::new(AtomicUsize::new(0));
     // UDP echo that records the OS source port of each datagram.
@@ -316,7 +342,13 @@ async fn udp_flow_panic_reuses_slot_and_bob_continues() {
 #[tokio::test]
 async fn udp_response_full_keeps_flow() {
     let _g = EnvVar::set("SSTP_FAULT_SLOW_WRITER", "alice");
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let Some(port) = udp_reply_count(bind_ip).await else {
         return;
     };
@@ -422,7 +454,13 @@ async fn supervisor_aborts_after_deadline_and_confirms_reaping() {
 #[tokio::test]
 async fn child_reclaim_failure_propagates_without_regression() {
     let _g = EnvVar::set("SSTP_FAULT_FAIL_CHILD_RECLAIM", "alice");
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let cidr = format!("{bind_ip}/32");
     let (env, server) = setup(true, &[cidr.as_str()]).await;
     let Some(port) = udp_echo(bind_ip).await else {
@@ -456,7 +494,13 @@ async fn child_reclaim_failure_propagates_without_regression() {
 #[tokio::test]
 async fn stalled_writer_ends_session_and_bob_continues() {
     let _g = EnvVar::set("SSTP_FAULT_STALL_WRITER", "alice");
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let cidr = format!("{bind_ip}/32");
     let (env, server) = setup(true, &[cidr.as_str()]).await;
     let Some(port) = udp_echo(bind_ip).await else {

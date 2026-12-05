@@ -140,7 +140,7 @@ jobs:
           if-no-files-found: error
 
   container:
-    name: non-privileged scratch container
+    name: non-privileged scratch container (real TLS)
     runs-on: ubuntu-latest
     needs: release-musl
     steps:
@@ -150,14 +150,60 @@ jobs:
         with:
           name: sstp-usernet-musl
           path: dist
-      - name: Build scratch image
-        run: docker build -t sstp-usernet:ci .
-      - name: Run as non-root, all caps dropped, read-only rootfs
+      - name: Generate throwaway test config (test CA, dummy creds)
         run: |
           set -e
+          chmod +x dist/sstp-usernet
+          rm -rf /tmp/cfg
+          # PTY via `script` so rpassword can read the password without echo.
+          # Inputs: listen, DNS(empty), cert(empty=test), c2c, external,
+          # CIDRs, ICMP, username, password, confirm, final-yes.
+          printf '0.0.0.0:8443\n\n\n\n\n\n\n\nalice\nclientPass\nclientPass\nyes\n' \
+            | script -qec "./dist/sstp-usernet init --output-dir /tmp/cfg" /dev/null
+          test -f /tmp/cfg/config.toml
+          test -f /tmp/cfg/fullchain.pem
+          test -f /tmp/cfg/privkey.pem
+          test -f /tmp/cfg/test-ca.crt
+          # Dummy CI creds only: make the mounted config readable by uid 65532.
+          chmod 755 /tmp/cfg
+          chmod 644 /tmp/cfg/*
+      - name: Build scratch image
+        run: docker build -t sstp-usernet:ci .
+      - name: Non-root, all caps dropped, read-only, real TLS handshake
+        run: |
+          set -e
+          # version + self-test in the non-privileged scratch container
           docker run --rm --cap-drop=ALL \
             --security-opt=no-new-privileges --read-only \
             sstp-usernet:ci --version
           docker run --rm --cap-drop=ALL \
             --security-opt=no-new-privileges --read-only \
             sstp-usernet:ci phase0-selftest
+          # check-config inside the container (config mounted read-only)
+          docker run --rm --cap-drop=ALL \
+            --security-opt=no-new-privileges --read-only \
+            -v /tmp/cfg:/config:ro \
+            sstp-usernet:ci check-config --config /config/config.toml
+          # real server + real TLS communication from the host
+          docker rm -f sstp-ci >/dev/null 2>&1 || true
+          docker run -d --name sstp-ci --cap-drop=ALL \
+            --security-opt=no-new-privileges --read-only \
+            -p 127.0.0.1:18443:8443/tcp \
+            -v /tmp/cfg:/config:ro \
+            sstp-usernet:ci
+          ok=0
+          for _ in $(seq 1 30); do
+            if openssl s_client -connect 127.0.0.1:18443 -servername localhost \
+                 -CAfile /tmp/cfg/test-ca.crt -verify_hostname localhost -tls1_2 \
+                 </dev/null 2>/dev/null | grep -q 'Verify return code: 0'; then
+              ok=1; break
+            fi
+            sleep 0.5
+          done
+          if [ "$ok" != 1 ]; then
+            echo "FAIL: real TLS communication with container did not verify"
+            docker logs sstp-ci || true
+            exit 1
+          fi
+          echo "PASS: real TLS communication with non-privileged scratch container"
+          docker rm -f sstp-ci >/dev/null 2>&1 || true

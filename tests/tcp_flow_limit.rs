@@ -18,10 +18,6 @@ use sstp_usernet::sstp::MessageType;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-fn egress_ip() -> Ipv4Addr {
-    common::egress_ipv4()
-}
-
 /// OS TCP echo server counting total accepts and currently-active connections.
 async fn tcp_echo_counted(
     bind_ip: Ipv4Addr,
@@ -115,7 +111,13 @@ const CLIENT_ISN: u32 = 1000;
 /// disconnect reclaims all of Alice's flows.
 #[tokio::test]
 async fn tcp_flow_limit_and_reuse() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let active = Arc::new(AtomicUsize::new(0));
     let accepts = Arc::new(AtomicUsize::new(0));
     let Some(port) = tcp_echo_counted(bind_ip, active.clone(), accepts.clone()).await else {
@@ -285,7 +287,13 @@ async fn tcp_flow_limit_and_reuse() {
 /// (max_tcp_per_client = 1).
 #[tokio::test]
 async fn tcp_connect_refused_reuses_permit() {
-    let bind_ip = egress_ip();
+    let bind_ip = match common::egress_ipv4_opt() {
+        Some(ip) => ip,
+        None => {
+            eprintln!("BLOCKED: no usable non-loopback IPv4 (set SSTP_TEST_EGRESS_IP)");
+            return;
+        }
+    };
     let active = Arc::new(AtomicUsize::new(0));
     let accepts = Arc::new(AtomicUsize::new(0));
     let Some(port) = tcp_echo_counted(bind_ip, active.clone(), accepts.clone()).await else {
