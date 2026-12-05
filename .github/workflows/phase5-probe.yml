@@ -198,7 +198,12 @@ jobs:
           done
           echo "--- ip addr ppp1 ---"; ip addr show ppp1 || true
           if [ "$ok" != 1 ]; then
-            echo "FAIL: bob ppp1 has no IPv4"; cat /tmp/sstpc2.log || true; exit 1
+            echo "FAIL: bob ppp1 has no IPv4"
+            echo "--- sstpc2.log ---"; cat /tmp/sstpc2.log || true
+            echo "--- pppd2.log ---"; cat /tmp/pppd2.log || true
+            echo "--- ip addr ---"; ip -4 addr show | grep -E 'ppp|inet 10.100' || true
+            echo "--- server log ---"; docker logs sstp-ci 2>&1 | tail -20 || true
+            exit 1
           fi
           # Route Bob's VPN address via Alice's ppp0 so Alice can reach him.
           sudo ip route replace 10.100.0.101/32 dev ppp0
