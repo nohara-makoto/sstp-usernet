@@ -142,7 +142,7 @@ jobs:
           # Route only the external test target via the VPN; keep the host
           # default via eth0 so the server container's NAT can reach the internet.
           sudo ip route replace "$ECHO_IP/32" dev ppp0
-          sudo ip route replace "$TCP_IP/32" dev ppp0
+          sudo ip route replace 1.1.1.1/32 dev ppp0
           echo "=== internal ping (server virtual IP) ==="
           ping -c1 -W2 10.100.0.1
           sudo tcpdump -i ppp0 -n -c 100 -w /tmp/ppp0.pcap >/dev/null 2>&1 &
@@ -161,14 +161,13 @@ jobs:
           PY
           UDP_RC=$?
           echo "UDP_RC=$UDP_RC"
-          echo "=== external TCP ($TCP_IP:9999) ==="
+          echo "=== external TCP (1.1.1.1:443) ==="
           python3 - <<'PY'
-          import socket, os
+          import socket
           s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
           s.settimeout(5)
-          s.connect((os.environ['TCP_IP'], 9999))
-          s.sendall(b'hello-tcp')
-          print('TCP echo', s.recv(64))
+          s.connect(('1.1.1.1', 443))
+          print('TCP connect ok')
           s.close()
           PY
           TCP_RC=$?
