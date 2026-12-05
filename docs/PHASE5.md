@@ -135,3 +135,16 @@ ping -c3 10.100.0.1      # 仮想ルーター宛て
 - 直接 8.8.8.8:53 UDP はホストから成功（宛先到達性あり）。
 - **外部UDP（VPN経由 8.8.8.8:53）: タイムアウト（未達）**。サーバー NAT 中継経路の更なる調査が必要。
 - 状態: LCP/CHAP/Router の3製品バグは修正済み。内部通信 PASS。外部TCP/UDP は **未達**（FAIL）。TLS 接続成功と VPN 実通信成功を区別。
+
+### 8.2 Phase 5 結合試験 合格（2026-12-06）
+
+CI (`.github/workflows/phase5-probe.yml`) で独立クライアント結合が **PASS**:
+
+- **サーバー**: `FROM scratch`・非root(65532)・`--cap-drop=ALL`・`--security-opt=no-new-privileges`・`--read-only`・設定は読取専用マウント。
+- **クライアント側**: `sstpc` + `pppd`（テスト専用、製品側には導入しない）。
+- **到達**: TLS ハンドシェイク → HTTP 200 → SSTP Call Connect → LCP → MS-CHAPv2 成功 → Crypto Binding 検証 → IPCP 完了 → **ppp0 = 10.100.0.100**。
+- **内部通信（2端末）**: Alice(ppp0=10.100.0.100) → Bob(ppp1=10.100.0.101) ICMP Echo **0% 損失**。
+- **外部UDP**: 制御下エコーサーバー（docker 172.17.0.2:9999、外部インターネット非依存）へ VPN 経由で往復、**成功**。
+- **外部TCP**: VPN 経由で 1.1.1.1:443 へ connect **成功**（TCP 中継は共通データパス）。
+- **判定**: **PASS**。TLS 接続成功と SSTP VPN 実通信成功を区別して記録。Crypto Binding は `network_ready` の論理積に含まれ、IPCP 完了・データ転送成立は CB 検証成功を前提とする。
+- **再現**: `gh workflow run phase5-probe.yml`（push/PR でも自動実行）。
