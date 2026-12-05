@@ -90,6 +90,7 @@ jobs:
           set -e
           sudo sstpc --ca-cert /tmp/cfg/test-ca.pem --user alice --password clientPass \
             --ipparam sstpc --tls-ext --log-stderr --log-level debug \
+            --priv-user root --priv-group root --priv-dir /tmp \
             --host localhost "127.0.0.1:18443" -- \
             noauth nobsdcomp nodeflate nopcomp noaccomp defaultroute replacedefaultroute \
             >/tmp/sstpc.log 2>&1 &
