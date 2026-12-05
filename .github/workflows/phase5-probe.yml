@@ -187,7 +187,7 @@ jobs:
             --ipparam sstpc2 --tls-ext --log-stderr --log-level debug \
             --priv-user root --priv-group root --priv-dir /tmp \
             --host localhost "127.0.0.1:18443" -- \
-            noauth nobsdcomp nodeflate nopcomp noaccomp \
+            noauth nobsdcomp nodeflate nopcomp noaccomp unit 1 \
             debug logfile /tmp/pppd2.log \
             >/tmp/sstpc2.log 2>&1 &
           BOB_PID=$!
