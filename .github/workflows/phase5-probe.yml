@@ -61,6 +61,7 @@ jobs:
           docker rm -f sstp-ci >/dev/null 2>&1 || true
           docker run -d --name sstp-ci --cap-drop=ALL \
             --security-opt=no-new-privileges --read-only \
+            -e RUST_LOG=info \
             -p 127.0.0.1:18443:8443/tcp -v /tmp/cfg:/config:ro \
             sstp-usernet:ci
           for _ in $(seq 1 30); do
@@ -86,6 +87,7 @@ jobs:
             sleep 0.5
           done
           echo "--- ip addr ppp0 ---"; ip addr show ppp0 || true
+          echo "--- docker ps -a ---"; docker ps -a || true
           echo "--- ip route ---"; ip route || true
           echo "--- sstpc.log ---"; cat /tmp/sstpc.log || true
           echo "--- server log ---"; docker logs sstp-ci || true
