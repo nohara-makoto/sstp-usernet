@@ -32,6 +32,18 @@ jobs:
           pppd --version 2>&1 | head -2 || true
       - name: Build release musl server
         run: cargo build --locked --release --target x86_64-unknown-linux-musl
+      - name: Start controlled UDP echo server
+        run: |
+          set -e
+          docker rm -f udp-echo >/dev/null 2>&1 || true
+          docker run -d --name udp-echo --cap-drop=ALL \
+            --security-opt=no-new-privileges --read-only \
+            python:3-alpine python3 -B -c \
+            "import socket; s=socket.socket(2,2); s.bind(('0.0.0.0',9999)); [s.sendto(d,a) for d,a in iter(lambda: s.recvfrom(2048), None)]"
+          ECHO_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' udp-echo)"
+          test -n "$ECHO_IP"
+          echo "ECHO_IP=$ECHO_IP" >> "$GITHUB_ENV"
+          echo "controlled udp-echo at $ECHO_IP:9999"
       - name: Generate test config (test CA, dummy creds)
         run: |
           set -e
@@ -42,7 +54,7 @@ jobs:
             echo ""
             echo ""
             echo ""
-            echo ""
+            echo "$ECHO_IP/32"
             echo ""
             echo "alice"
             echo "clientPass"
@@ -117,20 +129,21 @@ jobs:
           fi
           # Route only the external test target via the VPN; keep the host
           # default via eth0 so the server container's NAT can reach the internet.
-          sudo ip route replace 8.8.8.8/32 dev ppp0
+          sudo ip route replace "$ECHO_IP/32" dev ppp0
           sudo ip route replace 1.1.1.1/32 dev ppp0
           echo "=== internal ping (server virtual IP) ==="
           ping -c1 -W2 10.100.0.1
-          sudo tcpdump -i ppp0 -n -c 40 -w /tmp/ppp0.pcap >/dev/null 2>&1 &
+          sudo tcpdump -i ppp0 -n -c 100 -w /tmp/ppp0.pcap >/dev/null 2>&1 &
           TCPDUMP_PID=$!
+          sleep 1
           set +e
           echo "=== external UDP (8.8.8.8:53) ==="
           python3 - <<'PY'
-          import socket
+          import socket, os
           s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
           s.settimeout(5)
           q = b'\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01'
-          s.sendto(q, ('8.8.8.8', 53))
+          s.sendto(q, (os.environ['ECHO_IP'], 9999))
           data, addr = s.recvfrom(512)
           print('UDP reply from', addr, 'len', len(data))
           PY
@@ -167,3 +180,4 @@ jobs:
         run: |
           sudo pkill -f sstpc || true
           docker rm -f sstp-ci >/dev/null 2>&1 || true
+          docker rm -f udp-echo >/dev/null 2>&1 || true
