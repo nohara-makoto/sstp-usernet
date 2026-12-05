@@ -331,6 +331,15 @@ impl ResolvedConfig {
         {
             return Err("limits must be > 0".into());
         }
+        if raw.limits.max_icmp_pending_per_client > 1024 {
+            return Err("limits.max_icmp_pending_per_client must be <= 1024".into());
+        }
+        if raw.limits.icmp_echo_rate_per_client < 1 || raw.limits.icmp_echo_rate_per_client > 1000 {
+            return Err("limits.icmp_echo_rate_per_client must be 1..=1000".into());
+        }
+        if raw.limits.icmp_echo_timeout_sec < 1 || raw.limits.icmp_echo_timeout_sec > 60 {
+            return Err("limits.icmp_echo_timeout_sec must be 1..=60".into());
+        }
         if raw.limits.lcp_restart_interval_sec < 1 || raw.limits.lcp_restart_interval_sec > 60 {
             return Err("limits.lcp_restart_interval_sec must be 1..=60".into());
         }

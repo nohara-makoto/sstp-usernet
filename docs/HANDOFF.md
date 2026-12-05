@@ -1,10 +1,10 @@
 # sstp-usernet — 開発引き継ぎ文書 (HANDOFF)
 
 - 作成: 2026-12-04（第1開発セッション終了時）
-- 更新: 2026-12-05（R08d 完了。基準コミットは R08d）
+- 更新: 2026-12-05（R08d-1 完了。基準コミットは R08d-1）
 - 対象: v0.1（`AGENTS.md`）。**v0.1 は未完了**。
-- 次: **Phase 5/6（独立SSTPクライアント・Windows 実機）・残存品質保証/OCI** から再開する。
-- 状態: R08c-1 で SSTP/PPP 制御状態機械とデータパス安全を実装。R08c-1a で独立レビューを反映（RFC 1661 §5.8/§6.4、§4.6、RFC 1332/1877、MS-SSTP §2.2）。R08c-1b で交渉状態と結果の整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限を handshake のみに分離、AuthLimiter、per-session inbound MRU、TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。R08d で外部 ICMP Echo 中継（非特権 Ping Socket・auto/enabled/disabled・レート/同時上限・実応答のみ成功・擬似成功禁止）を実装（実疎通は環境 BLOCKED）。v0.1 は未完了。
+- 次: **Phase 7a（残存品質保証）・Phase 5/6（独立クライアント・Windows 実機）** から再開する。
+- 状態: R08c-1 で SSTP/PPP 制御状態機械とデータパス安全を実装。R08c-1a で独立レビューを反映（RFC 1661 §5.8/§6.4、§4.6、RFC 1332/1877、MS-SSTP §2.2）。R08c-1b で交渉状態と結果の整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限を handshake のみに分離、AuthLimiter、per-session inbound MRU、TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。R08d で外部 ICMP Echo 中継を実装（実疎通は環境 BLOCKED）。R08d-1 で ICMP チェックサム検証・専用経路（NAT フォールスルー禁止）・外部 seq 採番・`verify_icmp_reply`・絶対期限・try_send・起動前 resolve・範囲検証を修正。v0.1 は未完了。
 
 ## 1. プロジェクトの目的と設計原則
 
@@ -89,7 +89,7 @@ R07a〜R08b-2a で解決済みの項目は §2・§3 に反映済み。ここに
 
 - **SSTP/PPP 制御**: 完了（R08c-1/1a/1b）。
 - **認証試行制限・未認証接続数制限・TLS 世代**: 完了（R08c-2・R08c-2a）。
-- **外部 ICMP Echo**: 実装完了（R08d）。実外部 Echo Reply の中継は環境 BLOCKED（`ping_group_range` 空）。`auto`/`enabled`/`disabled`・`external_access=false`・レート/同時上限・擬似成功禁止を試験。
+- **外部 ICMP Echo**: 実装完了（R08d・R08d-1）。実外部 Echo Reply の中継は環境 BLOCKED（`ping_group_range` 空）。`auto`/`enabled`/`disabled`・`external_access=false`・レート/同時上限・絶対期限・擬似成功禁止・ICMP 検証を試験。
 - **write/flush 期限・異常終了通知**: 部分。`WRITE_TIMEOUT`（10s）と writer 完了監視（`AbortOnDrop`）は実装済。個別の write/flush タイムアウト種別と異常終了の明示通知、ライタ書込停止の直接試験は未整備。
 - **全タスク終了の厳密検証**: 構造的担保＋fault-injection で主要異常を実証済。残：トキオタスク数の直接計測、Manager 子回収未確認の伝播、Supervisor `abort_all` 後の join 確認（§9）。
 - **ICMP エラー生成（TTL/MTU/DF）**: v0.1 は破棄のみ。規格準拠の ICMP エラー返送は未実装（§9-7、AGENTS §6.2 の未達条件として残す）。
@@ -138,14 +138,14 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 - `SSTP_FAULT_SLOW_WRITER=alice`: UDP writer を遅延させ応答キュー Full を誘発（フロー維持）。
 - 6試験: `panic_user_is_reaped_and_server_survives`, `runner_death_closes_only_that_session`, `base_panic_closes_only_that_session`, `udp_writer_panic_closes_only_that_session`, `udp_flow_panic_reuses_slot_and_bob_continues`, `udp_response_full_keeps_flow`。
 
-### 最新ビルド実測（基準コミット R08d）
+### 最新ビルド実測（基準コミット R08d-1）
 - release バイナリ: `target/x86_64-unknown-linux-musl/release/sstp-usernet`
-- サイズ: **7,396,672 bytes**
-- SHA-256: **`f9fa9130f26e584c40d2ab07b745f3a0d925147b97001faf80ff39eb28bdb18c`**（R08d）
+- サイズ: **7,400,768 bytes**
+- SHA-256: **`6c663a90f6f1768dee628c3e84a4f221ab9c325cb0b85ebb6b1eeac394a5b455`**（R08d-1）
 - 形式: ELF 64-bit LSB pie executable, static-pie linked, stripped
 - PT_INTERP: なし / DT_NEEDED: なし
 - `phase0-selftest` 11/11・`phase1-poc` 3/3 PASS
-- 直近の基準 SHA: R08c-2a-1 `16bea9a5…fdbf` / R08c-2a `2865ed62…51b0` / R08c-2 `bb88cab8…f2c`
+- 直近の基準 SHA: R08d `f9fa9130…18c` / R08c-2a-1 `16bea9a5…fdbf` / R08c-2a `2865ed62…51b0`
 
 ## 7. 参照先
 
@@ -187,4 +187,4 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 
 ---
 
-**次工程は Phase 5/6（独立クライアント実接続・Windows 実機）・残存品質保証/OCI 配布準備。v0.1 は未完了。**
+**次工程は Phase 7a（残存品質保証）。Phase 5/6（独立クライアント実接続・Windows 実機）は環境 BLOCKED。v0.1 は未完了。**

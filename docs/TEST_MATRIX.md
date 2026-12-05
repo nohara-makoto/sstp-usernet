@@ -5,7 +5,7 @@
 状態: **PASS**（実行して合格）/ **FAIL**（実行して不合格）/ **PENDING**（未実装・未実行）/
 **BLOCKED**（環境・外部条件で実行不可）。PASS には試験方法と根拠を残す。
 
-- 最終更新：2026-12-05（R08d 完了。次は Phase5/6。引き継ぎは docs/HANDOFF.md）
+- 最終更新：2026-12-05（R08d-1 完了。次は Phase5/6・Phase7a。引き継ぎは docs/HANDOFF.md）
 
 ## フェーズ合格条件
 
@@ -37,8 +37,8 @@
 | T11 | fuzzing（HTTPヘッダ/SSTP/PPP/IPパーサ） | PENDING | Phase 7 |
 | T12 | TLS終端・直接とTCPパススルーで同じ結果 | **PENDING** | サーバTLS終端は実装。直接 vs SNIパススルーの比較試験は未（要2経路） |
 | T13 | 外部ping有効時、実Echo Reply中継、Identifier/Sequence/ペイロード復元 | **BLOCKED**（実疎通） | 本環境で Ping Socket 不可。実 Echo Reply の取得は BLOCKED。`icmp_echo` モック試験で「実応答なし＝成功応答なし」を確認。 |
-| T14 | ICMP不正長/Type/Code/チェックサム/詐称/禁止宛先/期限/重複/不一致拒否 | **PASS**（モック） | `bad_checksum_external_icmp_no_reply`（不正チェックサム破棄・応答なし）、`parse_icmp_echo_request_rejects_non_echo`、`build_icmp_reply_ipv4_layout`。実 NIC 試験は BLOCKED。 |
-| T15 | 複数端末同一Id/Seqで混同なし、レート/同時/メモリ/timeout/解放 | **PASS**（モック） | セッション毎の独立リレー＋`Semaphore(max_icmp_pending)`＋レート窓＋timeout。`icmp_echo` 試験で session 分離・session_alive を確認。実 NIC 試験は BLOCKED。 |
+| T14 | ICMP不正長/Type/Code/チェックサム/詐称/禁止宛先/期限/重複/不一致拒否 | **PASS**（モック/純粋関数） | `parse_icmp_echo_request_rejects_bad_checksum`, `parse_icmp_echo_request_rejects_reply_type`, `parse_icmp_echo_request_rejects_non_echo`, `verify_icmp_reply_matching`, `bad_checksum_external_icmp_no_reply`。実 NIC 試験は BLOCKED。 |
+| T15 | 複数端末同一Id/Seqで混同なし、レート/同時/メモリ/timeout/解放 | **PASS**（モック/純粋関数） | セッション毎の独立リレー＋外部 seq 採番＋`verify_icmp_reply`＋`Semaphore(max_icmp_pending)`＋レート窓＋絶対期限。`auto_mode_internal_router_ping_works` 等で session 分離・継続を確認。実 NIC 試験は BLOCKED。 |
 | T16 | Ping Socket不可模擬で auto=警告+無効化, enabled=起動エラー, disabled=非生成 | **PASS** | `auto_mode_external_icmp_no_pseudo_reply_session_alive`, `disabled_mode_no_icmp_and_session_alive`, `enabled_mode_errors_without_ping_socket`, `external_access_false_starts_without_ping`。 |
 | T17 | 非root・全Cap剥奪で Ping Socket 許可/不許可を実試験 | **BLOCKED**（許可側） | 不許可側は本環境で auto/disabled/enabled を実測。許可側（実 Ping Socket）は環境 BLOCKED。 |
 | T18 | RFC2759 §9.2 `clientPass` NTハッシュ = 44ebba8d...89ae、UTF-16LE等 | **PASS** | `auth::tests::rfc2759_9_2_clientpass` 他（サロゲートペア・前後空白保持・空/NUL拒否・ユーザー名非依存） |

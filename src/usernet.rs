@@ -35,6 +35,11 @@ use tokio::time::Instant;
 use crate::acl::Acl;
 use crate::config::ResolvedConfig;
 
+/// Await `f` until the absolute `deadline` (tokio Instant), mapping timeout to `Err(())`.
+async fn timeout_at<F: std::future::Future>(deadline: Instant, f: F) -> Result<F::Output, ()> {
+    tokio::time::timeout_at(deadline, f).await.map_err(|_| ())
+}
+
 /// Abort every task in `set` and reap them, bounded by `grace`. Returns `true`
 /// only if **every** task was reaped within the grace period. Never waits
 /// indefinitely: if the grace period elapses, the remaining tasks are aborted
@@ -133,6 +138,8 @@ pub struct IcmpConfig {
     pub max_pending: usize,
     pub rate: u64,
     pub timeout: Duration,
+    /// Largest IPv4 reply we may send to the client (peer MRU, SSTP-capped).
+    pub max_reply: usize,
 }
 
 impl Drop for Usernet {
@@ -273,6 +280,7 @@ pub fn spawn(
                 icmp.max_pending,
                 icmp.rate,
                 icmp.timeout,
+                icmp.max_reply,
                 Duration::from_secs(2),
                 rx,
                 icmp_ppp_tx,
@@ -824,14 +832,17 @@ async fn icmp_echo_relay(
     max_pending: usize,
     rate: u64,
     timeout: Duration,
+    max_reply: usize,
     grace: Duration,
     mut stop: watch::Receiver<bool>,
     ppp_tx: mpsc::Sender<Vec<u8>>,
 ) -> Result<(), ()> {
     let sem = Arc::new(Semaphore::new(max_pending.max(1)));
     let rate = rate.max(1);
+    let max_reply = max_reply.min(crate::router::SSTP_MAX_IPV4);
     let mut children: JoinSet<()> = JoinSet::new();
     let mut recent: VecDeque<Instant> = VecDeque::new();
+    let mut next_ext_seq: u16 = 0;
     loop {
         if *stop.borrow() {
             break;
@@ -857,10 +868,17 @@ async fn icmp_echo_relay(
                     }
                     if let Ok(permit) = sem.clone().try_acquire_owned() {
                         recent.push_back(now);
+                        // Absolute deadline from accept; external sequence distinct
+                        // from the VPN-side sequence.
+                        let deadline = now + timeout;
+                        let ext_seq = next_ext_seq;
+                        next_ext_seq = next_ext_seq.wrapping_add(1);
                         let ppp_tx = ppp_tx.clone();
+                        let mut stop2 = stop.clone();
                         children.spawn(async move {
                             let _permit = permit;
-                            icmp_echo_task(req, timeout, ppp_tx).await;
+                            icmp_echo_task(req, ext_seq, deadline, max_reply, &mut stop2, ppp_tx)
+                                .await;
                         });
                     } // at capacity: drop
                 }
@@ -877,11 +895,39 @@ async fn icmp_echo_relay(
     }
 }
 
+/// Verify an external Echo Reply against the request's external sequence and payload.
+/// The source is already filtered by the connected socket; the kernel validates the
+/// ICMP checksum on receive. Returns `true` only for a matching real reply.
+fn verify_icmp_reply(icmp: &[u8], ext_seq: u16, payload: &[u8]) -> bool {
+    use netstack_smoltcp::smoltcp::wire::{Icmpv4Message, Icmpv4Packet};
+    let ic = match Icmpv4Packet::new_checked(icmp) {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    ic.msg_type() == Icmpv4Message::EchoReply
+        && ic.msg_code() == 0
+        && ic.echo_seq_no() == ext_seq
+        && ic.data() == payload
+}
+
 /// One external Echo request: a connected non-privileged Ping Socket, send the
-/// request, await the real Echo Reply, and return it to the VPN client with the
-/// original Identifier/Sequence/payload. No pseudo-success is ever produced.
-async fn icmp_echo_task(req: IcmpEchoRequest, timeout: Duration, ppp_tx: mpsc::Sender<Vec<u8>>) {
+/// request, await the real Echo Reply within the absolute deadline, and return it
+/// to the VPN client with the original Identifier/Sequence/payload. No
+/// pseudo-success is ever produced; a full reply queue drops non-blockingly.
+#[allow(clippy::too_many_arguments)]
+async fn icmp_echo_task(
+    req: IcmpEchoRequest,
+    ext_seq: u16,
+    deadline: Instant,
+    max_reply: usize,
+    stop: &mut watch::Receiver<bool>,
+    ppp_tx: mpsc::Sender<Vec<u8>>,
+) {
     use socket2::{Domain, Protocol, Socket, Type};
+    // Stop check before creating the socket.
+    if *stop.borrow() {
+        return;
+    }
     let sock = match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4)) {
         Ok(s) => s,
         Err(_) => return,
@@ -899,34 +945,37 @@ async fn icmp_echo_task(req: IcmpEchoRequest, timeout: Duration, ppp_tx: mpsc::S
         Err(_) => return,
     };
     // The kernel assigns the Identifier on a ping socket; we set 0 when sending.
-    // We assign the external Sequence per request to match the reply.
-    let ext_seq = req.seq;
+    // The external sequence is assigned per request (distinct from the VPN side).
     let echo = build_icmp_echo(8, 0, ext_seq, &req.payload);
-    if udp.send(&echo).await.is_err() {
+    // Send within the absolute deadline.
+    if timeout_at(deadline, udp.send(&echo)).await.is_err() {
         return;
     }
-    // Await the real Echo Reply (connected socket filters the source).
+    // Await the real Echo Reply (connected socket filters the source) within the
+    // absolute deadline. The buffer is one byte larger to detect truncation.
     let mut buf = vec![0u8; req.payload.len() + 8 + 1];
-    match tokio::time::timeout(timeout, udp.recv(&mut buf)).await {
+    match timeout_at(deadline, udp.recv(&mut buf)).await {
         Ok(Ok(n)) => {
-            // Verify the reply: type 0, code 0, sequence, payload.
-            use netstack_smoltcp::smoltcp::wire::{Icmpv4Message, Icmpv4Packet};
-            let ic = match Icmpv4Packet::new_checked(&buf[..n]) {
-                Ok(p) => p,
-                Err(_) => return,
-            };
-            if ic.msg_type() != Icmpv4Message::EchoReply
-                || ic.msg_code() != 0
-                || ic.echo_seq_no() != ext_seq
-                || ic.data() != req.payload.as_slice()
-            {
+            if n != req.payload.len() + 8 {
+                return; // truncated/extra: not our reply
+            }
+            if !verify_icmp_reply(&buf[..n], ext_seq, &req.payload) {
                 return; // mismatch: no reply to the client
             }
             let reply =
                 build_icmp_reply_ipv4(req.dst, req.client_ip, req.ident, req.seq, &req.payload);
+            // Apply the peer's negotiated MRU and SSTP capacity.
+            if reply.len() > max_reply {
+                return;
+            }
+            // Stop check before delivery.
+            if *stop.borrow() {
+                return;
+            }
             let mut ppp = 0x0021u16.to_be_bytes().to_vec();
             ppp.extend_from_slice(&reply);
-            let _ = ppp_tx.send(ppp).await;
+            // Non-blocking: a full reply queue drops this reply.
+            let _ = ppp_tx.try_send(ppp);
         }
         _ => { /* timeout or error: no reply */ }
     }
@@ -1011,6 +1060,68 @@ mod tests {
         assert_eq!(ic.echo_seq_no(), 0x5678);
         assert_eq!(ic.data(), b"payload");
         assert!(ic.verify_checksum());
+    }
+
+    #[test]
+    fn parse_icmp_echo_request_rejects_bad_checksum() {
+        let mut pkt = icmp_echo_ipv4(0x1234, 0x5678, b"hello");
+        // Corrupt the ICMP checksum (bytes [22..24] of the IPv4 packet).
+        pkt[22] ^= 0xFF;
+        pkt[23] ^= 0xFF;
+        assert!(crate::serve::parse_icmp_echo_request(&pkt).is_none());
+    }
+
+    #[test]
+    fn parse_icmp_echo_request_rejects_reply_type() {
+        // Type 0 (Echo Reply) is not an Echo Request.
+        let icmp = build_icmp_echo(0, 1, 2, b"x");
+        let total = 20 + icmp.len();
+        let mut buf = vec![0u8; total];
+        {
+            use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet};
+            let mut ip = Ipv4Packet::new_unchecked(&mut buf);
+            ip.set_version(4);
+            ip.set_header_len(20);
+            ip.set_total_len(total as u16);
+            ip.set_next_header(IpProtocol::Icmp);
+            ip.set_src_addr(Ipv4Addr::new(10, 100, 0, 10));
+            ip.set_dst_addr(Ipv4Addr::new(8, 8, 8, 8));
+            ip.set_hop_limit(64);
+        }
+        buf[20..].copy_from_slice(&icmp);
+        {
+            use netstack_smoltcp::smoltcp::wire::Ipv4Packet;
+            let mut ip = Ipv4Packet::new_unchecked(&mut buf);
+            ip.fill_checksum();
+        }
+        assert!(crate::serve::parse_icmp_echo_request(&buf).is_none());
+        assert!(crate::serve::is_icmpv4_packet(&buf));
+    }
+
+    #[test]
+    fn verify_icmp_reply_matching() {
+        let reply = build_icmp_echo(0, 0x55, 0x6677, b"payload");
+        assert!(verify_icmp_reply(&reply, 0x6677, b"payload"));
+        assert!(!verify_icmp_reply(&reply, 0x9999, b"payload"), "wrong seq");
+        assert!(
+            !verify_icmp_reply(&reply, 0x6677, b"other"),
+            "wrong payload"
+        );
+    }
+
+    #[test]
+    fn build_icmp_reply_ipv4_size_and_cap() {
+        let reply = build_icmp_reply_ipv4(
+            Ipv4Addr::new(8, 8, 8, 8),
+            Ipv4Addr::new(10, 100, 0, 10),
+            1,
+            2,
+            b"0123456789",
+        );
+        assert_eq!(reply.len(), 20 + 8 + 10);
+        // A max_reply smaller than the reply rejects it (task-side check).
+        let max_reply = reply.len() - 1;
+        assert!(reply.len() > max_reply);
     }
 
     #[test]

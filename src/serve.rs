@@ -301,6 +301,11 @@ pub async fn run_on_managed(
         cfg.raw.network.client_to_client,
         cfg.raw.network.mru.min(4089),
     );
+    // Resolve external ICMP Echo availability BEFORE starting the TLS reload
+    // monitor, so an `enabled`-mode startup failure leaves no monitor task or
+    // probe socket behind (AGENTS.md §6.4, R08d-1).
+    let icmp_on = resolve_icmp_echo(&cfg)?;
+    cfg.icmp_echo_enabled = icmp_on;
     let reloader = spawn_reloader(
         store.clone(),
         cfg.cert_file.clone(),
@@ -308,9 +313,6 @@ pub async fn run_on_managed(
         cfg.raw.tls.server_name.clone(),
         Duration::from_secs(cfg.raw.tls.reload_interval_sec),
     );
-    // Resolve external ICMP Echo availability once at startup (AGENTS.md §6.4).
-    let icmp_on = resolve_icmp_echo(&cfg)?;
-    cfg.icmp_echo_enabled = icmp_on;
     let (stop_tx, stop_rx) = watch::channel(false);
     let supervisor = tokio::spawn(supervisor(
         JoinSet::new(),
@@ -640,6 +642,7 @@ async fn run_session(
         max_pending: cfg.raw.limits.max_icmp_pending_per_client,
         rate: cfg.raw.limits.icmp_echo_rate_per_client,
         timeout: Duration::from_secs(cfg.raw.limits.icmp_echo_timeout_sec.max(1)),
+        max_reply: mru.peer_recv_mru.min(crate::router::SSTP_MAX_IPV4),
     };
     let mut nat = if cfg.raw.network.external_access {
         Some(crate::usernet::spawn(
@@ -764,15 +767,20 @@ async fn run_session(
                                         if gate.network_ready() {
                                             if let Some(nat) = &nat {
                                                 if acl.is_external_allowed(dst) {
-                                                    // External ICMP Echo Request:
-                                                    // hand to the Ping Socket relay
-                                                    // (never to the TCP/UDP NAT).
-                                                    if nat.icmp_enabled() {
-                                                        if let Some((ident, seq, payload)) =
-                                                            parse_icmp_echo_request(&ipv4)
-                                                        {
-                                                            let req =
-                                                                crate::usernet::IcmpEchoRequest {
+                                                    // ICMP takes a dedicated path:
+                                                    // an Echo Request goes to the
+                                                    // Ping Socket relay; any other
+                                                    // or invalid ICMP is dropped and
+                                                    // MUST NOT fall through to the
+                                                    // TCP/UDP NAT.
+                                                    if is_icmpv4_packet(&ipv4) {
+                                                        if nat.icmp_enabled() {
+                                                            if let Some((
+                                                                ident, seq, payload,
+                                                            )) = parse_icmp_echo_request(
+                                                                &ipv4
+                                                            ) {
+                                                                let req = crate::usernet::IcmpEchoRequest {
                                                                     session_id: sid,
                                                                     client_ip: ip,
                                                                     dst,
@@ -780,15 +788,16 @@ async fn run_session(
                                                                     seq,
                                                                     payload,
                                                                 };
-                                                            if let Err(e) =
-                                                                nat.inject_icmp_echo(req)
-                                                            {
-                                                                tracing::debug!(
-                                                                    "icmp echo: {e}"
-                                                                );
+                                                                if let Err(e) =
+                                                                    nat.inject_icmp_echo(req)
+                                                                {
+                                                                    tracing::debug!(
+                                                                        "icmp echo: {e}"
+                                                                    );
+                                                                }
                                                             }
-                                                            continue;
                                                         }
+                                                        continue;
                                                     }
                                                     if let Err(e) = nat.inject(ipv4) {
                                                         tracing::debug!("nat inject: {e}");
@@ -1942,16 +1951,29 @@ async fn ipcp_negotiate(
     Ok(())
 }
 
-/// Parse an IPv4 ICMPv4 Echo Request (type 8, code 0) into (ident, seq, payload).
-/// Returns `None` for anything that is not a well-formed Echo Request.
+/// Whether `ipv4` is an IPv4 packet carrying ICMP (protocol 1).
+pub(crate) fn is_icmpv4_packet(ipv4: &[u8]) -> bool {
+    use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet};
+    match Ipv4Packet::new_checked(ipv4) {
+        Ok(ip) => ip.next_header() == IpProtocol::Icmp,
+        Err(_) => false,
+    }
+}
+
+/// Parse a well-formed IPv4 ICMPv4 Echo Request (type 8, code 0) into
+/// (ident, seq, payload). Verifies the ICMP checksum. Returns `None` for
+/// non-ICMP, non-Echo, bad code, bad length, or bad checksum.
 pub(crate) fn parse_icmp_echo_request(ipv4: &[u8]) -> Option<(u16, u16, Vec<u8>)> {
-    use netstack_smoltcp::smoltcp::wire::{Icmpv4Message, Icmpv4Packet, Ipv4Packet};
+    use netstack_smoltcp::smoltcp::wire::{Icmpv4Message, Icmpv4Packet, IpProtocol, Ipv4Packet};
     let ip = Ipv4Packet::new_checked(ipv4).ok()?;
-    if ip.next_header() != netstack_smoltcp::smoltcp::wire::IpProtocol::Icmp {
+    if ip.next_header() != IpProtocol::Icmp {
         return None;
     }
     let ic = Icmpv4Packet::new_checked(ip.payload()).ok()?;
     if ic.msg_type() != Icmpv4Message::EchoRequest || ic.msg_code() != 0 {
+        return None;
+    }
+    if !ic.verify_checksum() {
         return None;
     }
     Some((ic.echo_ident(), ic.echo_seq_no(), ic.data().to_vec()))

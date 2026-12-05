@@ -142,14 +142,24 @@ async fn auto_mode_external_icmp_no_pseudo_reply_session_alive() {
         Err(e) => panic!("auto mode should start even without Ping Socket: {e}"),
     };
     let (mut tls, ip) = handshake(&env, "alice", "clientPass").await;
-    // External ICMP Echo Request: no real reply is available, so the server
-    // MUST NOT fabricate a success reply.
+    // Probe: in a Ping-Socket-capable environment a real reply may arrive; only
+    // assert "no pseudo-success" when the relay is actually disabled.
+    let ping_ok = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::ICMPV4),
+    )
+    .is_ok();
     let req = icmp_echo_request(ip, Ipv4Addr::new(8, 8, 8, 8), 0x1111, 0x2222, b"ping");
     common::send_data(&mut tls, &ppp(0x0021, &req)).await;
-    assert!(
-        common::try_read_ppp(&mut tls, 2).await.is_none(),
-        "no pseudo-success Echo Reply must be produced"
-    );
+    if !ping_ok {
+        assert!(
+            common::try_read_ppp(&mut tls, 2).await.is_none(),
+            "no pseudo-success Echo Reply must be produced"
+        );
+    } else {
+        let _ = common::try_read_ppp(&mut tls, 2).await;
+    }
     // The session is still alive (LCP Echo answered).
     lcp_echo_alive(&mut tls).await;
     drop(tls);
@@ -213,6 +223,33 @@ async fn bad_checksum_external_icmp_no_reply() {
     common::send_data(&mut tls, &ppp(0x0021, &req)).await;
     assert!(common::try_read_ppp(&mut tls, 2).await.is_none());
     lcp_echo_alive(&mut tls).await;
+    drop(tls);
+    handle.shutdown().await;
+    cleanup(&env.dir);
+}
+
+#[tokio::test]
+async fn auto_mode_internal_router_ping_works() {
+    // Internal IP ping (client -> virtual router) must work regardless of the
+    // external Ping Socket availability; NOT evidence from LCP Echo.
+    let (env, handle) = setup("auto", true).await.expect("starts");
+    let (mut tls, ip) = handshake(&env, "alice", "clientPass").await;
+    let server_ip = Ipv4Addr::new(10, 100, 0, 1);
+    let req = icmp_echo_request(ip, server_ip, 0x2222, 0x3333, b"internal");
+    common::send_data(&mut tls, &ppp(0x0021, &req)).await;
+    let (proto, pl) = common::try_read_ppp(&mut tls, 3)
+        .await
+        .expect("internal router echo reply");
+    assert_eq!(proto, 0x0021);
+    use netstack_smoltcp::smoltcp::wire::{Icmpv4Message, Icmpv4Packet, Ipv4Packet};
+    let ipv4 = Ipv4Packet::new_checked(&pl).unwrap();
+    assert_eq!(ipv4.src_addr(), server_ip);
+    assert_eq!(ipv4.dst_addr(), ip);
+    let ic = Icmpv4Packet::new_checked(ipv4.payload()).unwrap();
+    assert_eq!(ic.msg_type(), Icmpv4Message::EchoReply);
+    assert_eq!(ic.echo_ident(), 0x2222);
+    assert_eq!(ic.echo_seq_no(), 0x3333);
+    assert_eq!(ic.data(), b"internal");
     drop(tls);
     handle.shutdown().await;
     cleanup(&env.dir);

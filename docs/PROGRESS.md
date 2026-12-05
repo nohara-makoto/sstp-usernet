@@ -4,9 +4,9 @@
 > 引き継ぎを想定し、フェーズごとに更新する。秘密情報（本番パスワード、NTハッシュ、
 > 秘密鍵）は絶対に記録しない。
 
-- 最終更新：2026-12-05（R08d）
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a・R08c-2a-1・R08d 完了、Phase 5a BLOCKED、残: Phase5/6・T09 全条件）**
-- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。R08d で外部 ICMP Echo を実装（実疎通は BLOCKED）。**次は R08d（外部 ICMP Echo）・Phase 5（独立SSTPクライアント接続試験）**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R08d。
+- 最終更新：2026-12-05（R08d-1）
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a・R08c-2a-1・R08d・R08d-1 完了、Phase 5a BLOCKED、残: Phase5/6・T09 全条件）**
+- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。R08d で外部 ICMP Echo を実装（実疎通は BLOCKED）。**次は R08d（外部 ICMP Echo）・Phase 5（独立SSTPクライアント接続試験）**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R08d-1。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -521,6 +521,17 @@ Phase 1の限界（次段階で解消）：
 - **BLOCKED**: 本環境は Ping Socket 不可（`ping_group_range` 空）のため、実外部 Echo Reply の取得（T13/T17 の許可側）は BLOCKED。モック試験と実 OS ソケット試験を区別。実応答が無い場合は成功応答を返さないことを確認。
 - 実測: host `cargo test` ok（lib 119 + icmp_echo 5 + 他）、musl `cargo test` ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,396,672 bytes sha256 f9fa9130…18c、phase0 11/11・phase1 3/3、fault-injection 6件 PASS。
 - **PENDING**: Phase 5/6（独立クライアント・Windows 実機, BLOCKED）、T13/T17 実疎通、T09 のタスク数直接計測・ライタ書込停止の直接試験。
+
+### 4ak. R08d-1 外部ICMP Echo 独立レビュー反映（2026-12-05）
+
+- **RFC/AGENTS確認**: RFC 792（ICMPv4 Echo/Reply・チェックサム）、RFC 1661 §4.6、AGENTS §6.4、Linux ping socket（kernel が Identifier 再割当・受信時 ICMP チェックサム検証）。
+- **ICMP 検証（`serve::parse_icmp_echo_request`）**: ICMP チェックサム（`verify_checksum`）を必須検証。非 ICMP・非 Echo・code≠0・不正長・不正チェックサムは `None`。`is_icmpv4_packet` で ICMP 判定し、`run_session` の `Route::External` で ICMP は専用経路（Echo Request は中継、それ以外/不正 ICMP は破棄）とし、**TCP/UDP NAT へフォールスルーさせない**。内部ルーター宛て Echo（dst=server_ip, code 0）は Router がローカル応答。
+- **応答照合と MRU**: 外部 Sequence は中継が要求毎に採番（`next_ext_seq`、VPN 側 seq と区別）。受信 Reply は接続済みソケット（送信元フィルタ）＋`verify_icmp_reply`（type 0・code 0・seq=ext_seq・payload 一致）で照合。Identifier は Reply の ICMP ヘッダから取得（kernel 割当）。チェックサムは kernel が受信時検証（送信要求側は自前検証）。ICMP Reply 生成時は `max_reply=min(peer_recv_mru, SSTP_MAX_IPV4)` を適用。実応答なしの擬似成功は禁止。
+- **要求寿命と停止**: 受理時（relay 受信時）に絶対期限 `deadline=now+timeout` を設定し、送信・受信とも `timeout_at(deadline,...)` で期限超過しない。PPP 応答キューは `try_send`（満杯時は非ブロッキング破棄）。ソケット生成前・配送前に stop 確認。正常応答・期限切れ・切断・キャンセルでタスク終了（`abort_and_join`）。既存 `Usernet` 所有構造を維持。
+- **起動時資源管理**: `resolve_icmp_echo` を TLS リロード監視タスクの起動前に実行（`enabled` 起動失敗時に監視タスク・probe ソケットを残さない）。設定に有限範囲検証（`max_icmp_pending_per_client<=1024`、`icmp_echo_rate_per_client 1..=1000`、`icmp_echo_timeout_sec 1..=60`）。
+- **試験**: `usernet` 単体8件（`parse_icmp_echo_request_rejects_bad_checksum`, `parse_icmp_echo_request_rejects_reply_type`, `verify_icmp_reply_matching`, `build_icmp_reply_ipv4_size_and_cap`, `parse_icmp_echo_request_roundtrip`, `parse_icmp_echo_request_rejects_non_echo`, `build_icmp_reply_ipv4_layout`, `acl_blocks_loopback`）。`tests/icmp_echo.rs` 6件（auto/disabled/enabled/external_access=false/bad checksum/internal router ping）。auto 試験は Ping Socket 利用可能環境で誤失敗しないよう probe 分岐。実 Ping Socket 応答の照合・レート/同時/timeout/queue/stop は純粋検証関数＋構造で担保（実 NIC は BLOCKED）。
+- 実測: host `cargo test` ok（lib 119 + icmp_echo 6 + 他）、musl `cargo test` ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,400,768 bytes sha256 6c663a90…455、phase0 11/11・phase1 3/3、fault-injection 6件 PASS。
+- **PENDING/BLOCKED**: T13/T17 実外部疎通（Ping Socket 不可）、Phase 5/6（独立クライアント・Windows 実機）、T09 のタスク数直接計測・ライタ書込停止の直接試験。
 
 ## 5. 未検証・BLOCKED
 
