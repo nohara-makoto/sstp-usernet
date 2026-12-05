@@ -385,9 +385,7 @@ impl Usernet {
         }
         self.inject
             .try_send(ipv4)
-            .map_err(|_| "nat closed/full".to_string())?;
-        tracing::debug!("usernet: injected IPv4 datagram");
-        Ok(())
+            .map_err(|_| "nat closed/full".to_string())
     }
 
     /// A receiver that resolves when a base NAT task ends unexpectedly (fatal).
@@ -885,10 +883,8 @@ async fn udp_flow_task(
             d = wrx.recv() => match d {
                 Some(payload) => {
                     if sock.send(&payload).await.is_err() {
-                        tracing::debug!("udp flow: external send failed");
                         break;
                     }
-                    tracing::debug!(len = payload.len(), "udp flow: sent to external");
                     last = Instant::now();
                     if panic_after_send {
                         panic!("fault-injection: udp flow panic after send");
@@ -900,7 +896,6 @@ async fn udp_flow_task(
                 // Deliver only datagrams that fit (not truncated). A larger
                 // reply is dropped, never forwarded as a truncated datagram.
                 Ok(n) if n <= payload_max => {
-                    tracing::debug!(n, "udp flow: received from external");
                     match wtx.try_send((buf[..n].to_vec(), dst, src)) {
                         Ok(()) => { last = Instant::now(); }
                         // Full response queue: drop only this reply, keep the

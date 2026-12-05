@@ -897,12 +897,10 @@ async fn run_session(
                 next_hello = tokio::time::Instant::now() + hello_interval;
                 match frame {
                     Frame::Data(data) => {
-                        tracing::info!(len = data.len(), "run_session: data frame");
                         let (proto, payload) = match crate::ppp::split(&data) {
                             Ok(v) => v,
                             Err(_) => continue,
                         };
-                        tracing::info!(proto, "run_session: data proto");
                         match proto {
                             crate::ppp::PROTO_IPV4 => {
                                 // Input boundary: refuse new IPv4 input once the
@@ -916,14 +914,9 @@ async fn run_session(
                                 // Only External may reach the NAT, only if the
                                 // egress ACL also permits it and we are ready.
                                 match router.route(sid, &data) {
-                                    crate::router::Route::Internal => {
-                                        tracing::info!("route: internal");
-                                    }
-                                    crate::router::Route::Dropped => {
-                                        tracing::info!("route: dropped");
-                                    }
+                                    crate::router::Route::Internal
+                                    | crate::router::Route::Dropped => {}
                                     crate::router::Route::External { dst, ipv4 } => {
-                                        tracing::info!(%dst, "route: external");
                                         if gate.network_ready() {
                                             if let Some(nat) = &nat {
                                                 if acl.is_external_allowed(dst) {
@@ -1670,7 +1663,6 @@ async fn lcp_negotiate(
             Err(()) => {
                 // Restart timer expired: retransmit our Configure-Request.
                 retries += 1;
-                tracing::debug!(retries, "LCP: restart timeout, resending ConfReq");
                 if retries > max_configure {
                     return Err("LCP restart timer expired".into());
                 }
@@ -1682,7 +1674,6 @@ async fn lcp_negotiate(
             Ok(Ok(d)) => d,
         };
         let (proto, payload) = p::split(&d)?;
-        tracing::debug!(proto, "LCP: received frame proto");
         if proto != p::PROTO_LCP {
             // Unsupported network protocol during LCP: Protocol-Reject it.
             if proto == p::PROTO_CCP || proto == p::PROTO_IPV6CP {
@@ -1700,12 +1691,6 @@ async fn lcp_negotiate(
             continue;
         }
         let l = p::parse_lcp(payload)?;
-        tracing::debug!(
-            code = l.code,
-            id = l.id,
-            data_len = l.data.len(),
-            "LCP: received"
-        );
         match l.code {
             c if c == p::LcpCode::ConfigureRequest as u8 => {
                 let copts = p::parse_options(&l.data)?;
