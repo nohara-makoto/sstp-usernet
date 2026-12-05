@@ -88,6 +88,9 @@ jobs:
       - name: Connect independent client and verify data path
         run: |
           set -e
+          echo "=== direct internet check (before VPN, via eth0) ==="
+          python3 -c "import socket; s=socket.socket(2,2); s.settimeout(5); s.sendto(bytes([0,1,0,0,0,0,0,0,0,0,0,0]),('1.1.1.1',53)); print('direct UDP reply', s.recvfrom(512)[1])" || echo "direct UDP FAIL"
+          python3 -c "import socket; t=socket.create_connection(('1.1.1.1',443),5); print('direct TCP ok'); t.close()" || echo "direct TCP FAIL"
           printf 'openssl_conf = openssl_init\n[openssl_init]\nssl_conf = ssl_sect\n[ssl_sect]\nsystem_default = system_default_sect\n[system_default_sect]\nMinProtocol = TLSv1.2\nMaxProtocol = TLSv1.2\n' > /tmp/tls12.cnf
           sudo env OPENSSL_CONF=/tmp/tls12.cnf sstpc --ca-cert /tmp/cfg/test-ca.pem --user alice --password clientPass \
             --ipparam sstpc --tls-ext --log-stderr --log-level debug \
