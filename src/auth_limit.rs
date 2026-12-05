@@ -99,9 +99,14 @@ impl AuthLimiter {
             if us.pending > 0 {
                 return true;
             }
-            let lockout_expired = us.lockout_until.map(|lu| now >= lu).unwrap_or(false);
+            // Never reclaim an entry that is still in a VALID lockout period,
+            // even if its failure window has elapsed.
+            let in_lockout = us.lockout_until.map(|lu| now < lu).unwrap_or(false);
+            if in_lockout {
+                return true;
+            }
             let window_expired = now.duration_since(us.window_start) > self.lockout;
-            !lockout_expired && !window_expired
+            !window_expired
         });
         if now.duration_since(g.global_window) > self.lockout {
             g.global_failures = 0;
@@ -309,6 +314,27 @@ mod tests {
         assert!(
             l.try_begin("fresh").is_some(),
             "global window recovers after expiry"
+        );
+    }
+
+    #[test]
+    fn valid_lockout_not_reclaimed_by_window_expiry() {
+        // max_attempts=2, lockout=500ms. The 2nd failure at ~t0+300ms sets
+        // lockout_until = t0+800ms, while the failure window (t0+500ms) ends
+        // earlier. A sweep at ~t0+600ms must NOT reclaim the still-locked entry.
+        let l = AuthLimiter::new(2, Duration::from_millis(500), 1000, 1024);
+        l.try_begin("a").unwrap().failure(); // t0, failures 1
+        std::thread::sleep(Duration::from_millis(300));
+        l.try_begin("a").unwrap().failure(); // t0+300, failures 2 -> lockout
+        std::thread::sleep(Duration::from_millis(300)); // ~t0+600: window done, lockout valid
+        assert!(
+            l.try_begin("a").is_none(),
+            "a valid lockout must not be reclaimed by window expiry"
+        );
+        std::thread::sleep(Duration::from_millis(300)); // ~t0+900: lockout expired
+        assert!(
+            l.try_begin("a").is_some(),
+            "after lockout expiry the entry is reclaimed"
         );
     }
 

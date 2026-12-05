@@ -1106,7 +1106,10 @@ async fn ppp_negotiate(
     let mut nt_response = [0u8; 24];
     nt_response.copy_from_slice(&cr.value[24..48]);
     let challenge = crate::mschapv2::challenge_hash(&peer_challenge, &server_challenge, &username);
-    let verified = known && crate::mschapv2::verify_nt_response(&nt_hash, &challenge, &nt_response);
+    // ALWAYS run the crypto (no short-circuit) so unknown/disabled users take
+    // the same time as a wrong password.
+    let crypto_ok = crate::mschapv2::verify_nt_response(&nt_hash, &challenge, &nt_response);
+    let verified = known && crypto_ok;
     if !verified {
         guard.failure();
         // Uniform MS-CHAPv2 Failure (E=691, retry allowed) for wrong password or
