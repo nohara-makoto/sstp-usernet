@@ -914,9 +914,14 @@ async fn run_session(
                                 // Only External may reach the NAT, only if the
                                 // egress ACL also permits it and we are ready.
                                 match router.route(sid, &data) {
-                                    crate::router::Route::Internal
-                                    | crate::router::Route::Dropped => {}
+                                    crate::router::Route::Internal => {
+                                        tracing::debug!("route: internal");
+                                    }
+                                    crate::router::Route::Dropped => {
+                                        tracing::debug!("route: dropped");
+                                    }
                                     crate::router::Route::External { dst, ipv4 } => {
+                                        tracing::debug!(%dst, "route: external");
                                         if gate.network_ready() {
                                             if let Some(nat) = &nat {
                                                 if acl.is_external_allowed(dst) {
