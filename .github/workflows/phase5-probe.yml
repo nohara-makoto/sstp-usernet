@@ -110,7 +110,7 @@ jobs:
           echo "--- ip route ---"; ip route || true
           echo "--- sstpc.log ---"; cat /tmp/sstpc.log || true
           echo "--- pppd.log ---"; cat /tmp/pppd.log || true
-          echo "--- server log ---"; docker logs sstp-ci || true
+          echo "--- server log (filtered) ---"; docker logs sstp-ci 2>&1 | grep -aE 'route:|usernet:|udp flow|run_session|LCP:' | tail -40 || true
           if [ "$ok" != 1 ]; then
             echo "FAIL: ppp0 has no IPv4 (IPCP did not complete)"
             exit 1
