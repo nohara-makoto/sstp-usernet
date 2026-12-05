@@ -62,7 +62,9 @@ jobs:
             echo "yes"
           } | script -qec "./target/x86_64-unknown-linux-musl/release/sstp-usernet init --output-dir /tmp/cfg" /dev/null
           # Add a second user (bob) for the two-client internal test.
-          printf 'clientPass2\nclientPass2\n' | script -qec "./target/x86_64-unknown-linux-musl/release/sstp-usernet hash-password --user bob" /dev/null > /tmp/bob.toml
+          # `script` also captures the prompts, so extract only the TOML fragment.
+          printf 'clientPass2\nclientPass2\n' | script -qec "./target/x86_64-unknown-linux-musl/release/sstp-usernet hash-password --user bob" /dev/null > /tmp/bob.raw
+          sed -n '/^\[users\.bob\]/,$p' /tmp/bob.raw | tr -d '\r' > /tmp/bob.toml
           cat /tmp/bob.toml >> /tmp/cfg/users.toml
           openssl x509 -inform DER -in /tmp/cfg/test-ca.crt -out /tmp/cfg/test-ca.pem
           chmod 755 /tmp/cfg; chmod 644 /tmp/cfg/*
