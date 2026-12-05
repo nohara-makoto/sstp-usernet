@@ -4,6 +4,8 @@
 //!
 //! Contract: read_ppp() returns the IPv4 packet (PPP protocol already stripped).
 
+mod common;
+
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -440,10 +442,7 @@ fn ipv4_tcp(src: Ipv4Addr, dst: Ipv4Addr, ttl: u8, payload: &[u8]) -> Vec<u8> {
 
 #[tokio::test]
 async fn external_udp_and_tcp_via_sstp() {
-    let bind_ip: Ipv4Addr = std::env::var("SSTP_TEST_EGRESS_IP")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(Ipv4Addr::new(192, 168, 3, 230));
+    let bind_ip: Ipv4Addr = common::egress_ipv4();
     let cidr = format!("{bind_ip}/32");
     let env = setup(true, &[cidr.as_str()]).await;
     let (mut alice, ip_a) = handshake(&env, "alice", "clientPass").await;
@@ -530,10 +529,7 @@ fn ipv4_udp_ext(src: Ipv4Addr, dst: Ipv4Addr, dport: u16, ttl: u8, payload: &[u8
 #[tokio::test]
 async fn external_tcp_via_sstp() {
     use netstack_smoltcp::smoltcp::wire::TcpPacket;
-    let bind_ip: Ipv4Addr = std::env::var("SSTP_TEST_EGRESS_IP")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(Ipv4Addr::new(192, 168, 3, 230));
+    let bind_ip: Ipv4Addr = common::egress_ipv4();
     let cidr = format!("{bind_ip}/32");
     let env = setup(false, &[cidr.as_str()]).await;
     let (mut alice, ip_a) = handshake(&env, "alice", "clientPass").await;
@@ -686,10 +682,7 @@ async fn loopback_destination_creates_no_socket() {
 #[tokio::test]
 async fn denied_invalid_and_disabled_external_create_no_socket() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let bind_ip: Ipv4Addr = std::env::var("SSTP_TEST_EGRESS_IP")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(Ipv4Addr::new(192, 168, 3, 230));
+    let bind_ip: Ipv4Addr = common::egress_ipv4();
     let payload = b"should-not-escape";
 
     // Case A: external_access = false, ACL would allow the IP via /32.

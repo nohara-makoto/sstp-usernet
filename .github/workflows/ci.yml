@@ -1,0 +1,163 @@
+name: CI
+
+# Full regression + final musl static build + non-privileged container smoke.
+#
+# The development VPS is a ~1 GiB / 2-core box, so heavy compilation, the full
+# test matrix and the final static-link verification run here (GitHub-hosted
+# runners) instead of locally. Nothing in this workflow weakens the test
+# requirements or the security invariants from AGENDA.md / AGENTS.md.
+#
+# No secrets, API keys or tokens are stored or printed. The non-privileged
+# container job never adds capabilities and never changes sysctl; the external
+# ICMP degradation (icmp_echo = auto) is exercised by the normal test suite.
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # Bounded parallelism keeps peak memory reasonable on smaller runners.
+  CARGO_BUILD_JOBS: "2"
+  RUST_TEST_THREADS: "2"
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: |
+          rustup show
+          rustup component add rustfmt clippy
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+
+  clippy:
+    name: clippy (default + fault-injection)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: |
+          rustup show
+          rustup component add rustfmt clippy
+      - name: clippy default
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: clippy fault-injection
+        run: cargo clippy --locked --all-targets --features fault-injection -- -D warnings
+
+  test-host:
+    name: tests (host / gnu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show
+      - name: Resolve non-loopback egress IPv4
+        # Tests auto-detect this too, but set it explicitly for reproducibility.
+        run: |
+          IP="$(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | head -n1)"
+          test -n "$IP"
+          echo "SSTP_TEST_EGRESS_IP=$IP" >> "$GITHUB_ENV"
+          echo "using SSTP_TEST_EGRESS_IP=$IP"
+      - name: cargo test
+        run: cargo test --locked
+
+  test-musl:
+    name: tests (musl)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup show
+          rustup target add x86_64-unknown-linux-musl
+      - name: Resolve non-loopback egress IPv4
+        run: |
+          IP="$(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | head -n1)"
+          test -n "$IP"
+          echo "SSTP_TEST_EGRESS_IP=$IP" >> "$GITHUB_ENV"
+      - name: cargo test (musl)
+        run: cargo test --locked --target x86_64-unknown-linux-musl
+
+  fault-injection:
+    name: fault-injection (single-threaded)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show
+      - name: Resolve non-loopback egress IPv4
+        run: |
+          IP="$(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | head -n1)"
+          test -n "$IP"
+          echo "SSTP_TEST_EGRESS_IP=$IP" >> "$GITHUB_ENV"
+      - name: cargo test --features fault-injection
+        run: |
+          cargo test --locked --features fault-injection \
+            --test fault_injection -- --test-threads=1
+
+  release-musl:
+    name: release musl static build + verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup show
+          rustup target add x86_64-unknown-linux-musl
+      - name: Build release (musl static)
+        run: cargo build --locked --release --target x86_64-unknown-linux-musl
+      - name: Verify static link + hash + PoC
+        run: |
+          BIN=target/x86_64-unknown-linux-musl/release/sstp-usernet
+          test -x "$BIN"
+          if readelf -lW "$BIN" | grep -q INTERP; then
+            echo "FAIL: PT_INTERP present (not fully static)"; exit 1
+          fi
+          if readelf -dW "$BIN" | grep -q NEEDED; then
+            echo "FAIL: DT_NEEDED present (dynamic dependency)"; exit 1
+          fi
+          file "$BIN"
+          ldd "$BIN" || true
+          sha256sum "$BIN"
+          "$BIN" phase0-selftest
+          "$BIN" phase1-poc
+      - name: Upload static binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: sstp-usernet-musl
+          path: target/x86_64-unknown-linux-musl/release/sstp-usernet
+          if-no-files-found: error
+
+  container:
+    name: non-privileged scratch container
+    runs-on: ubuntu-latest
+    needs: release-musl
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download static binary
+        uses: actions/download-artifact@v4
+        with:
+          name: sstp-usernet-musl
+          path: dist
+      - name: Build scratch image
+        run: docker build -t sstp-usernet:ci .
+      - name: Run as non-root, all caps dropped, read-only rootfs
+        run: |
+          set -e
+          docker run --rm --cap-drop=ALL \
+            --security-opt=no-new-privileges --read-only \
+            sstp-usernet:ci --version
+          docker run --rm --cap-drop=ALL \
+            --security-opt=no-new-privileges --read-only \
+            sstp-usernet:ci phase0-selftest

@@ -19,10 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 fn egress_ip() -> Ipv4Addr {
-    std::env::var("SSTP_TEST_EGRESS_IP")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(Ipv4Addr::new(192, 168, 3, 230))
+    common::egress_ipv4()
 }
 
 /// OS TCP echo server counting total accepts and currently-active connections.

@@ -4,7 +4,7 @@
 > 引き継ぎを想定し、フェーズごとに更新する。秘密情報（本番パスワード、NTハッシュ、
 > 秘密鍵）は絶対に記録しない。
 
-- 最終更新：2026-12-05（Phase 7a-3b-1 完了：CLI安全性の限定残修正）
+- 最終更新：2026-12-05（新VPS移行：egress自動検出・musl設定をリポジトリ管理・CI構成提示。Phase 7a-3c の CI 構築は**未実施**）
 - 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1/1a/1b・R08c-2・R08c-2a・R08c-2a-1・R08d/R08d-1/R08d-1a・Phase 7a-3b-1 完了、Phase 5a BLOCKED、残: Phase7a-3c・Phase5/6・T09 全条件）**
 - 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b・R08c-2 完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。R08c-2 で認証試行制限・未認証接続数制限・TLS 世代管理を実装。R08c-2a でハンドシェイク期限の分離・AuthLimiter・per-session MRU・TLS 試験を修正。R08c-2a-1 で未知ユーザーの短絡評価と sweep を修正。Phase 5a で独立クライアント実接続を試行（BLOCKED, docs/PHASE5.md）。R08d で外部 ICMP Echo を実装（実疎通は BLOCKED）。**Phase 7a-3b-1（CLI安全性の限定残修正）完了。次は Phase 7a-3c**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは cc39e04（Phase 7a-3b-1）以降の docs コミット。開発環境は新VPSへ移行済み（詳細・新環境の値は `docs/HANDOFF.md` §6.1。旧環境の IP・パス・Ping Socket 可否を新環境へ引き継がない）。
 - 対象：`AGENTS.md` v0.1（第5版）
@@ -706,3 +706,12 @@ musl release static（no DT_NEEDED）で phase0 11/11・phase1 3/3。
 4. `init` 対話 CLI（`src/init.rs`）：既定値、1ユーザー生成、test/existing 証明書、上書き防止、
    最小権限（T22〜T26）。
 5. `check-config`（T20）。`docs/TEST_MATRIX.md` の T04/T12/T20/T22〜T31 を実装・試験。
+
+### 4ay. 新VPS移行・egress自動検出・musl設定・CI構成（2026-12-05）
+
+- **環境差分（実測）**: Ubuntu 24.04.5 / カーネル7.0 / 2コア / ~952MiB RAM / 2GiB swap / 空き22GiB / Rust 1.100.1（固定）/ musl導入済・musl-gccあり / Ping Socket不可（`ping_group_range`空）/ 非ループバックIPv4 192.168.0.158（ens3）/ docker・podmanなし / `gh`認証済（workflow scope）/ origin=GitHub private、localは `a795312` に同期。
+- **egress解決（`tests/common/mod.rs::egress_ipv4()`）**: 旧ハードコード `192.168.3.230` を排除。`SSTP_TEST_EGRESS_IP` 明示（妥当性＋bind検証、不正はハードエラー）→ 未設定時は非ループバック主IPv4をUDP connect（TEST-NET-3宛、無送信）で自動検出。不能時は panic（スキップしない）。8ファイルのローカル `egress_ip()` を委譲、`usernet_integration.rs` に `mod common;` 追加＋3箇所置換。
+- **musl設定（`/.cargo/config.toml`）**: `linker=musl-gcc`、`CC/AR_x86_64_unknown_linux_musl` をコミット。新規チェックアウトで再現可能、hostビルド無影響。
+- **CI構成（`/.github/workflows/ci.yml`, `/Dockerfile`, `/.dockerignore`）**: fmt / clippy(default+feature) / test-host / test-musl / fault-injection(単一スレッド) / release-musl(readelf PT_INTERP・DT_NEEDED無/file/ldd/sha256/phase0・phase1) / container(scratch・非root・全Cap剥奪・読取専用)。`CARGO_BUILD_JOBS=2`/`RUST_TEST_THREADS=2`。秘密情報はCIに設定しない。Ping Socketは`auto`縮退維持、sysctl変更・Capability追加不要。
+- **実測**: `cargo test --locked --no-run` exit 0（0 warnings/0 errors）、`cargo fmt --all -- --check` clean、`external_udp_and_tcp_via_sstp` PASS（自動検出で外部中継成功）。
+- **状態**: host ビルド/試験（1件）は **PASS**。CI・全回帰・musl最終ビルド・非特権コンテナ試験は **未実施**（CI実行は次回以降）。Ping Socket実疎通・Windows実機・ローカルコンテナは **BLOCKED**。低メモリを理由に仕様・安全性・試験を緩和していない。

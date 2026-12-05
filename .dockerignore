@@ -1,0 +1,12 @@
+# Keep the Docker build context small and free of secrets/build artifacts.
+# The runtime image only needs ./dist/sstp-usernet (provided by CI).
+.git
+target
+config
+vpn-config
+setup-output
+*.pem
+*.key
+*.crt
+*.rs.bk
+Cargo.lock.orig

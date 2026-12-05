@@ -1,0 +1,17 @@
+# Repo-managed build configuration for reproducible musl static builds.
+#
+# The x86_64-unknown-linux-musl target must link with musl-gcc (not the host
+# gcc) so the produced binary is fully static (no PT_INTERP / DT_NEEDED).
+# aws-lc-sys (rustls's crypto backend) compiles C via the `cc` crate, which
+# honours the target-specific CC_<target>/AR_<target> variables below.
+#
+# These settings apply only when building for the musl target; host (gnu)
+# builds are unaffected. They are committed so a fresh checkout (new VPS, CI,
+# container) reproduces the same static binary without ad-hoc shell exports.
+
+[target.x86_64-unknown-linux-musl]
+linker = "musl-gcc"
+
+[env]
+CC_x86_64_unknown_linux_musl = "musl-gcc"
+AR_x86_64_unknown_linux_musl = "ar"

@@ -72,3 +72,21 @@
 - T13, T17（許可側）, T21, T26, T31：Windows実機・コンテナランタイム・Ping Socket許可環境が必要。
 - これらは「未検証」として記録し、依存しない作業（Phase 1〜5 のローカル試験）を継続する。
 - 未達の合格条件に依存する後続実装へは進まない（例：T13/T15 の実疎通を確認せずに外部ping完成を宣言しない）。
+
+## 環境移行・CI の判定（2026-12-05、新VPS）
+
+凡例: **PASS**（実行して合格）/ **FAIL**（実行して不合格）/ **BLOCKED**（環境で実行不可）/
+**未実施**（まだ実行していない）。
+
+| 項目 | 状態 | 根拠 / 備考 |
+| --- | --- | --- |
+| 新VPS 環境差分の把握 | **PASS** | Ubuntu 24.04 / カーネル7.0 / 2コア / ~952MiB RAM / 2GiB swap / 22GiB空き / Rust 1.100.1 / musl導入済 / Ping Socket不可（`ping_group_range`空） / 非ループバックIPv4 192.168.0.158 |
+| muslビルド設定のリポジトリ管理 | **PASS**（設定追加） | `/.cargo/config.toml`（linker=musl-gcc, CC/AR_x86_64_unknown_linux_musl）。新規チェックアウトで再現可能。 |
+| `SSTP_TEST_EGRESS_IP` の自動検出/明示/検証 | **PASS**（実装） | `tests/common/mod.rs::egress_ipv4()`。ハードコードIPを排除、不正値はハードエラー、検出不能時は panic（スキップしない）。 |
+| 新VPS での host ビルド | **PASS** | `cargo test --locked --no-run` exit 0（0 warnings / 0 errors）。全22テストターゲットのコンパイル成功。 |
+| 新VPS での host 試験（1件） | **PASS** | `external_udp_and_tcp_via_sstp`（`SSTP_TEST_EGRESS_IP` 未設定で自動検出→外部中継成功）。全回帰は低メモリのため CI へ移管（未実施）。 |
+| 新VPS での musl 静的ビルド | **未実施** | 重い最終ビルドは CI へ移管（§6b）。 |
+| GitHub Actions 構成 | **未実施** | `/.github/workflows/ci.yml` を提示（fmt/clippy×2/test-host/test-musl/fault-injection/release-musl/container）。まだ実行していない。 |
+| 非特権コンテナ試験 | **未実施**（CI）/ **BLOCKED**（ローカル） | `Dockerfile` + CI `container` ジョブを提示。ローカルは docker/podman ランタイムなし。 |
+| Ping Socket 利用不可時の縮退 | **PASS**（既存試験） / 実疎通 **BLOCKED** | `icmp_echo=auto` で外部pingのみ無効化、TCP/UDP・内部ping継続。sysctl変更・Capability追加は製品条件にしない。 |
+| 製品仕様・安全性・試験内容の緩和 | **なし**（意図的に維持） | 低メモリを理由にテストを削除・スキップ・検証省略しない。 |

@@ -28,6 +28,58 @@ use tokio_rustls::TlsConnector;
 
 pub type Client = tokio_rustls::client::TlsStream<TcpStream>;
 
+/// Resolve the non-loopback IPv4 address used by external-relay tests.
+///
+/// Resolution order (never hardcodes a host-specific address):
+/// 1. `SSTP_TEST_EGRESS_IP` when set: it must parse as IPv4 and be bindable on
+///    this host; an invalid or unbindable value is a hard error (never ignored).
+/// 2. Otherwise auto-detect the primary outbound non-loopback IPv4 via a UDP
+///    `connect()` (no packets are sent) and verify it is bindable.
+///
+/// Panics with an actionable message when no usable address exists, so tests
+/// fail loudly instead of silently skipping (no test weakening). CI always has
+/// a non-loopback address; a bare local run without one is reported as BLOCKED
+/// by the harness, not as PASS.
+pub fn egress_ipv4() -> Ipv4Addr {
+    if let Ok(raw) = std::env::var("SSTP_TEST_EGRESS_IP") {
+        let raw = raw.trim();
+        if !raw.is_empty() {
+            return match raw.parse::<Ipv4Addr>() {
+                Ok(ip) => {
+                    assert!(
+                        is_bindable(ip),
+                        "SSTP_TEST_EGRESS_IP={ip} is not bindable on this host"
+                    );
+                    ip
+                }
+                Err(_) => panic!("SSTP_TEST_EGRESS_IP={raw:?} is not a valid IPv4 address"),
+            };
+        }
+    }
+    auto_detect_egress_ipv4().unwrap_or_else(|| {
+        panic!("no usable non-loopback IPv4 found; set SSTP_TEST_EGRESS_IP=<ip>")
+    })
+}
+
+fn is_bindable(ip: Ipv4Addr) -> bool {
+    std::net::UdpSocket::bind((ip, 0)).is_ok() && std::net::TcpListener::bind((ip, 0)).is_ok()
+}
+
+fn auto_detect_egress_ipv4() -> Option<Ipv4Addr> {
+    // A UDP connect() only selects the outbound route; it transmits nothing.
+    // TEST-NET-3 (203.0.113.0/24) is reserved for documentation and never routed.
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("203.0.113.1:9").ok()?;
+    let ip = match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(v4) => v4,
+        std::net::IpAddr::V6(_) => return None,
+    };
+    if ip.is_loopback() || ip.is_unspecified() || !is_bindable(ip) {
+        return None;
+    }
+    Some(ip)
+}
+
 pub async fn read_raw(tls: &mut Client) -> (Vec<u8>, bool) {
     let mut hdr = [0u8; 4];
     tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut hdr))

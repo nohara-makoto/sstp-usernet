@@ -115,15 +115,30 @@ Windows SSTP client
 - OpenCode: **v2.4.5**
 - GitHub 認証・リポジトリ取得済み（`origin` = GitHub）
 
-**低メモリ環境の設定（済み）**:
+**低メモリ環境の設定（済み、セッション環境変数）**:
 ```
 CARGO_BUILD_JOBS=1
 CMAKE_BUILD_PARALLEL_LEVEL=1
 RUST_TEST_THREADS=1
 CARGO_PROFILE_DEV_DEBUG=0
 CARGO_PROFILE_TEST_DEBUG=0
-# musl-gcc によるターゲットリンク設定（.cargo/config.toml 等）
 ```
+
+**リポジトリ管理のビルド設定（`/.cargo/config.toml`、追加済み）**:
+- `[target.x86_64-unknown-linux-musl] linker = "musl-gcc"` と
+  `CC_x86_64_unknown_linux_musl` / `AR_x86_64_unknown_linux_musl` をコミット。
+  musl 静的リンクが新規チェックアウト（新VPS・CI・コンテナ）で再現可能。
+  host (gnu) ビルドには影響しない。
+
+**外部実通信用 IPv4 の解決（`tests/common/mod.rs::egress_ipv4()`、追加済み）**:
+- テストコードに新VPS固有のIPをハードコードしない。解決順:
+  1. `SSTP_TEST_EGRESS_IP`（明示指定）が設定されていれば、IPv4として妥当かつ
+     本ホストで bind 可能であることを検証して使用（不正値はハードエラー）。
+  2. 未設定なら非ループバックの主 outbound IPv4 を UDP `connect()`（パケットは
+     送らない、TEST-NET-3 203.0.113.1 宛）で自動検出し、bind 可能を検証。
+- 利用可能な IPv4 が無い場合は明確なメッセージで panic（テストを黙って
+  スキップしない＝弱めない）。CI は常に非ループバック IPv4 を持つ。
+  ローカルで無い場合は harness が BLOCKED として記録し、PASS とはしない。
 
 > **注意（旧環境の値を無条件に引き継がない）**: 旧環境の IP アドレス（例: 外部実通信用の `192.168.3.230`）、パス、Ping Socket 利用可否（`ping_group_range`）は新環境へ**そのまま引き継がない**。新環境で `ip -4 addr` / `cat /proc/sys/net/ipv4/ping_group_range` 等を再確認し、外部実通信試験の宛先 IP は新環境の非ループバック IPv4 を `SSTP_TEST_EGRESS_IP` に設定する。Ping Socket が使えるかは新環境で実測する。
 
@@ -135,8 +150,9 @@ CARGO_PROFILE_TEST_DEBUG=0
 - fmt: `cargo fmt --all -- --check`
 - clippy: `cargo clippy --locked --all-targets -- -D warnings`（fault-injection 併用: `--features fault-injection`）
 - 静的確認: `readelf -lW`（PT_INTERP なし）, `readelf -dW`（DT_NEEDED なし）, `sha256sum`, `file`, `ldd`
-- 外部実通信（新環境の非ループバック IPv4 を `SSTP_TEST_EGRESS_IP` に設定）:
-  `SSTP_TEST_EGRESS_IP=<新環境のIP> cargo test --locked --test usernet_integration --test tcp_flow_limit --test udp_flow_limit --test mru_mtu`
+- 外部実通信（`SSTP_TEST_EGRESS_IP` 未設定時は非ループバック IPv4 を自動検出）:
+  `cargo test --locked --test usernet_integration --test tcp_flow_limit --test udp_flow_limit --test mru_mtu`
+  明示指定する場合は `SSTP_TEST_EGRESS_IP=<非ループバックIPv4>` を前置。
 - Phase 0/1 PoC: `sstp-usernet phase0-selftest`, `sstp-usernet phase1-poc`
 - ネットワーク: 依存は `Cargo.lock` 固定。ネットが使える新環境では `--offline` を外してよいが、依存を変更して回避しない。低メモリのため並列度を上げない。
 
@@ -159,14 +175,21 @@ SSTP_TEST_EGRESS_IP=<新環境のIP> \
 - `phase0-selftest` 11/11・`phase1-poc` 3/3 PASS
 - 直近の基準 SHA: Phase 7a-3b `20830fee…fb6` / Phase 7a-3a `d664d820…5ca` / Phase 7a-2a `b61b6489…1fff`
 
-## 6b. GitHub Actions へのビルド移管方針（検討、未実装）
+## 6b. GitHub Actions ビルド移管（構成提示済み・未実施）
 
-移行先（低メモリ VPS）では **ソース編集・軽量検証・実行時試験**を主に担当し、**重いコンパイル・全回帰試験・最終 musl 静的リンク・SHA/PT_INTERP/DT_NEEDED 検証**を **GitHub Actions** へ移管することを検討する。
+移行先（低メモリ VPS）では **ソース編集・軽量検証・実行時試験**を主に担当し、**重いコンパイル・全回帰試験・最終 musl 静的リンク・静的リンク検査・非特権コンテナ試験**を **GitHub Actions** へ移管する。構成は `/.github/workflows/ci.yml` に提示済み（**未実施**: まだ CI を走らせていない）。
 
-- CI 構築は移行先での**最初の作業候補**として記録する（Phase 7a-3c の先頭候補）。
-- 今回のセッションでは CI の実装には**着手しない**。
-- CI では `cargo fmt --check` / `clippy -D warnings`（default + `--features fault-injection`）/ `cargo test`（host + musl）/ release musl ビルド / `readelf`・`sha256sum` を確認する。低メモリのためジョブ並列度を抑える。
-- 秘密情報・APIキー・トークンは CI に設定・記録しない。
+- ジョブ:
+  - `fmt`: `cargo fmt --all -- --check`
+  - `clippy`: `cargo clippy --locked --all-targets -- -D warnings`（default と `--features fault-injection` の2回）
+  - `test-host`: `cargo test --locked`（非ループバック IPv4 を `SSTP_TEST_EGRESS_IP` に明示設定）
+  - `test-musl`: `cargo test --locked --target x86_64-unknown-linux-musl`
+  - `fault-injection`: `cargo test --locked --features fault-injection --test fault_injection -- --test-threads=1`
+  - `release-musl`: release musl ビルド → `readelf`（PT_INTERP/DT_NEEDED なし）・`file`・`ldd`・`sha256sum`・`phase0-selftest`・`phase1-poc`、バイナリを artifact 保存
+  - `container`: `release-musl` の artifact を使い `FROM scratch` イメージをビルドし、`--cap-drop=ALL --security-opt=no-new-privileges --read-only` で `--version` と `phase0-selftest` を実行（非特権コンテナ試験）
+- 低メモリのため `CARGO_BUILD_JOBS=2` / `RUST_TEST_THREADS=2` で並列度を抑える。ローカル VPS の1GiB制約はテスト要件・安全性・仕様の緩和に使わない。
+- 秘密情報・APIキー・トークンは CI に設定・記録しない。Ping Socket は `icmp_echo=auto` の縮退を維持し、CI で sysctl 変更・Capability 追加を要求しない。
+- 状態: **未実施**（ワークフローは提示のみ。実行結果は次回以降に記録）。
 
 ## 7. 参照先
 
@@ -179,7 +202,7 @@ SSTP_TEST_EGRESS_IP=<新環境のIP> \
 
 各作業は合格条件を満たすまで次へ進まない。未達は PENDING/BLOCKED として `docs/TEST_MATRIX.md` に記録。T07/T09/T10 は全体を PASS に変更しない（部分PASSのまま、全条件充足時のみ更新）。
 
-1. **CI 構築（最初の候補）**: GitHub Actions で fmt/clippy/test（host+musl）/release musl 静的リンク/PT_INTERP・DT_NEEDED・SHA 検証を自動化（§6b）。低メモリ設定を CI に反映。
+1. **CI 構築**: GitHub Actions で fmt/clippy/test（host+musl）/fault-injection/release musl 静的リンク/PT_INTERP・DT_NEEDED・SHA 検証/非特権コンテナ試験を自動化（§6b、`/.github/workflows/ci.yml`）。**構成提示済み・未実施**（CI 実行結果は次回以降に記録）。低メモリ設定は CI に反映済み。
 2. **資源直接計測**: アイドル RSS、同時接続数とメモリ、TCP/UDP スループット、ICMP 中継遅延・同時要求数、異常切断後の資源回収を実測（T09 のタスク数直接計測・ライタ書込停止の直接試験を含む）。
 3. **長時間運転**: 24 時間以上の連続稼働でリーク・FD 増加・世代リーク・性能劣化がないことを確認。
 4. **TLS 運用品質残修正**: 実クライアント A/B 分離の完全版、監視の同期 I/O 影響、ログ頻度制限の運用実証。
@@ -203,7 +226,7 @@ SSTP_TEST_EGRESS_IP=<新環境のIP> \
 ## 10. 環境起因で恒常的に BLOCKED な項目
 
 - Windows 標準 SSTP クライアント相互運用（Windows 実機なし）。
-- コンテナ試験（docker/podman ランタイムなし）。
+- コンテナ試験: ローカルは **BLOCKED**（docker/podman ランタイムなし）。CI に `FROM scratch`・非特権・全Capability剥奪・読取専用での試験を提示済み（**未実施**）。
 - Ping Socket 実疎通（新環境の `ping_group_range` を再確認。空なら BLOCKED）。
 - 外部実通信試験は非ループバック IPv4 が必要（新環境の IP を `SSTP_TEST_EGRESS_IP` に設定）。無い環境では BLOCKED 記録し、本番 ACL を緩めない。
 - 本来の coverage-guided fuzzing（cargo-fuzz/nightly 不可）。

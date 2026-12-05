@@ -23,10 +23,7 @@ use common::{
 use tokio::net::UdpSocket;
 
 fn egress_ip() -> Ipv4Addr {
-    std::env::var("SSTP_TEST_EGRESS_IP")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(Ipv4Addr::new(192, 168, 3, 230))
+    common::egress_ipv4()
 }
 
 /// UDP echo server recording the OS source port of every received datagram.
