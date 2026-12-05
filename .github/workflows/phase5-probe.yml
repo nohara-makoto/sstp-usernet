@@ -23,7 +23,7 @@ jobs:
       - name: Install client + build toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y sstp-client ppp musl-tools
+          sudo apt-get install -y sstp-client ppp musl-tools tcpdump
           rustup show
           rustup target add x86_64-unknown-linux-musl
           sudo modprobe ppp || true
@@ -121,7 +121,10 @@ jobs:
           sudo ip route replace 1.1.1.1/32 dev ppp0
           echo "=== internal ping (server virtual IP) ==="
           ping -c1 -W2 10.100.0.1
-          echo "=== external UDP (1.1.1.1:53) ==="
+          sudo tcpdump -i ppp0 -n -c 40 -w /tmp/ppp0.pcap >/dev/null 2>&1 &
+          TCPDUMP_PID=$!
+          set +e
+          echo "=== external UDP (8.8.8.8:53) ==="
           python3 - <<'PY'
           import socket
           s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -131,6 +134,8 @@ jobs:
           data, addr = s.recvfrom(512)
           print('UDP reply from', addr, 'len', len(data))
           PY
+          UDP_RC=$?
+          echo "UDP_RC=$UDP_RC"
           echo "=== external TCP (1.1.1.1:443) ==="
           python3 - <<'PY'
           import socket
@@ -140,6 +145,21 @@ jobs:
           print('TCP connect ok')
           s.close()
           PY
+          TCP_RC=$?
+          echo "TCP_RC=$TCP_RC"
+          set -e
+          sleep 1
+          sudo kill "$TCPDUMP_PID" 2>/dev/null || true
+          echo "--- ppp0 tcpdump ---"
+          sudo tcpdump -r /tmp/ppp0.pcap -n 2>/dev/null | head -30 || true
+          echo "--- server log (filtered) ---"
+          docker logs sstp-ci 2>&1 | grep -aE 'route:|usernet:|udp flow|run_session' | tail -30 || true
+          if [ "$UDP_RC" = 0 ] && [ "$TCP_RC" = 0 ]; then
+            echo "PASS: Phase 5 external data path"
+          else
+            echo "FAIL: external data path (UDP_RC=$UDP_RC TCP_RC=$TCP_RC)"
+            exit 1
+          fi
           echo "PASS: Phase 5 data path"
           sudo kill "$SSTPC_PID" 2>/dev/null || true
       - name: Cleanup

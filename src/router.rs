@@ -642,6 +642,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn route_ipv4_with_address_control_prefix() {
+        // Real peers (pppd) prefix IPv4 with Address(0xFF)+Control(0x03) when
+        // ACFC is not negotiated. The router must route it like a plain frame.
+        let router = router(true);
+        let (txa, _rxa) = mpsc::channel(8);
+        let _ga = router
+            .register(
+                1,
+                Ipv4Addr::new(10, 100, 0, 10),
+                1400,
+                1400,
+                txa,
+                SessionGate::ready_for_test(),
+            )
+            .unwrap();
+        let (txb, _rxb) = mpsc::channel(8);
+        let _gb = router
+            .register(
+                2,
+                Ipv4Addr::new(10, 100, 0, 11),
+                1400,
+                1400,
+                txb,
+                SessionGate::ready_for_test(),
+            )
+            .unwrap();
+        let pkt = ipv4_udp(
+            Ipv4Addr::new(10, 100, 0, 10),
+            Ipv4Addr::new(10, 100, 0, 11),
+            64,
+            b"hi",
+        );
+        let mut with_ac = vec![0xFFu8, 0x03];
+        with_ac.extend_from_slice(&ppp(&pkt));
+        assert!(matches!(router.route(1, &with_ac), Route::Internal));
+        assert!(matches!(router.route(1, &ppp(&pkt)), Route::Internal));
+    }
+
+    #[tokio::test]
     async fn forward_between_sessions_with_ttl_and_checksum() {
         let router = router(true);
         let (txa, rxa) = mpsc::channel(8);

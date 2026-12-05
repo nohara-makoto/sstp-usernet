@@ -424,6 +424,24 @@ mod tests {
     }
 
     #[test]
+    fn chap_success_has_no_trailing_space() {
+        // RFC 2759 §5.2: Success is exactly "S=<40 hex>" (no trailing space).
+        // A trailing space makes real peers (pppd) reject it as malformed.
+        let auth = [0x11u8; 20];
+        let pkt = build_chap_success(1, &auth, "");
+        assert_eq!(pkt.len(), 4 + 2 + 40);
+        let msg = std::str::from_utf8(&pkt[4..]).unwrap();
+        assert!(msg.starts_with("S="));
+        assert_eq!(msg.len(), 42);
+        assert!(!msg.ends_with(' '));
+        // With a message (MPPE), the M= field follows after a single space.
+        let pkt2 = build_chap_success(1, &auth, "0123456789abcdef0123456789abcdef");
+        let msg2 = std::str::from_utf8(&pkt2[4..]).unwrap();
+        assert!(msg2.starts_with("S="));
+        assert!(msg2.contains(" M="));
+    }
+
+    #[test]
     fn options_roundtrip_and_order() {
         let opts = vec![(0x03u8, vec![10, 0, 0, 2]), (0x81u8, vec![1, 1, 1, 1])];
         let data = build_options(&opts).unwrap();
