@@ -143,6 +143,14 @@ pub struct Limits {
     /// after an Echo Request was sent. 0 disables dead-peer detection.
     #[serde(default = "default_30")]
     pub sstp_echo_timeout_sec: u64,
+    /// PPP Restart timer interval (RFC 1661 §4.6): retransmit an unanswered
+    /// Configure-Request after this many seconds. 1..=60.
+    #[serde(default = "default_restart_interval")]
+    pub lcp_restart_interval_sec: u64,
+    /// Max-Configure (RFC 1661 §4.6): retransmissions of an unanswered
+    /// Configure-Request before the negotiation is abandoned. 1..=20.
+    #[serde(default = "default_max_configure")]
+    pub max_configure_retries: u8,
 }
 
 fn default_128() -> usize {
@@ -163,6 +171,12 @@ fn default_60() -> u64 {
 fn default_30() -> u64 {
     30
 }
+fn default_restart_interval() -> u64 {
+    3
+}
+fn default_max_configure() -> u8 {
+    10
+}
 
 impl Default for Limits {
     fn default() -> Self {
@@ -177,6 +191,8 @@ impl Default for Limits {
             handshake_timeout_sec: 30,
             sstp_hello_interval_sec: 60,
             sstp_echo_timeout_sec: 30,
+            lcp_restart_interval_sec: 3,
+            max_configure_retries: 10,
         }
     }
 }
@@ -263,6 +279,12 @@ impl ResolvedConfig {
             || raw.limits.max_icmp_pending_per_client == 0
         {
             return Err("limits must be > 0".into());
+        }
+        if raw.limits.lcp_restart_interval_sec < 1 || raw.limits.lcp_restart_interval_sec > 60 {
+            return Err("limits.lcp_restart_interval_sec must be 1..=60".into());
+        }
+        if raw.limits.max_configure_retries < 1 || raw.limits.max_configure_retries > 20 {
+            return Err("limits.max_configure_retries must be 1..=20".into());
         }
 
         Ok(Self {

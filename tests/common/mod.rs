@@ -269,6 +269,31 @@ pub async fn setup_hello(
     .await
 }
 
+/// Override `server.max_clients`, the PPP Restart interval
+/// (`limits.lcp_restart_interval_sec`), `limits.max_configure_retries`, and
+/// `limits.handshake_timeout_sec` (for Restart-timer tests).
+#[allow(clippy::too_many_arguments)]
+pub async fn setup_restart(
+    max_clients: usize,
+    restart_interval_sec: usize,
+    max_configure_retries: usize,
+    handshake_timeout_sec: usize,
+    external_access: bool,
+    allow_cidrs: &[&str],
+) -> (Env, ServerHandle) {
+    setup_patch(
+        &[
+            ("max_clients", max_clients),
+            ("lcp_restart_interval_sec", restart_interval_sec),
+            ("max_configure_retries", max_configure_retries),
+            ("handshake_timeout_sec", handshake_timeout_sec),
+        ],
+        external_access,
+        allow_cidrs,
+    )
+    .await
+}
+
 async fn setup_patch(
     overrides: &[(&str, usize)],
     external_access: bool,
@@ -728,4 +753,40 @@ pub async fn open_external_tcp_sport(
     )
     .await;
     server_isn
+}
+
+/// Result of a bounded raw read, distinguishing a real close from a timeout.
+#[derive(Debug)]
+pub enum ReadStatus {
+    /// A full frame was read (bytes, is_control).
+    Got(Vec<u8>, bool),
+    /// The peer closed the connection (EOF).
+    Closed,
+    /// The read timed out (connection still open, no data).
+    Timeout,
+}
+
+/// Like [`try_read_raw`], but distinguishes EOF (real close) from a timeout.
+pub async fn read_raw_status(tls: &mut Client, secs: u64) -> ReadStatus {
+    let mut hdr = [0u8; 4];
+    match tokio::time::timeout(Duration::from_secs(secs), tls.read_exact(&mut hdr)).await {
+        Err(_) => ReadStatus::Timeout,
+        Ok(Err(_)) => ReadStatus::Closed, // EOF / connection reset
+        Ok(Ok(_)) => {
+            let len = (u16::from_be_bytes([hdr[2], hdr[3]]) & 0x0FFF) as usize;
+            if len < 4 {
+                return ReadStatus::Closed;
+            }
+            let mut rest = vec![0u8; len - 4];
+            match tokio::time::timeout(Duration::from_secs(secs), tls.read_exact(&mut rest)).await {
+                Err(_) => ReadStatus::Timeout,
+                Ok(Err(_)) => ReadStatus::Closed,
+                Ok(Ok(_)) => {
+                    let mut raw = hdr.to_vec();
+                    raw.extend_from_slice(&rest);
+                    ReadStatus::Got(raw, hdr[1] & 0x01 != 0)
+                }
+            }
+        }
+    }
 }

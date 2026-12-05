@@ -1,7 +1,7 @@
 # sstp-usernet — 開発引き継ぎ文書 (HANDOFF)
 
 - 作成: 2026-12-04（第1開発セッション終了時）
-- 更新: 2026-12-04（第4開発セッション終了時。R08c-1 完了。基準コミットは R08c-1）
+- 更新: 2026-12-05（R08c-1a 完了。基準コミットは R08c-1a）
 - 対象: v0.1（`AGENTS.md`）。**v0.1 は未完了**。
 - 次: 第5セッションは **R08c-2（認証試行制限・未認証接続数制限・TLS 世代管理）** から再開する。
 - 状態: 第4セッションは R08c-1 で終了。SSTP/PPP 制御状態機械（Call Connected/Abort/Disconnect/Echo、LCP Terminate/Echo/Code-Reject/Protocol-Reject、Identifier/再送/重複、キープアライブ）とデータパス安全（再交渉・終了時の即時閉鎖）を実装・試験。v0.1 は未完了。
@@ -75,7 +75,7 @@ Windows SSTP client
 - セッション終了・全タスク所有権: **PASS（部分）** — `tests/session_teardown.rs` 9件＋`tests/teardown_cancel.rs` 2件＋fault-injection 6件で、supervisor 常時回収・JoinError メタ回収（SessionMeta＋UDP FlowEntry）・base タスク異常/panic 伝播・UDP writer 即時伝播・`ServerHandle` キャンセル安全・終了結果の正確な集約を実証。**PENDING**: トキオタスク数の直接計測、ライタ書込停止の直接試験、Manager 子回収未確認の `Usernet::shutdown` 結果への伝播、Supervisor `abort_all` 後の join 確認（§9）。
 - TCP FIN/half-close・connect timeout: **PASS**（R08a。`tests/tcp_close.rs` 5件）。
 - 双方向 MRU・宛先 MRU・SSTP 最大フレーム長整合: **PASS**（R08b-1。`MruSet`・Router 毎 `recv_mru`・MTU-28・4089。`tests/mru_mtu.rs` 6件＋router 単体3件）。
-- SSTP/PPP 制御（Echo/Disconnect/Abort/LCP Terminate/Echo/Code-Reject/Protocol-Reject、Identifier/再送/重複、キープアライブ）: **PASS（R08c-1）**（`tests/sstp_ppp_control.rs` 20件、host/musl）。
+- SSTP/PPP 制御（Echo/Disconnect/Abort/LCP Terminate/Echo/Code-Reject/Protocol-Reject、Identifier/再送/重複、キープアライブ、Magic-Number、Restart Timer、SSTP 制御属性）: **PASS（R08c-1・R08c-1a）**（`tests/sstp_ppp_control.rs` 26件、host/musl）。
 - 認証試行制限・未認証接続数制限: **PENDING（未実装）**。
 - TLS 世代分離の完全版（接続毎期限評価・再開分離）: **PENDING（主要部 PASS）**。
 - 外部 ICMP Echo: **PENDING（未実装）**。
@@ -87,7 +87,7 @@ Windows SSTP client
 
 R07a〜R08b-2a で解決済みの項目は §2・§3 に反映済み。ここには残課題のみを記す。
 
-- **SSTP/PPP 制御**: 完了（R08c-1）。
+- **SSTP/PPP 制御**: 完了（R08c-1・R08c-1a）。
 - **認証試行制限・未認証接続数制限**: 未実装（送信元IP依存の SNI プロキシ経由でも機能する方式が必要、R08c-2）。
 - **TLS 世代管理残**: 期限切れ新規拒否の接続毎評価・セッション再開分離の完全版（R08c-2）。
 - **外部 ICMP Echo**: 未実装（R08d）。
@@ -139,14 +139,14 @@ SSTP_TEST_EGRESS_IP=192.168.3.230 \
 - `SSTP_FAULT_SLOW_WRITER=alice`: UDP writer を遅延させ応答キュー Full を誘発（フロー維持）。
 - 6試験: `panic_user_is_reaped_and_server_survives`, `runner_death_closes_only_that_session`, `base_panic_closes_only_that_session`, `udp_writer_panic_closes_only_that_session`, `udp_flow_panic_reuses_slot_and_bob_continues`, `udp_response_full_keeps_flow`。
 
-### 最新ビルド実測（基準コミット R08c-1）
+### 最新ビルド実測（基準コミット R08c-1a）
 - release バイナリ: `target/x86_64-unknown-linux-musl/release/sstp-usernet`
-- サイズ: **7,285,952 bytes**
-- SHA-256: **`8cb1b80b059e716a5c073d7fc2ca555474b581209ee438dd6cfb8cc435021ef6`**（R08c-1）
+- サイズ: **7,310,528 bytes**
+- SHA-256: **`4b0c8cb3a67918934ea84b48e5aeb9d96830b114aaf0d87059b488c22b5a171d`**（R08c-1a）
 - 形式: ELF 64-bit LSB pie executable, static-pie linked, stripped
 - PT_INTERP: なし / DT_NEEDED: なし
 - `phase0-selftest` 11/11・`phase1-poc` 3/3 PASS
-- 直近の基準 SHA: R08b-2a `1802508f…0a03` / R08b-2 `b9efdb08…4969` / R08b-1 `90e82850…ef28`
+- 直近の基準 SHA: R08c-1 `8cb1b80b…ef6` / R08b-2a `1802508f…0a03` / R08b-2 `b9efdb08…4969`
 
 ## 7. 参照先
 

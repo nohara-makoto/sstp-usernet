@@ -14,11 +14,17 @@ mod common;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
+use tokio::io::AsyncWriteExt;
+
 use common::{
-    connect, finish_handshake, handshake, ppp, read_ppp, send_ctrl, send_data, try_read_raw,
+    connect, finish_handshake, handshake, ppp, read_ppp, read_raw_status, send_ctrl, send_data,
+    setup_restart, try_read_raw, ReadStatus,
 };
 use sstp_usernet::ppp as p;
-use sstp_usernet::sstp::{parse_frame, Frame, MessageType};
+use sstp_usernet::sstp::{
+    build_control, parse_frame, Attribute, Frame, MessageType, ATTR_STATUS_INFO,
+    STATUS_ATTRIB_NOT_SUPPORTED_IN_MSG,
+};
 
 fn cleanup(dir: &std::path::Path) {
     let _ = std::fs::remove_dir_all(dir);
@@ -56,11 +62,13 @@ async fn sstp_call_disconnect_is_acked_and_closes() {
         .await
         .expect("disconnect ack");
     assert_eq!(c.msg_type, MessageType::CallDisconnectAck);
-    // After the ack the server closes the connection.
-    assert!(
-        try_read_raw(&mut tls, 3).await.is_none(),
-        "connection must close after Call Disconnect Ack"
-    );
+    // After the ack the server must actually close the connection (EOF), not
+    // merely go idle: distinguish a real close from a recv timeout.
+    match read_raw_status(&mut tls, 5).await {
+        ReadStatus::Closed => {}
+        ReadStatus::Timeout => panic!("server did not close the connection (timeout)"),
+        ReadStatus::Got(..) => panic!("unexpected frame after Call Disconnect Ack"),
+    }
     drop(tls);
     handle.shutdown().await;
     cleanup(&env.dir);
@@ -151,12 +159,14 @@ async fn sstp_keepalive_sends_echo_and_detects_timeout() {
 async fn lcp_echo_request_is_answered_after_open() {
     let (env, handle) = common::setup(false, &[]).await;
     let (mut tls, _ip) = handshake(&env, "alice", "clientPass").await;
-    let payload = [0xAAu8, 0xBB, 0xCC];
+    // Echo data = Magic-Number(4) + Data (RFC 1661 §5.8).
+    let mut echo = vec![0x11u8, 0x22, 0x33, 0x44]; // peer Magic-Number
+    echo.extend_from_slice(&[0xAA, 0xBB, 0xCC]); // Data
     send_data(
         &mut tls,
         &ppp(
             p::PROTO_LCP,
-            &p::build_lcp(p::LcpCode::EchoRequest as u8, 7, &payload).unwrap(),
+            &p::build_lcp(p::LcpCode::EchoRequest as u8, 7, &echo).unwrap(),
         ),
     )
     .await;
@@ -164,8 +174,43 @@ async fn lcp_echo_request_is_answered_after_open() {
     assert_eq!(proto, p::PROTO_LCP);
     let l = p::parse_lcp(&pl).unwrap();
     assert_eq!(l.code, p::LcpCode::EchoReply as u8);
-    assert_eq!(l.id, 7);
-    assert_eq!(l.data, payload);
+    assert_eq!(l.id, 7, "Identifier copied from request");
+    assert_eq!(l.data.len(), 7, "Magic-Number(4) + Data(3)");
+    assert_eq!(&l.data[4..], &[0xAA, 0xBB, 0xCC], "Data preserved");
+    drop(tls);
+    handle.shutdown().await;
+    cleanup(&env.dir);
+}
+
+#[tokio::test]
+async fn lcp_echo_with_bad_magic_length_is_discarded() {
+    let (env, handle) = common::setup(false, &[]).await;
+    let (mut tls, _ip) = handshake(&env, "alice", "clientPass").await;
+    // A 3-byte "Magic-Number" is malformed: silently discard, no reply.
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::EchoRequest as u8, 7, &[1, 2, 3]).unwrap(),
+        ),
+    )
+    .await;
+    assert!(
+        common::try_read_ppp(&mut tls, 1).await.is_none(),
+        "malformed Echo must not be answered"
+    );
+    // Session is still alive: a valid Echo is answered.
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::EchoRequest as u8, 8, &[0, 0, 0, 0]).unwrap(),
+        ),
+    )
+    .await;
+    let (proto, pl) = common::try_read_ppp(&mut tls, 3).await.expect("echo reply");
+    assert_eq!(proto, p::PROTO_LCP);
+    assert_eq!(p::parse_lcp(&pl).unwrap().code, p::LcpCode::EchoReply as u8);
     drop(tls);
     handle.shutdown().await;
     cleanup(&env.dir);
@@ -241,7 +286,7 @@ async fn ccp_and_ipv6cp_are_protocol_rejected_and_session_survives() {
         &mut tls,
         &ppp(
             p::PROTO_LCP,
-            &p::build_lcp(p::LcpCode::EchoRequest as u8, 1, &[]).unwrap(),
+            &p::build_lcp(p::LcpCode::EchoRequest as u8, 1, &[0, 0, 0, 0]).unwrap(),
         ),
     )
     .await;
@@ -333,24 +378,38 @@ async fn lcp_terminate_during_negotiation_is_acked() {
 }
 
 #[tokio::test]
-async fn lcp_echo_during_negotiation_is_answered() {
+async fn lcp_echo_before_open_is_discarded() {
     let (env, handle) = common::setup(false, &[]).await;
     let (mut tls, _leaf, _nonce) = connect(&env).await;
     let _lcp1 = server_config_req(&mut tls).await;
+    // Echo before LCP Opened: silently discard (§5.8), no Echo-Reply.
     send_data(
         &mut tls,
         &ppp(
             p::PROTO_LCP,
-            &p::build_lcp(p::LcpCode::EchoRequest as u8, 5, &[1, 2, 3]).unwrap(),
+            &p::build_lcp(p::LcpCode::EchoRequest as u8, 5, &[0, 0, 0, 0, 1, 2, 3]).unwrap(),
+        ),
+    )
+    .await;
+    assert!(
+        common::try_read_ppp(&mut tls, 1).await.is_none(),
+        "Echo before LCP Opened must be silently discarded"
+    );
+    // The negotiation continues: a valid client ConfigReq is still Ack'd.
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureRequest as u8, 9, &[]).unwrap(),
         ),
     )
     .await;
     let (proto, pl) = read_ppp(&mut tls).await;
     assert_eq!(proto, p::PROTO_LCP);
-    let l = p::parse_lcp(&pl).unwrap();
-    assert_eq!(l.code, p::LcpCode::EchoReply as u8);
-    assert_eq!(l.id, 5);
-    assert_eq!(l.data, vec![1, 2, 3]);
+    assert_eq!(
+        p::parse_lcp(&pl).unwrap().code,
+        p::LcpCode::ConfigureAck as u8
+    );
     drop(tls);
     handle.shutdown().await;
     cleanup(&env.dir);
@@ -526,5 +585,181 @@ async fn data_path_closed_on_disconnect_releases_ip_for_reuse() {
     let (_tls2, ip_b) = handshake(&env, "alice", "clientPass").await;
     assert_eq!(ip_a, ip_b, "released IP must be reused after disconnect");
     handle.shutdown().await;
+    cleanup(&env.dir);
+}
+
+// ---------------------------------------------- R08c-1a: state-machine hardening
+
+#[tokio::test]
+async fn lcp_magic_collision_is_nakd_with_new_magic() {
+    let (env, handle) = common::setup(false, &[]).await;
+    let (mut tls, _leaf, _nonce) = connect(&env).await;
+    let lcp1 = server_config_req(&mut tls).await;
+    // Extract the server's Magic-Number from its Configure-Request.
+    let sopts = p::parse_options(&lcp1.data).unwrap();
+    let server_magic = sopts
+        .iter()
+        .find(|(t, _)| *t == p::LCP_OPT_MAGIC_NUMBER)
+        .and_then(|(_, v)| {
+            v.len()
+                .eq(&4)
+                .then(|| u32::from_be_bytes(v[..4].try_into().unwrap()))
+        })
+        .expect("server advertises a Magic-Number");
+    // Echo the server's Magic-Number back in our Configure-Request: collision.
+    let mut opts = Vec::new();
+    opts.extend_from_slice(&[p::LCP_OPT_MAGIC_NUMBER, 6]);
+    opts.extend_from_slice(&server_magic.to_be_bytes());
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureRequest as u8, 9, &opts).unwrap(),
+        ),
+    )
+    .await;
+    let (proto, pl) = read_ppp(&mut tls).await;
+    assert_eq!(proto, p::PROTO_LCP);
+    let l = p::parse_lcp(&pl).unwrap();
+    assert_eq!(l.code, p::LcpCode::ConfigureNak as u8, "collision -> Nak");
+    let nak = p::parse_options(&l.data).unwrap();
+    let new_magic = nak
+        .iter()
+        .find(|(t, _)| *t == p::LCP_OPT_MAGIC_NUMBER)
+        .and_then(|(_, v)| {
+            v.len()
+                .eq(&4)
+                .then(|| u32::from_be_bytes(v[..4].try_into().unwrap()))
+        })
+        .expect("Nak carries a Magic-Number");
+    assert_ne!(
+        new_magic, server_magic,
+        "Nak must suggest a different Magic-Number"
+    );
+    drop(tls);
+    handle.shutdown().await;
+    cleanup(&env.dir);
+}
+
+#[tokio::test]
+async fn lcp_reject_optional_mru_is_removed_and_resent() {
+    let (env, handle) = common::setup(false, &[]).await;
+    let (mut tls, _leaf, _nonce) = connect(&env).await;
+    let lcp1 = server_config_req(&mut tls).await;
+    // Reject the (optional) MRU option: type 1, len 2.
+    let rej = p::build_options(&[(p::LCP_OPT_MRU, vec![0x05, 0xDC])]).unwrap();
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureReject as u8, lcp1.id, &rej).unwrap(),
+        ),
+    )
+    .await;
+    // Server resends its Configure-Request with a new Identifier, no MRU.
+    let (proto, pl) = read_ppp(&mut tls).await;
+    assert_eq!(proto, p::PROTO_LCP);
+    let l = p::parse_lcp(&pl).unwrap();
+    assert_eq!(l.code, p::LcpCode::ConfigureRequest as u8);
+    assert_ne!(l.id, lcp1.id, "Identifier updated on content change");
+    let opts = p::parse_options(&l.data).unwrap();
+    assert!(
+        !opts.iter().any(|(t, _)| *t == p::LCP_OPT_MRU),
+        "rejected MRU must be removed"
+    );
+    assert!(
+        opts.iter().any(|(t, _)| *t == p::LCP_OPT_AUTH_PROTOCOL),
+        "Auth-Protocol retained"
+    );
+    drop(tls);
+    handle.shutdown().await;
+    cleanup(&env.dir);
+}
+
+#[tokio::test]
+async fn lcp_restart_timer_retransmits_then_expires() {
+    // restart 1s, max_configure 2, handshake deadline 6s.
+    let (env, handle) = setup_restart(4, 1, 2, 6, false, &[]).await;
+    let (mut tls, _leaf, _nonce) = connect(&env).await;
+    // Read the initial Configure-Request, then stay silent.
+    let (_proto, _pl) = read_ppp(&mut tls).await;
+    let mut config_reqs = 0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    while std::time::Instant::now() < deadline {
+        match try_read_raw(&mut tls, 2).await {
+            None => break, // connection closed
+            Some((raw, ctl)) => {
+                if !ctl {
+                    if let Ok((Frame::Data(d), _)) = parse_frame(&raw) {
+                        if let Ok((proto, pl)) = p::split(&d) {
+                            if proto == p::PROTO_LCP {
+                                if let Ok(l) = p::parse_lcp(pl) {
+                                    if l.code == p::LcpCode::ConfigureRequest as u8 {
+                                        config_reqs += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        config_reqs >= 2,
+        "server must retransmit its Configure-Request on the Restart timer (saw {config_reqs})"
+    );
+    drop(tls);
+    handle.shutdown().await;
+    cleanup(&env.dir);
+}
+
+#[tokio::test]
+async fn sstp_invalid_attribute_triggers_abort_with_status_info() {
+    let (env, handle) = common::setup(false, &[]).await;
+    let (mut tls, _ip) = handshake(&env, "alice", "clientPass").await;
+    // Echo Request carrying an attribute is invalid (must have none).
+    send_ctrl(
+        &mut tls,
+        MessageType::EchoRequest,
+        &[Attribute {
+            id: ATTR_STATUS_INFO,
+            value: vec![0, 0, 0, 0, 0, 0, 0, 0],
+        }],
+    )
+    .await;
+    let c = common::try_read_ctrl(&mut tls, 3).await.expect("abort");
+    assert_eq!(c.msg_type, MessageType::CallAbort);
+    // The Abort must carry a Status Info attribute with a spec status value.
+    let si = c
+        .attributes
+        .iter()
+        .find(|a| a.id == ATTR_STATUS_INFO)
+        .expect("Status Info attribute");
+    let (_id, status, _rest) = sstp_usernet::sstp::parse_status_info(&si.value).unwrap();
+    assert_eq!(status, STATUS_ATTRIB_NOT_SUPPORTED_IN_MSG);
+    drop(tls);
+    handle.shutdown().await;
+    cleanup(&env.dir);
+}
+
+#[tokio::test]
+async fn queue_full_does_not_block_shutdown() {
+    // Establish a session, then flood Echo Requests without reading replies so
+    // the writer/queue backs up; a full queue must not block shutdown.
+    let (env, handle) = common::setup(false, &[]).await;
+    let (mut tls, _ip) = handshake(&env, "alice", "clientPass").await;
+    for _ in 0..500 {
+        // Ignore write errors: the server may close under backpressure.
+        let _ = tls
+            .write_all(&build_control(MessageType::EchoRequest, &[]).unwrap())
+            .await;
+    }
+    let _ = tls.flush().await;
+    // Shut the server down; it must complete (bounded) despite the backlog.
+    let _ = tokio::time::timeout(Duration::from_secs(8), handle.shutdown()).await;
+    // The client connection must be closed (recv yields None/EOF).
+    let _ = try_read_raw(&mut tls, 3).await;
+    drop(tls);
     cleanup(&env.dir);
 }

@@ -29,12 +29,17 @@ pub const ATTR_STATUS_NO_ERROR: u8 = 0x00;
 
 /// Status Info Status values (MS-SSTP §2.2.8 / Call Abort).
 pub const STATUS_NO_ERROR: u32 = 0x0000_0000;
+pub const STATUS_DUPLICATE_ATTRIBUTE: u32 = 0x0000_0001;
+pub const STATUS_UNRECOGNIZED_ATTRIBUTE: u32 = 0x0000_0002;
+pub const STATUS_INVALID_ATTRIB_VALUE_LENGTH: u32 = 0x0000_0003;
 pub const STATUS_VALUE_NOT_SUPPORTED: u32 = 0x0000_0004;
 pub const STATUS_UNACCEPTED_FRAME_RECEIVED: u32 = 0x0000_0005;
 pub const STATUS_RETRY_COUNT_EXCEEDED: u32 = 0x0000_0006;
 pub const STATUS_INVALID_FRAME_RECEIVED: u32 = 0x0000_0007;
 pub const STATUS_NEGOTIATION_TIMEOUT: u32 = 0x0000_0008;
 pub const STATUS_ATTRIB_NOT_SUPPORTED_IN_MSG: u32 = 0x0000_0009;
+pub const STATUS_REQUIRED_ATTRIBUTE_MISSING: u32 = 0x0000_000a;
+pub const STATUS_STATUS_INFO_NOT_SUPPORTED_IN_MSG: u32 = 0x0000_000b;
 
 /// Build a Status Info attribute value: Reserved2(3=0) | AttribID(1) | Status(4).
 /// Used by Call Abort, Call Connect Nak, and Call Disconnect (MS-SSTP §2.2.8).
@@ -52,6 +57,19 @@ pub fn status_info_attribute(attrib_id: u8, status: u32) -> Attribute {
         id: ATTR_STATUS_INFO,
         value: status_info_value(attrib_id, status),
     }
+}
+
+/// Parse a Status Info attribute value into `(attrib_id, status, attrib_value)`.
+/// `value` is the attribute value (after the 4-byte attribute header). The
+/// AttribValue is empty for most messages; Call Connect Nak may carry the
+/// original proposed value (MS-SSTP §2.2.8).
+pub fn parse_status_info(value: &[u8]) -> Result<(u8, u32, &[u8]), String> {
+    if value.len() < 8 {
+        return Err("Status Info value shorter than 8 bytes".into());
+    }
+    let attrib_id = value[3];
+    let status = u32::from_be_bytes([value[4], value[5], value[6], value[7]]);
+    Ok((attrib_id, status, &value[8..]))
 }
 
 /// Encapsulated protocol: PPP (MS-SSTP §2.2.5).
@@ -249,25 +267,49 @@ pub fn build_data(ppp: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Validate message-specific required attributes (MS-SSTP §2.2.6/2.2.7/2.2.9-2.2.16).
-/// Enforces exact attribute sets, rejects duplicates and unknown attributes, and
-/// checks the Encapsulated Protocol ID value is PPP.
+/// Validate message-specific attributes (MS-SSTP §2.2.6/2.2.7/2.2.9-2.2.17).
+///
+/// Enforces, per message type, the exact attribute set, count, length and
+/// duplicate rules, and checks attribute values (Encapsulated Protocol ID ==
+/// PPP, Crypto Binding length, Status Info layout). Unknown attributes are
+/// rejected. Never panics.
 pub fn validate_message(pkt: &ControlPacket) -> Result<(), String> {
     use MessageType::*;
-    // Messages that MUST NOT carry any attribute (MS-SSTP §2.2.15/2.2.16/2.2.17).
+    // Reject duplicate attribute IDs for every message type (MS-SSTP §2.2.8
+    // ATTRIB_STATUS_DUPLICATE_ATTRIBUTE).
+    {
+        let mut seen = std::collections::BTreeSet::new();
+        for a in &pkt.attributes {
+            if !seen.insert(a.id) {
+                return Err(format!(
+                    "{:?}: duplicate attribute 0x{:02x}",
+                    pkt.msg_type, a.id
+                ));
+            }
+        }
+    }
     match pkt.msg_type {
+        // These messages MUST NOT carry any attribute (§2.2.15/2.2.16/2.2.17).
         CallDisconnectAck | EchoRequest | EchoResponse => {
             if !pkt.attributes.is_empty() {
                 return Err(format!("{:?} must not have attributes", pkt.msg_type));
             }
             return Ok(());
         }
-        // Call Abort / Call Disconnect: at most one Status Info, nothing else.
+        // Call Abort / Call Disconnect: at most one Status Info, nothing else,
+        // and the Status Info MUST NOT carry an AttribValue (§2.2.13/2.2.14).
         CallAbort | CallDisconnect => {
             for a in &pkt.attributes {
                 if a.id != ATTR_STATUS_INFO {
                     return Err(format!(
                         "{:?}: only a Status Info attribute is allowed",
+                        pkt.msg_type
+                    ));
+                }
+                let (_id, _st, rest) = parse_status_info(&a.value)?;
+                if !rest.is_empty() {
+                    return Err(format!(
+                        "{:?}: Status Info must not carry an AttribValue",
                         pkt.msg_type
                     ));
                 }
@@ -282,58 +324,102 @@ pub fn validate_message(pkt: &ControlPacket) -> Result<(), String> {
         }
         _ => {}
     }
-    let (required, what): (u8, &str) = match pkt.msg_type {
-        CallConnectRequest => (ATTR_ENCAPSULATED_PROTOCOL_ID, "CallConnectRequest"),
-        CallConnectAck => (ATTR_CRYPTO_BINDING_REQ, "CallConnectAck"),
-        CallConnectNak => (ATTR_STATUS_INFO, "CallConnectNak"),
-        CallConnected => (ATTR_CRYPTO_BINDING, "CallConnected"),
-        CallAbort | CallDisconnect | CallDisconnectAck | EchoRequest | EchoResponse => {
-            unreachable!("handled above")
+    // Count/length checks for the remaining messages.
+    match pkt.msg_type {
+        CallConnectRequest => {
+            // Exactly one Encapsulated Protocol ID (len 2, value PPP). A Status
+            // Info is tolerated structurally but a nonzero status makes the
+            // request unacceptable (§3.3.1.1).
+            let mut proto: Option<&Attribute> = None;
+            for a in &pkt.attributes {
+                match a.id {
+                    ATTR_ENCAPSULATED_PROTOCOL_ID => {
+                        if proto.is_some() {
+                            return Err("CallConnectRequest: duplicate Protocol ID".into());
+                        }
+                        if a.value.len() != 2 {
+                            return Err("Encapsulated Protocol ID must be 2 bytes".into());
+                        }
+                        proto = Some(a);
+                    }
+                    ATTR_STATUS_INFO => {
+                        let (_id, st, _rest) = parse_status_info(&a.value)?;
+                        if st != STATUS_NO_ERROR {
+                            return Err("CallConnectRequest: Status Info status is nonzero".into());
+                        }
+                    }
+                    other => {
+                        return Err(format!(
+                            "CallConnectRequest: unknown attribute 0x{other:02x}"
+                        ));
+                    }
+                }
+            }
+            let a = proto.ok_or("CallConnectRequest: missing Protocol ID")?;
+            let p = u16::from_be_bytes([a.value[0], a.value[1]]);
+            if p != ENCAPSULATED_PROTOCOL_PPP {
+                return Err(format!("unsupported encapsulated protocol 0x{p:04x}"));
+            }
         }
-    };
-    let mut seen_required = 0usize;
-    for a in &pkt.attributes {
-        if a.id == required {
-            seen_required += 1;
-        } else if !is_known_attribute(a.id) {
-            return Err(format!("{what}: unknown attribute 0x{:02x}", a.id));
+        CallConnectAck => {
+            let mut found = false;
+            for a in &pkt.attributes {
+                if a.id == ATTR_CRYPTO_BINDING_REQ {
+                    if a.value.len() != 36 {
+                        return Err("Crypto Binding Request must be 36 bytes".into());
+                    }
+                    found = true;
+                } else {
+                    return Err(format!(
+                        "CallConnectAck: unexpected attribute 0x{:02x}",
+                        a.id
+                    ));
+                }
+            }
+            if !found {
+                return Err("CallConnectAck: missing Crypto Binding Request".into());
+            }
         }
-    }
-    if seen_required != 1 {
-        return Err(format!(
-            "{what} must have exactly one attribute 0x{required:02x}"
-        ));
-    }
-    if pkt.msg_type == CallConnectRequest {
-        let a = pkt
-            .attributes
-            .iter()
-            .find(|a| a.id == ATTR_ENCAPSULATED_PROTOCOL_ID)
-            .unwrap();
-        if a.value.len() != 2 {
-            return Err("Encapsulated Protocol ID must be 2 bytes".into());
+        CallConnectNak => {
+            let mut found = false;
+            for a in &pkt.attributes {
+                if a.id == ATTR_STATUS_INFO {
+                    parse_status_info(&a.value)?; // len >= 8, AttribValue allowed
+                    found = true;
+                } else {
+                    return Err(format!(
+                        "CallConnectNak: unexpected attribute 0x{:02x}",
+                        a.id
+                    ));
+                }
+            }
+            if !found {
+                return Err("CallConnectNak: missing Status Info".into());
+            }
         }
-        let proto = u16::from_be_bytes([a.value[0], a.value[1]]);
-        if proto != ENCAPSULATED_PROTOCOL_PPP {
-            return Err(format!("unsupported encapsulated protocol 0x{proto:04x}"));
+        CallConnected => {
+            let mut found = false;
+            for a in &pkt.attributes {
+                if a.id == ATTR_CRYPTO_BINDING {
+                    if a.value.len() != 100 {
+                        return Err("Crypto Binding must be 100 bytes".into());
+                    }
+                    found = true;
+                } else {
+                    return Err(format!(
+                        "CallConnected: unexpected attribute 0x{:02x}",
+                        a.id
+                    ));
+                }
+            }
+            if !found {
+                return Err("CallConnected: missing Crypto Binding".into());
+            }
         }
+        _ => unreachable!(),
     }
     Ok(())
 }
-
-fn is_known_attribute(id: u8) -> bool {
-    matches!(
-        id,
-        ATTR_ENCAPSULATED_PROTOCOL_ID
-            | ATTR_STATUS_INFO
-            | ATTR_CRYPTO_BINDING
-            | ATTR_CRYPTO_BINDING_REQ
-    )
-}
-
-/// Finite retry limits for NAK/Abort handling (AGENTS.md §8.1).
-pub const MAX_NAK_RETRY: u8 = 3;
-pub const MAX_ABORT_RETRY: u8 = 3;
 
 /// A parsed SSTP HTTP request head.
 #[derive(Debug)]
@@ -621,21 +707,21 @@ mod tests {
 
     #[test]
     fn message_attribute_requirements() {
-        // ACK requires Crypto Binding Request.
+        // ACK requires a 36-byte Crypto Binding Request.
         let ack = ControlPacket {
             msg_type: MessageType::CallConnectAck,
-            attributes: vec![attr(ATTR_CRYPTO_BINDING_REQ, vec![0; 40])],
+            attributes: vec![attr(ATTR_CRYPTO_BINDING_REQ, vec![0; 36])],
         };
         assert!(validate_message(&ack).is_ok());
         // NAK requires Status Info, not Crypto Binding Request.
         let nak_bad = ControlPacket {
             msg_type: MessageType::CallConnectNak,
-            attributes: vec![attr(ATTR_CRYPTO_BINDING_REQ, vec![0; 40])],
+            attributes: vec![attr(ATTR_CRYPTO_BINDING_REQ, vec![0; 36])],
         };
         assert!(validate_message(&nak_bad).is_err());
         let nak_ok = ControlPacket {
             msg_type: MessageType::CallConnectNak,
-            attributes: vec![attr(ATTR_STATUS_INFO, vec![0; 4])],
+            attributes: vec![attr(ATTR_STATUS_INFO, status_info_value(0x01, 0x0000_0004))],
         };
         assert!(validate_message(&nak_ok).is_ok());
         // Call Connect Request requires Encapsulated Protocol ID == PPP.
@@ -720,6 +806,96 @@ mod tests {
         assert_eq!(&v[0..3], &[0, 0, 0]);
         assert_eq!(v[3], 0x01);
         assert_eq!(&v[4..8], &0x0000_0007u32.to_be_bytes());
+    }
+
+    #[test]
+    fn status_info_parse_roundtrip() {
+        let v = status_info_value(0x02, 0x0000_0005);
+        let (id, st, rest) = parse_status_info(&v).unwrap();
+        assert_eq!(id, 0x02);
+        assert_eq!(st, 0x0000_0005);
+        assert!(rest.is_empty());
+        // Too short is rejected.
+        assert!(parse_status_info(&[0, 0, 0, 0, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn abort_status_info_with_attrib_value_rejected() {
+        // Abort Status Info MUST NOT carry an AttribValue (len > 8).
+        let mut v = status_info_value(0x01, 0x0000_0004);
+        v.extend_from_slice(&[0xAA, 0xBB]);
+        let pkt = ControlPacket {
+            msg_type: MessageType::CallAbort,
+            attributes: vec![attr(ATTR_STATUS_INFO, v)],
+        };
+        assert!(validate_message(&pkt).is_err());
+    }
+
+    #[test]
+    fn duplicate_attribute_rejected_all_messages() {
+        let pkt = ControlPacket {
+            msg_type: MessageType::CallConnectRequest,
+            attributes: vec![
+                attr(
+                    ATTR_ENCAPSULATED_PROTOCOL_ID,
+                    ENCAPSULATED_PROTOCOL_PPP.to_be_bytes().to_vec(),
+                ),
+                attr(
+                    ATTR_ENCAPSULATED_PROTOCOL_ID,
+                    ENCAPSULATED_PROTOCOL_PPP.to_be_bytes().to_vec(),
+                ),
+            ],
+        };
+        assert!(validate_message(&pkt).is_err());
+    }
+
+    #[test]
+    fn call_connect_request_status_info_nonzero_rejected() {
+        // A Status Info with nonzero status makes the request unacceptable.
+        let pkt = ControlPacket {
+            msg_type: MessageType::CallConnectRequest,
+            attributes: vec![
+                attr(
+                    ATTR_ENCAPSULATED_PROTOCOL_ID,
+                    ENCAPSULATED_PROTOCOL_PPP.to_be_bytes().to_vec(),
+                ),
+                attr(ATTR_STATUS_INFO, status_info_value(0x01, 0x0000_0004)),
+            ],
+        };
+        assert!(validate_message(&pkt).is_err());
+        // With status NO_ERROR it is structurally accepted.
+        let ok = ControlPacket {
+            msg_type: MessageType::CallConnectRequest,
+            attributes: vec![
+                attr(
+                    ATTR_ENCAPSULATED_PROTOCOL_ID,
+                    ENCAPSULATED_PROTOCOL_PPP.to_be_bytes().to_vec(),
+                ),
+                attr(ATTR_STATUS_INFO, status_info_value(0x01, 0x0000_0000)),
+            ],
+        };
+        assert!(validate_message(&ok).is_ok());
+    }
+
+    #[test]
+    fn crypto_binding_length_enforced() {
+        // Call Connected with a wrong-length Crypto Binding is rejected.
+        let bad = ControlPacket {
+            msg_type: MessageType::CallConnected,
+            attributes: vec![attr(ATTR_CRYPTO_BINDING, vec![0; 99])],
+        };
+        assert!(validate_message(&bad).is_err());
+        let good = ControlPacket {
+            msg_type: MessageType::CallConnected,
+            attributes: vec![attr(ATTR_CRYPTO_BINDING, vec![0; 100])],
+        };
+        assert!(validate_message(&good).is_ok());
+        // Call Connect Ack requires a 36-byte Crypto Binding Request.
+        let ack_bad = ControlPacket {
+            msg_type: MessageType::CallConnectAck,
+            attributes: vec![attr(ATTR_CRYPTO_BINDING_REQ, vec![0; 35])],
+        };
+        assert!(validate_message(&ack_bad).is_err());
     }
 
     #[test]

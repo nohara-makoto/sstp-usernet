@@ -4,9 +4,9 @@
 > 引き継ぎを想定し、フェーズごとに更新する。秘密情報（本番パスワード、NTハッシュ、
 > 秘密鍵）は絶対に記録しない。
 
-- 最終更新：2026-12-04
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1 完了、残: R08c-2・認証試行制限・外部ICMP・T09/T10 全条件）**
-- 第4セッション（2026-12-04）R08c-1 完了。SSTP/PPP 制御状態機械（Echo/Disconnect/Abort/LCP Terminate/Echo/Protocol-Reject・Code-Reject、Identifier/再送/重複、キープアライブ）とデータパス安全（再交渉・終了時の即時閉鎖）を実装・試験。**第4セッションはここで終了。次は第5セッション R08c-2（認証試行制限・未認証接続数制限・TLS 世代管理）**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R08c-1。
+- 最終更新：2026-12-05
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1・R08c-1a 完了、残: R08c-2・認証試行制限・外部ICMP・T09/T10 全条件）**
+- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a（独立レビュー反映）完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。**次は R08c-2（認証試行制限・未認証接続数制限・TLS 世代管理）**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R08c-1a。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -457,6 +457,17 @@ Phase 1の限界（次段階で解消）：
 - **試験 `tests/sstp_ppp_control.rs` 20件（host/musl PASS）**: `sstp_echo_request_is_answered`, `sstp_call_disconnect_is_acked_and_closes`, `sstp_call_abort_closes`, `sstp_unexpected_control_triggers_abort`, `sstp_duplicate_call_connected_triggers_abort`, `sstp_keepalive_sends_echo_and_detects_timeout`, `lcp_echo_request_is_answered_after_open`, `lcp_terminate_is_acked_and_closes`, `lcp_renegotiation_closes_data_path`, `ccp_and_ipv6cp_are_protocol_rejected_and_session_survives`, `lcp_unsupported_option_is_rejected`, `lcp_wrong_auth_protocol_is_nakd`, `lcp_terminate_during_negotiation_is_acked`, `lcp_echo_during_negotiation_is_answered`, `lcp_wrong_identifier_is_ignored_then_correct_ack_opens`, `lcp_duplicate_config_req_is_idempotently_acked`, `lcp_auth_protocol_reject_fails_negotiation`, `ipv4_before_ipcp_is_not_forwarded_but_after_is`, `data_frame_with_bogus_protocol_closes`, `data_path_closed_on_disconnect_releases_ip_for_reuse`。sstp 単体に属性規則・Status Info レイアウト試験を追加。共通ヘルパ `connect`/`finish_handshake`/`send_ctrl`/`try_read_raw`/`try_read_ctrl`/`try_read_ppp`/`setup_hello` を `tests/common/mod.rs` に追加。
 - 実測: host `cargo test` ok（lib 101 + sstp_ppp_control 20 + 他）、musl `cargo test` ok、clippy -D warnings clean（default）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,285,952 bytes sha256 8cb1b80b…ef6、phase0 11/11・phase1 3/3、fault-injection 6件 PASS。
 - **PENDING（次工程 R08c-2）**: 認証試行制限・未認証接続数制限、TLS 世代分離の完全版（接続毎期限評価・再開分離）、T09 のタスク数直接計測・ライタ書込停止の直接試験、T10 全条件、Windows 実機相互運用（BLOCKED）。
+
+### 4ae. R08c-1a SSTP/PPP 状態機械の独立レビュー反映（2026-12-05）
+
+- **RFC/AGENTS確認**: RFC 1661 §5.8（Echo の Magic-Number は 4 octets、LCP Opened 以外では受信 Echo を silently discard）、§6.4（Magic-Number 衝突時は異なる値の Configure-Nak、Nak 受信時は新 Magic-Number で新 ConfigReq）、§4.6（Restart Timer 既定 3s、Max-Configure 既定 10）、RFC 1332/1877（IPCP Nak/Reject/再送）、MS-SSTP §2.2.8/§2.2.10/§2.2.13〜2.2.17（Status Info レイアウト・Status 値、Call Connect Nak の Status Info 必須）。
+- **LCP Echo/Magic-Number（`serve::lcp_negotiate`/`run_session`）**: Echo の Data を `Magic-Number(4)+Data` として解析（4B未満は silently discard）。Echo Reply は Identifier を複製し Magic-Number に自前値、Data は元 Data。LCP Opened 以前の Echo は silently discard。`our_magic`/`peer_magic` を `MruSet` に保持し確立後も Echo Reply に使用。Magic-Number 衝突時は異なる新 Magic-Number を提示する Configure-Nak を送り返信し、以後の ConfigReq に新値を使用。
+- **LCP/IPCP 状態遷移**: Configure-Nak は提示値（MRU）を採用、Configure-Reject は拒否オプションを除去して再送（Auth-Protocol/IP-Address の Reject は失敗）。内容変更時は Identifier を更新し、古い Identifier/Ack は成立に使わない。Restart Timer（`limits.lcp_restart_interval_sec` 既定 3、1..=60）で無応答 ConfigReq を `limits.max_configure_retries`（既定 10、1..=20）まで再送し、超過で失敗。IPCP も同様。
+- **SSTP 制御属性**: `sstp::validate_message` を全メッセージ種別に厳格化（重複属性拒否、Echo/DisconnectAck は属性 0、Abort/Disconnect は Status Info のみ・AttribValue 禁止、CallConnectRequest は Protocol ID 必須＋Status Info 許容、Ack は 36B Crypto Binding Req、CallConnected は 100B Crypto Binding、Nak は Status Info）。Call Connect Nak に Status Info を付与。Status 値定数（DUPLICATE/UNRECOGNIZED/INVALID_LENGTH/REQUIRED_MISSING/STATUS_INFO_NOT_SUPPORTED 等）を追加。`run_session` で受信制御に `validate_message` を適用し、不正時は Call Abort（ATTRIB_NOT_SUPPORTED_IN_MSG）で fail-closed。
+- **単一ライタと停止安全性**: `out_tx.send().await` を全て `try_send` に変更し、キュー満杯は `break Err` で即時 teardown（停止/NAT fatal/writer 検知を妨げない）。終了制御フレームは best-effort `try_send` 後 break、通常データは継続。ハンドシェイクの全 write/flush に `WRITE_TIMEOUT` を適用。既存の終了順序・資源管理は維持。
+- **試験 `tests/sstp_ppp_control.rs` 26件（host/musl PASS）**: 既存20＋`lcp_echo_with_bad_magic_length_is_discarded`, `lcp_echo_before_open_is_discarded`, `lcp_magic_collision_is_nakd_with_new_magic`, `lcp_reject_optional_mru_is_removed_and_resent`, `lcp_restart_timer_retransmits_then_expires`, `sstp_invalid_attribute_triggers_abort_with_status_info`, `queue_full_does_not_block_shutdown`（3B/空 Echo の旧試験を 4B Magic-Number に修正）。sstp 単体に Status Info 解析・AttribValue 禁止・重複属性・CallConnectRequest Status Info・Crypto Binding 長さ試験を追加。共通 `setup_restart` を追加。
+- 実測: host `cargo test` ok（lib 106 + sstp_ppp_control 26 + 他）、musl `cargo test` ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,310,528 bytes sha256 4b0c8cb3…171d、phase0 11/11・phase1 3/3、fault-injection 6件 PASS。
+- **PENDING（次工程 R08c-2）**: 認証試行制限・未認証接続数制限、TLS 世代分離の完全版、T09 のタスク数直接計測・ライタ書込停止の直接試験、T10 全条件、Windows 実機相互運用（BLOCKED）。
 
 ## 5. 未検証・BLOCKED
 

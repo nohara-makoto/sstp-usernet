@@ -399,10 +399,7 @@ async fn connection(
         }
     };
     state = State::HttpEstablished;
-    tls.write_all(HTTP_200)
-        .await
-        .map_err(|e| format!("write 200: {e}"))?;
-    tls.flush().await.map_err(|e| format!("flush: {e}"))?;
+    write_all_timeout(&mut tls, HTTP_200).await?;
     buf.drain(..consumed); // keep leftover SSTP bytes
 
     // ---- SSTP Call Connect Request → Ack ----
@@ -412,10 +409,19 @@ async fn connection(
         send_abort(&mut tls).await;
         return Err("expected Call Connect Request".into());
     }
-    if let Err(e) = validate_message(&req) {
-        let nak = build_control(MessageType::CallConnectNak, &[])?;
-        let _ = tls.write_all(&nak).await;
-        return Err(format!("invalid Call Connect Request: {e}"));
+    if let Err(_e) = validate_message(&req) {
+        // Reply with a Call Connect Nak carrying a Status Info attribute
+        // (MS-SSTP §2.2.8/§2.2.10): the Encapsulated Protocol ID is not
+        // acceptable / missing.
+        let nak = build_control(
+            MessageType::CallConnectNak,
+            &[crate::sstp::status_info_attribute(
+                crate::sstp::ATTR_ENCAPSULATED_PROTOCOL_ID,
+                crate::sstp::STATUS_VALUE_NOT_SUPPORTED,
+            )],
+        )?;
+        let _ = write_all_timeout(&mut tls, &nak).await;
+        return Err("invalid Call Connect Request".into());
     }
     state = State::CallConnectAcked;
 
@@ -430,10 +436,7 @@ async fn connection(
             value: cb_req,
         }],
     )?;
-    tls.write_all(&ack)
-        .await
-        .map_err(|e| format!("write ack: {e}"))?;
-    tls.flush().await.map_err(|e| format!("flush: {e}"))?;
+    write_all_timeout(&mut tls, &ack).await?;
 
     // ---- PPP LCP / MS-CHAPv2 / Crypto Binding / IPCP (R03-05) ----
     state = State::Ppp;
@@ -571,13 +574,15 @@ async fn run_session(
                 break Err("nat fatal".into());
             }
             // Keepalive: send an Echo Request when idle, or close on timeout.
+            // Use try_send so a full writer queue never blocks stop/fatal
+            // detection; a full queue means the writer is stuck -> tear down.
             _ = tokio::time::sleep_until(next_hello), if hello_interval > Duration::ZERO => {
                 if awaiting_echo {
                     break Err("sstp echo timeout".into());
                 }
                 let req = crate::sstp::build_control(MessageType::EchoRequest, &[])?;
-                if out_tx.send(req).await.is_err() {
-                    break Err("writer gone".into());
+                if out_tx.try_send(req).is_err() {
+                    break Err("writer queue full".into());
                 }
                 awaiting_echo = true;
                 next_hello = tokio::time::Instant::now() + echo_timeout;
@@ -587,8 +592,8 @@ async fn run_session(
                 match ppp_frame {
                     Some(p) => {
                         let frame = crate::sstp::build_data(&p)?;
-                        if out_tx.send(frame).await.is_err() {
-                            break Err("writer gone".into());
+                        if out_tx.try_send(frame).is_err() {
+                            break Err("writer queue full".into());
                         }
                     }
                     None => break Ok(()),
@@ -639,17 +644,26 @@ async fn run_session(
                                 };
                                 let code = l.code;
                                 if code == crate::ppp::LcpCode::EchoRequest as u8 {
+                                    // Echo data = Magic-Number(4) + Data
+                                    // (RFC 1661 §5.8). Validate the 4-byte
+                                    // Magic-Number; reply with OUR Magic-Number
+                                    // and the original Data.
+                                    if l.data.len() < 4 {
+                                        continue; // malformed -> silently discard
+                                    }
+                                    let mut reply = mru.our_magic.to_be_bytes().to_vec();
+                                    reply.extend_from_slice(&l.data[4..]);
                                     let reply = crate::ppp::build_lcp(
                                         crate::ppp::LcpCode::EchoReply as u8,
                                         l.id,
-                                        &l.data,
+                                        &reply,
                                     )?;
                                     let frame = crate::sstp::build_data(&ppp(
                                         crate::ppp::PROTO_LCP,
                                         &reply,
                                     ))?;
-                                    if out_tx.send(frame).await.is_err() {
-                                        break Err("writer gone".into());
+                                    if out_tx.try_send(frame).is_err() {
+                                        break Err("writer queue full".into());
                                     }
                                 } else if code == crate::ppp::LcpCode::TerminateRequest as u8 {
                                     let ack = crate::ppp::build_lcp(
@@ -661,7 +675,7 @@ async fn run_session(
                                         crate::ppp::PROTO_LCP,
                                         &ack,
                                     ))?;
-                                    let _ = out_tx.send(frame).await;
+                                    let _ = out_tx.try_send(frame);
                                     break Ok(());
                                 } else {
                                     // Any other LCP frame after open is a
@@ -682,45 +696,61 @@ async fn run_session(
                                     crate::ppp::PROTO_LCP,
                                     &rej,
                                 ))?;
-                                if out_tx.send(frame).await.is_err() {
-                                    break Err("writer gone".into());
+                                if out_tx.try_send(frame).is_err() {
+                                    break Err("writer queue full".into());
                                 }
                             }
                             // CHAP/IPCP after open is unexpected: close.
                             _ => break Err("unexpected PPP protocol after open".into()),
                         }
                     }
-                    Frame::Control(c) => match c.msg_type {
-                        MessageType::EchoRequest => {
-                            let resp = crate::sstp::build_control(MessageType::EchoResponse, &[])?;
-                            if out_tx.send(resp).await.is_err() {
-                                break Err("writer gone".into());
-                            }
-                        }
-                        MessageType::EchoResponse => {} // keepalive reply
-                        MessageType::CallDisconnect => {
-                            let ack = crate::sstp::build_control(
-                                MessageType::CallDisconnectAck,
-                                &[],
-                            )?;
-                            let _ = out_tx.send(ack).await;
-                            break Ok(());
-                        }
-                        MessageType::CallAbort => break Ok(()),
-                        // Unexpected control message in established state:
-                        // abort the call (fail-closed).
-                        _ => {
+                    Frame::Control(c) => {
+                        // Validate the per-message attribute rules before
+                        // acting (MS-SSTP §2.2). An invalid message aborts the
+                        // call (fail-closed) with a Status Info attribute.
+                        if let Err(_e) = crate::sstp::validate_message(&c) {
                             let abort = crate::sstp::build_control(
                                 MessageType::CallAbort,
                                 &[crate::sstp::status_info_attribute(
                                     crate::sstp::ATTR_STATUS_NO_ERROR,
-                                    crate::sstp::STATUS_UNACCEPTED_FRAME_RECEIVED,
+                                    crate::sstp::STATUS_ATTRIB_NOT_SUPPORTED_IN_MSG,
                                 )],
                             )?;
-                            let _ = out_tx.send(abort).await;
-                            break Err("unexpected sstp control message".into());
+                            let _ = out_tx.try_send(abort);
+                            break Err("invalid sstp control message".into());
                         }
-                    },
+                        match c.msg_type {
+                            MessageType::EchoRequest => {
+                                let resp = crate::sstp::build_control(MessageType::EchoResponse, &[])?;
+                                if out_tx.try_send(resp).is_err() {
+                                    break Err("writer queue full".into());
+                                }
+                            }
+                            MessageType::EchoResponse => {} // keepalive reply
+                            MessageType::CallDisconnect => {
+                                let ack = crate::sstp::build_control(
+                                    MessageType::CallDisconnectAck,
+                                    &[],
+                                )?;
+                                let _ = out_tx.try_send(ack);
+                                break Ok(());
+                            }
+                            MessageType::CallAbort => break Ok(()),
+                            // Unexpected control message in established state:
+                            // abort the call (fail-closed).
+                            _ => {
+                                let abort = crate::sstp::build_control(
+                                    MessageType::CallAbort,
+                                    &[crate::sstp::status_info_attribute(
+                                        crate::sstp::ATTR_STATUS_NO_ERROR,
+                                        crate::sstp::STATUS_UNACCEPTED_FRAME_RECEIVED,
+                                    )],
+                                )?;
+                                let _ = out_tx.try_send(abort);
+                                break Err("unexpected sstp control message".into());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -827,10 +857,23 @@ async fn write_data(
     ppp: &[u8],
 ) -> Result<(), String> {
     let pkt = crate::sstp::build_data(ppp)?;
-    tls.write_all(&pkt)
+    write_all_timeout(tls, &pkt).await
+}
+
+/// Write all bytes and flush, each bounded by [`WRITE_TIMEOUT`]. Used for every
+/// handshake/session write so a stalled peer cannot block teardown.
+async fn write_all_timeout(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    bytes: &[u8],
+) -> Result<(), String> {
+    timeout_at(Instant::now() + WRITE_TIMEOUT, tls.write_all(bytes))
         .await
-        .map_err(|e| format!("write data: {e}"))?;
-    tls.flush().await.map_err(|e| format!("flush: {e}"))?;
+        .map_err(|_| "write timeout".to_string())?
+        .map_err(|e| format!("write: {e}"))?;
+    timeout_at(Instant::now() + WRITE_TIMEOUT, tls.flush())
+        .await
+        .map_err(|_| "flush timeout".to_string())?
+        .map_err(|e| format!("flush: {e}"))?;
     Ok(())
 }
 
@@ -840,26 +883,25 @@ fn ppp(proto: u16, payload: &[u8]) -> Vec<u8> {
     f
 }
 
-/// The per-session MRU values negotiated during LCP (AGENTS.md §5.3/§6.2).
+/// The per-session LCP values negotiated during LCP (AGENTS.md §5.3/§6.2).
 ///
-/// - `local_recv_mru`: the largest IPv4 packet the **server** can receive (the
-///   receive MRU it advertised to the client).
-/// - `peer_recv_mru`: the largest IPv4 packet the **client** can receive (the
-///   receive MRU the client advertised).
+/// - `local_recv_mru`: the largest IPv4 packet the **server** can receive.
+/// - `peer_recv_mru`: the largest IPv4 packet the **client** can receive.
+/// - `our_magic` / `peer_magic`: the LCP Magic-Numbers (RFC 1661 §6.4),
+///   retained after negotiation so LCP Echo-Reply can set our Magic-Number.
 ///
-/// Both are capped to [`crate::router::SSTP_MAX_IPV4`]. The receive direction
-/// of each side is bounded by its own advertised MRU; a packet is only
-/// forwarded to a session if it fits that session's advertised MRU.
+/// Both MRUs are capped to [`crate::router::SSTP_MAX_IPV4`].
 #[derive(Debug, Clone, Copy)]
 struct MruSet {
     local_recv_mru: usize,
     peer_recv_mru: usize,
+    our_magic: u32,
+    #[allow(dead_code)]
+    peer_magic: Option<u32>,
 }
 
 /// RFC 1661 default MRU when the peer does not advertise one.
 const DEFAULT_PEER_MRU: usize = 1500;
-/// Finite retransmit limit for our LCP/IPCP Configure-Request (AGENTS.md §8.1).
-const MAX_CONF_RETRY: u8 = 8;
 
 /// LCP + MS-CHAPv2 + Call Connected (Crypto Binding) + IPCP.
 /// Returns the (fully-gated) session gate, the reservation, and the negotiated
@@ -894,12 +936,16 @@ async fn ppp_negotiate(
     // Configure-Request is Ack'd. Our own Configure-Request must be Ack'd with
     // the exact options we sent before LCP is considered open both ways.
     let local_recv_mru = cfg.raw.network.mru.min(crate::router::SSTP_MAX_IPV4);
-    let lcp = lcp_negotiate(tls, buf, deadline, local_recv_mru).await?;
+    // PPP Restart timer / Max-Configure (RFC 1661 §4.6), bounded by config.
+    let restart = Duration::from_secs(cfg.raw.limits.lcp_restart_interval_sec.max(1));
+    let max_configure = cfg.raw.limits.max_configure_retries.max(1);
+    let lcp = lcp_negotiate(tls, buf, deadline, local_recv_mru, restart, max_configure).await?;
     let mru = MruSet {
         local_recv_mru,
         peer_recv_mru: lcp.peer_recv_mru,
+        our_magic: lcp.our_magic,
+        peer_magic: lcp.peer_magic,
     };
-    let _ = (&lcp.peer_magic, &lcp.our_magic);
 
     // ---- MS-CHAPv2 ----
     let server_challenge = crate::auth::random_bytes::<16>();
@@ -965,6 +1011,9 @@ async fn ppp_negotiate(
     if cc.msg_type != MessageType::CallConnected {
         return Err("expected Call Connected".into());
     }
+    // Full per-message attribute validation (MS-SSTP §2.2.11): exactly one
+    // Crypto Binding of 100 bytes, no duplicates/unknown attributes.
+    validate_message(&cc)?;
     let cb = cc
         .attributes
         .iter()
@@ -1023,7 +1072,17 @@ async fn ppp_negotiate(
             dns_opts.push((t, ip.octets().to_vec()));
         }
     }
-    ipcp_negotiate(tls, buf, deadline, assigned, cfg.server_ip, &dns_opts).await?;
+    ipcp_negotiate(
+        tls,
+        buf,
+        deadline,
+        assigned,
+        cfg.server_ip,
+        &dns_opts,
+        restart,
+        max_configure,
+    )
+    .await?;
     // IPCP is Opened only now (both sides acknowledged).
 
     let gate = crate::session::SessionGate::new()
@@ -1040,68 +1099,102 @@ async fn ppp_negotiate(
 struct LcpNegotiated {
     /// Largest IPv4 packet the peer can receive (its advertised MRU, capped).
     peer_recv_mru: usize,
-    /// The peer's Magic Number, if it advertised one.
+    /// The peer's Magic Number, if it advertised one (retained post-open).
     #[allow(dead_code)]
     peer_magic: Option<u32>,
-    /// Our own Magic Number (random, nonzero).
-    #[allow(dead_code)]
+    /// Our own Magic Number (random, nonzero), retained for Echo-Reply.
     our_magic: u32,
 }
 
-/// LCP bidirectional Configure negotiation (RFC 1661 §5).
+/// Build our LCP Configure-Request options for the given Magic-Number.
+fn lcp_build_opts(mru: usize, magic: u32) -> Result<Vec<u8>, String> {
+    use crate::ppp as p;
+    p::build_options(&[
+        (p::LCP_OPT_MRU, (mru as u16).to_be_bytes().to_vec()),
+        (p::LCP_OPT_AUTH_PROTOCOL, vec![0xC2, 0x23, 0x81]),
+        (p::LCP_OPT_MAGIC_NUMBER, magic.to_be_bytes().to_vec()),
+    ])
+}
+
+/// Send an LCP Configure-Request.
+async fn lcp_send_config_req(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    id: u8,
+    opts: &[u8],
+) -> Result<(), String> {
+    use crate::ppp as p;
+    write_data(
+        tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureRequest as u8, id, opts)?,
+        ),
+    )
+    .await
+}
+
+/// LCP bidirectional Configure negotiation (RFC 1661 §5, §6.4).
 ///
-/// Sends our Configure-Request (MRU + Auth-Protocol MS-CHAPv2 + Magic Number),
+/// Sends our Configure-Request (MRU + Auth-Protocol MS-CHAPv2 + Magic-Number),
 /// then processes the peer's LCP frames until both directions are opened:
 /// - a peer Configure-Request is Ack'd only if every option is acceptable;
 ///   unsupported options are Configure-Rejected and a non-MS-CHAPv2 auth
 ///   protocol is Configure-Nak'd (never silently Ack'd);
-/// - our Configure-Request must be Ack'd with the exact options we sent;
+/// - a Magic-Number collision (peer echoes our Magic-Number) is answered with
+///   a Configure-Nak carrying a new, different Magic-Number (§6.4);
+/// - our Configure-Request must be Ack'd with the exact options and Identifier
+///   we last sent (stale Acks are ignored);
 /// - Terminate-Request is Terminate-Ack'd and fails the negotiation;
-/// - Echo-Request is Echo-Replied; Code-Reject/Protocol-Reject fail;
-/// - an unsupported network protocol (CCP/IPv6CP) is Protocol-Rejected.
+/// - Echo-Request is silently discarded before LCP is Opened (§5.8);
+/// - Code-Reject/Protocol-Reject fail; an unsupported network protocol
+///   (CCP/IPv6CP) is Protocol-Rejected;
+/// - an unanswered Configure-Request is retransmitted on the Restart timer up
+///   to Max-Configure times, then the negotiation fails (§4.6).
+#[allow(clippy::too_many_arguments)]
 async fn lcp_negotiate(
     tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
     buf: &mut Vec<u8>,
     deadline: Instant,
     local_recv_mru: usize,
+    restart_interval: Duration,
+    max_configure: u8,
 ) -> Result<LcpNegotiated, String> {
     use crate::ppp as p;
 
-    // Our Magic Number: a random nonzero 32-bit value (loop detection aid).
-    let our_magic = loop {
+    // Our Magic-Number: a random nonzero 32-bit value (loop detection aid).
+    let mut our_magic = loop {
         let v = u32::from_be_bytes(crate::auth::random_bytes::<4>());
         if v != 0 {
             break v;
         }
     };
-
-    // Our Configure-Request options.
-    let our_opts = p::build_options(&[
-        (
-            p::LCP_OPT_MRU,
-            (local_recv_mru as u16).to_be_bytes().to_vec(),
-        ),
-        (p::LCP_OPT_AUTH_PROTOCOL, vec![0xC2, 0x23, 0x81]),
-        (p::LCP_OPT_MAGIC_NUMBER, our_magic.to_be_bytes().to_vec()),
-    ])?;
-    let our_id = 1u8;
-    write_data(
-        tls,
-        &ppp(
-            p::PROTO_LCP,
-            &p::build_lcp(p::LcpCode::ConfigureRequest as u8, our_id, &our_opts)?,
-        ),
-    )
-    .await?;
+    let mut our_id = 1u8;
+    let mut our_opts = lcp_build_opts(local_recv_mru, our_magic)?;
+    lcp_send_config_req(tls, our_id, &our_opts).await?;
 
     let mut server_opened = false;
     let mut client_opened = false;
     let mut peer_recv_mru = DEFAULT_PEER_MRU;
     let mut peer_magic: Option<u32> = None;
     let mut retries = 0u8;
+    let mut restart = Instant::now() + restart_interval;
 
     while !(server_opened && client_opened) {
-        let d = read_data(tls, buf, deadline).await?;
+        // Wait for a frame, bounded by the Restart timer.
+        let d = match timeout_at(restart, read_data(tls, buf, deadline)).await {
+            Err(()) => {
+                // Restart timer expired: retransmit our Configure-Request.
+                retries += 1;
+                if retries > max_configure {
+                    return Err("LCP restart timer expired".into());
+                }
+                lcp_send_config_req(tls, our_id, &our_opts).await?;
+                restart = Instant::now() + restart_interval;
+                continue;
+            }
+            Ok(Err(e)) => return Err(e),
+            Ok(Ok(d)) => d,
+        };
         let (proto, payload) = p::split(&d)?;
         if proto != p::PROTO_LCP {
             // Unsupported network protocol during LCP: Protocol-Reject it.
@@ -1123,13 +1216,40 @@ async fn lcp_negotiate(
         match l.code {
             c if c == p::LcpCode::ConfigureRequest as u8 => {
                 let copts = p::parse_options(&l.data)?;
-                // Loop detection: our own Magic Number echoed in a peer request.
-                let looped = copts.iter().any(|(t, v)| {
-                    *t == p::LCP_OPT_MAGIC_NUMBER
-                        && v.len() == 4
-                        && u32::from_be_bytes([v[0], v[1], v[2], v[3]]) == our_magic
-                });
-                if looped {
+                // Magic-Number collision / loop detection (§6.4): if the peer's
+                // Magic-Number equals the one we last sent, the link may be
+                // looped back. Reply with a Configure-Nak carrying a new,
+                // different Magic-Number, and adopt it for future requests.
+                let mut collision = false;
+                for (t, v) in &copts {
+                    if *t == p::LCP_OPT_MAGIC_NUMBER && v.len() == 4 {
+                        let m = u32::from_be_bytes([v[0], v[1], v[2], v[3]]);
+                        if m == our_magic {
+                            collision = true;
+                        }
+                    }
+                }
+                if collision {
+                    our_magic = loop {
+                        let v = u32::from_be_bytes(crate::auth::random_bytes::<4>());
+                        if v != 0 && v != our_magic {
+                            break v;
+                        }
+                    };
+                    our_opts = lcp_build_opts(local_recv_mru, our_magic)?;
+                    let nak_opts = p::build_options(&[(
+                        p::LCP_OPT_MAGIC_NUMBER,
+                        our_magic.to_be_bytes().to_vec(),
+                    )])?;
+                    write_data(
+                        tls,
+                        &ppp(
+                            p::PROTO_LCP,
+                            &p::build_lcp(p::LcpCode::ConfigureNak as u8, l.id, &nak_opts)?,
+                        ),
+                    )
+                    .await?;
+                    // Do not send a new Configure-Request yet (§6.4).
                     continue;
                 }
                 let mut nak: Vec<(u8, Vec<u8>)> = Vec::new();
@@ -1211,32 +1331,81 @@ async fn lcp_negotiate(
                 }
             }
             c if c == p::LcpCode::ConfigureAck as u8 => {
+                // Only an Ack of the exact options and Identifier we last sent
+                // opens our direction; stale Acks are ignored.
                 if l.id == our_id && l.data == our_opts {
                     server_opened = true;
                 }
             }
             c if c == p::LcpCode::ConfigureNak as u8 || c == p::LcpCode::ConfigureReject as u8 => {
                 if l.id != our_id {
+                    continue; // stale Nak/Reject
+                }
+                let ropts = p::parse_options(&l.data)?;
+                // A Magic-Number in a Nak: choose a new Magic-Number and send a
+                // new Configure-Request (§6.4).
+                let mut magic_nak = false;
+                for (t, v) in &ropts {
+                    if *t == p::LCP_OPT_MAGIC_NUMBER && v.len() == 4 {
+                        magic_nak = true;
+                    }
+                }
+                if magic_nak {
+                    our_magic = loop {
+                        let v = u32::from_be_bytes(crate::auth::random_bytes::<4>());
+                        if v != 0 && v != our_magic {
+                            break v;
+                        }
+                    };
+                    our_opts = lcp_build_opts(local_recv_mru, our_magic)?;
+                    our_id = our_id.wrapping_add(1);
+                    retries += 1;
+                    if retries > max_configure {
+                        return Err("LCP negotiation retries exceeded".into());
+                    }
+                    lcp_send_config_req(tls, our_id, &our_opts).await?;
+                    restart = Instant::now() + restart_interval;
                     continue;
                 }
-                let ropts = p::parse_options(&l.data).unwrap_or_default();
-                let auth_rejected = l.code == p::LcpCode::ConfigureReject as u8
-                    && ropts.iter().any(|(t, _)| *t == p::LCP_OPT_AUTH_PROTOCOL);
-                if auth_rejected {
+                // Reject of our Authentication-Protocol is fatal: we cannot
+                // authenticate the peer without MS-CHAPv2.
+                if c == p::LcpCode::ConfigureReject as u8
+                    && ropts.iter().any(|(t, _)| *t == p::LCP_OPT_AUTH_PROTOCOL)
+                {
                     return Err("LCP authentication protocol rejected".into());
                 }
+                // Rebuild our options: on Reject drop the rejected options; on
+                // Nak adopt the offered MRU value. Optional options (MRU,
+                // Magic-Number) may be dropped; Auth-Protocol may not.
+                let mut new_opts: Vec<(u8, Vec<u8>)> = vec![
+                    (
+                        p::LCP_OPT_MRU,
+                        (local_recv_mru as u16).to_be_bytes().to_vec(),
+                    ),
+                    (p::LCP_OPT_AUTH_PROTOCOL, vec![0xC2, 0x23, 0x81]),
+                    (p::LCP_OPT_MAGIC_NUMBER, our_magic.to_be_bytes().to_vec()),
+                ];
+                if c == p::LcpCode::ConfigureReject as u8 {
+                    new_opts.retain(|(t, _)| !ropts.iter().any(|(rt, _)| rt == t));
+                } else {
+                    for (t, v) in &ropts {
+                        if *t == p::LCP_OPT_MRU && v.len() == 2 {
+                            new_opts.retain(|(t, _)| *t != p::LCP_OPT_MRU);
+                            new_opts.push((p::LCP_OPT_MRU, v.clone()));
+                        }
+                    }
+                }
+                if !new_opts.iter().any(|(t, _)| *t == p::LCP_OPT_AUTH_PROTOCOL) {
+                    return Err("LCP authentication protocol rejected".into());
+                }
+                our_opts = p::build_options(&new_opts)?;
+                our_id = our_id.wrapping_add(1);
                 retries += 1;
-                if retries > MAX_CONF_RETRY {
+                if retries > max_configure {
                     return Err("LCP negotiation retries exceeded".into());
                 }
-                write_data(
-                    tls,
-                    &ppp(
-                        p::PROTO_LCP,
-                        &p::build_lcp(p::LcpCode::ConfigureRequest as u8, our_id, &our_opts)?,
-                    ),
-                )
-                .await?;
+                lcp_send_config_req(tls, our_id, &our_opts).await?;
+                restart = Instant::now() + restart_interval;
             }
             c if c == p::LcpCode::TerminateRequest as u8 => {
                 write_data(
@@ -1250,14 +1419,7 @@ async fn lcp_negotiate(
                 return Err("LCP terminated by peer".into());
             }
             c if c == p::LcpCode::EchoRequest as u8 => {
-                write_data(
-                    tls,
-                    &ppp(
-                        p::PROTO_LCP,
-                        &p::build_lcp(p::LcpCode::EchoReply as u8, l.id, &l.data)?,
-                    ),
-                )
-                .await?;
+                // Echo before LCP Opened: silently discard (§5.8).
             }
             c if c == p::LcpCode::CodeReject as u8 => {
                 return Err("LCP code rejected by peer".into());
@@ -1285,14 +1447,19 @@ async fn lcp_negotiate(
     })
 }
 
-/// IPCP both-side Configure negotiation (RFC 1332/1877).
+/// IPCP both-side Configure negotiation (RFC 1332/1877, RFC 1661 §4.6).
 ///
 /// The server requests only its own IP-Address. A peer request is Ack'd only if
 /// the requested address equals the reserved address and every DNS option is
 /// acceptable; an unconfigured DNS type is Rejected and a wrong/zero value is
-/// Nak'd. Our request must be Ack'd with the exact options we sent. Terminate is
-/// Terminate-Ack'd and fails; Code-Reject fails; an unsupported protocol
-/// (CCP/IPv6CP) is Protocol-Rejected.
+/// Nak'd. Our request must be Ack'd with the exact options and Identifier we
+/// last sent (stale Acks are ignored). A Nak makes us re-request with the
+/// offered address (new Identifier); a Reject drops the rejected option (a
+/// Reject of the IP-Address is fatal). Terminate is Terminate-Ack'd and fails;
+/// Code-Reject fails; an unsupported protocol (CCP/IPv6CP) is Protocol-Rejected;
+/// an unanswered request is retransmitted on the Restart timer up to
+/// Max-Configure times, then the negotiation fails.
+#[allow(clippy::too_many_arguments)]
 async fn ipcp_negotiate(
     tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
     buf: &mut Vec<u8>,
@@ -1300,25 +1467,42 @@ async fn ipcp_negotiate(
     assigned: std::net::Ipv4Addr,
     server_ip: std::net::Ipv4Addr,
     dns_opts: &[(u8, Vec<u8>)],
+    restart_interval: Duration,
+    max_configure: u8,
 ) -> Result<(), String> {
     use crate::ppp as p;
 
+    // Our IPCP options: only the server IP-Address.
     let ipcp_opts = vec![(p::IPCP_OPT_IP_ADDRESS, server_ip.octets().to_vec())];
+    let mut our_id = 3u8;
     write_data(
         tls,
-        &ppp(p::PROTO_IPCP, &p::build_ipcp_request(3, &ipcp_opts)?),
+        &ppp(p::PROTO_IPCP, &p::build_ipcp_request(our_id, &ipcp_opts)?),
     )
     .await?;
 
     let mut server_ack_ok = false;
     let mut client_ack_ok = false;
-    let mut tries = 0;
+    let mut retries = 0u8;
+    let mut restart = Instant::now() + restart_interval;
     while !(server_ack_ok && client_ack_ok) {
-        tries += 1;
-        if tries > 16 {
-            return Err("IPCP negotiation failed".into());
-        }
-        let d = read_data(tls, buf, deadline).await?;
+        let d = match timeout_at(restart, read_data(tls, buf, deadline)).await {
+            Err(()) => {
+                retries += 1;
+                if retries > max_configure {
+                    return Err("IPCP restart timer expired".into());
+                }
+                write_data(
+                    tls,
+                    &ppp(p::PROTO_IPCP, &p::build_ipcp_request(our_id, &ipcp_opts)?),
+                )
+                .await?;
+                restart = Instant::now() + restart_interval;
+                continue;
+            }
+            Ok(Err(e)) => return Err(e),
+            Ok(Ok(d)) => d,
+        };
         let (proto, payload) = p::split(&d)?;
         if proto != p::PROTO_IPCP {
             if proto == p::PROTO_CCP || proto == p::PROTO_IPV6CP {
@@ -1337,11 +1521,59 @@ async fn ipcp_negotiate(
         }
         let r = p::parse_ipcp_configure(payload)?;
         match r.code {
-            p::IPCP_ACK if r.id == 3 => {
+            p::IPCP_ACK if r.id == our_id => {
                 // Identifier AND full option content must match what we sent.
                 if r.options == ipcp_opts {
                     server_ack_ok = true;
                 }
+            }
+            p::IPCP_NAK if r.id == our_id => {
+                // Adopt the offered IP-Address (must be the reserved one) and
+                // re-request with a new Identifier.
+                let nak_ip = r
+                    .options
+                    .iter()
+                    .find(|(t, _)| *t == p::IPCP_OPT_IP_ADDRESS)
+                    .and_then(|(_, v)| -> Option<std::net::Ipv4Addr> {
+                        if v.len() == 4 {
+                            let a: [u8; 4] = v[..4].try_into().ok()?;
+                            Some(std::net::Ipv4Addr::from(a))
+                        } else {
+                            None
+                        }
+                    });
+                if nak_ip != Some(assigned) {
+                    return Err("IPCP Nak offered wrong address".into());
+                }
+                our_id = our_id.wrapping_add(1);
+                retries += 1;
+                if retries > max_configure {
+                    return Err("IPCP negotiation retries exceeded".into());
+                }
+                write_data(
+                    tls,
+                    &ppp(p::PROTO_IPCP, &p::build_ipcp_request(our_id, &ipcp_opts)?),
+                )
+                .await?;
+                restart = Instant::now() + restart_interval;
+            }
+            p::IPCP_REJECT if r.id == our_id => {
+                // A Reject of the IP-Address is fatal: we cannot configure IP.
+                if r.options.iter().any(|(t, _)| *t == p::IPCP_OPT_IP_ADDRESS) {
+                    return Err("IPCP IP-Address rejected".into());
+                }
+                // Otherwise drop the rejected (optional) options and retry.
+                our_id = our_id.wrapping_add(1);
+                retries += 1;
+                if retries > max_configure {
+                    return Err("IPCP negotiation retries exceeded".into());
+                }
+                write_data(
+                    tls,
+                    &ppp(p::PROTO_IPCP, &p::build_ipcp_request(our_id, &ipcp_opts)?),
+                )
+                .await?;
+                restart = Instant::now() + restart_interval;
             }
             p::IPCP_TERM_REQ => {
                 write_data(tls, &ppp(p::PROTO_IPCP, &p::build_ipcp_term_ack(r.id)?)).await?;
@@ -1474,7 +1706,7 @@ async fn read_control(
 
 async fn send_abort(tls: &mut tokio_rustls::server::TlsStream<TcpStream>) {
     if let Ok(p) = build_control(MessageType::CallAbort, &[]) {
-        let _ = tls.write_all(&p).await;
+        let _ = write_all_timeout(tls, &p).await;
     }
 }
 

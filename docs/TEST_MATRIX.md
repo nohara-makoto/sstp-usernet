@@ -5,7 +5,7 @@
 状態: **PASS**（実行して合格）/ **FAIL**（実行して不合格）/ **PENDING**（未実装・未実行）/
 **BLOCKED**（環境・外部条件で実行不可）。PASS には試験方法と根拠を残す。
 
-- 最終更新：2026-12-04（第4セッション終了：R08c-1 完了。次は第5 R08c-2。引き継ぎは docs/HANDOFF.md）
+- 最終更新：2026-12-05（R08c-1a 完了。次は R08c-2。引き継ぎは docs/HANDOFF.md）
 
 ## フェーズ合格条件
 
@@ -14,8 +14,8 @@
 | Phase 0 | rustls標準暗号＋smoltcp系＋Ping Socket＋認証情報生成＋証明書生成を同一バイナリにリンクしmuslで実行。実APIを呼ぶ。 | **PASS** | `phase0-selftest` 11/11 PASS。static-pie, no PT_INTERP/DT_NEEDED, ldd=statically linked（2026-12-04） |
 | Phase 1 | TUNなしで生IP TCP/UDP中継、Ping可/不可の縮退 | **PASS**（PoC） | `phase1-poc` 3/3。ただしTCPはOS→仮想方向のみ実証。**双方向・half-close・timeout・複数フロー・ACL・リソース回収は別途未達（PENDING）** |
 | Phase 2 | RFC2759/3079 テストベクトル、hash-password | **PASS** | 13 lib + phase2 統合テスト PASS（musl target でも実行）。PTYで hash-password の TOML と T18 ハッシュ一致を確認（2026-12-04） |
-| Phase 3 | 制御フレーム正常/異常、分割入力、再送、init、証明書世代 | **進行中** | config/check-config/TLS世代入替/init 完了。SSTP/PPP 制御状態機械（R08c-1）完了。残：T12（直接 vs SNI）、T31（コンテナ） |
-| Phase 4 | 内部IP転送、分岐、詐称/重複拒否、切断時クリーンアップ | **進行中**（R07a〜R07d・R08a・R08b-1・R08b-2・R08c-1 完了） | 内部L3転送・2セッション実転送・外部TCP/UDP実通信・ACL・資源回収・TCP FIN/half-close/timeout・双方向MRU/MTU/UDP境界・異常終了伝播/タスク所有権/キャンセル安全・**SSTP/PPP制御状態機械/データパス安全（R08c-1）** は PASS。残：T10 の未認証/キュー/認証試行（R08c-2）、T09 のタスク数直接計測 |
+| Phase 3 | 制御フレーム正常/異常、分割入力、再送、init、証明書世代 | **進行中** | config/check-config/TLS世代入替/init 完了。SSTP/PPP 制御状態機械（R08c-1・R08c-1a）完了。残：T12（直接 vs SNI）、T31（コンテナ） |
+| Phase 4 | 内部IP転送、分岐、詐称/重複拒否、切断時クリーンアップ | **進行中**（R07a〜R07d・R08a・R08b-1・R08b-2・R08c-1 完了） | 内部L3転送・2セッション実転送・外部TCP/UDP実通信・ACL・資源回収・TCP FIN/half-close/timeout・双方向MRU/MTU/UDP境界・異常終了伝播/タスク所有権/キャンセル安全・**SSTP/PPP制御状態機械/データパス安全（R08c-1・R08c-1a）** は PASS。残：T10 の未認証/キュー/認証試行（R08c-2）、T09 のタスク数直接計測 |
 | Phase 5 | 独立SSTPクライアントでIP割当・内外通信 | PENDING | 未着手 |
 | Phase 6 | Windows標準クライアント2台、直接/SNI、相互/外部通信 | BLOCKED | Windows実機なし |
 | Phase 7 | 非特権musl、scratch、fuzzing、資源制限、依存監査、README | PENDING | 未着手 |
@@ -26,8 +26,8 @@
 | --- | --- | --- | --- |
 | T01 | RFC2759 ChallengeHash/NTResponse/Authenticator Response | **PASS** | `mschapv2::tests::rfc2759_9_2_*` が §9.2 の値と一致（Challenge D02E4386..., NT-Response 82309ECD..., Auth S=407A5589...） |
 | T02 | RFC3079 鍵導出、MS-SSTP Compound MAC | **PASS** | `mppe` が RFC3079 §3.5.3（MasterKey/SendStartKey）一致。`crypto_binding` が MS-SSTP 例の SHA256/SHA1 Compound MAC 一致 |
-| T03 | 誤パスワード/無効ユーザー/認証前IPv4/誤Nonce・証明書・MAC拒否 | **PASS**（R08c-1） | `verify_nt_response`/`verify_authenticator_response_from_hash`/`verify_compound_mac_*` の改竄・誤鍵拒否は PASS。**認証前IPv4拒否**は `ipv4_before_ipcp_is_not_forwarded_but_after_is`（IPCP 成立前の IPv4 は転送されず、成立後に転送）。**状態順序**は `sstp_unexpected_control_triggers_abort`, `sstp_duplicate_call_connected_triggers_abort`, `lcp_wrong_identifier_is_ignored_then_correct_ack_opens`。 |
-| T04 | HTTP/SSTP/PPP 分割・結合・短文・長さ矛盾・状態違反でpanicなし | **PASS**（R08c-1） | パーサ異常（短文/長さ矛盾/属性 overrun/HTTP）は sstp 単体で PASS。**状態違反**（Call Connected 先行・重複・未知制御・LCP 再交渉・未知プロトコル）は `tests/sstp_ppp_control.rs` で panic せずクローズ/Abort を確認。分割・結合は `http_leftover_preserved`, `multiple_frames_in_one_buffer`。 |
+| T03 | 誤パスワード/無効ユーザー/認証前IPv4/誤Nonce・証明書・MAC拒否 | **PASS**（R08c-1） | `verify_nt_response`/`verify_authenticator_response_from_hash`/`verify_compound_mac_*` の改竄・誤鍵拒否は PASS。**認証前IPv4拒否**は `ipv4_before_ipcp_is_not_forwarded_but_after_is`（IPCP 成立前の IPv4 は転送されず、成立後に転送）。**状態順序**は `sstp_unexpected_control_triggers_abort`, `sstp_duplicate_call_connected_triggers_abort`, `lcp_wrong_identifier_is_ignored_then_correct_ack_opens`。R08c-1a: `lcp_restart_timer_retransmits_then_expires`, `sstp_invalid_attribute_triggers_abort_with_status_info`。 |
+| T04 | HTTP/SSTP/PPP 分割・結合・短文・長さ矛盾・状態違反でpanicなし | **PASS**（R08c-1） | パーサ異常（短文/長さ矛盾/属性 overrun/HTTP）は sstp 単体で PASS。**状態違反**（Call Connected 先行・重複・未知制御・LCP 再交渉・未知プロトコル）は `tests/sstp_ppp_control.rs` で panic せずクローズ/Abort を確認。分割・結合は `http_leftover_preserved`, `multiple_frames_in_one_buffer`。R08c-1a: `lcp_echo_with_bad_magic_length_is_discarded`, `lcp_echo_before_open_is_discarded`, `lcp_magic_collision_is_nakd_with_new_magic`, `lcp_reject_optional_mru_is_removed_and_resent`, `queue_full_does_not_block_shutdown`。 |
 | T05 | 仮想IP重複/詐称/未割当/TTL/フラグメント/MTU/内部無効化 | **PASS**（R07a＋R08b-1） | 重複/詐称/未割当/TTL/フラグメント/内部無効化は router 単体で PASS（`spoofed_source_rejected`, `unassigned_dst_dropped`, `client_to_client_disabled_drops`, `invalid_external_packets_dropped_before_nat`）。**MTU/モード境界**は `per_session_recv_mru_forward`, `local_recv_mru_inbound_boundary`, `sstp_max_ipv4_boundary`（router 単体）と `tests/mru_mtu.rs`（`udp_max_payload_boundary`, `internal_forward_respects_dest_mru`, `sstp_max_ipv4_roundtrip`）で実証。2セッション実転送は `router_integration`。 |
 | T06 | 内部TCP/UDP/ICMP Echoが外部ソケット非生成で目的端末へ | **PENDING**（R07a部分PASS） | 内部転送で外部ソケット非生成は router 単体・`router_integration` で確認。残：アプリ実転送の隔離試験。 |
 | T07 | 外部TCP connect/転送/half-close/拒否/timeout、UDP複数フロー/期限 | **PASS**（R07c＋R07d＋R08a＋R08b-1） | TCP: connect/転送/拒否/枠再利用（`external_tcp_via_sstp`, `tcp_flow_limit_and_reuse`, `tcp_connect_refused_reuses_permit`）。**half-close（client/server両方向）・graceful FIN・connect timeout・上限超過の完全ハンドシェイク**は `tests/tcp_close.rs`（`client_half_close_graceful_fin_reuses_permit`, `external_os_half_close_then_client_fin`, `connect_timeout_releases_permit`, `limit_blocks_full_handshake_third_flow`, `graceful_fin_isolated_and_reclaimed_on_disconnect`）で実証。UDP: 同一フロー複数データグラム・ソケット再利用・複数応答・独立フロー・idle回収（`udp_flow_limit_and_reuse`, `udp_same_flow_socket_reuse`, `udp_multiple_responses`, `udp_independent_flows`, `external_udp_and_tcp_via_sstp`）・**idle期限延長**（`mru_mtu::udp_idle_extension`）。 |
