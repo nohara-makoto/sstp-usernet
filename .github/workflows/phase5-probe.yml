@@ -119,8 +119,8 @@ jobs:
           import socket
           s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
           s.settimeout(5)
-          # minimal DNS query for example.com A
-          q = bytes.fromhex('abcd0100000100000000000007') + b'example' + bytes.fromhex('03com0000010001')
+          # valid 12-byte DNS header (ID=1, all counts 0); 1.1.1.1 replies (FORMERR)
+          q = bytes([0,1,0,0,0,0,0,0,0,0,0,0])
           s.sendto(q, ('1.1.1.1', 53))
           data, addr = s.recvfrom(512)
           print('UDP reply from', addr, 'len', len(data))
