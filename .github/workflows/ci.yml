@@ -191,10 +191,12 @@ jobs:
             -p 127.0.0.1:18443:8443/tcp \
             -v /tmp/cfg:/config:ro \
             sstp-usernet:ci
+          # test-ca.crt is DER (Windows import format); openssl wants PEM.
+          openssl x509 -inform DER -in /tmp/cfg/test-ca.crt -out /tmp/cfg/test-ca.pem
           ok=0
           for _ in $(seq 1 30); do
             if openssl s_client -connect 127.0.0.1:18443 -servername localhost \
-                 -CAfile /tmp/cfg/test-ca.crt -verify_hostname localhost -tls1_2 \
+                 -CAfile /tmp/cfg/test-ca.pem -verify_hostname localhost -tls1_2 \
                  </dev/null 2>/dev/null | grep -q 'Verify return code: 0'; then
               ok=1; break
             fi
@@ -202,7 +204,12 @@ jobs:
           done
           if [ "$ok" != 1 ]; then
             echo "FAIL: real TLS communication with container did not verify"
-            docker logs sstp-ci || true
+            echo "--- docker ps -a ---"; docker ps -a || true
+            echo "--- docker logs sstp-ci ---"; docker logs sstp-ci || true
+            echo "--- openssl probe ---"
+            openssl s_client -connect 127.0.0.1:18443 -servername localhost \
+              -CAfile /tmp/cfg/test-ca.pem -verify_hostname localhost -tls1_2 \
+              </dev/null 2>&1 | tail -20 || true
             exit 1
           fi
           echo "PASS: real TLS communication with non-privileged scratch container"
