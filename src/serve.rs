@@ -831,6 +831,10 @@ async fn read_data(
 }
 
 /// Read data frames until one with the wanted PPP protocol (bounded).
+///
+/// An LCP Configure-Request received while waiting for another protocol is an
+/// LCP renegotiation: fail closed so the data path is never opened with stale
+/// LCP state (AGENTS.md §5.4, R08c-1b).
 async fn read_proto(
     tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
     buf: &mut Vec<u8>,
@@ -844,9 +848,16 @@ async fn read_proto(
             return Err("too many frames waiting for protocol".into());
         }
         let d = read_data(tls, buf, deadline).await?;
-        let (proto, _payload) = crate::ppp::split(&d)?;
+        let (proto, payload) = crate::ppp::split(&d)?;
         if proto == want {
             return Ok(d);
+        }
+        if proto == crate::ppp::PROTO_LCP {
+            if let Ok(l) = crate::ppp::parse_lcp(payload) {
+                if l.code == crate::ppp::LcpCode::ConfigureRequest as u8 {
+                    return Err("LCP renegotiation during PPP phase".into());
+                }
+            }
         }
         // ignore unrelated control frames (e.g., LCP Ack)
     }
@@ -1106,14 +1117,28 @@ struct LcpNegotiated {
     our_magic: u32,
 }
 
-/// Build our LCP Configure-Request options for the given Magic-Number.
-fn lcp_build_opts(mru: usize, magic: u32) -> Result<Vec<u8>, String> {
+/// Our initial LCP Configure-Request option pairs for the given Magic-Number.
+fn lcp_opt_pairs(mru: usize, magic: u32) -> Vec<(u8, Vec<u8>)> {
     use crate::ppp as p;
-    p::build_options(&[
+    vec![
         (p::LCP_OPT_MRU, (mru as u16).to_be_bytes().to_vec()),
         (p::LCP_OPT_AUTH_PROTOCOL, vec![0xC2, 0x23, 0x81]),
         (p::LCP_OPT_MAGIC_NUMBER, magic.to_be_bytes().to_vec()),
-    ])
+    ]
+}
+
+/// Set (replace or append) an option value in a proposed option list.
+fn opt_set(opts: &mut Vec<(u8, Vec<u8>)>, t: u8, v: Vec<u8>) {
+    if let Some(e) = opts.iter_mut().find(|(ot, _)| *ot == t) {
+        e.1 = v;
+    } else {
+        opts.push((t, v));
+    }
+}
+
+/// Remove an option type from a proposed option list (never resurrected).
+fn opt_remove(opts: &mut Vec<(u8, Vec<u8>)>, t: u8) {
+    opts.retain(|(ot, _)| *ot != t);
 }
 
 /// Send an LCP Configure-Request.
@@ -1135,21 +1160,20 @@ async fn lcp_send_config_req(
 
 /// LCP bidirectional Configure negotiation (RFC 1661 §5, §6.4).
 ///
-/// Sends our Configure-Request (MRU + Auth-Protocol MS-CHAPv2 + Magic-Number),
-/// then processes the peer's LCP frames until both directions are opened:
-/// - a peer Configure-Request is Ack'd only if every option is acceptable;
-///   unsupported options are Configure-Rejected and a non-MS-CHAPv2 auth
-///   protocol is Configure-Nak'd (never silently Ack'd);
-/// - a Magic-Number collision (peer echoes our Magic-Number) is answered with
-///   a Configure-Nak carrying a new, different Magic-Number (§6.4);
-/// - our Configure-Request must be Ack'd with the exact options and Identifier
-///   we last sent (stale Acks are ignored);
-/// - Terminate-Request is Terminate-Ack'd and fails the negotiation;
-/// - Echo-Request is silently discarded before LCP is Opened (§5.8);
-/// - Code-Reject/Protocol-Reject fail; an unsupported network protocol
-///   (CCP/IPv6CP) is Protocol-Rejected;
-/// - an unanswered Configure-Request is retransmitted on the Restart timer up
-///   to Max-Configure times, then the negotiation fails (§4.6).
+/// Maintains three distinct option sets: the initial defaults, the currently
+/// proposed options (mutated on Nak/Reject and never resurrecting a rejected
+/// option), and the confirmed set (the proposed set once Ack'd). The peer's
+/// options are validated independently: a bad Configure-Request is Nak'd or
+/// Rejected and the peer's opened state is invalidated; only a fully acceptable
+/// one is Ack'd and confirms the peer's opened state. A Magic-Number collision
+/// is answered with a Configure-Nak carrying a new, different Magic-Number
+/// (§6.4). Our own direction opens only on an Ack of the exact options and
+/// Identifier we last sent; a Nak/Reject invalidates our opened state, updates
+/// the proposed options and retransmits with a new Identifier. Terminate is
+/// Terminate-Ack'd and fails; Echo before Open is discarded (§5.8);
+/// Code-Reject/Protocol-Reject fail; an unsupported network protocol
+/// (CCP/IPv6CP) is Protocol-Rejected; an unanswered request is retransmitted on
+/// the Restart timer up to Max-Configure times, then the negotiation fails.
 #[allow(clippy::too_many_arguments)]
 async fn lcp_negotiate(
     tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
@@ -1169,17 +1193,18 @@ async fn lcp_negotiate(
         }
     };
     let mut our_id = 1u8;
-    let mut our_opts = lcp_build_opts(local_recv_mru, our_magic)?;
-    lcp_send_config_req(tls, our_id, &our_opts).await?;
+    // Currently proposed options (persistent; mutated on Nak/Reject).
+    let mut our_opts = lcp_opt_pairs(local_recv_mru, our_magic);
+    lcp_send_config_req(tls, our_id, &p::build_options(&our_opts)?).await?;
 
-    let mut server_opened = false;
-    let mut client_opened = false;
+    let mut server_confirmed = false; // our proposed options Ack'd
+    let mut client_confirmed = false; // we Ack'd a good peer Configure-Request
     let mut peer_recv_mru = DEFAULT_PEER_MRU;
     let mut peer_magic: Option<u32> = None;
     let mut retries = 0u8;
     let mut restart = Instant::now() + restart_interval;
 
-    while !(server_opened && client_opened) {
+    while !(server_confirmed && client_confirmed) {
         // Wait for a frame, bounded by the Restart timer.
         let d = match timeout_at(restart, read_data(tls, buf, deadline)).await {
             Err(()) => {
@@ -1188,7 +1213,7 @@ async fn lcp_negotiate(
                 if retries > max_configure {
                     return Err("LCP restart timer expired".into());
                 }
-                lcp_send_config_req(tls, our_id, &our_opts).await?;
+                lcp_send_config_req(tls, our_id, &p::build_options(&our_opts)?).await?;
                 restart = Instant::now() + restart_interval;
                 continue;
             }
@@ -1217,9 +1242,11 @@ async fn lcp_negotiate(
             c if c == p::LcpCode::ConfigureRequest as u8 => {
                 let copts = p::parse_options(&l.data)?;
                 // Magic-Number collision / loop detection (§6.4): if the peer's
-                // Magic-Number equals the one we last sent, the link may be
+                // Magic-Number equals the one we last proposed, the link may be
                 // looped back. Reply with a Configure-Nak carrying a new,
-                // different Magic-Number, and adopt it for future requests.
+                // different Magic-Number, update our proposed options, and
+                // invalidate our opened state. Do not send a new
+                // Configure-Request yet (§6.4).
                 let mut collision = false;
                 for (t, v) in &copts {
                     if *t == p::LCP_OPT_MAGIC_NUMBER && v.len() == 4 {
@@ -1236,7 +1263,12 @@ async fn lcp_negotiate(
                             break v;
                         }
                     };
-                    our_opts = lcp_build_opts(local_recv_mru, our_magic)?;
+                    opt_set(
+                        &mut our_opts,
+                        p::LCP_OPT_MAGIC_NUMBER,
+                        our_magic.to_be_bytes().to_vec(),
+                    );
+                    server_confirmed = false;
                     let nak_opts = p::build_options(&[(
                         p::LCP_OPT_MAGIC_NUMBER,
                         our_magic.to_be_bytes().to_vec(),
@@ -1249,7 +1281,6 @@ async fn lcp_negotiate(
                         ),
                     )
                     .await?;
-                    // Do not send a new Configure-Request yet (§6.4).
                     continue;
                 }
                 let mut nak: Vec<(u8, Vec<u8>)> = Vec::new();
@@ -1302,6 +1333,7 @@ async fn lcp_negotiate(
                         ),
                     )
                     .await?;
+                    client_confirmed = false; // bad request invalidates peer state
                 } else if !reject.is_empty() {
                     write_data(
                         tls,
@@ -1315,6 +1347,7 @@ async fn lcp_negotiate(
                         ),
                     )
                     .await?;
+                    client_confirmed = false; // bad request invalidates peer state
                 } else {
                     peer_recv_mru = mru_val
                         .unwrap_or(DEFAULT_PEER_MRU)
@@ -1327,14 +1360,14 @@ async fn lcp_negotiate(
                         ),
                     )
                     .await?;
-                    client_opened = true;
+                    client_confirmed = true;
                 }
             }
             c if c == p::LcpCode::ConfigureAck as u8 => {
                 // Only an Ack of the exact options and Identifier we last sent
-                // opens our direction; stale Acks are ignored.
-                if l.id == our_id && l.data == our_opts {
-                    server_opened = true;
+                // confirms our direction; stale Acks are ignored.
+                if l.id == our_id && l.data == p::build_options(&our_opts)? {
+                    server_confirmed = true;
                 }
             }
             c if c == p::LcpCode::ConfigureNak as u8 || c == p::LcpCode::ConfigureReject as u8 => {
@@ -1342,14 +1375,13 @@ async fn lcp_negotiate(
                     continue; // stale Nak/Reject
                 }
                 let ropts = p::parse_options(&l.data)?;
-                // A Magic-Number in a Nak: choose a new Magic-Number and send a
-                // new Configure-Request (§6.4).
-                let mut magic_nak = false;
-                for (t, v) in &ropts {
-                    if *t == p::LCP_OPT_MAGIC_NUMBER && v.len() == 4 {
-                        magic_nak = true;
-                    }
-                }
+                // A Magic-Number in a Nak: choose a NEW Magic-Number (do not
+                // adopt the peer's value) and send a new Configure-Request
+                // (§6.4). This invalidates our opened state.
+                let magic_nak = c == p::LcpCode::ConfigureNak as u8
+                    && ropts
+                        .iter()
+                        .any(|(t, v)| *t == p::LCP_OPT_MAGIC_NUMBER && v.len() == 4);
                 if magic_nak {
                     our_magic = loop {
                         let v = u32::from_be_bytes(crate::auth::random_bytes::<4>());
@@ -1357,13 +1389,18 @@ async fn lcp_negotiate(
                             break v;
                         }
                     };
-                    our_opts = lcp_build_opts(local_recv_mru, our_magic)?;
+                    opt_set(
+                        &mut our_opts,
+                        p::LCP_OPT_MAGIC_NUMBER,
+                        our_magic.to_be_bytes().to_vec(),
+                    );
+                    server_confirmed = false;
                     our_id = our_id.wrapping_add(1);
                     retries += 1;
                     if retries > max_configure {
                         return Err("LCP negotiation retries exceeded".into());
                     }
-                    lcp_send_config_req(tls, our_id, &our_opts).await?;
+                    lcp_send_config_req(tls, our_id, &p::build_options(&our_opts)?).await?;
                     restart = Instant::now() + restart_interval;
                     continue;
                 }
@@ -1374,37 +1411,35 @@ async fn lcp_negotiate(
                 {
                     return Err("LCP authentication protocol rejected".into());
                 }
-                // Rebuild our options: on Reject drop the rejected options; on
-                // Nak adopt the offered MRU value. Optional options (MRU,
-                // Magic-Number) may be dropped; Auth-Protocol may not.
-                let mut new_opts: Vec<(u8, Vec<u8>)> = vec![
-                    (
-                        p::LCP_OPT_MRU,
-                        (local_recv_mru as u16).to_be_bytes().to_vec(),
-                    ),
-                    (p::LCP_OPT_AUTH_PROTOCOL, vec![0xC2, 0x23, 0x81]),
-                    (p::LCP_OPT_MAGIC_NUMBER, our_magic.to_be_bytes().to_vec()),
-                ];
                 if c == p::LcpCode::ConfigureReject as u8 {
-                    new_opts.retain(|(t, _)| !ropts.iter().any(|(rt, _)| rt == t));
+                    // Verify the Reject only names options we actually sent.
+                    for (t, _) in &ropts {
+                        if !our_opts.iter().any(|(ot, _)| ot == t) {
+                            return Err("LCP Reject of unsent option".into());
+                        }
+                    }
+                    // Drop rejected options; never resurrect them.
+                    for (t, _) in &ropts {
+                        opt_remove(&mut our_opts, *t);
+                    }
                 } else {
+                    // Nak: adopt the offered value for options we sent.
                     for (t, v) in &ropts {
-                        if *t == p::LCP_OPT_MRU && v.len() == 2 {
-                            new_opts.retain(|(t, _)| *t != p::LCP_OPT_MRU);
-                            new_opts.push((p::LCP_OPT_MRU, v.clone()));
+                        if our_opts.iter().any(|(ot, _)| ot == t) {
+                            opt_set(&mut our_opts, *t, v.clone());
                         }
                     }
                 }
-                if !new_opts.iter().any(|(t, _)| *t == p::LCP_OPT_AUTH_PROTOCOL) {
+                if !our_opts.iter().any(|(t, _)| *t == p::LCP_OPT_AUTH_PROTOCOL) {
                     return Err("LCP authentication protocol rejected".into());
                 }
-                our_opts = p::build_options(&new_opts)?;
+                server_confirmed = false; // renegotiation invalidates our state
                 our_id = our_id.wrapping_add(1);
                 retries += 1;
                 if retries > max_configure {
                     return Err("LCP negotiation retries exceeded".into());
                 }
-                lcp_send_config_req(tls, our_id, &our_opts).await?;
+                lcp_send_config_req(tls, our_id, &p::build_options(&our_opts)?).await?;
                 restart = Instant::now() + restart_interval;
             }
             c if c == p::LcpCode::TerminateRequest as u8 => {
@@ -1449,16 +1484,20 @@ async fn lcp_negotiate(
 
 /// IPCP both-side Configure negotiation (RFC 1332/1877, RFC 1661 §4.6).
 ///
-/// The server requests only its own IP-Address. A peer request is Ack'd only if
-/// the requested address equals the reserved address and every DNS option is
-/// acceptable; an unconfigured DNS type is Rejected and a wrong/zero value is
-/// Nak'd. Our request must be Ack'd with the exact options and Identifier we
-/// last sent (stale Acks are ignored). A Nak makes us re-request with the
-/// offered address (new Identifier); a Reject drops the rejected option (a
-/// Reject of the IP-Address is fatal). Terminate is Terminate-Ack'd and fails;
-/// Code-Reject fails; an unsupported protocol (CCP/IPv6CP) is Protocol-Rejected;
-/// an unanswered request is retransmitted on the Restart timer up to
-/// Max-Configure times, then the negotiation fails.
+/// The server requests only its own IP-Address, which is the configured virtual
+/// router address and MUST NOT be changed by the client. A peer request is Ack'd
+/// only if the requested address equals the reserved address and every DNS
+/// option is acceptable (duplicate options are rejected by the parser); an
+/// unconfigured DNS type is Rejected and a wrong/zero value is Nak'd. Our
+/// request is confirmed only by an Ack of the exact options and Identifier we
+/// last sent (stale Acks are ignored). A Nak to our request must offer the
+/// configured server IP (the client cannot change it); a Reject of the
+/// IP-Address is fatal. A Nak/Reject invalidates our opened state and
+/// retransmits with a new Identifier. Terminate is Terminate-Ack'd and fails;
+/// Code-Reject fails; an LCP Configure-Request (renegotiation) or an unsupported
+/// protocol (CCP/IPv6CP) fails / is Protocol-Rejected; an unanswered request is
+/// retransmitted on the Restart timer up to Max-Configure times, then the
+/// negotiation fails.
 #[allow(clippy::too_many_arguments)]
 async fn ipcp_negotiate(
     tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
@@ -1472,7 +1511,7 @@ async fn ipcp_negotiate(
 ) -> Result<(), String> {
     use crate::ppp as p;
 
-    // Our IPCP options: only the server IP-Address.
+    // Our IPCP options: only the configured server IP-Address.
     let ipcp_opts = vec![(p::IPCP_OPT_IP_ADDRESS, server_ip.octets().to_vec())];
     let mut our_id = 3u8;
     write_data(
@@ -1481,11 +1520,11 @@ async fn ipcp_negotiate(
     )
     .await?;
 
-    let mut server_ack_ok = false;
-    let mut client_ack_ok = false;
+    let mut server_confirmed = false; // our request Ack'd
+    let mut client_confirmed = false; // we Ack'd a good peer request
     let mut retries = 0u8;
     let mut restart = Instant::now() + restart_interval;
-    while !(server_ack_ok && client_ack_ok) {
+    while !(server_confirmed && client_confirmed) {
         let d = match timeout_at(restart, read_data(tls, buf, deadline)).await {
             Err(()) => {
                 retries += 1;
@@ -1505,6 +1544,11 @@ async fn ipcp_negotiate(
         };
         let (proto, payload) = p::split(&d)?;
         if proto != p::PROTO_IPCP {
+            if proto == p::PROTO_LCP {
+                // LCP renegotiation during IPCP: fail closed (do not open the
+                // data path with stale LCP state).
+                return Err("LCP renegotiation during IPCP".into());
+            }
             if proto == p::PROTO_CCP || proto == p::PROTO_IPV6CP {
                 let mut pr = proto.to_be_bytes().to_vec();
                 pr.extend_from_slice(payload);
@@ -1524,12 +1568,12 @@ async fn ipcp_negotiate(
             p::IPCP_ACK if r.id == our_id => {
                 // Identifier AND full option content must match what we sent.
                 if r.options == ipcp_opts {
-                    server_ack_ok = true;
+                    server_confirmed = true;
                 }
             }
             p::IPCP_NAK if r.id == our_id => {
-                // Adopt the offered IP-Address (must be the reserved one) and
-                // re-request with a new Identifier.
+                // The client cannot change the server IP: a Nak must offer the
+                // configured server address.
                 let nak_ip = r
                     .options
                     .iter()
@@ -1542,9 +1586,10 @@ async fn ipcp_negotiate(
                             None
                         }
                     });
-                if nak_ip != Some(assigned) {
-                    return Err("IPCP Nak offered wrong address".into());
+                if nak_ip != Some(server_ip) {
+                    return Err("IPCP Nak changed server IP".into());
                 }
+                server_confirmed = false;
                 our_id = our_id.wrapping_add(1);
                 retries += 1;
                 if retries > max_configure {
@@ -1558,22 +1603,9 @@ async fn ipcp_negotiate(
                 restart = Instant::now() + restart_interval;
             }
             p::IPCP_REJECT if r.id == our_id => {
-                // A Reject of the IP-Address is fatal: we cannot configure IP.
-                if r.options.iter().any(|(t, _)| *t == p::IPCP_OPT_IP_ADDRESS) {
-                    return Err("IPCP IP-Address rejected".into());
-                }
-                // Otherwise drop the rejected (optional) options and retry.
-                our_id = our_id.wrapping_add(1);
-                retries += 1;
-                if retries > max_configure {
-                    return Err("IPCP negotiation retries exceeded".into());
-                }
-                write_data(
-                    tls,
-                    &ppp(p::PROTO_IPCP, &p::build_ipcp_request(our_id, &ipcp_opts)?),
-                )
-                .await?;
-                restart = Instant::now() + restart_interval;
+                // We sent only the IP-Address; a Reject of it (or of an option
+                // we did not send) is fatal.
+                return Err("IPCP IP-Address rejected".into());
             }
             p::IPCP_TERM_REQ => {
                 write_data(tls, &ppp(p::PROTO_IPCP, &p::build_ipcp_term_ack(r.id)?)).await?;
@@ -1627,18 +1659,18 @@ async fn ipcp_negotiate(
                         })
                         .cloned()
                         .collect();
-                    client_ack_ok = false;
+                    client_confirmed = false;
                     write_data(tls, &ppp(p::PROTO_IPCP, &p::build_ipcp_reject(r.id, &rej)?))
                         .await?;
                 } else if req_ip == Some(assigned) && dns_ok {
-                    client_ack_ok = true;
+                    client_confirmed = true;
                     write_data(
                         tls,
                         &ppp(p::PROTO_IPCP, &p::build_ipcp_ack(r.id, &r.options)?),
                     )
                     .await?;
                 } else {
-                    client_ack_ok = false;
+                    client_confirmed = false;
                     let mut nak = vec![(p::IPCP_OPT_IP_ADDRESS, assigned.octets().to_vec())];
                     nak.extend(dns_opts.iter().cloned());
                     write_data(tls, &ppp(p::PROTO_IPCP, &p::build_ipcp_nak(r.id, &nak)?)).await?;

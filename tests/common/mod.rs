@@ -436,6 +436,12 @@ pub async fn finish_handshake(
     password: &str,
     mru: Option<u16>,
 ) -> Ipv4Addr {
+    lcp_handshake(tls, mru).await;
+    complete_after_lcp(tls, leaf, nonce, username, password).await
+}
+
+/// Drive the LCP Configure exchange (client side) up to LCP Opened.
+pub async fn lcp_handshake(tls: &mut Client, mru: Option<u16>) {
     let (_p1, lcp1d) = read_ppp(tls).await;
     let lcp1 = p::parse_lcp(&lcp1d).unwrap();
     // Advertise our receive MRU (option type 1) when requested.
@@ -464,7 +470,17 @@ pub async fn finish_handshake(
         ),
     )
     .await;
+}
 
+/// Drive MS-CHAPv2 authentication and Call Connected (Crypto Binding), assuming
+/// LCP is already Opened. Stops before IPCP.
+pub async fn auth_and_call_connected(
+    tls: &mut Client,
+    leaf: &[u8],
+    nonce: [u8; 32],
+    username: &str,
+    password: &str,
+) {
     let (cp, cpay) = read_ppp(tls).await;
     assert_eq!(cp, p::PROTO_CHAP);
     let (sid, sch) = match p::parse_chap(&cpay).unwrap() {
@@ -514,7 +530,18 @@ pub async fn finish_handshake(
     cc[80..112].copy_from_slice(&mac);
     tls.write_all(&cc).await.unwrap();
     tls.flush().await.unwrap();
+}
 
+/// Drive MS-CHAPv2 -> Call Connected -> IPCP, assuming LCP is already Opened.
+/// Returns the assigned IP.
+pub async fn complete_after_lcp(
+    tls: &mut Client,
+    leaf: &[u8],
+    nonce: [u8; 32],
+    username: &str,
+    password: &str,
+) -> Ipv4Addr {
+    auth_and_call_connected(tls, leaf, nonce, username, password).await;
     let (ip1, ip1d) = read_ppp(tls).await;
     assert_eq!(ip1, p::PROTO_IPCP);
     let ipcp1 = p::parse_ipcp_configure(&ip1d).unwrap();

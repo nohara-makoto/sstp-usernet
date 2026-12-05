@@ -4,9 +4,9 @@
 > 引き継ぎを想定し、フェーズごとに更新する。秘密情報（本番パスワード、NTハッシュ、
 > 秘密鍵）は絶対に記録しない。
 
-- 最終更新：2026-12-05
-- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1・R08c-1a 完了、残: R08c-2・認証試行制限・外部ICMP・T09/T10 全条件）**
-- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a（独立レビュー反映）完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。**次は R08c-2（認証試行制限・未認証接続数制限・TLS 世代管理）**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R08c-1a。
+- 最終更新：2026-12-05（R08c-1b）
+- 現在のフェーズ：**Phase 0〜2 完了 / Phase 3 完了 / Phase 4 進行中（R07a〜R07d・R08a・R08b-1・R08b-2・R08b-2a・R08c-1・R08c-1a・R08c-1b 完了、残: R08c-2・認証試行制限・外部ICMP・T09/T10 全条件）**
+- 第4セッション（2026-12-04）R08c-1 完了。第5セッション（2026-12-05）R08c-1a・R08c-1b（独立レビュー反映）完了。RFC 1661 §5.8/§6.4（LCP Echo/Magic-Number）、§4.6（Restart Timer/Max-Configure）、RFC 1332/1877（IPCP）、MS-SSTP §2.2/§3（SSTP 制御属性・Status Info）との不整合を修正。**次は R08c-2（認証試行制限・未認証接続数制限・TLS 世代管理）**。引き継ぎは `docs/HANDOFF.md` を参照。基準コミットは R08c-1b。
 - 対象：`AGENTS.md` v0.1（第5版）
 
 ## 1. 環境
@@ -467,6 +467,16 @@ Phase 1の限界（次段階で解消）：
 - **単一ライタと停止安全性**: `out_tx.send().await` を全て `try_send` に変更し、キュー満杯は `break Err` で即時 teardown（停止/NAT fatal/writer 検知を妨げない）。終了制御フレームは best-effort `try_send` 後 break、通常データは継続。ハンドシェイクの全 write/flush に `WRITE_TIMEOUT` を適用。既存の終了順序・資源管理は維持。
 - **試験 `tests/sstp_ppp_control.rs` 26件（host/musl PASS）**: 既存20＋`lcp_echo_with_bad_magic_length_is_discarded`, `lcp_echo_before_open_is_discarded`, `lcp_magic_collision_is_nakd_with_new_magic`, `lcp_reject_optional_mru_is_removed_and_resent`, `lcp_restart_timer_retransmits_then_expires`, `sstp_invalid_attribute_triggers_abort_with_status_info`, `queue_full_does_not_block_shutdown`（3B/空 Echo の旧試験を 4B Magic-Number に修正）。sstp 単体に Status Info 解析・AttribValue 禁止・重複属性・CallConnectRequest Status Info・Crypto Binding 長さ試験を追加。共通 `setup_restart` を追加。
 - 実測: host `cargo test` ok（lib 106 + sstp_ppp_control 26 + 他）、musl `cargo test` ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,310,528 bytes sha256 4b0c8cb3…171d、phase0 11/11・phase1 3/3、fault-injection 6件 PASS。
+- **PENDING（次工程 R08c-2）**: 認証試行制限・未認証接続数制限、TLS 世代分離の完全版、T09 のタスク数直接計測・ライタ書込停止の直接試験、T10 全条件、Windows 実機相互運用（BLOCKED）。
+
+### 4af. R08c-1b PPP 交渉状態と交渉結果の整合（2026-12-05）
+
+- **RFC/AGENTS確認**: RFC 1661 §5/§6.4（Configure 状態機械・Magic-Number・再交渉）、RFC 1332/1877（IPCP）、AGENTS §5.4（network_ready の論理積）。
+- **LCP/IPCP 状態管理**: 不適切な新規 Configure-Request 受信時は相手側の成立状態（client_confirmed）を失効。Nak/Reject 再交渉時は自分側の成立状態（server_confirmed）を失効。成立は最後に送信したオプションと Identifier の Ack のみ（古い Identifier/Ack は無視）。CHAP 中の LCP 再交渉は `read_proto` で検知して fail-closed、IPCP 中の LCP 再交渉は `ipcp_negotiate` で検知して fail-closed、Crypto Binding 中は Data フレームを `read_control` が拒否。古い成立状態でデータパスを開かない。
+- **交渉済みオプションの管理**: 初期既定値・提示中オプション（`our_opts`・永続・可変）・確定値（Ack 済み）を区別。Nak/Reject は提示中オプションを基準に処理。Reject されたオプションは `opt_remove` で除外し復活させない。Reject 内容が実際に送信したオプションと一致するか検証（不一致はエラー）。確定した `peer_recv_mru` を Router/NAT に反映。MRU 未交渉時は 1500、Magic 未交渉時は 0（`Option<u32>`=None）。Magic 衝突時の Nak 提示値（新値）と自分側の値を混同しない。Magic-Number の Nak は新乱数を採用（相手の提示値は採用しない）、Reject は専用パスで処理（`magic_nak` は Nak のみ）。
+- **IPCP 方向の修正**: サーバー自身の ConfigReq に対する IP-Address Nak を、クライアント割当 IP ではなく設定済みサーバー IP（仮想ルーターアドレス）と比較。クライアントによるサーバー IP の任意変更は拒否。IP/DNS の重複オプションはパーサで拒否。
+- **試験 `tests/sstp_ppp_control.rs` 35件（host/musl PASS）**: 既存26＋`lcp_bad_request_after_ack_invalidates`, `lcp_old_ack_after_nak_ignored`, `lcp_reject_does_not_resurrect`, `negotiated_mru_reflected_to_router`, `lcp_magic_nak_then_echo`, `ipcp_nak_server_ip_fails`, `lcp_renegotiation_blocks_ipv4`, `lcp_renegotiation_during_chap_fails`, `lcp_renegotiation_during_ipcp_fails`。Restart Timer 試験で `read_raw_status::Closed` を assert、キュー満杯試験で shutdown の期限内完了を assert。共通 `lcp_handshake`/`auth_and_call_connected`/`complete_after_lcp`/`read_raw_status` を追加。
+- 実測: host `cargo test` ok（lib 106 + sstp_ppp_control 35 + 他）、musl `cargo test` ok、clippy -D warnings clean（default/feature）、fmt clean、musl static-pie no PT_INTERP/DT_NEEDED、7,310,528 bytes sha256 26e3625c…04fd、phase0 11/11・phase1 3/3、fault-injection 6件 PASS。
 - **PENDING（次工程 R08c-2）**: 認証試行制限・未認証接続数制限、TLS 世代分離の完全版、T09 のタスク数直接計測・ライタ書込停止の直接試験、T10 全条件、Windows 実機相互運用（BLOCKED）。
 
 ## 5. 未検証・BLOCKED

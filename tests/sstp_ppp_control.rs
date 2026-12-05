@@ -684,11 +684,16 @@ async fn lcp_restart_timer_retransmits_then_expires() {
     // Read the initial Configure-Request, then stay silent.
     let (_proto, _pl) = read_ppp(&mut tls).await;
     let mut config_reqs = 0;
+    let mut closed = false;
     let deadline = std::time::Instant::now() + Duration::from_secs(6);
     while std::time::Instant::now() < deadline {
-        match try_read_raw(&mut tls, 2).await {
-            None => break, // connection closed
-            Some((raw, ctl)) => {
+        match read_raw_status(&mut tls, 2).await {
+            ReadStatus::Closed => {
+                closed = true;
+                break;
+            }
+            ReadStatus::Timeout => continue,
+            ReadStatus::Got(raw, ctl) => {
                 if !ctl {
                     if let Ok((Frame::Data(d), _)) = parse_frame(&raw) {
                         if let Ok((proto, pl)) = p::split(&d) {
@@ -708,6 +713,10 @@ async fn lcp_restart_timer_retransmits_then_expires() {
     assert!(
         config_reqs >= 2,
         "server must retransmit its Configure-Request on the Restart timer (saw {config_reqs})"
+    );
+    assert!(
+        closed,
+        "server must actually close the connection after Max-Configure (not just go idle)"
     );
     drop(tls);
     handle.shutdown().await;
@@ -756,10 +765,413 @@ async fn queue_full_does_not_block_shutdown() {
             .await;
     }
     let _ = tls.flush().await;
-    // Shut the server down; it must complete (bounded) despite the backlog.
-    let _ = tokio::time::timeout(Duration::from_secs(8), handle.shutdown()).await;
+    // Shut the server down; it must complete within the deadline despite the
+    // backlog (a full writer queue must not block shutdown).
+    assert!(
+        tokio::time::timeout(Duration::from_secs(8), handle.shutdown())
+            .await
+            .is_ok(),
+        "shutdown did not complete within the deadline under queue backpressure"
+    );
     // The client connection must be closed (recv yields None/EOF).
     let _ = try_read_raw(&mut tls, 3).await;
     drop(tls);
+    cleanup(&env.dir);
+}
+
+// ---------------------------------------------- R08c-1b: negotiation state/result
+
+#[tokio::test]
+async fn lcp_bad_request_after_ack_invalidates() {
+    let (env, handle) = common::setup(false, &[]).await;
+    let (mut tls, _leaf, _nonce) = connect(&env).await;
+    let _lcp1 = server_config_req(&mut tls).await;
+    // Good ConfigReq -> Ack (client opened).
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureRequest as u8, 9, &[]).unwrap(),
+        ),
+    )
+    .await;
+    let (_p, pl) = read_ppp(&mut tls).await;
+    assert_eq!(
+        p::parse_lcp(&pl).unwrap().code,
+        p::LcpCode::ConfigureAck as u8
+    );
+    // A new inappropriate ConfigReq -> Reject; the peer's opened state is invalidated.
+    let bad = vec![0x07u8, 0x02];
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureRequest as u8, 10, &bad).unwrap(),
+        ),
+    )
+    .await;
+    let (_p, pl) = read_ppp(&mut tls).await;
+    assert_eq!(
+        p::parse_lcp(&pl).unwrap().code,
+        p::LcpCode::ConfigureReject as u8
+    );
+    // A subsequent good ConfigReq is Ack'd again (state was invalidated, not stuck).
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureRequest as u8, 11, &[]).unwrap(),
+        ),
+    )
+    .await;
+    let (_p, pl) = read_ppp(&mut tls).await;
+    assert_eq!(
+        p::parse_lcp(&pl).unwrap().code,
+        p::LcpCode::ConfigureAck as u8
+    );
+    drop(tls);
+    handle.shutdown().await;
+    cleanup(&env.dir);
+}
+
+#[tokio::test]
+async fn lcp_old_ack_after_nak_ignored() {
+    let (env, handle) = common::setup(false, &[]).await;
+    let (mut tls, _leaf, _nonce) = connect(&env).await;
+    let lcp1 = server_config_req(&mut tls).await; // id = 1
+                                                  // Client ConfigReq so the client direction opens.
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureRequest as u8, 9, &[]).unwrap(),
+        ),
+    )
+    .await;
+    let (_p, pl) = read_ppp(&mut tls).await;
+    assert_eq!(
+        p::parse_lcp(&pl).unwrap().code,
+        p::LcpCode::ConfigureAck as u8
+    );
+    // Nak our ConfigReq (offer a different MRU) -> server resends with a new id.
+    let nak = p::build_options(&[(p::LCP_OPT_MRU, (1400u16).to_be_bytes().to_vec())]).unwrap();
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureNak as u8, lcp1.id, &nak).unwrap(),
+        ),
+    )
+    .await;
+    let (_p, pl) = read_ppp(&mut tls).await;
+    let lcp2 = p::parse_lcp(&pl).unwrap();
+    assert_eq!(lcp2.code, p::LcpCode::ConfigureRequest as u8);
+    assert_ne!(lcp2.id, lcp1.id, "Identifier bumped on renegotiation");
+    // Old Ack (id = 1) must NOT open LCP.
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureAck as u8, lcp1.id, &lcp1.data).unwrap(),
+        ),
+    )
+    .await;
+    assert!(
+        common::try_read_ppp(&mut tls, 1).await.is_none(),
+        "old Identifier Ack must not open LCP"
+    );
+    // Ack the new ConfigReq -> both directions open -> CHAP.
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureAck as u8, lcp2.id, &lcp2.data).unwrap(),
+        ),
+    )
+    .await;
+    let (proto, _pl) = read_ppp(&mut tls).await;
+    assert_eq!(proto, p::PROTO_CHAP, "correct Identifier opens LCP");
+    drop(tls);
+    handle.shutdown().await;
+    cleanup(&env.dir);
+}
+
+#[tokio::test]
+async fn lcp_reject_does_not_resurrect() {
+    let (env, handle) = common::setup(false, &[]).await;
+    let (mut tls, _leaf, _nonce) = connect(&env).await;
+    let lcp1 = server_config_req(&mut tls).await; // id = 1, MRU+Auth+Magic
+                                                  // Reject MRU.
+    let rej_mru = p::build_options(&[(p::LCP_OPT_MRU, vec![0x05, 0xDC])]).unwrap();
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureReject as u8, lcp1.id, &rej_mru).unwrap(),
+        ),
+    )
+    .await;
+    let (_p, pl) = read_ppp(&mut tls).await;
+    let lcp2 = p::parse_lcp(&pl).unwrap();
+    assert_eq!(lcp2.code, p::LcpCode::ConfigureRequest as u8);
+    let o2 = p::parse_options(&lcp2.data).unwrap();
+    assert!(!o2.iter().any(|(t, _)| *t == p::LCP_OPT_MRU), "MRU removed");
+    assert!(
+        o2.iter().any(|(t, _)| *t == p::LCP_OPT_AUTH_PROTOCOL),
+        "Auth kept"
+    );
+    // Reject Magic too.
+    let rej_magic =
+        p::build_options(&[(p::LCP_OPT_MAGIC_NUMBER, vec![0x11, 0x22, 0x33, 0x44])]).unwrap();
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureReject as u8, lcp2.id, &rej_magic).unwrap(),
+        ),
+    )
+    .await;
+    let (_p, pl) = read_ppp(&mut tls).await;
+    let lcp3 = p::parse_lcp(&pl).unwrap();
+    assert_eq!(lcp3.code, p::LcpCode::ConfigureRequest as u8);
+    let o3 = p::parse_options(&lcp3.data).unwrap();
+    assert!(
+        !o3.iter().any(|(t, _)| *t == p::LCP_OPT_MRU),
+        "MRU still removed"
+    );
+    assert!(
+        !o3.iter().any(|(t, _)| *t == p::LCP_OPT_MAGIC_NUMBER),
+        "Magic removed"
+    );
+    assert!(
+        o3.iter().any(|(t, _)| *t == p::LCP_OPT_AUTH_PROTOCOL),
+        "Auth kept"
+    );
+    drop(tls);
+    handle.shutdown().await;
+    cleanup(&env.dir);
+}
+
+#[tokio::test]
+async fn negotiated_mru_reflected_to_router() {
+    let (env, handle) = common::setup(false, &[]).await;
+    let (mut bob, bob_ip) = handshake(&env, "bob", "bobPass").await;
+    let (mut alice, alice_ip) =
+        common::handshake_with_mru(&env, "alice", "clientPass", Some(200)).await;
+    // 250-byte IPv4 to Alice exceeds her advertised MRU (200) -> dropped.
+    let big = common::ipv4_udp_ext(bob_ip, alice_ip, 5678, 64, &[0u8; 250 - 28]);
+    send_data(&mut bob, &ppp(0x0021, &big)).await;
+    assert!(
+        common::try_read_ppp(&mut alice, 1).await.is_none(),
+        "oversized dropped"
+    );
+    // 150-byte fits -> delivered.
+    let small = common::ipv4_udp_ext(bob_ip, alice_ip, 5678, 64, &[0u8; 150 - 28]);
+    send_data(&mut bob, &ppp(0x0021, &small)).await;
+    assert!(
+        common::try_read_ppp(&mut alice, 3).await.is_some(),
+        "small delivered"
+    );
+    drop(alice);
+    drop(bob);
+    handle.shutdown().await;
+    cleanup(&env.dir);
+}
+
+#[tokio::test]
+async fn lcp_magic_nak_then_echo() {
+    let (env, handle) = common::setup(false, &[]).await;
+    let (mut tls, leaf, nonce) = connect(&env).await;
+    let lcp1 = server_config_req(&mut tls).await; // id = 1, magic M1
+    let sopts = p::parse_options(&lcp1.data).unwrap();
+    let m1 = sopts
+        .iter()
+        .find(|(t, _)| *t == p::LCP_OPT_MAGIC_NUMBER)
+        .and_then(|(_, v)| {
+            v.len()
+                .eq(&4)
+                .then(|| u32::from_be_bytes(v[..4].try_into().unwrap()))
+        })
+        .unwrap();
+    // Nak the server's Magic-Number with a different value.
+    let nak = p::build_options(&[(
+        p::LCP_OPT_MAGIC_NUMBER,
+        0xDEADBEEFu32.to_be_bytes().to_vec(),
+    )])
+    .unwrap();
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureNak as u8, lcp1.id, &nak).unwrap(),
+        ),
+    )
+    .await;
+    let (_p, pl) = read_ppp(&mut tls).await;
+    let lcp2 = p::parse_lcp(&pl).unwrap();
+    assert_eq!(lcp2.code, p::LcpCode::ConfigureRequest as u8);
+    assert_ne!(lcp2.id, lcp1.id);
+    let m2 = p::parse_options(&lcp2.data)
+        .unwrap()
+        .iter()
+        .find(|(t, _)| *t == p::LCP_OPT_MAGIC_NUMBER)
+        .and_then(|(_, v)| {
+            v.len()
+                .eq(&4)
+                .then(|| u32::from_be_bytes(v[..4].try_into().unwrap()))
+        })
+        .unwrap();
+    assert_ne!(m2, m1, "new Magic-Number differs from the old");
+    assert_ne!(m2, 0xDEADBEEF, "server does not adopt the peer's Nak value");
+    // Complete the handshake (client ConfigReq + Ack lcp2 + CHAP/CB/IPCP).
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureRequest as u8, 9, &[]).unwrap(),
+        ),
+    )
+    .await;
+    let (_p, pl) = read_ppp(&mut tls).await;
+    assert_eq!(
+        p::parse_lcp(&pl).unwrap().code,
+        p::LcpCode::ConfigureAck as u8
+    );
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureAck as u8, lcp2.id, &lcp2.data).unwrap(),
+        ),
+    )
+    .await;
+    let _ip = common::complete_after_lcp(&mut tls, &leaf, nonce, "alice", "clientPass").await;
+    // Echo after open works and uses the new Magic-Number.
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::EchoRequest as u8, 1, &[0, 0, 0, 0]).unwrap(),
+        ),
+    )
+    .await;
+    let (proto, pl) = common::try_read_ppp(&mut tls, 3).await.expect("echo reply");
+    assert_eq!(proto, p::PROTO_LCP);
+    let l = p::parse_lcp(&pl).unwrap();
+    assert_eq!(l.code, p::LcpCode::EchoReply as u8);
+    assert_eq!(
+        &l.data[0..4],
+        &m2.to_be_bytes(),
+        "Echo uses the new Magic-Number"
+    );
+    drop(tls);
+    handle.shutdown().await;
+    cleanup(&env.dir);
+}
+
+#[tokio::test]
+async fn ipcp_nak_server_ip_fails() {
+    let (env, handle) = common::setup(false, &[]).await;
+    let (mut tls, leaf, nonce) = connect(&env).await;
+    common::lcp_handshake(&mut tls, None).await;
+    common::auth_and_call_connected(&mut tls, &leaf, nonce, "alice", "clientPass").await;
+    // Server IPCP ConfigReq (id = 3).
+    let (proto, pl) = read_ppp(&mut tls).await;
+    assert_eq!(proto, p::PROTO_IPCP);
+    let ipcp1 = p::parse_ipcp_configure(&pl).unwrap();
+    assert_eq!(ipcp1.id, 3);
+    // Client Naks the server IP with a different address: must fail (client
+    // cannot change the configured server IP).
+    let nak =
+        p::build_ipcp_nak(ipcp1.id, &[(p::IPCP_OPT_IP_ADDRESS, vec![10, 100, 0, 99])]).unwrap();
+    send_data(&mut tls, &ppp(p::PROTO_IPCP, &nak)).await;
+    assert!(
+        try_read_raw(&mut tls, 3).await.is_none(),
+        "a Nak changing the server IP must close the connection"
+    );
+    drop(tls);
+    handle.shutdown().await;
+    cleanup(&env.dir);
+}
+
+#[tokio::test]
+async fn lcp_renegotiation_blocks_ipv4() {
+    let (env, handle) = common::setup(false, &[]).await;
+    let (mut bob, bob_ip) = handshake(&env, "bob", "bobPass").await;
+    let (mut alice, alice_ip) = handshake(&env, "alice", "clientPass").await;
+    // Alice initiates an LCP renegotiation after open.
+    send_data(
+        &mut alice,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureRequest as u8, 5, &[]).unwrap(),
+        ),
+    )
+    .await;
+    assert!(
+        try_read_raw(&mut alice, 3).await.is_none(),
+        "Alice's data path must close on renegotiation"
+    );
+    // Bob's IPv4 to Alice must not be delivered (Alice unregistered).
+    let pkt = common::ipv4_udp_ext(bob_ip, alice_ip, 5678, 64, b"after");
+    send_data(&mut bob, &ppp(0x0021, &pkt)).await;
+    assert!(
+        common::try_read_ppp(&mut alice, 1).await.is_none(),
+        "no IPv4 forwarding after LCP renegotiation"
+    );
+    drop(alice);
+    drop(bob);
+    handle.shutdown().await;
+    cleanup(&env.dir);
+}
+
+#[tokio::test]
+async fn lcp_renegotiation_during_chap_fails() {
+    let (env, handle) = common::setup(false, &[]).await;
+    let (mut tls, _leaf, _nonce) = connect(&env).await;
+    common::lcp_handshake(&mut tls, None).await;
+    // Server sends CHAP challenge; client sends an LCP ConfigReq instead.
+    let (proto, _pl) = read_ppp(&mut tls).await;
+    assert_eq!(proto, p::PROTO_CHAP);
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureRequest as u8, 5, &[]).unwrap(),
+        ),
+    )
+    .await;
+    assert!(
+        try_read_raw(&mut tls, 3).await.is_none(),
+        "LCP renegotiation during CHAP must close the connection"
+    );
+    drop(tls);
+    handle.shutdown().await;
+    cleanup(&env.dir);
+}
+
+#[tokio::test]
+async fn lcp_renegotiation_during_ipcp_fails() {
+    let (env, handle) = common::setup(false, &[]).await;
+    let (mut tls, leaf, nonce) = connect(&env).await;
+    common::lcp_handshake(&mut tls, None).await;
+    common::auth_and_call_connected(&mut tls, &leaf, nonce, "alice", "clientPass").await;
+    // Server IPCP ConfigReq; client sends an LCP ConfigReq instead.
+    let (proto, _pl) = read_ppp(&mut tls).await;
+    assert_eq!(proto, p::PROTO_IPCP);
+    send_data(
+        &mut tls,
+        &ppp(
+            p::PROTO_LCP,
+            &p::build_lcp(p::LcpCode::ConfigureRequest as u8, 5, &[]).unwrap(),
+        ),
+    )
+    .await;
+    assert!(
+        try_read_raw(&mut tls, 3).await.is_none(),
+        "LCP renegotiation during IPCP must close the connection"
+    );
+    drop(tls);
+    handle.shutdown().await;
     cleanup(&env.dir);
 }
