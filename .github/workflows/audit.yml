@@ -1,0 +1,41 @@
+name: Audit
+
+# Dependency vulnerability / license / SBOM checks.
+# Runs on push/PR and on demand. No secrets are used.
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  audit:
+    name: cargo audit + deny + SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show
+      - name: Install audit tooling
+        run: |
+          cargo install cargo-audit --locked
+          cargo install cargo-deny --locked
+          cargo install cargo-sbom --locked
+      - name: cargo audit (RustSec advisories)
+        run: cargo audit
+      - name: cargo deny check (advisories/licenses/bans/sources)
+        run: cargo deny check
+      - name: Generate SBOM (SPDX)
+        run: cargo sbom
+      - name: Upload SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: |
+            *.spdx
+            *.cdx
+          if-no-files-found: ignore
