@@ -19,7 +19,10 @@ allow = [
 confidence-threshold = 0.8
 
 [bans]
-multiple-versions = "warn"
+# Duplicate transitive dependency versions are common (e.g. getrandom 0.2/0.3/0.4
+# pulled by different upstream crates) and are not a vulnerability; keep them as
+# allowed while still failing on wildcard deps.
+multiple-versions = "allow"
 wildcards = "deny"
 
 [sources]

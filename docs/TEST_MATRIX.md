@@ -97,3 +97,7 @@
 | 非特権コンテナ試験 | **PASS**（CI）/ **BLOCKED**（ローカル） | CI で scratch・非root・全Cap剥奪・read-only の実通信まで成功。ローカルは docker/podman ランタイムなしで BLOCKED。 |
 | Ping Socket 利用不可時の縮退 | **PASS**（既存試験） / 実疎通 **BLOCKED** | `icmp_echo=auto` で外部pingのみ無効化、TCP/UDP・内部ping継続。sysctl変更・Capability追加は製品条件にしない。 |
 | 製品仕様・安全性・試験内容の緩和 | **なし**（意図的に維持） | 低メモリを理由にテストを削除・スキップ・検証省略しない。 |
+| ベースライン資源計測 | **PASS**（CI run `47587802051`） | IDLE: RSS≈5.97MiB, FD=10, threads=3, CPU≈0.8%。2クライアント: RSS≈6.14MiB, FD=12。内部TCPスループット≈24.2 MB/s（1MiB）。切断後 IDLE に復帰（リークなし）。 |
+| 依存監査（cargo audit） | **PASS** | `cargo audit` 成功（RustSec advisories なし）。 |
+| 依存監査（cargo deny） | **未実施**（CI 課金エラー） | `rustls-pemfile` unmaintained (RUSTSEC-2025-0134) を `rustls-pki-types::PemObject` に移行（lib+tests）。`deny.toml` で重複バージョンを許可。CI は GitHub Actions の支出上限エラーで未実行。ローカルで tls/phase0/cli_pty 試験 PASS。 |
+| SBOM | **未実施**（CI 課金エラー） | `audit.yml` で `cargo sbom` を実行する構成。CI 再開後に実行。 |
