@@ -101,3 +101,4 @@
 | 依存監査（cargo audit） | **PASS** | `cargo audit` 成功（RustSec advisories なし）。 |
 | 依存監査（cargo deny） | **未実施**（CI 課金エラー） | `rustls-pemfile` unmaintained (RUSTSEC-2025-0134) を `rustls-pki-types::PemObject` に移行（lib+tests）。`deny.toml` で重複バージョンを許可。CI は GitHub Actions の支出上限エラーで未実行。ローカルで tls/phase0/cli_pty 試験 PASS。 |
 | SBOM | **未実施**（CI 課金エラー） | `audit.yml` で `cargo sbom` を実行する構成。CI 再開後に実行。 |
+| 最終変更後の全回帰 | **未実施** | `rustls-pemfile` 移行・制御下DNS・runner 可変・soak 分離後の CI は GitHub Actions 課金/支出上限エラーで未実行。ローカルで `cargo build`・`tls` 9/9・`phase0` 1/1・`cli_pty` 15/15 PASS。CI 再開（GitHub-hosted 課金復旧 または Self-hosted `CI_RUNNER`）後に全回帰を実行し、PASS/FAIL を記録する。 |
