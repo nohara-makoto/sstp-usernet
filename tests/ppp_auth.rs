@@ -112,9 +112,11 @@ async fn full_ppp_auth_to_ipcp() {
         .connect(ServerName::try_from("localhost").unwrap(), tcp)
         .await
         .unwrap();
-    let cert_file = std::fs::File::open(&info.cert_path).unwrap();
-    let mut cr = std::io::BufReader::new(cert_file);
-    let leaf = rustls_pemfile::certs(&mut cr)
+    let leaf =
+        <rustls::pki_types::CertificateDer as rustls::pki_types::pem::PemObject>::pem_file_iter(
+            &info.cert_path,
+        )
+        .unwrap()
         .next()
         .unwrap()
         .unwrap()

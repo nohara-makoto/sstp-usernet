@@ -341,7 +341,7 @@ async fn tls_test_mode_chain_and_handshake() {
 
     // Leaf: SAN localhost, ServerAuth EKU, validity, key match.
     let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut std::io::BufReader::new(cert_pem.as_bytes()))
+        <CertificateDer as rustls::pki_types::pem::PemObject>::pem_slice_iter(cert_pem.as_bytes())
             .collect::<Result<_, _>>()
             .unwrap();
     let leaf = certs[0].as_ref().to_vec();
@@ -359,8 +359,10 @@ async fn tls_test_mode_chain_and_handshake() {
         gn,
         x509_parser::extensions::GeneralName::DNSName(n) if n.eq_ignore_ascii_case("localhost")
     )));
-    let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(key_pem.as_bytes()))
-        .unwrap()
+    let key =
+        <rustls::pki_types::PrivateKeyDer as rustls::pki_types::pem::PemObject>::from_pem_slice(
+            key_pem.as_bytes(),
+        )
         .unwrap();
 
     // Build a server acceptor from the generated pair.

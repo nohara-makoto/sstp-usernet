@@ -137,9 +137,11 @@ async fn handshake(env: &Env, username: &str, password: &str) -> (Client, Ipv4Ad
         .connect(ServerName::try_from("localhost").unwrap(), tcp)
         .await
         .unwrap();
-    let cf = std::fs::File::open(&env.cert).unwrap();
-    let mut cr = std::io::BufReader::new(cf);
-    let leaf = rustls_pemfile::certs(&mut cr)
+    let leaf =
+        <rustls::pki_types::CertificateDer as rustls::pki_types::pem::PemObject>::pem_file_iter(
+            &env.cert,
+        )
+        .unwrap()
         .next()
         .unwrap()
         .unwrap()
