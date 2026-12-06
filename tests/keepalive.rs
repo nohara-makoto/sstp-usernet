@@ -65,7 +65,10 @@ async fn idle_sends_echo_request_and_answered_keeps_alive() {
             }
         }
     }
-    assert!(echoes >= 2, "server must keep sending Echo Requests while answered (got {echoes})");
+    assert!(
+        echoes >= 2,
+        "server must keep sending Echo Requests while answered (got {echoes})"
+    );
     drop(tls);
     handle.shutdown().await;
     cleanup(&env.dir);
@@ -146,7 +149,10 @@ async fn normal_ppp_data_resets_hello_timer() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(replies, 5, "all 5 data packets must be answered (data keeps the link alive)");
+    assert_eq!(
+        replies, 5,
+        "all 5 data packets must be answered (data keeps the link alive)"
+    );
     drop(tls);
     handle.shutdown().await;
     cleanup(&env.dir);
@@ -207,7 +213,10 @@ async fn data_while_awaiting_echo_prevents_timeout() {
             }
         }
     }
-    assert_eq!(data_replies, 1, "server must answer the data packet sent while awaiting echo");
+    assert_eq!(
+        data_replies, 1,
+        "server must answer the data packet sent while awaiting echo"
+    );
     assert!(
         echo_requests >= 1,
         "a 2nd Echo Request proves data reset the outstanding-echo timer (no false timeout)"
@@ -224,7 +233,9 @@ async fn client_echo_request_is_answered() {
     let (mut tls, _ip) = handshake(&env, "alice", "clientPass").await;
 
     send_ctrl(&mut tls, MessageType::EchoRequest, &[]).await;
-    let resp = common::try_read_ctrl(&mut tls, 3).await.expect("echo response");
+    let resp = common::try_read_ctrl(&mut tls, 3)
+        .await
+        .expect("echo response");
     assert_eq!(resp.msg_type, MessageType::EchoResponse);
     assert_eq!(resp.attributes.len(), 0, "Echo Response has no attributes");
     drop(tls);
@@ -261,7 +272,10 @@ async fn simultaneous_bidirectional_echo_stays_alive() {
         }
     }
     assert!(got_response, "server must answer the client's Echo Request");
-    assert!(got_server_echo, "server must also send its own Echo Request when idle");
+    assert!(
+        got_server_echo,
+        "server must also send its own Echo Request when idle"
+    );
     drop(tls);
     handle.shutdown().await;
     cleanup(&env.dir);
@@ -303,7 +317,10 @@ async fn established_session_not_bounded_by_handshake_deadline() {
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    assert_eq!(replies, 5, "established session must outlive the handshake deadline");
+    assert_eq!(
+        replies, 5,
+        "established session must outlive the handshake deadline"
+    );
     drop(tls);
     handle.shutdown().await;
     cleanup(&env.dir);
@@ -324,15 +341,23 @@ async fn reclaim_and_reconnect_after_keepalive_timeout() {
             break;
         }
     }
-    assert!(closed, "unresponsive client must be disconnected by keepalive");
+    assert!(
+        closed,
+        "unresponsive client must be disconnected by keepalive"
+    );
     drop(tls1);
 
     // Server still alive and the same user can reconnect, reusing the IP.
     let (mut tls2, ip2) = handshake(&env, "alice", "clientPass").await;
-    assert_eq!(ip1, ip2, "virtual IP must be reclaimed and reused after disconnect");
+    assert_eq!(
+        ip1, ip2,
+        "virtual IP must be reclaimed and reused after disconnect"
+    );
     // The fresh session is usable.
     send_ctrl(&mut tls2, MessageType::EchoRequest, &[]).await;
-    let resp = common::try_read_ctrl(&mut tls2, 3).await.expect("echo response on reconnect");
+    let resp = common::try_read_ctrl(&mut tls2, 3)
+        .await
+        .expect("echo response on reconnect");
     assert_eq!(resp.msg_type, MessageType::EchoResponse);
     drop(tls2);
     handle.shutdown().await;
@@ -354,16 +379,22 @@ async fn split_and_coalesced_sstp_frames_are_parsed() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     tls.write_all(&frame[3..]).await.unwrap();
     tls.flush().await.unwrap();
-    let r1 = common::try_read_ctrl(&mut tls, 3).await.expect("response to split frame");
+    let r1 = common::try_read_ctrl(&mut tls, 3)
+        .await
+        .expect("response to split frame");
     assert_eq!(r1.msg_type, MessageType::EchoResponse);
 
     // Two Echo Requests coalesced into a single write.
     let two = [frame.clone(), frame].concat();
     tls.write_all(&two).await.unwrap();
     tls.flush().await.unwrap();
-    let r2 = common::try_read_ctrl(&mut tls, 3).await.expect("first coalesced response");
+    let r2 = common::try_read_ctrl(&mut tls, 3)
+        .await
+        .expect("first coalesced response");
     assert_eq!(r2.msg_type, MessageType::EchoResponse);
-    let r3 = common::try_read_ctrl(&mut tls, 3).await.expect("second coalesced response");
+    let r3 = common::try_read_ctrl(&mut tls, 3)
+        .await
+        .expect("second coalesced response");
     assert_eq!(r3.msg_type, MessageType::EchoResponse);
 
     drop(tls);
