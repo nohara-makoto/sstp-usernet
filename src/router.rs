@@ -96,8 +96,12 @@ pub enum Route {
     Internal,
     /// Virtual-gateway-destined TCP/UDP on an explicitly allowed local port.
     /// The NAT relays it to 127.0.0.1:<port> inside the server's namespace.
+    /// Carries the SAME fully-validated IPv4 packet as [`Route::External`]
+    /// (PPP protocol field / AC prefix already stripped by `ppp::split`), so
+    /// callers must inject `ipv4` verbatim -- never re-slice the PPP frame.
     GatewayLocal {
         port: u16,
+        ipv4: Vec<u8>,
     },
     External {
         dst: Ipv4Addr,
@@ -314,7 +318,10 @@ impl Router {
                 };
                 if let Some(p) = port {
                     if allowed {
-                        return Route::GatewayLocal { port: p };
+                        return Route::GatewayLocal {
+                            port: p,
+                            ipv4: ipbuf.to_vec(),
+                        };
                     }
                 }
                 return Route::Dropped;

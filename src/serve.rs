@@ -950,10 +950,10 @@ async fn run_session(
                                 match router.route(sid, &data) {
                                     crate::router::Route::Internal
                                     | crate::router::Route::Dropped => {}
-                                    crate::router::Route::GatewayLocal { .. } => {
+                                    crate::router::Route::GatewayLocal { ipv4, .. } => {
                                         if gate.network_ready() {
                                             if let Some(nat) = &nat {
-                                                if let Err(e) = nat.inject(data[2..].to_vec()) {
+                                                if let Err(e) = nat.inject(ipv4) {
                                                     tracing::debug!("nat inject: {e}");
                                                 }
                                             }

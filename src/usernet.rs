@@ -184,6 +184,34 @@ fn log_pkt_hdr(task: &'static str, mtu: usize, h: &PktHdr) {
     );
 }
 
+/// Log a packet rejected by the stack with InvalidInput. Records the buffer
+/// length, a short raw prefix, any parseable header fields, and the error.
+fn log_pkt_invalid(
+    task: &'static str,
+    mtu: usize,
+    pkt_len: usize,
+    raw: &[u8],
+    raw_len: usize,
+    hdr: Option<&PktHdr>,
+    e: &std::io::Error,
+) {
+    let (src, dst, proto, total_len, ihl) = match hdr {
+        Some(h) => (
+            h.src.to_string(),
+            h.dst.to_string(),
+            h.proto,
+            h.total_len,
+            h.ihl,
+        ),
+        None => (String::new(), String::new(), 0, 0, 0),
+    };
+    tracing::warn!(
+        task, mtu, pkt_len, raw_len, raw = ?&raw[..raw_len], %src, %dst, proto,
+        total_len, ihl, error = %e, kind = ?e.kind(),
+        "pkt: dropped (InvalidInput)"
+    );
+}
+
 fn spawn_base<F>(
     managers: &mut JoinSet<bool>,
     fatal: watch::Sender<bool>,
@@ -425,6 +453,7 @@ pub fn spawn(
             fatal_tx.clone(),
             "stack-inject",
             async move {
+                let mut dropped: u64 = 0;
                 loop {
                     tokio::select! {
                         _ = rx.changed() => return Ok(()),
@@ -437,8 +466,27 @@ pub fn spawn(
                                 }
                                 // Extract header fields (Copy, no alloc) before the
                                 // send moves `pkt`, so a failure can log them.
+                                let pkt_len = pkt.len();
                                 let hdr = parse_pkt_hdr(&pkt);
+                                let mut raw = [0u8; 24];
+                                let rl = pkt_len.min(raw.len());
+                                raw[..rl].copy_from_slice(&pkt[..rl]);
                                 if let Err(e) = stack_sink.send(pkt).await {
+                                    if e.kind() == std::io::ErrorKind::InvalidInput {
+                                        // A single malformed/unsupported IP packet
+                                        // is dropped INDIVIDUALLY. The Sink is left
+                                        // clean (sink_buf unset) by start_send, so
+                                        // it is reused for the next packet.
+                                        dropped += 1;
+                                        if dropped <= 5 || dropped % 60 == 0 {
+                                            log_pkt_invalid(
+                                                "stack-inject", mtu2, pkt_len, &raw, rl, hdr.as_ref(), &e,
+                                            );
+                                        }
+                                        continue;
+                                    }
+                                    // BrokenPipe / channel closed / runner gone:
+                                    // unrecoverable -> fatal for this session.
                                     if let Some(h) = hdr {
                                         log_pkt_hdr("stack-inject", mtu2, &h);
                                     }
@@ -446,7 +494,8 @@ pub fn spawn(
                                         task = "stack-inject",
                                         error = %e,
                                         kind = ?e.kind(),
-                                        "stack sink send failed"
+                                        dropped,
+                                        "stack sink send failed (fatal)"
                                     );
                                     return Err(());
                                 }
