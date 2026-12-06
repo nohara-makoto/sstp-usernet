@@ -27,7 +27,7 @@ env:
 jobs:
   fmt:
     name: rustfmt
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned toolchain
@@ -39,7 +39,7 @@ jobs:
 
   clippy:
     name: clippy (default + fault-injection)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned toolchain
@@ -53,7 +53,7 @@ jobs:
 
   test-host:
     name: tests (host / gnu)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned toolchain
@@ -79,7 +79,7 @@ jobs:
 
   test-musl:
     name: tests (musl)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install musl toolchain
@@ -107,7 +107,7 @@ jobs:
 
   fault-injection:
     name: fault-injection (single-threaded)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned toolchain
@@ -132,7 +132,7 @@ jobs:
 
   release-musl:
     name: release musl static build + verify
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install musl toolchain
@@ -167,7 +167,7 @@ jobs:
 
   container:
     name: non-privileged scratch container (real TLS)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     needs: release-musl
     steps:
       - uses: actions/checkout@v4

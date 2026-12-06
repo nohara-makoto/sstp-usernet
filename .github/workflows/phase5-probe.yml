@@ -20,7 +20,7 @@ env:
 jobs:
   phase5:
     name: independent SSTP client (sstpc + pppd)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install client + build toolchain
@@ -47,6 +47,16 @@ jobs:
           docker run -d --name tcp-echo --cap-drop=ALL \
             --security-opt=no-new-privileges --read-only \
             alpine/socat tcp-listen:9999,reuseaddr,fork EXEC:'cat'
+          # Controlled DNS responder (UDP/5353): echoes queries with QR=1.
+          docker rm -f dns-echo >/dev/null 2>&1 || true
+          docker run -d --name dns-echo --cap-drop=ALL \
+            --security-opt=no-new-privileges --read-only \
+            python:3-alpine python3 -B -c \
+            "exec('import socket\ns=socket.socket(2,2)\ns.bind((\'0.0.0.0\',5353))\nwhile True:\n d,a=s.recvfrom(512)\n r=bytearray(d)\n if len(r)>=2: r[2]|=0x80\n s.sendto(bytes(r),a)')"
+          DNS_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' dns-echo)"
+          test -n "$DNS_IP"
+          echo "DNS_IP=$DNS_IP" >> "$GITHUB_ENV"
+          echo "controlled dns-echo at $DNS_IP:5353 (udp)"
           ECHO_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' udp-echo)"
           test -n "$ECHO_IP"
           TCP_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' tcp-echo)"
@@ -259,14 +269,10 @@ jobs:
           python3 -c "import socket; s=socket.create_connection(('10.100.0.101',9999),5); s.sendall(b'c2c-tcp'); print('c2c TCP echo', s.recv(64)); s.close()"
           echo "=== VPN client-to-client UDP (Alice -> Bob 10.100.0.101:9999) ==="
           python3 -c "import socket; s=socket.socket(2,2); s.settimeout(5); s.sendto(b'c2c-udp',('10.100.0.101',9999)); print('c2c UDP echo', s.recvfrom(64))"
-          echo "=== DNS over VPN (Alice -> 8.8.8.8:53) ==="
-          sudo ip route replace 8.8.8.8/32 dev ppp0
-          if python3 -c "import socket; q=b'\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01'; s=socket.socket(2,2); s.settimeout(5); s.sendto(q,('8.8.8.8',53)); print('DNS reply', s.recvfrom(512)[1])"; then
-            echo "PASS: DNS over VPN"
-          else
-            echo "BLOCKED: real DNS over VPN (8.8.8.8:53 not reachable from server container)"
-          fi
-          echo "PASS: VPN client-to-client TCP/UDP"
+          echo "=== DNS over VPN (Alice -> controlled dns-echo $DNS_IP:5353) ==="
+          sudo ip route replace "$DNS_IP/32" dev ppp0
+          python3 -c "import socket,os; q=b'\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01'; s=socket.socket(2,2); s.settimeout(6); s.sendto(q,(os.environ['DNS_IP'],5353)); d,a=s.recvfrom(512); print('DNS reply', a, 'qr', (d[2]>>7)&1)"
+          echo "PASS: VPN client-to-client TCP/UDP + DNS"
           sudo kill "$ALICE_PID" "$BOB_PID" 2>/dev/null || true
       - name: Resource measurements (baseline)
         run: |
@@ -308,3 +314,4 @@ jobs:
           docker rm -f sstp-ci >/dev/null 2>&1 || true
           docker rm -f udp-echo >/dev/null 2>&1 || true
           docker rm -f tcp-echo >/dev/null 2>&1 || true
+          docker rm -f dns-echo >/dev/null 2>&1 || true

@@ -1,0 +1,93 @@
+name: Soak
+
+# Long-running soak, separated from the short regression in ci.yml.
+# Dispatch-only to avoid unnecessary CI consumption.
+# Client side uses pppd/TUN (test-only); the server runs in a non-privileged
+# scratch container (cap-drop ALL, no-new-privileges, read-only).
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_sec:
+        description: Soak duration in seconds (default 3600)
+        default: "3600"
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  soak:
+    name: soak (${{ inputs.duration_sec }}s)
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools openssl
+          rustup show
+          rustup target add x86_64-unknown-linux-musl
+      - name: Build release musl
+        run: cargo build --locked --release --target x86_64-unknown-linux-musl
+      - name: Generate test config
+        run: |
+          set -e
+          rm -rf /tmp/cfg
+          {
+            echo "0.0.0.0:8443"
+            echo ""
+            echo ""
+            echo ""
+            echo ""
+            echo ""
+            echo ""
+            echo "alice"
+            echo "clientPass"
+            echo "clientPass"
+            echo "yes"
+          } | script -qec "./target/x86_64-unknown-linux-musl/release/sstp-usernet init --output-dir /tmp/cfg" /dev/null
+          openssl x509 -inform DER -in /tmp/cfg/test-ca.crt -out /tmp/cfg/test-ca.pem
+          chmod 755 /tmp/cfg; chmod 644 /tmp/cfg/*
+      - name: Start non-privileged scratch server
+        run: |
+          set -e
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-musl/release/sstp-usernet dist/sstp-usernet
+          docker build -t sstp-usernet:ci .
+          docker rm -f sstp-ci >/dev/null 2>&1 || true
+          docker run -d --name sstp-ci --cap-drop=ALL \
+            --security-opt=no-new-privileges --read-only \
+            -e RUST_LOG=info -p 127.0.0.1:18443:8443/tcp \
+            -v /tmp/cfg:/config:ro sstp-usernet:ci
+      - name: Soak (repeated TLS connect/disconnect)
+        run: |
+          set -e
+          DUR="${{ inputs.duration_sec }}"
+          PID="$(docker inspect -f '{{.State.Pid}}' sstp-ci)"
+          rss() { awk '/VmRSS/{print $2}' /proc/$PID/status; }
+          fds() { sudo ls /proc/$PID/fd 2>/dev/null | wc -l; }
+          echo "START rss_kb=$(rss) fds=$(fds)"
+          END=$((SECONDS + DUR))
+          count=0
+          fail=0
+          while [ "$SECONDS" -lt "$END" ]; do
+            if openssl s_client -connect 127.0.0.1:18443 -servername localhost \
+                 -CAfile /tmp/cfg/test-ca.pem -verify_hostname localhost -tls1_2 \
+                 </dev/null 2>/dev/null | grep -q 'Verify return code: 0'; then
+              count=$((count + 1))
+            else
+              fail=$((fail + 1))
+            fi
+            sleep 1
+          done
+          echo "END rss_kb=$(rss) fds=$(fds) connects=$count failures=$fail"
+          if [ "$fail" -gt 0 ]; then
+            echo "FAIL: $fail TLS connections failed during soak"
+            exit 1
+          fi
+          echo "PASS: soak completed with $count TLS connections"
+      - name: Cleanup
+        if: always()
+        run: |
+          docker rm -f sstp-ci >/dev/null 2>&1 || true
