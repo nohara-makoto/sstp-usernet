@@ -163,6 +163,7 @@ jobs:
         with:
           name: sstp-usernet-musl
           path: target/x86_64-unknown-linux-musl/release/sstp-usernet
+          retention-days: 7
           if-no-files-found: error
 
   container:

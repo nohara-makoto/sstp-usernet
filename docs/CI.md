@@ -65,3 +65,20 @@ CI に秘密情報・APIキー・トークンを設定・記録しない。テ�
 GitHub Actions の課金・支出上限により GitHub-hosted 実行が停止している場合は、
 Self-hosted ランナー（`CI_RUNNER` 設定）で同一ワークフローを実行できる。
 課金設定・リポジトリ公開範囲・ホストのセキュリティ設定は無断で変更しない。
+
+## Soak（長時間試験）
+
+- `soak.yml` は **Self-hosted 専用ラベル `sstp-soak`**（`vars.SOAK_RUNNER` で上書き可）で実行する。24h は GitHub-hosted のジョブ上限を超えるため。
+- ジョブ `timeout-minutes: 1500`、Soak ステップ `timeout-minutes: 1440` を 24h 以上に設定。
+- `GITHUB_TOKEN` は `actions/checkout` のみ使用（ジョブ開始時）。Soak ループは API 呼び出しを行わないため、トークン失効の影響を受けない。
+- 終了時・異常終了時に `trap cleanup EXIT` と `if: always()` の Cleanup ステップで、試験用コンテナ・pppd/sstpc プロセス・ppp0 インターフェース・追加ルートを除去する。
+
+## Artifact / キャッシュ保持
+
+- `actions/upload-artifact@v4` に `retention-days: 7` を設定（musl バイナリ・SBOM）。
+- キャッシュは `actions/cache` の既定の未使用期限（7日）で自動退避する。容量を抑えるため target ディレクトリはキャッシュしない。
+
+## CI 再開後の全回帰
+
+- CI 再開後、**同一コミット**に対して `ci.yml`・`audit.yml`・`phase5-probe.yml` を実行し、全回帰の PASS/FAIL を記録する。
+- 最終変更後の全回帰は現状 **未実施**（CI 課金エラー）。未検証を PASS として扱わない。

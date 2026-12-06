@@ -2,15 +2,21 @@ name: Soak
 
 # Long-running soak, separated from the short regression in ci.yml.
 # Dispatch-only to avoid unnecessary CI consumption.
-# Client side uses pppd/TUN (test-only); the server runs in a non-privileged
-# scratch container (cap-drop ALL, no-new-privileges, read-only).
+#
+# Runs on a dedicated SELF-HOSTED runner labelled 'sstp-soak' (override with
+# the repo variable SOAK_RUNNER). A 24h soak exceeds GitHub-hosted job limits,
+# so a self-hosted runner is required.
+#
+# GITHUB_TOKEN: only actions/checkout uses it (at job start). The soak loop
+# makes no API calls, so the token expiring mid-soak does not affect the test.
+# The job/step timeouts are set above the 24h duration.
 
 on:
   workflow_dispatch:
     inputs:
       duration_sec:
-        description: Soak duration in seconds (default 3600)
-        default: "3600"
+        description: Soak duration in seconds (default 86400 = 24h)
+        default: "86400"
 
 env:
   CARGO_TERM_COLOR: always
@@ -19,7 +25,8 @@ env:
 jobs:
   soak:
     name: soak (${{ inputs.duration_sec }}s)
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.SOAK_RUNNER || 'sstp-soak' }}
+    timeout-minutes: 1500
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain
@@ -61,8 +68,16 @@ jobs:
             -e RUST_LOG=info -p 127.0.0.1:18443:8443/tcp \
             -v /tmp/cfg:/config:ro sstp-usernet:ci
       - name: Soak (repeated TLS connect/disconnect)
+        timeout-minutes: 1440
         run: |
           set -e
+          cleanup() {
+            sudo pkill -f sstpc 2>/dev/null || true
+            sudo pkill -f pppd 2>/dev/null || true
+            sudo ip link del ppp0 2>/dev/null || true
+            docker rm -f sstp-ci >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
           DUR="${{ inputs.duration_sec }}"
           PID="$(docker inspect -f '{{.State.Pid}}' sstp-ci)"
           rss() { awk '/VmRSS/{print $2}' /proc/$PID/status; }
@@ -74,7 +89,7 @@ jobs:
           while [ "$SECONDS" -lt "$END" ]; do
             if openssl s_client -connect 127.0.0.1:18443 -servername localhost \
                  -CAfile /tmp/cfg/test-ca.pem -verify_hostname localhost -tls1_2 \
-                 </dev/null 2>/dev/null | grep -q 'Verify return code: 0'; then
+            </dev/null 2>/dev/null | grep -q 'Verify return code: 0'; then
               count=$((count + 1))
             else
               fail=$((fail + 1))
@@ -90,4 +105,7 @@ jobs:
       - name: Cleanup
         if: always()
         run: |
+          sudo pkill -f sstpc 2>/dev/null || true
+          sudo pkill -f pppd 2>/dev/null || true
+          sudo ip link del ppp0 2>/dev/null || true
           docker rm -f sstp-ci >/dev/null 2>&1 || true

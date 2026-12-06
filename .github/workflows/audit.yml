@@ -38,4 +38,5 @@ jobs:
           path: |
             *.spdx
             *.cdx
+          retention-days: 7
           if-no-files-found: ignore
