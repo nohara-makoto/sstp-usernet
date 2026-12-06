@@ -273,7 +273,7 @@ jobs:
           set -e
           PID="$(docker inspect -f '{{.State.Pid}}' sstp-ci)"
           rss() { awk '/VmRSS/{print $2}' /proc/$PID/status; }
-          fds() { ls /proc/$PID/fd | wc -l; }
+          fds() { sudo ls /proc/$PID/fd 2>/dev/null | wc -l; }
           thr() { ls /proc/$PID/task | wc -l; }
           cpu() { ps -p $PID -o %cpu= | tr -d ' '; }
           echo "IDLE rss_kb=$(rss) fds=$(fds) threads=$(thr) cpu=$(cpu)"
@@ -297,7 +297,7 @@ jobs:
           # Internal TCP throughput via a host echo bound to Bob's VPN IP.
           python3 -c "exec('import socket\ns=socket.socket()\ns.setsockopt(1,2,1)\ns.bind((\'10.100.0.101\',9999))\ns.listen(5)\nwhile True:\n c,a=s.accept()\n while True:\n  d=c.recv(65536)\n  if not d: break\n  c.sendall(d)')" &
           sleep 1
-          python3 -c "import socket,time; s=socket.create_connection(('10.100.0.101',9999),8); data=b'x'*65536; [s.sendall(data) for _ in range(16)]; t=time.time(); got=0\nwhile got<16*len(data):\n d=s.recv(65536)\n if not d: break\n got+=len(d)\nprint('internal_tcp_MBps', round(16*len(data)/(time.time()-t)/1e6,2), got)"
+          python3 -c "exec('import socket,time\ns=socket.create_connection((\'10.100.0.101\',9999),8)\ndata=b\'x\'*65536\n[s.sendall(data) for _ in range(16)]\nt=time.time()\ngot=0\nwhile got<16*len(data):\n d=s.recv(65536)\n if not d: break\n got+=len(d)\nprint(\'internal_tcp_MBps\', round(16*len(data)/(time.time()-t)/1e6,2), got)')"
           sudo kill "$ALICE_PID" "$BOB_PID" 2>/dev/null || true
           sleep 2
           echo "AFTER rss_kb=$(rss) fds=$(fds) threads=$(thr) cpu=$(cpu)"
