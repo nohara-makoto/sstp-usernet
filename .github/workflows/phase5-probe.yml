@@ -268,6 +268,39 @@ jobs:
           fi
           echo "PASS: VPN client-to-client TCP/UDP"
           sudo kill "$ALICE_PID" "$BOB_PID" 2>/dev/null || true
+      - name: Resource measurements (baseline)
+        run: |
+          set -e
+          PID="$(docker inspect -f '{{.State.Pid}}' sstp-ci)"
+          rss() { awk '/VmRSS/{print $2}' /proc/$PID/status; }
+          fds() { ls /proc/$PID/fd | wc -l; }
+          thr() { ls /proc/$PID/task | wc -l; }
+          cpu() { ps -p $PID -o %cpu= | tr -d ' '; }
+          echo "IDLE rss_kb=$(rss) fds=$(fds) threads=$(thr) cpu=$(cpu)"
+          sudo env OPENSSL_CONF=/tmp/tls12.cnf sstpc --ca-cert /tmp/cfg/test-ca.pem --user alice --password clientPass \
+            --ipparam sstpc1 --tls-ext --log-stderr --priv-user root --priv-group root --priv-dir /tmp \
+            --host localhost "127.0.0.1:18443" -- noauth nobsdcomp nodeflate nopcomp noaccomp \
+            debug logfile /tmp/pppd1.log >/tmp/sstpc1.log 2>&1 &
+          ALICE_PID=$!
+          sudo env OPENSSL_CONF=/tmp/tls12.cnf sstpc --ca-cert /tmp/cfg/test-ca.pem --user bob --password clientPass2 \
+            --ipparam sstpc2 --tls-ext --log-stderr --priv-user root --priv-group root --priv-dir /tmp \
+            --host localhost "127.0.0.1:18443" -- noauth nobsdcomp nodeflate nopcomp noaccomp unit 1 \
+            debug logfile /tmp/pppd2.log >/tmp/sstpc2.log 2>&1 &
+          BOB_PID=$!
+          for _ in $(seq 1 60); do
+            if ip -4 addr show ppp0 2>/dev/null | grep -q 'inet 10.100.0.' \
+               && ip -4 addr show ppp1 2>/dev/null | grep -q 'inet 10.100.0.'; then break; fi
+            sleep 0.5
+          done
+          sleep 2
+          echo "2CLIENTS rss_kb=$(rss) fds=$(fds) threads=$(thr) cpu=$(cpu)"
+          # Internal TCP throughput via a host echo bound to Bob's VPN IP.
+          python3 -c "exec('import socket\ns=socket.socket()\ns.setsockopt(1,2,1)\ns.bind((\'10.100.0.101\',9999))\ns.listen(5)\nwhile True:\n c,a=s.accept()\n while True:\n  d=c.recv(65536)\n  if not d: break\n  c.sendall(d)')" &
+          sleep 1
+          python3 -c "import socket,time; s=socket.create_connection(('10.100.0.101',9999),8); data=b'x'*65536; [s.sendall(data) for _ in range(16)]; t=time.time(); got=0\nwhile got<16*len(data):\n d=s.recv(65536)\n if not d: break\n got+=len(d)\nprint('internal_tcp_MBps', round(16*len(data)/(time.time()-t)/1e6,2), got)"
+          sudo kill "$ALICE_PID" "$BOB_PID" 2>/dev/null || true
+          sleep 2
+          echo "AFTER rss_kb=$(rss) fds=$(fds) threads=$(thr) cpu=$(cpu)"
       - name: Cleanup
         if: always()
         run: |
