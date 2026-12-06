@@ -4,23 +4,28 @@ name: Soak
 # Dispatch-only to avoid unnecessary CI consumption.
 #
 # Runs on a dedicated SELF-HOSTED runner labelled 'sstp-soak' (override with
-# the repo variable SOAK_RUNNER). A 24h soak exceeds GitHub-hosted job limits,
-# so a self-hosted runner is required.
+# the repo variable SOAK_RUNNER). A 24h soak exceeds GitHub-hosted job limits.
 #
-# GITHUB_TOKEN: only actions/checkout uses it (at job start). The soak loop
-# makes no API calls, so the token expiring mid-soak does not affect the test.
-# The job/step timeouts are set above the 24h duration.
+# GitHub Actions caps a single STEP at 360 minutes. The 24h server run is
+# therefore split into 4 sequential steps (4 x 360 min) WITHOUT restarting the
+# server container: the server is started once and the same container/PID is
+# verified across all steps. Each step appends to a shared evidence file.
+#
+# GITHUB_TOKEN: only actions/checkout and the final upload use it. The soak
+# steps make no API calls. On a self-hosted runner the job token is valid for
+# the job duration; the evidence is uploaded with if: always() at the end.
 
 on:
   workflow_dispatch:
     inputs:
       duration_sec:
-        description: Soak duration in seconds (default 86400 = 24h)
+        description: Total soak duration in seconds (default 86400 = 24h)
         default: "86400"
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: "2"
+  SOAK_STEP_SEC: "21600"
 
 jobs:
   soak:
@@ -42,21 +47,13 @@ jobs:
           set -e
           rm -rf /tmp/cfg
           {
-            echo "0.0.0.0:8443"
-            echo ""
-            echo ""
-            echo ""
-            echo ""
-            echo ""
-            echo ""
-            echo "alice"
-            echo "clientPass"
-            echo "clientPass"
-            echo "yes"
+            echo "0.0.0.0:8443"; echo ""; echo ""; echo ""; echo ""
+            echo ""; echo ""; echo "alice"; echo "clientPass"
+            echo "clientPass"; echo "yes"
           } | script -qec "./target/x86_64-unknown-linux-musl/release/sstp-usernet init --output-dir /tmp/cfg" /dev/null
           openssl x509 -inform DER -in /tmp/cfg/test-ca.crt -out /tmp/cfg/test-ca.pem
           chmod 755 /tmp/cfg; chmod 644 /tmp/cfg/*
-      - name: Start non-privileged scratch server
+      - name: Start non-privileged scratch server (once)
         run: |
           set -e
           mkdir -p dist
@@ -67,45 +64,135 @@ jobs:
             --security-opt=no-new-privileges --read-only \
             -e RUST_LOG=info -p 127.0.0.1:18443:8443/tcp \
             -v /tmp/cfg:/config:ro sstp-usernet:ci
-      - name: Soak (repeated TLS connect/disconnect)
-        timeout-minutes: 1440
+          PID="$(docker inspect -f '{{.State.Pid}}' sstp-ci)"
+          echo "PID=$PID" > /tmp/soak.env
+          echo "TOTAL_SEC=${{ inputs.duration_sec }}" >> /tmp/soak.env
+          : > /tmp/soak-evidence.log
+          echo "START pid=$PID rss_kb=$(awk '/VmRSS/{print $2}' /proc/$PID/status)" | tee -a /tmp/soak-evidence.log
+      - name: Soak part 1/4
+        timeout-minutes: 360
         run: |
           set -e
-          cleanup() {
-            sudo pkill -f sstpc 2>/dev/null || true
-            sudo pkill -f pppd 2>/dev/null || true
-            sudo ip link del ppp0 2>/dev/null || true
-            docker rm -f sstp-ci >/dev/null 2>&1 || true
+          . /tmp/soak.env
+          run_soak() {
+            local part="$1"
+            local remaining=$(( TOTAL_SEC - (part-1)*SOAK_STEP_SEC ))
+            local step_sec=$SOAK_STEP_SEC
+            [ "$remaining" -lt "$step_sec" ] && step_sec=$remaining
+            [ "$step_sec" -le 0 ] && { echo "part$part skip"; return 0; }
+            local end=$((SECONDS + step_sec)) count=0 fail=0
+            while [ "$SECONDS" -lt "$end" ]; do
+              if openssl s_client -connect 127.0.0.1:18443 -servername localhost \
+                   -CAfile /tmp/cfg/test-ca.pem -verify_hostname localhost -tls1_2 \
+                   </dev/null 2>/dev/null | grep -q 'Verify return code: 0'; then
+                count=$((count+1))
+              else
+                fail=$((fail+1))
+              fi
+              sleep 1
+            done
+            local now; now="$(docker inspect -f '{{.State.Pid}}' sstp-ci)"
+            [ "$now" = "$PID" ] || { echo "FAIL: server PID changed ($PID -> $now)"; return 1; }
+            echo "part$part connects=$count failures=$fail pid=$now rss_kb=$(awk '/VmRSS/{print $2}' /proc/$now/status)" | tee -a /tmp/soak-evidence.log
+            [ "$fail" -eq 0 ]
           }
-          trap cleanup EXIT
-          DUR="${{ inputs.duration_sec }}"
-          PID="$(docker inspect -f '{{.State.Pid}}' sstp-ci)"
-          rss() { awk '/VmRSS/{print $2}' /proc/$PID/status; }
-          fds() { sudo ls /proc/$PID/fd 2>/dev/null | wc -l; }
-          echo "START rss_kb=$(rss) fds=$(fds)"
-          END=$((SECONDS + DUR))
-          count=0
-          fail=0
-          while [ "$SECONDS" -lt "$END" ]; do
-            if openssl s_client -connect 127.0.0.1:18443 -servername localhost \
-                 -CAfile /tmp/cfg/test-ca.pem -verify_hostname localhost -tls1_2 \
-            </dev/null 2>/dev/null | grep -q 'Verify return code: 0'; then
-              count=$((count + 1))
-            else
-              fail=$((fail + 1))
-            fi
-            sleep 1
-          done
-          echo "END rss_kb=$(rss) fds=$(fds) connects=$count failures=$fail"
-          if [ "$fail" -gt 0 ]; then
-            echo "FAIL: $fail TLS connections failed during soak"
-            exit 1
-          fi
-          echo "PASS: soak completed with $count TLS connections"
+          run_soak 1
+      - name: Soak part 2/4
+        timeout-minutes: 360
+        run: |
+          set -e
+          . /tmp/soak.env
+          run_soak() {
+            local part="$1"
+            local remaining=$(( TOTAL_SEC - (part-1)*SOAK_STEP_SEC ))
+            local step_sec=$SOAK_STEP_SEC
+            [ "$remaining" -lt "$step_sec" ] && step_sec=$remaining
+            [ "$step_sec" -le 0 ] && { echo "part$part skip"; return 0; }
+            local end=$((SECONDS + step_sec)) count=0 fail=0
+            while [ "$SECONDS" -lt "$end" ]; do
+              if openssl s_client -connect 127.0.0.1:18443 -servername localhost \
+                   -CAfile /tmp/cfg/test-ca.pem -verify_hostname localhost -tls1_2 \
+                   </dev/null 2>/dev/null | grep -q 'Verify return code: 0'; then
+                count=$((count+1))
+              else
+                fail=$((fail+1))
+              fi
+              sleep 1
+            done
+            local now; now="$(docker inspect -f '{{.State.Pid}}' sstp-ci)"
+            [ "$now" = "$PID" ] || { echo "FAIL: server PID changed ($PID -> $now)"; return 1; }
+            echo "part$part connects=$count failures=$fail pid=$now rss_kb=$(awk '/VmRSS/{print $2}' /proc/$now/status)" | tee -a /tmp/soak-evidence.log
+            [ "$fail" -eq 0 ]
+          }
+          run_soak 2
+      - name: Soak part 3/4
+        timeout-minutes: 360
+        run: |
+          set -e
+          . /tmp/soak.env
+          run_soak() {
+            local part="$1"
+            local remaining=$(( TOTAL_SEC - (part-1)*SOAK_STEP_SEC ))
+            local step_sec=$SOAK_STEP_SEC
+            [ "$remaining" -lt "$step_sec" ] && step_sec=$remaining
+            [ "$step_sec" -le 0 ] && { echo "part$part skip"; return 0; }
+            local end=$((SECONDS + step_sec)) count=0 fail=0
+            while [ "$SECONDS" -lt "$end" ]; do
+              if openssl s_client -connect 127.0.0.1:18443 -servername localhost \
+                   -CAfile /tmp/cfg/test-ca.pem -verify_hostname localhost -tls1_2 \
+                   </dev/null 2>/dev/null | grep -q 'Verify return code: 0'; then
+                count=$((count+1))
+              else
+                fail=$((fail+1))
+              fi
+              sleep 1
+            done
+            local now; now="$(docker inspect -f '{{.State.Pid}}' sstp-ci)"
+            [ "$now" = "$PID" ] || { echo "FAIL: server PID changed ($PID -> $now)"; return 1; }
+            echo "part$part connects=$count failures=$fail pid=$now rss_kb=$(awk '/VmRSS/{print $2}' /proc/$now/status)" | tee -a /tmp/soak-evidence.log
+            [ "$fail" -eq 0 ]
+          }
+          run_soak 3
+      - name: Soak part 4/4
+        timeout-minutes: 360
+        run: |
+          set -e
+          . /tmp/soak.env
+          run_soak() {
+            local part="$1"
+            local remaining=$(( TOTAL_SEC - (part-1)*SOAK_STEP_SEC ))
+            local step_sec=$SOAK_STEP_SEC
+            [ "$remaining" -lt "$step_sec" ] && step_sec=$remaining
+            [ "$step_sec" -le 0 ] && { echo "part$part skip"; return 0; }
+            local end=$((SECONDS + step_sec)) count=0 fail=0
+            while [ "$SECONDS" -lt "$end" ]; do
+              if openssl s_client -connect 127.0.0.1:18443 -servername localhost \
+                   -CAfile /tmp/cfg/test-ca.pem -verify_hostname localhost -tls1_2 \
+                   </dev/null 2>/dev/null | grep -q 'Verify return code: 0'; then
+                count=$((count+1))
+              else
+                fail=$((fail+1))
+              fi
+              sleep 1
+            done
+            local now; now="$(docker inspect -f '{{.State.Pid}}' sstp-ci)"
+            [ "$now" = "$PID" ] || { echo "FAIL: server PID changed ($PID -> $now)"; return 1; }
+            echo "part$part connects=$count failures=$fail pid=$now rss_kb=$(awk '/VmRSS/{print $2}' /proc/$now/status)" | tee -a /tmp/soak-evidence.log
+            [ "$fail" -eq 0 ]
+          }
+          run_soak 4
+      - name: Upload soak evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-evidence
+          path: /tmp/soak-evidence.log
+          retention-days: 7
+          if-no-files-found: ignore
       - name: Cleanup
         if: always()
         run: |
-          sudo pkill -f sstpc 2>/dev/null || true
-          sudo pkill -f pppd 2>/dev/null || true
+          sudo pkill -f sstpc || true
+          sudo pkill -f pppd || true
           sudo ip link del ppp0 2>/dev/null || true
           docker rm -f sstp-ci >/dev/null 2>&1 || true

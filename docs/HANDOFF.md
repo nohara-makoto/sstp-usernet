@@ -210,7 +210,7 @@ SSTP_TEST_EGRESS_IP=<新環境のIP> \
 3. **長時間運転**: 24 時間以上の連続稼働でリーク・FD 増加・世代リーク・性能劣化がないことを確認。
 4. **TLS 運用品質残修正**: 実クライアント A/B 分離の完全版、監視の同期 I/O 影響、ログ頻度制限の運用実証。
 5. **OCI 配布準備**: scratch 非特権コンテナ、依存監査（cargo audit/deny）、README、SBOM、release ワークフロー。
-6. **Phase 5/6（環境が整えば先行）**: root での sstpc 実接続、Windows 実機 2 台での相互/外部通信・再接続。
+6. **Phase 5/6**: **Phase 5 は PASS**（独立 sstpc+pppd で TLS/CHAP/CB/IPCP・内部ping・外部UDP/TCP・2端末間通信・非特権 scratch コンテナ実通信、run `47581767175`）。**Phase 6（Windows 実機 2 台）は BLOCKED**（Windows 実機なし、手順は AGENTS §7.5／`docs/PHASE5.md`）。
 
 **完成条件**: host/musl 全回帰、fault-injection、fmt、clippy default/feature、release static-pie（no PT_INTERP/DT_NEEDED）、SHA-256、phase0 11/11・phase1 3/3、README/設定例/ライセンス/試験結果が揃う。実機・ランタイムが無ければ「未検証」として記録し手順を残す。
 
@@ -238,3 +238,13 @@ SSTP_TEST_EGRESS_IP=<新環境のIP> \
 ---
 
 **次工程は Phase 7a-3c（CI 構築・資源直接計測・長時間運転・TLS運用品質残修正・OCI 化）。Phase 5/6 は環境 BLOCKED。v0.1 未完了。**
+
+## 11. 現環境・CI 再開前の引き継ぎ（2026-12-06）
+
+- **環境**: 新VPS（Ubuntu 24.04 / 2コア / ~1GiB RAM / 2GiB swap）。低メモリのため全回帰・最終 musl 静的ビルドは CI へ移管。
+- **CI**: `ci.yml`（短時間全回帰）/ `audit.yml`（audit・deny・SBOM）/ `phase5-probe.yml`（独立クライアント結合）/ `soak.yml`（24h、Self-hosted `sstp-soak`、4×360分ステップ）。`runs-on` は `vars.CI_RUNNER` で GitHub-hosted / Self-hosted 切替。`docs/CI.md` に構築手順。
+- **直近の緑 CI**: run `47529747740`（7/7 PASS）、Phase5 run `47581767175`（PASS）。**最終変更後の全回帰は未実施**（GitHub Actions 課金/支出上限エラー）。
+- **Phase 5**: 独立 sstpc+pppd で TLS/CHAP/CB/IPCP・内部ping・外部UDP/TCP・2端末間通信・非特権 scratch コンテナ実通信 PASS。実DNSは制御下DNSで構成（未実行）。Windows実機・Ping Socket実疎通は BLOCKED。
+- **ベースライン計測**: IDLE RSS≈5.97MiB / FD=10 / threads=3、内部TCP≈24.2 MB/s、切断後復帰。
+- **修正した製品バグ**: PPP Address/Control プレフィックス、CHAP Success 末尾スペース、Router IPv4 判定、rustls-pemfile→PemObject。
+- **次**: CI 再開（課金復旧 or Self-hosted）後、同一コミットで全回帰・audit・phase5 を実行し PASS/FAIL を記録。その後、24h Soak、TLSホットリロード長時間、OCI 配布、Windows/Ping 手順の README 整備。新機能追加は行わない。

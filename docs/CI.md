@@ -69,9 +69,10 @@ Self-hosted ランナー（`CI_RUNNER` 設定）で同一ワークフローを�
 ## Soak（長時間試験）
 
 - `soak.yml` は **Self-hosted 専用ラベル `sstp-soak`**（`vars.SOAK_RUNNER` で上書き可）で実行する。24h は GitHub-hosted のジョブ上限を超えるため。
-- ジョブ `timeout-minutes: 1500`、Soak ステップ `timeout-minutes: 1440` を 24h 以上に設定。
-- `GITHUB_TOKEN` は `actions/checkout` のみ使用（ジョブ開始時）。Soak ループは API 呼び出しを行わないため、トークン失効の影響を受けない。
-- 終了時・異常終了時に `trap cleanup EXIT` と `if: always()` の Cleanup ステップで、試験用コンテナ・pppd/sstpc プロセス・ppp0 インターフェース・追加ルートを除去する。
+- GitHub Actions の**個別ステップの `timeout-minutes` 上限は 360 分**。24h のサーバー連続稼働は、**サーバーを再起動せず** 4 つの連続ステップ（4×360 分）に分割して維持する。サーバーは 1 回だけ起動し、全ステップで同一 PID を検証する。
+- ジョブ `timeout-minutes: 1500`。各 Soak ステップ `timeout-minutes: 360`。
+- `GITHUB_TOKEN` は `actions/checkout` と最終アップロードのみ使用。Soak ステップは API 非使用。Self-hosted のジョブトークンはジョブ期間有効。証跡は `if: always()` でアップロード（`retention-days: 7`）。
+- 終了時・異常終了時に `if: always()` の Cleanup で、コンテナ・pppd/sstpc・ppp0・追加ルートを除去する。
 
 ## Artifact / キャッシュ保持
 
