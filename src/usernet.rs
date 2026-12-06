@@ -118,14 +118,16 @@ fn spawn_base<F>(
         let outcome = std::panic::AssertUnwindSafe(fut).catch_unwind().await;
         let clean = matches!(outcome, Ok(Ok(())));
         if !clean {
-            // Detailed diagnostics: which base task ended, and how (panic vs
-            // error return). Never logs secrets or payloads.
+            // Detailed diagnostics: which base task ended, how (panic vs error
+            // return), and whether this is the FIRST abnormal end (the root
+            // cause) or a cascading end triggered by it. Never logs secrets.
+            let first = !*fatal.borrow();
             match outcome {
                 Ok(Err(())) => {
-                    tracing::warn!(task = name, "nat base task ended with error")
+                    tracing::warn!(task = name, first, "nat base task ended with error")
                 }
                 Err(_panic) => {
-                    tracing::error!(task = name, "nat base task panicked")
+                    tracing::error!(task = name, first, "nat base task panicked")
                 }
                 Ok(Ok(())) => {}
             }
@@ -633,7 +635,11 @@ async fn tcp_relay(
                     }
                 }
                 None => {
-                    tracing::warn!(task = "tcp-accept", "tcp listener ended");
+                    tracing::warn!(
+                        task = "tcp-accept",
+                        active_flows = children.len(),
+                        "tcp listener ended"
+                    );
                     fatal = true;
                     break;
                 }
@@ -976,7 +982,11 @@ async fn udp_relay(
                     }
                 }
                 None => {
-                    tracing::warn!(task = "udp-manager", "udp socket ended");
+                    tracing::warn!(
+                        task = "udp-manager",
+                        active_flows = flows.len(),
+                        "udp socket ended"
+                    );
                     fatal = true;
                     break;
                 }
