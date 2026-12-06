@@ -336,6 +336,20 @@ impl ResolvedConfig {
                 ))
             }
         }
+        // Gateway-local relay reuses the usernet engine, which only runs when
+        // external_access is enabled. A non-empty gateway port list with
+        // external_access=false would silently never relay: fail closed.
+        if !raw.network.external_access
+            && (!raw.network.gateway.tcp_ports.is_empty()
+                || !raw.network.gateway.udp_ports.is_empty())
+        {
+            return Err("network.gateway ports require network.external_access = true".into());
+        }
+        // Port 0 is not a valid relay target.
+        if raw.network.gateway.tcp_ports.contains(&0) || raw.network.gateway.udp_ports.contains(&0)
+        {
+            return Err("network.gateway ports must be 1..=65535".into());
+        }
         // Egress CIDRs must parse (IPv4 only in v0.1).
         for c in raw
             .egress
@@ -587,6 +601,25 @@ max_tcp_per_client = 128
         let r = ResolvedConfig::load(&p).unwrap();
         assert_eq!(r.listen.to_string(), "127.0.0.1:8443");
         assert_eq!(r.pool_start, Ipv4Addr::new(10, 100, 0, 100));
+    }
+
+    #[test]
+    fn gateway_ports_need_external_access() {
+        // Valid: gateway ports with external_access = true.
+        let ok = GOOD.replace(
+            "[network.nat]\nicmp_echo = \"auto\"",
+            "[network.gateway]\ntcp_ports = [3389]\nudp_ports = []\n\n[network.nat]\nicmp_echo = \"auto\"",
+        );
+        assert!(ResolvedConfig::load(&write_tmp("gw-ok", &ok)).is_ok());
+        // Invalid: gateway ports but external_access = false (would never relay).
+        let bad = ok.replace("external_access = true", "external_access = false");
+        assert!(ResolvedConfig::load(&write_tmp("gw-bad", &bad)).is_err());
+        // Invalid: port 0 is not a relay target.
+        let zero = GOOD.replace(
+            "[network.nat]\nicmp_echo = \"auto\"",
+            "[network.gateway]\ntcp_ports = [0]\nudp_ports = []\n\n[network.nat]\nicmp_echo = \"auto\"",
+        );
+        assert!(ResolvedConfig::load(&write_tmp("gw-zero", &zero)).is_err());
     }
 
     #[test]
