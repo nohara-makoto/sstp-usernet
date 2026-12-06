@@ -68,6 +68,9 @@ pub struct Router {
     /// (assigned or not) and must never be relayed externally.
     subnet: (u32, u32),
     client_to_client: bool,
+    /// Explicitly allowed local TCP/UDP ports reachable via the virtual gateway.
+    gateway_tcp_ports: Arc<std::collections::HashSet<u16>>,
+    gateway_udp_ports: Arc<std::collections::HashSet<u16>>,
     /// The configured default receive MRU (advertised to clients that do not
     /// negotiate one). Per-session inbound validation uses each session's
     /// confirmed MRU (see [`Endpoint::inbound_mru`]); this is the fallback.
@@ -91,7 +94,15 @@ pub struct Router {
 #[derive(Debug)]
 pub enum Route {
     Internal,
-    External { dst: Ipv4Addr, ipv4: Vec<u8> },
+    /// Virtual-gateway-destined TCP/UDP on an explicitly allowed local port.
+    /// The NAT relays it to 127.0.0.1:<port> inside the server's namespace.
+    GatewayLocal {
+        port: u16,
+    },
+    External {
+        dst: Ipv4Addr,
+        ipv4: Vec<u8>,
+    },
     Dropped,
 }
 
@@ -115,6 +126,27 @@ impl Router {
         client_to_client: bool,
         local_recv_mru: usize,
     ) -> Arc<Self> {
+        Self::new_with_gateway(
+            server_ip,
+            subnet,
+            subnet_prefix,
+            client_to_client,
+            local_recv_mru,
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_gateway(
+        server_ip: Ipv4Addr,
+        subnet: Ipv4Addr,
+        subnet_prefix: u8,
+        client_to_client: bool,
+        local_recv_mru: usize,
+        gateway_tcp_ports: Vec<u16>,
+        gateway_udp_ports: Vec<u16>,
+    ) -> Arc<Self> {
         let mask = if subnet_prefix == 0 {
             0
         } else {
@@ -128,6 +160,8 @@ impl Router {
             server_ip,
             subnet: (u32::from(subnet) & mask, mask),
             client_to_client,
+            gateway_tcp_ports: Arc::new(gateway_tcp_ports.into_iter().collect()),
+            gateway_udp_ports: Arc::new(gateway_udp_ports.into_iter().collect()),
             local_recv_mru: local_recv_mru.min(SSTP_MAX_IPV4),
             icmp_err: Mutex::new(IcmpErrWindow::default()),
         })
@@ -264,9 +298,28 @@ impl Router {
             _ => return Route::Dropped,
         }
 
-        // Local router address: handle ICMP Echo Request locally.
+        // Local router address: handle ICMP Echo Request locally, and relay
+        // explicitly allowed TCP/UDP ports to 127.0.0.1 in the server namespace.
         if dst == self.server_ip {
-            if next_header == netstack_smoltcp::smoltcp::wire::IpProtocol::Icmp {
+            use netstack_smoltcp::smoltcp::wire::IpProtocol;
+            if next_header == IpProtocol::Tcp || next_header == IpProtocol::Udp {
+                let port = ip
+                    .payload()
+                    .get(2..4)
+                    .map(|b| u16::from_be_bytes([b[0], b[1]]));
+                let allowed = match (next_header, port) {
+                    (IpProtocol::Tcp, Some(p)) => self.gateway_tcp_ports.contains(&p),
+                    (IpProtocol::Udp, Some(p)) => self.gateway_udp_ports.contains(&p),
+                    _ => false,
+                };
+                if let Some(p) = port {
+                    if allowed {
+                        return Route::GatewayLocal { port: p };
+                    }
+                }
+                return Route::Dropped;
+            }
+            if next_header == IpProtocol::Icmp {
                 let body = ip.payload();
                 if let Ok(ic) = Icmpv4Packet::new_checked(body) {
                     if ic.msg_type() == Icmpv4Message::EchoRequest

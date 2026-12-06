@@ -313,8 +313,22 @@ pub fn spawn(
         let grace = Duration::from_secs(2);
         let rx = stop_rx.clone();
         let gate2 = gate.clone();
+        let gateway_server_ip = cfg.server_ip;
+        let gateway_tcp_ports: Arc<std::collections::HashSet<u16>> =
+            Arc::new(cfg.gateway_tcp_ports.iter().copied().collect());
         spawn_base(&mut managers, fatal_tx.clone(), async move {
-            tcp_relay(tcp, acl2, max_tcp, connect_timeout, grace, rx, gate2).await
+            tcp_relay(
+                tcp,
+                acl2,
+                max_tcp,
+                connect_timeout,
+                grace,
+                rx,
+                gate2,
+                gateway_server_ip,
+                gateway_tcp_ports,
+            )
+            .await
         });
     }
     // UDP manager (owns its own child set: writer + per-flow tasks)
@@ -325,6 +339,9 @@ pub fn spawn(
         let grace = Duration::from_secs(2);
         let rx = stop_rx.clone();
         let gate2 = gate.clone();
+        let gateway_server_ip = cfg.server_ip;
+        let gateway_udp_ports: Arc<std::collections::HashSet<u16>> =
+            Arc::new(cfg.gateway_udp_ports.iter().copied().collect());
         spawn_base(&mut managers, fatal_tx.clone(), async move {
             udp_relay(
                 udp,
@@ -336,6 +353,8 @@ pub fn spawn(
                 rx,
                 fault,
                 gate2,
+                gateway_server_ip,
+                gateway_udp_ports,
             )
             .await
         });
@@ -480,6 +499,8 @@ async fn tcp_relay(
     grace: Duration,
     mut stop: watch::Receiver<bool>,
     gate: SessionGate,
+    server_ip: Ipv4Addr,
+    gateway_tcp_ports: Arc<std::collections::HashSet<u16>>,
 ) -> Result<(), ()> {
     use futures_util::StreamExt;
     let sem = Arc::new(Semaphore::new(max.max(1)));
@@ -507,9 +528,21 @@ async fn tcp_relay(
             }
             let acl2 = acl.clone();
             let gate2 = gate.clone();
+            let server_ip2 = server_ip;
+            let gateway_tcp_ports2 = gateway_tcp_ports.clone();
             children.spawn(async move {
                 let _permit = permit;
-                if let Err(e) = tcp_conn(stream, remote, acl2, connect_timeout, gate2).await {
+                if let Err(e) = tcp_conn(
+                    stream,
+                    remote,
+                    acl2,
+                    connect_timeout,
+                    gate2,
+                    server_ip2,
+                    gateway_tcp_ports2,
+                )
+                .await
+                {
                     tracing::debug!("tcp flow ended: {e}");
                 }
             });
@@ -548,18 +581,39 @@ async fn tcp_relay(
     }
 }
 
+/// Map a virtual-gateway-destined allowed TCP port to 127.0.0.1 in the server
+/// namespace. Returns the original target and `false` for non-gateway flows.
+fn gateway_relay_target(
+    remote: SocketAddr,
+    server_ip: Ipv4Addr,
+    tcp_ports: &std::collections::HashSet<u16>,
+) -> (SocketAddr, bool) {
+    if let IpAddr::V4(v4) = remote.ip() {
+        if v4 == server_ip && tcp_ports.contains(&remote.port()) {
+            return (
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), remote.port()),
+                true,
+            );
+        }
+    }
+    (remote, false)
+}
+
 async fn tcp_conn(
     mut vstream: netstack_smoltcp::tcp::TcpStream,
     local: SocketAddr,
     acl: Arc<Acl>,
     connect_timeout: Duration,
     gate: SessionGate,
+    server_ip: Ipv4Addr,
+    gateway_tcp_ports: Arc<std::collections::HashSet<u16>>,
 ) -> Result<(), String> {
+    let (local, is_gateway) = gateway_relay_target(local, server_ip, &gateway_tcp_ports);
     let ip = match local.ip() {
         IpAddr::V4(v4) => v4,
         _ => return Err("not v4".into()),
     };
-    if !acl.is_external_allowed(ip) {
+    if !is_gateway && !acl.is_external_allowed(ip) {
         return Err("acl".into());
     }
     // SessionGate boundary: refuse to create a new external socket once the
@@ -610,6 +664,20 @@ fn retire(end: FlowEnd, flows: &mut HashMap<FlowKey, FlowEntry>) {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Map a virtual-gateway-destined allowed UDP port to 127.0.0.1.
+fn gateway_udp_target(
+    remote: SocketAddr,
+    server_ip: Ipv4Addr,
+    udp_ports: &std::collections::HashSet<u16>,
+) -> SocketAddr {
+    if let IpAddr::V4(v4) = remote.ip() {
+        if v4 == server_ip && udp_ports.contains(&remote.port()) {
+            return SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), remote.port());
+        }
+    }
+    remote
+}
+
 async fn udp_relay(
     udp: netstack_smoltcp::udp::UdpSocket,
     acl: Arc<Acl>,
@@ -620,6 +688,8 @@ async fn udp_relay(
     mut stop: watch::Receiver<bool>,
     fault: FaultFlags,
     gate: SessionGate,
+    server_ip: Ipv4Addr,
+    gateway_udp_ports: Arc<std::collections::HashSet<u16>>,
 ) -> Result<(), ()> {
     let (mut r, w) = udp.split();
     let (wtx, mut wrx) = mpsc::channel::<(Vec<u8>, SocketAddr, SocketAddr)>(64);
@@ -796,7 +866,9 @@ async fn udp_relay(
                         if *stop.borrow() {
                             continue;
                         }
-                        if sock.connect(dst).await.is_err() {
+                        let connect_dst =
+                            gateway_udp_target(dst, server_ip, &gateway_udp_ports);
+                        if sock.connect(connect_dst).await.is_err() {
                             continue;
                         }
                         // Re-check the gate after connect, before the flow starts
@@ -1598,5 +1670,20 @@ allow_public = false
                 panic!("verify_icmp_reply panicked at iter {i}: {hex}");
             }
         }
+    }
+    #[test]
+    fn gateway_targets() {
+        use std::collections::HashSet;
+        let server = Ipv4Addr::new(10, 100, 0, 1);
+        let tcp: HashSet<u16> = [3389u16].into_iter().collect();
+        let (t, gw) = gateway_relay_target(SocketAddr::new(IpAddr::V4(server), 3389), server, &tcp);
+        assert!(gw);
+        assert_eq!(t.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let (_, gw2) =
+            gateway_relay_target(SocketAddr::new(IpAddr::V4(server), 9999), server, &tcp);
+        assert!(!gw2);
+        let udp: HashSet<u16> = [5353u16].into_iter().collect();
+        let u = gateway_udp_target(SocketAddr::new(IpAddr::V4(server), 5353), server, &udp);
+        assert_eq!(u.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
     }
 }

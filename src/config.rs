@@ -99,6 +99,8 @@ pub struct Network {
     pub external_access: bool,
     #[serde(default)]
     pub nat: Nat,
+    #[serde(default)]
+    pub gateway: Gateway,
 }
 
 fn default_mru() -> usize {
@@ -118,6 +120,17 @@ pub struct Nat {
 
 fn default_icmp_echo() -> String {
     "auto".into()
+}
+
+/// Local services reachable via the virtual gateway (network.server_ip).
+/// Empty by default: no gateway TCP/UDP relay.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Gateway {
+    #[serde(default)]
+    pub tcp_ports: Vec<u16>,
+    #[serde(default)]
+    pub udp_ports: Vec<u16>,
 }
 
 impl Default for Nat {
@@ -173,8 +186,10 @@ pub struct Limits {
     #[serde(default = "default_60")]
     pub sstp_hello_interval_sec: u64,
     /// Close the session if no SSTP packet arrives within this many seconds
-    /// after an Echo Request was sent. 0 disables dead-peer detection.
-    #[serde(default = "default_30")]
+    /// after an Echo Request was sent. Per MS-SSTP §3.1.2.3 the far end must
+    /// answer within "the next timer interval" (the Hello interval, SHOULD be
+    /// 60s), so the default matches `sstp_hello_interval_sec`.
+    #[serde(default = "default_60")]
     pub sstp_echo_timeout_sec: u64,
     /// PPP Restart timer interval (RFC 1661 §4.6): retransmit an unanswered
     /// Configure-Request after this many seconds. 1..=60.
@@ -223,7 +238,7 @@ impl Default for Limits {
             connect_timeout_sec: 10,
             handshake_timeout_sec: 30,
             sstp_hello_interval_sec: 60,
-            sstp_echo_timeout_sec: 30,
+            sstp_echo_timeout_sec: 60,
             lcp_restart_interval_sec: 3,
             max_configure_retries: 10,
         }
@@ -247,6 +262,9 @@ pub struct ResolvedConfig {
     /// Resolved at server start (not by `check-config`): whether the external
     /// ICMP Echo relay is available (non-privileged Ping Socket probe).
     pub icmp_echo_enabled: bool,
+    /// Local TCP/UDP ports reachable via the virtual gateway (network.server_ip).
+    pub gateway_tcp_ports: Vec<u16>,
+    pub gateway_udp_ports: Vec<u16>,
 }
 
 impl ResolvedConfig {
@@ -264,6 +282,8 @@ impl ResolvedConfig {
     }
 
     fn from_raw(raw: Config, base_dir: PathBuf) -> Result<Self, String> {
+        let gateway_tcp_ports = raw.network.gateway.tcp_ports.clone();
+        let gateway_udp_ports = raw.network.gateway.udp_ports.clone();
         let listen: SocketAddr = raw
             .server
             .listen
@@ -382,6 +402,8 @@ impl ResolvedConfig {
             pool_start,
             pool_end,
             icmp_echo_enabled: false,
+            gateway_tcp_ports,
+            gateway_udp_ports,
         })
     }
 }

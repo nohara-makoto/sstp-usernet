@@ -407,12 +407,14 @@ pub async fn run_on_managed(
     users.validate(&cfg)?;
     let reg = crate::session::SessionRegistry::new();
     let alloc = Arc::new(crate::session::IpAllocator::new(&cfg, &users)?);
-    let router = crate::router::Router::new(
+    let router = crate::router::Router::new_with_gateway(
         cfg.server_ip,
         cfg.subnet,
         cfg.subnet_prefix,
         cfg.raw.network.client_to_client,
         cfg.raw.network.mru.min(4089),
+        cfg.gateway_tcp_ports.clone(),
+        cfg.gateway_udp_ports.clone(),
     );
     // Resolve external ICMP Echo availability BEFORE starting the TLS reload
     // monitor, so an `enabled`-mode startup failure leaves no monitor task or
@@ -517,6 +519,8 @@ async fn handle_connection(
     notify: Arc<Notify>,
     limiter: Arc<crate::auth_limit::AuthLimiter>,
 ) {
+    let peer = tcp.peer_addr().ok();
+    tracing::info!(peer = ?peer, "connection accepted");
     let deadline = Instant::now() + Duration::from_secs(cfg.raw.limits.handshake_timeout_sec);
     // Absolute HANDSHAKE deadline: only TLS + HTTP + SSTP + PPP/CHAP/CB/IPCP are
     // bounded by `deadline` (so a pile-up of per-write timeouts can never exceed
@@ -542,11 +546,11 @@ async fn handle_connection(
     {
         Ok(Ok(session)) => session,
         Ok(Err(e)) => {
-            tracing::debug!("connection ended: {e}");
+            tracing::info!(peer = ?peer, "connection ended before established: {e}");
             return;
         }
         Err(()) => {
-            tracing::debug!("handshake deadline exceeded");
+            tracing::info!(peer = ?peer, "handshake deadline exceeded");
             return;
         }
     };
@@ -737,6 +741,14 @@ async fn run_session(
     }
     let sid = reservation.session_id();
     let ip = reservation.ip;
+    let user = reservation.username.clone();
+    // Diagnostics only (no secrets/payloads): session lifetime, received-frame
+    // counter and last-receive time make an idle/keepalive disconnect diagnosable
+    // without logging each data packet.
+    let started = Instant::now();
+    let mut rx_count: u64 = 0;
+    let mut last_rx = Instant::now();
+    tracing::info!(session_id = sid, user = %user, ip = %ip, "sstp session established");
     // PPP frames produced by the router (internal) and the NAT (external
     // responses) are funnelled through run_session so they can be interleaved
     // with SSTP control frames on the single writer.
@@ -843,6 +855,7 @@ async fn run_session(
             // down. Remember it so teardown does not re-poll a ready handle.
             _ = &mut writer.0 => {
                 writer_finished = true;
+                tracing::info!(session_id = sid, "ppp writer ended, closing session");
                 break Err("writer ended".into());
             }
             // A base NAT task (stack runner, bridge, TCP/UDP manager, UDP
@@ -853,6 +866,7 @@ async fn run_session(
                     None => std::future::pending::<()>().await,
                 }
             } => {
+                tracing::info!(session_id = sid, "nat base task ended unexpectedly, closing session");
                 break Err("nat fatal".into());
             }
             // Keepalive: send an Echo Request when idle, or close on timeout.
@@ -860,14 +874,18 @@ async fn run_session(
             // detection; a full queue means the writer is stuck -> tear down.
             _ = tokio::time::sleep_until(next_hello), if hello_interval > Duration::ZERO => {
                 if awaiting_echo {
-                    tracing::warn!(session_id = sid, "sstp keepalive: echo timeout, closing");
+                    tracing::warn!(
+                        session_id = sid,
+                        last_rx_age_ms = last_rx.elapsed().as_millis() as u64,
+                        "sstp keepalive: echo timeout, closing"
+                    );
                     break Err("sstp echo timeout".into());
                 }
                 let req = crate::sstp::build_control(MessageType::EchoRequest, &[])?;
                 if out_tx.try_send(req).is_err() {
                     break Err("writer queue full".into());
                 }
-                tracing::debug!(session_id = sid, "sstp keepalive: sending echo request");
+                tracing::info!(session_id = sid, "sstp keepalive: sending echo request");
                 awaiting_echo = true;
                 next_hello = tokio::time::Instant::now() + echo_timeout;
             }
@@ -885,16 +903,30 @@ async fn run_session(
                             break Err("writer queue full".into());
                         }
                     }
-                    None => break Ok(()),
+                    None => {
+                        tracing::info!(session_id = sid, "router/nat ppp channel closed, closing session");
+                        break Ok(());
+                    }
                 }
             }
             r = read_frame_async(&mut rh, &mut buf) => {
                 let (frame, consumed) = match r {
                     Ok(v) => v,
-                    Err(e) => break Err(e),
+                    Err(e) => {
+                        // TLS/TCP EOF or I/O error: record the reason before teardown.
+                        tracing::info!(
+                            session_id = sid,
+                            rx_frames = rx_count,
+                            error = %e,
+                            "sstp read ended (eof/io error), closing"
+                        );
+                        break Err(e);
+                    }
                 };
                 buf.drain(..consumed);
                 // Any received frame counts as activity for the keepalive.
+                rx_count += 1;
+                last_rx = Instant::now();
                 awaiting_echo = false;
                 next_hello = tokio::time::Instant::now() + hello_interval;
                 match frame {
@@ -918,6 +950,15 @@ async fn run_session(
                                 match router.route(sid, &data) {
                                     crate::router::Route::Internal
                                     | crate::router::Route::Dropped => {}
+                                    crate::router::Route::GatewayLocal { .. } => {
+                                        if gate.network_ready() {
+                                            if let Some(nat) = &nat {
+                                                if let Err(e) = nat.inject(data[2..].to_vec()) {
+                                                    tracing::debug!("nat inject: {e}");
+                                                }
+                                            }
+                                        }
+                                    }
                                     crate::router::Route::External { dst, ipv4 } => {
                                         if gate.network_ready() {
                                             if let Some(nat) = &nat {
@@ -994,6 +1035,7 @@ async fn run_session(
                                         break Err("writer queue full".into());
                                     }
                                 } else if code == crate::ppp::LcpCode::TerminateRequest as u8 {
+                                    tracing::info!(session_id = sid, "received lcp terminate request");
                                     let ack = crate::ppp::build_lcp(
                                         crate::ppp::LcpCode::TerminateAck as u8,
                                         l.id,
@@ -1004,6 +1046,7 @@ async fn run_session(
                                         &ack,
                                     ))?;
                                     let _ = term_tx.try_send(frame);
+                                    tracing::info!(session_id = sid, "sent lcp terminate ack");
                                     break Ok(());
                                 } else {
                                     // Any other LCP frame after open is a
@@ -1037,6 +1080,11 @@ async fn run_session(
                         // acting (MS-SSTP §2.2). An invalid message aborts the
                         // call (fail-closed) with a Status Info attribute.
                         if let Err(_e) = crate::sstp::validate_message(&c) {
+                            tracing::info!(
+                                session_id = sid,
+                                msg_type = c.msg_type as u16,
+                                "invalid sstp control message, sending call abort"
+                            );
                             let abort = crate::sstp::build_control(
                                 MessageType::CallAbort,
                                 &[crate::sstp::status_info_attribute(
@@ -1049,24 +1097,39 @@ async fn run_session(
                         }
                         match c.msg_type {
                             MessageType::EchoRequest => {
+                                tracing::info!(session_id = sid, "received sstp echo request");
                                 let resp = crate::sstp::build_control(MessageType::EchoResponse, &[])?;
                                 if out_tx.try_send(resp).is_err() {
                                     break Err("writer queue full".into());
                                 }
+                                tracing::info!(session_id = sid, "sent sstp echo response");
                             }
-                            MessageType::EchoResponse => {} // keepalive reply
+                            MessageType::EchoResponse => {
+                                // keepalive reply
+                                tracing::info!(session_id = sid, "received sstp echo response");
+                            }
                             MessageType::CallDisconnect => {
+                                tracing::info!(session_id = sid, "received sstp call disconnect");
                                 let ack = crate::sstp::build_control(
                                     MessageType::CallDisconnectAck,
                                     &[],
                                 )?;
                                 let _ = term_tx.try_send(ack);
+                                tracing::info!(session_id = sid, "sent sstp call disconnect ack");
                                 break Ok(());
                             }
-                            MessageType::CallAbort => break Ok(()),
+                            MessageType::CallAbort => {
+                                tracing::info!(session_id = sid, "received sstp call abort");
+                                break Ok(());
+                            }
                             // Unexpected control message in established state:
                             // abort the call (fail-closed).
                             _ => {
+                                tracing::info!(
+                                    session_id = sid,
+                                    msg_type = c.msg_type as u16,
+                                    "unexpected sstp control message, sending call abort"
+                                );
                                 let abort = crate::sstp::build_control(
                                     MessageType::CallAbort,
                                     &[crate::sstp::status_info_attribute(
@@ -1123,6 +1186,24 @@ async fn run_session(
     }
     // 5. release the virtual IP + session id (Reservation::drop).
     drop(reservation);
+    // Session-end summary (no secrets): reason, lifetime, received-frame count and
+    // idle time since the last received frame. Distinguishes an idle/keepalive
+    // timeout (large last_rx_age_ms, few rx_frames) from an active-then-dropped
+    // session (recent last_rx).
+    let reason = match &res {
+        Ok(()) => "closed".to_string(),
+        Err(e) => e.clone(),
+    };
+    tracing::info!(
+        session_id = sid,
+        user = %user,
+        ip = %ip,
+        duration_ms = started.elapsed().as_millis() as u64,
+        rx_frames = rx_count,
+        last_rx_age_ms = last_rx.elapsed().as_millis() as u64,
+        reason = %reason,
+        "sstp session ended"
+    );
     res
 }
 
@@ -1369,6 +1450,7 @@ async fn ppp_negotiate(
     let restart = Duration::from_secs(cfg.raw.limits.lcp_restart_interval_sec.max(1));
     let max_configure = cfg.raw.limits.max_configure_retries.max(1);
     let lcp = lcp_negotiate(tls, buf, deadline, local_recv_mru, restart, max_configure).await?;
+    tracing::info!("ppp lcp opened");
     let mru = MruSet {
         local_recv_mru: lcp.local_recv_mru,
         peer_recv_mru: lcp.peer_recv_mru,
@@ -1446,6 +1528,7 @@ async fn ppp_negotiate(
         return Err("authentication failed".into());
     }
     guard.success();
+    tracing::info!(user = %username, "ppp authentication complete (ms-chapv2)");
     let user = users
         .users
         .get(&username)
@@ -1513,6 +1596,7 @@ async fn ppp_negotiate(
     if !crate::crypto_binding::verify_compound_mac_sha256(&hlak, &msg, mac.try_into().unwrap()) {
         return Err("compound mac mismatch".into());
     }
+    tracing::info!("crypto binding verified");
 
     // ---- reserve IP (RAII) ----
     let fixed = user
@@ -1548,6 +1632,12 @@ async fn ppp_negotiate(
     )
     .await?;
     // IPCP is Opened only now (both sides acknowledged).
+    tracing::info!(
+        session_id = reservation.session_id(),
+        user = %username,
+        ip = %assigned,
+        "ipcp opened, virtual ip assigned"
+    );
 
     let gate = crate::session::SessionGate::new()
         .with_authenticated()

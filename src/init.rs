@@ -195,6 +195,7 @@ fn build_config(opts: &InitOptions) -> Config {
             nat: crate::config::Nat {
                 icmp_echo: opts.icmp_echo.clone(),
             },
+            gateway: Default::default(),
         },
         egress: crate::config::Egress {
             allow_public: true,
