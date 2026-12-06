@@ -251,6 +251,18 @@ jobs:
           echo "=== Alice -> Bob internal ping (10.100.0.101) ==="
           ping -c1 -W2 10.100.0.101
           echo "PASS: two-client internal communication"
+          # Host-side echo servers bound to Bob's VPN IP (10.100.0.101).
+          python3 -c "exec('import socket\ns=socket.socket()\ns.setsockopt(1,2,1)\ns.bind((\'10.100.0.101\',9999))\ns.listen(5)\nwhile True:\n c,a=s.accept()\n while True:\n  d=c.recv(2048)\n  if not d: break\n  c.sendall(d)')" &
+          python3 -c "exec('import socket\ns=socket.socket(2,2)\ns.bind((\'10.100.0.101\',9999))\nwhile True:\n d,a=s.recvfrom(2048)\n s.sendto(d,a)')" &
+          sleep 1
+          echo "=== VPN client-to-client TCP (Alice -> Bob 10.100.0.101:9999) ==="
+          python3 -c "import socket; s=socket.create_connection(('10.100.0.101',9999),5); s.sendall(b'c2c-tcp'); print('c2c TCP echo', s.recv(64)); s.close()"
+          echo "=== VPN client-to-client UDP (Alice -> Bob 10.100.0.101:9999) ==="
+          python3 -c "import socket; s=socket.socket(2,2); s.settimeout(5); s.sendto(b'c2c-udp',('10.100.0.101',9999)); print('c2c UDP echo', s.recvfrom(64))"
+          echo "=== DNS over VPN (Alice -> 1.1.1.1:53) ==="
+          sudo ip route replace 1.1.1.1/32 dev ppp0
+          python3 -c "import socket; q=b'\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01'; s=socket.socket(2,2); s.settimeout(5); s.sendto(q,('1.1.1.1',53)); print('DNS reply', s.recvfrom(512)[1])"
+          echo "PASS: VPN client-to-client TCP/UDP + DNS"
           sudo kill "$ALICE_PID" "$BOB_PID" 2>/dev/null || true
       - name: Cleanup
         if: always()
