@@ -949,4 +949,38 @@ mod tests {
         assert_eq!(consumed, frame.len());
         assert!(matches!(f, Frame::Data(_)));
     }
+
+    /// Golden test: fixed byte strings taken DIRECTLY from MS-SSTP §2.2.1/2.2.2/
+    /// 2.2.15, NOT produced by the product encoder. The Version octet is 0x10
+    /// (Major=1 in the high nibble, Minor=0 in the low nibble). This guards
+    /// against a shared encoder/decoder bug that a round-trip test would miss.
+    #[test]
+    fn golden_sstp_version_and_echo_bytes() {
+        // MS-SSTP §2.2.15 Echo Request: Version=0x10, C=1, Length=8,
+        // MessageType=0x0008, NumAttributes=0.
+        let echo_request_expected: [u8; 8] = [0x10, 0x01, 0x00, 0x08, 0x00, 0x08, 0x00, 0x00];
+        // MS-SSTP §2.2.15 Echo Response: MessageType=0x0009.
+        let echo_response_expected: [u8; 8] = [0x10, 0x01, 0x00, 0x08, 0x00, 0x09, 0x00, 0x00];
+
+        // Encoder output must equal the spec bytes exactly.
+        assert_eq!(
+            build_control(MessageType::EchoRequest, &[]).unwrap(),
+            echo_request_expected
+        );
+        assert_eq!(
+            build_control(MessageType::EchoResponse, &[]).unwrap(),
+            echo_response_expected
+        );
+
+        // The decoder must accept the spec bytes (independent of the encoder).
+        let (f, n) = parse_frame(&echo_request_expected).unwrap();
+        assert_eq!(n, 8);
+        assert!(matches!(f, Frame::Control(_)));
+
+        // Data packet header: Version=0x10, C=0, Length=4+payload.
+        let data = build_data(&[0xde, 0xad]).unwrap();
+        assert_eq!(data[0], 0x10);
+        assert_eq!(data[1], 0x00);
+        assert_eq!(&data[2..4], &0x0006u16.to_be_bytes());
+    }
 }

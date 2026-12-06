@@ -556,7 +556,17 @@ async fn tcp_relay(
                         IpAddr::V4(v4) => v4,
                         _ => continue,
                     };
-                    if !acl.is_external_allowed(ip) {
+                    // Gateway-local flows target the virtual gateway IP (not an
+                    // external destination): exempt them from the egress ACL (the
+                    // router already authorised the port). All other flows must
+                    // still pass the egress ACL.
+                    let is_gateway = match remote.ip() {
+                        IpAddr::V4(v4) if v4 == server_ip => {
+                            gateway_tcp_ports.contains(&remote.port())
+                        }
+                        _ => false,
+                    };
+                    if !is_gateway && !acl.is_external_allowed(ip) {
                         continue;
                     }
                     match sem.clone().try_acquire_owned() {
@@ -822,7 +832,15 @@ async fn udp_relay(
                         IpAddr::V4(v4) => v4,
                         _ => continue,
                     };
-                    if !acl.is_external_allowed(ip) {
+                    // Gateway-local flows target the virtual gateway IP, which is
+                    // NOT an external destination: exempt them from the egress
+                    // ACL (the router already authorised the port). All other
+                    // flows must still pass the egress ACL.
+                    let is_gateway = match dst.ip() {
+                        IpAddr::V4(v4) if v4 == server_ip => gateway_udp_ports.contains(&dst.port()),
+                        _ => false,
+                    };
+                    if !is_gateway && !acl.is_external_allowed(ip) {
                         continue;
                     }
                     let key = (src, dst);
