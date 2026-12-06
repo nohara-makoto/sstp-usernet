@@ -860,12 +860,14 @@ async fn run_session(
             // detection; a full queue means the writer is stuck -> tear down.
             _ = tokio::time::sleep_until(next_hello), if hello_interval > Duration::ZERO => {
                 if awaiting_echo {
+                    tracing::warn!(session_id = sid, "sstp keepalive: echo timeout, closing");
                     break Err("sstp echo timeout".into());
                 }
                 let req = crate::sstp::build_control(MessageType::EchoRequest, &[])?;
                 if out_tx.try_send(req).is_err() {
                     break Err("writer queue full".into());
                 }
+                tracing::debug!(session_id = sid, "sstp keepalive: sending echo request");
                 awaiting_echo = true;
                 next_hello = tokio::time::Instant::now() + echo_timeout;
             }
