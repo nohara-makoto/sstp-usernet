@@ -246,9 +246,9 @@ pub fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, String> {
 }
 
 fn parse_certs(bytes: &[u8]) -> Result<Vec<CertificateDer<'static>>, String> {
-    let mut reader = std::io::BufReader::new(bytes);
+    use rustls_pki_types::pem::PemObject;
     let mut out = Vec::new();
-    for c in rustls_pemfile::certs(&mut reader) {
+    for c in CertificateDer::pem_slice_iter(bytes) {
         let c = c.map_err(|e| format!("invalid PEM certificate: {e}"))?;
         out.push(c);
     }
@@ -256,10 +256,8 @@ fn parse_certs(bytes: &[u8]) -> Result<Vec<CertificateDer<'static>>, String> {
 }
 
 fn parse_key(bytes: &[u8]) -> Result<PrivateKeyDer<'static>, String> {
-    let mut reader = std::io::BufReader::new(bytes);
-    rustls_pemfile::private_key(&mut reader)
-        .map_err(|e| format!("invalid PEM private key: {e}"))?
-        .ok_or_else(|| "no private key found".to_string())
+    use rustls_pki_types::pem::PemObject;
+    PrivateKeyDer::from_pem_slice(bytes).map_err(|e| format!("invalid PEM private key: {e}"))
 }
 
 /// Spawn the periodic reloader. The task ends when `shutdown()` is called.

@@ -23,7 +23,6 @@ path = "src/main.rs"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
 rustls = "0.23"
 tokio-rustls = "0.26"
-rustls-pemfile = "2"
 rustls-pki-types = "1"
 x509-parser = "0.16"
 rcgen = "0.14"

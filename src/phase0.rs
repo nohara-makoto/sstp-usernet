@@ -230,16 +230,16 @@ fn _link_rpassword() -> bool {
 }
 
 async fn rustls_handshake(cert_der: &[u8], key_pem: &str) -> bool {
-    use rustls::pki_types::{CertificateDer, ServerName};
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_rustls::{TlsAcceptor, TlsConnector};
 
     // Server config from the generated cert/key using the default crypto provider.
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut key_reader = key_pem.as_bytes();
-    let key = match rustls_pemfile::private_key(&mut key_reader) {
-        Ok(Some(k)) => k,
+    let key = match PrivateKeyDer::from_pem_slice(key_pem.as_bytes()) {
+        Ok(k) => k,
         _ => return false,
     };
     let cert = CertificateDer::from(cert_der.to_vec());
