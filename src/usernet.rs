@@ -106,14 +106,29 @@ impl FaultFlags {
 /// panicking base task from escaping as a bare `JoinError` and lets us classify
 /// it. The returned flag is preserved as the task's value so
 /// [`Usernet::shutdown`] can aggregate reclamation results.
-fn spawn_base<F>(managers: &mut JoinSet<bool>, fatal: watch::Sender<bool>, fut: F)
-where
+fn spawn_base<F>(
+    managers: &mut JoinSet<bool>,
+    fatal: watch::Sender<bool>,
+    name: &'static str,
+    fut: F,
+) where
     F: std::future::Future<Output = Result<(), ()>> + Send + 'static,
 {
     managers.spawn(async move {
         let outcome = std::panic::AssertUnwindSafe(fut).catch_unwind().await;
         let clean = matches!(outcome, Ok(Ok(())));
         if !clean {
+            // Detailed diagnostics: which base task ended, and how (panic vs
+            // error return). Never logs secrets or payloads.
+            match outcome {
+                Ok(Err(())) => {
+                    tracing::warn!(task = name, "nat base task ended with error")
+                }
+                Err(_panic) => {
+                    tracing::error!(task = name, "nat base task panicked")
+                }
+                Ok(Ok(())) => {}
+            }
             let _ = fatal.send(true);
         }
         clean
@@ -226,19 +241,29 @@ pub fn spawn(
     // simulate a base task ending unexpectedly (kill_runner) or panicking
     // (panic_base) to exercise fatal propagation for this session alone.
     if fault.kill_runner {
-        spawn_base(&mut managers, fatal_tx.clone(), async { Err(()) });
+        spawn_base(
+            &mut managers,
+            fatal_tx.clone(),
+            "fault-kill-runner",
+            async { Err(()) },
+        );
     } else if fault.panic_base {
-        spawn_base(&mut managers, fatal_tx.clone(), async {
+        spawn_base(&mut managers, fatal_tx.clone(), "fault-panic-base", async {
             panic!("fault-injection: base task panic");
         });
     } else if let Some(runner) = runner {
         let mut rx = stop_rx.clone();
-        spawn_base(&mut managers, fatal_tx.clone(), async move {
-            tokio::select! {
-                _ = rx.changed() => Ok(()),
-                r = runner => { let _ = r; Err(()) }
-            }
-        });
+        spawn_base(
+            &mut managers,
+            fatal_tx.clone(),
+            "stack-runner",
+            async move {
+                tokio::select! {
+                    _ = rx.changed() => Ok(()),
+                    r = runner => { let _ = r; Err(()) }
+                }
+            },
+        );
     }
     let (mut stack_sink, mut stack_stream) = stack.split();
     let (inject_tx, mut inject_rx) = mpsc::channel::<Vec<u8>>(64);
@@ -250,60 +275,88 @@ pub fn spawn(
         let mut rx = stop_rx.clone();
         let slow_manager = fault.slow_manager;
         let gate2 = gate.clone();
-        spawn_base(&mut managers, fatal_tx.clone(), async move {
-            loop {
-                tokio::select! {
-                    _ = rx.changed() => {
-                        // Test-only: linger on stop so a concurrent shutdown can
-                        // be cancelled while awaiting this manager.
-                        if slow_manager {
-                            tokio::time::sleep(Duration::from_secs(5)).await;
-                        }
-                        return Ok(());
-                    }
-                    pkt = stack_stream.next() => match pkt {
-                        Some(Ok(pkt)) => {
-                            // Response delivery: refuse once the session is no
-                            // longer ready (no new response is forwarded).
-                            if !gate2.network_ready() {
-                                return Ok(());
+        spawn_base(
+            &mut managers,
+            fatal_tx.clone(),
+            "stack-output",
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => {
+                            // Test-only: linger on stop so a concurrent shutdown can
+                            // be cancelled while awaiting this manager.
+                            if slow_manager {
+                                tokio::time::sleep(Duration::from_secs(5)).await;
                             }
-                            let mut ppp = 0x0021u16.to_be_bytes().to_vec();
-                            ppp.extend_from_slice(&pkt);
-                            if tx.send(ppp).await.is_err() {
+                            return Ok(());
+                        }
+                        pkt = stack_stream.next() => match pkt {
+                            Some(Ok(pkt)) => {
+                                // Response delivery: refuse once the session is no
+                                // longer ready (no new response is forwarded).
+                                if !gate2.network_ready() {
+                                    return Ok(());
+                                }
+                                let mut ppp = 0x0021u16.to_be_bytes().to_vec();
+                                ppp.extend_from_slice(&pkt);
+                                if tx.send(ppp).await.is_err() {
+                                    tracing::warn!(
+                                        task = "stack-output",
+                                        "ppp tx channel closed"
+                                    );
+                                    return Err(());
+                                }
+                            }
+                            Some(Err(e)) => {
+                                tracing::warn!(task = "stack-output", error = %e, "stack stream error");
+                                return Err(());
+                            }
+                            None => {
+                                tracing::warn!(task = "stack-output", "stack stream ended");
                                 return Err(());
                             }
                         }
-                        _ => return Err(()),
                     }
                 }
-            }
-        });
+            },
+        );
     }
     // inject channel -> stack
     {
         let mut rx = stop_rx.clone();
         let gate2 = gate.clone();
-        spawn_base(&mut managers, fatal_tx.clone(), async move {
-            loop {
-                tokio::select! {
-                    _ = rx.changed() => return Ok(()),
-                    pkt = inject_rx.recv() => match pkt {
-                        Some(pkt) => {
-                            // Input boundary: do not feed the stack once the
-                            // session is no longer ready.
-                            if !gate2.network_ready() {
-                                return Ok(());
+        spawn_base(
+            &mut managers,
+            fatal_tx.clone(),
+            "stack-inject",
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => return Ok(()),
+                        pkt = inject_rx.recv() => match pkt {
+                            Some(pkt) => {
+                                // Input boundary: do not feed the stack once the
+                                // session is no longer ready.
+                                if !gate2.network_ready() {
+                                    return Ok(());
+                                }
+                                if stack_sink.send(pkt).await.is_err() {
+                                    tracing::warn!(
+                                        task = "stack-inject",
+                                        "stack sink closed (runner gone)"
+                                    );
+                                    return Err(());
+                                }
                             }
-                            if stack_sink.send(pkt).await.is_err() {
+                            None => {
+                                tracing::warn!(task = "stack-inject", "inject channel closed");
                                 return Err(());
                             }
                         }
-                        None => return Err(()),
                     }
                 }
-            }
-        });
+            },
+        );
     }
     // TCP accept loop (owns its own child set; drains children on stop)
     if let Some(tcp) = tcp {
@@ -316,7 +369,7 @@ pub fn spawn(
         let gateway_server_ip = cfg.server_ip;
         let gateway_tcp_ports: Arc<std::collections::HashSet<u16>> =
             Arc::new(cfg.gateway_tcp_ports.iter().copied().collect());
-        spawn_base(&mut managers, fatal_tx.clone(), async move {
+        spawn_base(&mut managers, fatal_tx.clone(), "tcp-accept", async move {
             tcp_relay(
                 tcp,
                 acl2,
@@ -342,7 +395,7 @@ pub fn spawn(
         let gateway_server_ip = cfg.server_ip;
         let gateway_udp_ports: Arc<std::collections::HashSet<u16>> =
             Arc::new(cfg.gateway_udp_ports.iter().copied().collect());
-        spawn_base(&mut managers, fatal_tx.clone(), async move {
+        spawn_base(&mut managers, fatal_tx.clone(), "udp-manager", async move {
             udp_relay(
                 udp,
                 acl2,
@@ -365,7 +418,7 @@ pub fn spawn(
     if icmp.enabled {
         let rx = stop_rx.clone();
         let gate2 = gate.clone();
-        spawn_base(&mut managers, fatal_tx.clone(), async move {
+        spawn_base(&mut managers, fatal_tx.clone(), "icmp-echo", async move {
             icmp_echo_relay(
                 icmp_req_rx,
                 icmp.max_pending,
@@ -579,7 +632,11 @@ async fn tcp_relay(
                         Err(_) => drop(stream),
                     }
                 }
-                None => { fatal = true; break; }
+                None => {
+                    tracing::warn!(task = "tcp-accept", "tcp listener ended");
+                    fatal = true;
+                    break;
+                }
             },
             Some(_) = children.join_next(), if has_children => {}
         }
@@ -918,7 +975,11 @@ async fn udp_relay(
                         pending.push((key, gen, sock, rx));
                     }
                 }
-                None => { fatal = true; break; }
+                None => {
+                    tracing::warn!(task = "udp-manager", "udp socket ended");
+                    fatal = true;
+                    break;
+                }
             },
             Some(res) = children.join_next_with_id(), if has_children => match res {
                 Ok((id, end)) => {
