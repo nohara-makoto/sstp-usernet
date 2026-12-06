@@ -88,6 +88,18 @@ impl Acl {
         }
         false
     }
+
+    /// Whether an explicitly configured `deny_cidr` blocks the virtual-gateway
+    /// relay. Only the EXPLICIT deny list is consulted: the implicit special-
+    /// address bans (loopback etc.) do NOT apply to the limited gateway
+    /// exception. Both the pre-conversion virtual gateway IP and the post-
+    /// conversion 127.0.0.1 are checked, so an explicit deny of either wins.
+    pub fn is_gateway_denied(&self, server_ip: Ipv4Addr) -> bool {
+        let targets = [u32::from(server_ip), u32::from(Ipv4Addr::LOCALHOST)];
+        targets
+            .iter()
+            .any(|t| self.deny_cidrs.iter().any(|(n, m)| in_net(*t, *n, *m)))
+    }
 }
 
 fn mask_for(prefix: u8) -> u32 {

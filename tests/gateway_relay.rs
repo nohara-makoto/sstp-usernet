@@ -31,7 +31,11 @@ use common::{Client, Env};
 
 /// Start a server whose config enables the virtual-gateway relay for the given
 /// TCP/UDP ports. Returns the test `Env` and the running server handle.
-async fn setup_gateway(tcp_ports: &[u16], udp_ports: &[u16]) -> (Env, ServerHandle) {
+async fn setup_gateway(
+    tcp_ports: &[u16],
+    udp_ports: &[u16],
+    deny_cidrs: &[&str],
+) -> (Env, ServerHandle) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     let id = N.fetch_add(1, Ordering::Relaxed);
@@ -67,6 +71,12 @@ async fn setup_gateway(tcp_ports: &[u16], udp_ports: &[u16]) -> (Env, ServerHand
     let patched = cfg_text
         .replace("tcp_ports = []", &format!("tcp_ports = [{tcp}]"))
         .replace("udp_ports = []", &format!("udp_ports = [{udp}]"));
+    let deny = deny_cidrs
+        .iter()
+        .map(|c| format!("\"{c}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let patched = patched.replace("deny_cidrs = []", &format!("deny_cidrs = [{deny}]"));
     std::fs::write(&info.config_path, patched).unwrap();
 
     let cfg = ResolvedConfig::load(&info.config_path).unwrap();
@@ -188,7 +198,7 @@ fn ipv4_icmp(src: Ipv4Addr, dst: Ipv4Addr, id: u16, seq: u16, ttl: u8) -> Vec<u8
 #[tokio::test]
 async fn gateway_tcp_relay_bidirectional_and_half_close() {
     let tport = spawn_tcp_echo().await;
-    let (env, _h) = setup_gateway(&[tport], &[]).await;
+    let (env, _h) = setup_gateway(&[tport], &[], &[]).await;
     let (mut alice, ip_a) = common::handshake(&env, "alice", "clientPass").await;
     let server_ip = Ipv4Addr::new(10, 100, 0, 1);
 
@@ -299,7 +309,7 @@ async fn gateway_tcp_relay_bidirectional_and_half_close() {
 #[tokio::test]
 async fn gateway_udp_relay_send_receive() {
     let uport = spawn_udp_echo().await;
-    let (env, _h) = setup_gateway(&[], &[uport]).await;
+    let (env, _h) = setup_gateway(&[], &[uport], &[]).await;
     let (mut alice, ip_a) = common::handshake(&env, "alice", "clientPass").await;
     let server_ip = Ipv4Addr::new(10, 100, 0, 1);
 
@@ -336,7 +346,7 @@ async fn gateway_port_not_allowed_is_dropped() {
     // A port that is NOT in the allowed list (good+1 is almost certainly free
     // and, crucially, not in tcp_ports).
     let denied_port = good.wrapping_add(1).max(1024);
-    let (env, _h) = setup_gateway(&[good], &[]).await;
+    let (env, _h) = setup_gateway(&[good], &[], &[]).await;
     let (mut alice, ip_a) = common::handshake(&env, "alice", "clientPass").await;
     let server_ip = Ipv4Addr::new(10, 100, 0, 1);
 
@@ -383,7 +393,7 @@ async fn direct_loopback_destination_is_denied() {
     let tport = spawn_tcp_echo().await;
     // Even with the gateway allowing this port, a DIRECT 127.0.0.1 destination
     // (not the virtual gateway IP) must be denied by the egress ACL.
-    let (env, _h) = setup_gateway(&[tport], &[]).await;
+    let (env, _h) = setup_gateway(&[tport], &[], &[]).await;
     let (mut alice, ip_a) = common::handshake(&env, "alice", "clientPass").await;
 
     common::send_data(
@@ -416,7 +426,7 @@ async fn gateway_service_absent_keeps_session() {
     let tl = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let absent_port = tl.local_addr().unwrap().port();
     drop(tl); // nothing is listening on absent_port now
-    let (env, _h) = setup_gateway(&[good, absent_port], &[]).await;
+    let (env, _h) = setup_gateway(&[good, absent_port], &[], &[]).await;
     let (mut alice, ip_a) = common::handshake(&env, "alice", "clientPass").await;
     let server_ip = Ipv4Addr::new(10, 100, 0, 1);
 
@@ -499,7 +509,7 @@ async fn gateway_service_absent_keeps_session() {
 #[tokio::test]
 async fn gateway_icmp_echo_still_local() {
     let tport = spawn_tcp_echo().await;
-    let (env, _h) = setup_gateway(&[tport], &[]).await;
+    let (env, _h) = setup_gateway(&[tport], &[], &[]).await;
     let (mut alice, ip_a) = common::handshake(&env, "alice", "clientPass").await;
     let server_ip = Ipv4Addr::new(10, 100, 0, 1);
 
@@ -525,4 +535,114 @@ async fn gateway_icmp_echo_still_local() {
     }
     assert!(reply, "gateway ICMP Echo reply must still work");
     let _ = Duration::from_secs(0);
+}
+
+/// Complete a TCP handshake to `dport` and send `payload`; returns true iff a
+/// DATA packet carrying `payload` comes back (the relay actually worked).
+async fn tcp_relay_echoes(
+    tls: &mut Client,
+    ip_a: Ipv4Addr,
+    server_ip: Ipv4Addr,
+    dport: u16,
+    payload: &[u8],
+) -> bool {
+    common::send_data(
+        tls,
+        &common::ppp(
+            0x0021,
+            &common::tcp_pkt(ip_a, server_ip, SPORT, dport, CLIENT_ISN, 0, 0x02, &[]),
+        ),
+    )
+    .await;
+    let server_isn = match wait_synack(tls, SPORT, 2).await {
+        Some(s) => s,
+        None => return false,
+    };
+    common::send_data(
+        tls,
+        &common::ppp(
+            0x0021,
+            &common::tcp_pkt(
+                ip_a,
+                server_ip,
+                SPORT,
+                dport,
+                CLIENT_ISN + 1,
+                server_isn + 1,
+                0x10,
+                &[],
+            ),
+        ),
+    )
+    .await;
+    common::send_data(
+        tls,
+        &common::ppp(
+            0x0021,
+            &common::tcp_pkt(
+                ip_a,
+                server_ip,
+                SPORT,
+                dport,
+                CLIENT_ISN + 1,
+                server_isn + 1,
+                0x18,
+                payload,
+            ),
+        ),
+    )
+    .await;
+    for _ in 0..6 {
+        let (_, r) = match common::try_read_ppp(tls, 1).await {
+            Some(v) => v,
+            None => return false,
+        };
+        let ip = netstack_smoltcp::smoltcp::wire::Ipv4Packet::new_checked(&r).unwrap();
+        if ip.next_header() == netstack_smoltcp::smoltcp::wire::IpProtocol::Tcp {
+            let h = netstack_smoltcp::smoltcp::wire::TcpPacket::new_checked(ip.payload()).unwrap();
+            if &h.payload()[..] == payload {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[tokio::test]
+async fn gateway_denied_by_loopback_cidr() {
+    let tport = spawn_tcp_echo().await;
+    // Explicit deny of the post-conversion 127.0.0.0/8 must win.
+    let (env, _h) = setup_gateway(&[tport], &[], &["127.0.0.0/8"]).await;
+    let (mut alice, ip_a) = common::handshake(&env, "alice", "clientPass").await;
+    let server_ip = Ipv4Addr::new(10, 100, 0, 1);
+    assert!(
+        !tcp_relay_echoes(&mut alice, ip_a, server_ip, tport, b"blocked").await,
+        "deny 127.0.0.0/8 must block the gateway relay"
+    );
+}
+
+#[tokio::test]
+async fn gateway_denied_by_server_ip_cidr() {
+    let tport = spawn_tcp_echo().await;
+    // Explicit deny of the pre-conversion virtual gateway IP must win.
+    let (env, _h) = setup_gateway(&[tport], &[], &["10.100.0.1/32"]).await;
+    let (mut alice, ip_a) = common::handshake(&env, "alice", "clientPass").await;
+    let server_ip = Ipv4Addr::new(10, 100, 0, 1);
+    assert!(
+        !tcp_relay_echoes(&mut alice, ip_a, server_ip, tport, b"blocked").await,
+        "deny gateway IP must block the gateway relay"
+    );
+}
+
+#[tokio::test]
+async fn gateway_allowed_when_deny_empty() {
+    let tport = spawn_tcp_echo().await;
+    // Empty deny list: the allowed port relays normally.
+    let (env, _h) = setup_gateway(&[tport], &[], &[]).await;
+    let (mut alice, ip_a) = common::handshake(&env, "alice", "clientPass").await;
+    let server_ip = Ipv4Addr::new(10, 100, 0, 1);
+    assert!(
+        tcp_relay_echoes(&mut alice, ip_a, server_ip, tport, b"ok").await,
+        "empty deny must allow the gateway relay"
+    );
 }

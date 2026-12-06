@@ -557,16 +557,21 @@ async fn tcp_relay(
                         _ => continue,
                     };
                     // Gateway-local flows target the virtual gateway IP (not an
-                    // external destination): exempt them from the egress ACL (the
-                    // router already authorised the port). All other flows must
-                    // still pass the egress ACL.
+                    // external destination): exempt them from the implicit
+                    // special-address bans, but an EXPLICIT deny_cidr still wins
+                    // (checked against both the gateway IP and 127.0.0.1). All
+                    // other flows must still pass the egress ACL.
                     let is_gateway = match remote.ip() {
                         IpAddr::V4(v4) if v4 == server_ip => {
                             gateway_tcp_ports.contains(&remote.port())
                         }
                         _ => false,
                     };
-                    if !is_gateway && !acl.is_external_allowed(ip) {
+                    if is_gateway {
+                        if acl.is_gateway_denied(server_ip) {
+                            continue;
+                        }
+                    } else if !acl.is_external_allowed(ip) {
                         continue;
                     }
                     match sem.clone().try_acquire_owned() {
@@ -623,7 +628,13 @@ async fn tcp_conn(
         IpAddr::V4(v4) => v4,
         _ => return Err("not v4".into()),
     };
-    if !is_gateway && !acl.is_external_allowed(ip) {
+    if is_gateway {
+        // Socket-creation boundary: an explicit deny_cidr still blocks the
+        // gateway relay (checked against the gateway IP and 127.0.0.1).
+        if acl.is_gateway_denied(server_ip) {
+            return Err("acl".into());
+        }
+    } else if !acl.is_external_allowed(ip) {
         return Err("acl".into());
     }
     // SessionGate boundary: refuse to create a new external socket once the
@@ -832,15 +843,20 @@ async fn udp_relay(
                         IpAddr::V4(v4) => v4,
                         _ => continue,
                     };
-                    // Gateway-local flows target the virtual gateway IP, which is
-                    // NOT an external destination: exempt them from the egress
-                    // ACL (the router already authorised the port). All other
-                    // flows must still pass the egress ACL.
+                    // Gateway-local flows target the virtual gateway IP (not an
+                    // external destination): exempt them from the implicit
+                    // special-address bans, but an EXPLICIT deny_cidr still wins
+                    // (checked against both the gateway IP and 127.0.0.1). All
+                    // other flows must still pass the egress ACL.
                     let is_gateway = match dst.ip() {
                         IpAddr::V4(v4) if v4 == server_ip => gateway_udp_ports.contains(&dst.port()),
                         _ => false,
                     };
-                    if !is_gateway && !acl.is_external_allowed(ip) {
+                    if is_gateway {
+                        if acl.is_gateway_denied(server_ip) {
+                            continue;
+                        }
+                    } else if !acl.is_external_allowed(ip) {
                         continue;
                     }
                     let key = (src, dst);
