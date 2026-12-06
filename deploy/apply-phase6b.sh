@@ -25,7 +25,7 @@
 #   HAPROXY_PORT=443              local HAProxy TLS port (TLS check)
 #   PUBLIC_HOST=vpn.example.com   SNI name for the TLS check (empty = skip SNI)
 #   EXPECTED_SHA=<sha256>          required SHA-256 of the new binary
-#   GW_TCP_PORTS="[3389, 4200]"    gateway TCP ports to configure
+#   GW_TCP_PORTS="[22, 3389, 4200]"  gateway TCP ports to configure
 #   GW_UDP_PORTS="[]"              gateway UDP ports to configure
 #
 # Usage:
@@ -51,7 +51,7 @@ BACKEND_PORT="${BACKEND_PORT:-8443}"
 HAPROXY_PORT="${HAPROXY_PORT:-443}"
 PUBLIC_HOST="${PUBLIC_HOST:-}"
 EXPECTED_SHA="${EXPECTED_SHA:-}"
-GW_TCP_PORTS="${GW_TCP_PORTS:-[3389, 4200]}"
+GW_TCP_PORTS="${GW_TCP_PORTS:-[22, 3389, 4200]}"
 GW_UDP_PORTS="${GW_UDP_PORTS:-[]}"
 OVERRIDE_DIR="/etc/systemd/system/${SERVICE}.service.d"
 OVERRIDE_CONF="${OVERRIDE_DIR}/override.conf"
