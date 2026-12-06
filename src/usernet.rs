@@ -106,6 +106,84 @@ impl FaultFlags {
 /// panicking base task from escaping as a bare `JoinError` and lets us classify
 /// it. The returned flag is preserved as the task's value so
 /// [`Usernet::shutdown`] can aggregate reclamation results.
+/// Compact Copy header fields (no allocation) for diagnosis.
+#[derive(Clone, Copy)]
+struct PktHdr {
+    len: usize,
+    total_len: u16,
+    ihl: u8,
+    proto: u8,
+    df: bool,
+    mf: bool,
+    frag_off: u16,
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    sport: u16,
+    dport: u16,
+    tcp_off: u8,
+    flags: u8,
+}
+
+/// Parse only header fields (never payload). Returns None on a bad IPv4 header.
+fn parse_pkt_hdr(pkt: &[u8]) -> Option<PktHdr> {
+    use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket, UdpPacket};
+    let ip = Ipv4Packet::new_checked(pkt).ok()?;
+    let next = ip.next_header();
+    let proto: u8 = match next {
+        IpProtocol::Tcp => 6,
+        IpProtocol::Udp => 17,
+        IpProtocol::Icmp => 1,
+        _ => 0,
+    };
+    let mut h = PktHdr {
+        len: pkt.len(),
+        total_len: ip.total_len(),
+        ihl: ip.header_len(),
+        proto,
+        df: ip.dont_frag() && !ip.more_frags() && ip.frag_offset() == 0,
+        mf: ip.more_frags(),
+        frag_off: ip.frag_offset(),
+        src: ip.src_addr(),
+        dst: ip.dst_addr(),
+        sport: 0,
+        dport: 0,
+        tcp_off: 0,
+        flags: 0,
+    };
+    match next {
+        IpProtocol::Tcp => {
+            if let Ok(t) = TcpPacket::new_checked(ip.payload()) {
+                h.sport = t.src_port();
+                h.dport = t.dst_port();
+                h.tcp_off = t.header_len() as u8 * 4;
+                h.flags = (t.syn() as u8)
+                    | (t.ack() as u8) << 1
+                    | (t.fin() as u8) << 2
+                    | (t.rst() as u8) << 3
+                    | (t.psh() as u8) << 4
+                    | (t.urg() as u8) << 5;
+            }
+        }
+        IpProtocol::Udp => {
+            if let Ok(u) = UdpPacket::new_checked(ip.payload()) {
+                h.sport = u.src_port();
+                h.dport = u.dst_port();
+            }
+        }
+        _ => {}
+    }
+    Some(h)
+}
+
+fn log_pkt_hdr(task: &'static str, mtu: usize, h: &PktHdr) {
+    tracing::warn!(
+        task, mtu, len = h.len, total_len = h.total_len, ihl = h.ihl, proto = h.proto,
+        df = h.df, mf = h.mf, frag_off = h.frag_off, src = %h.src, dst = %h.dst,
+        sport = h.sport, dport = h.dport, tcp_off = h.tcp_off, flags = h.flags,
+        "pkt: header"
+    );
+}
+
 fn spawn_base<F>(
     managers: &mut JoinSet<bool>,
     fatal: watch::Sender<bool>,
@@ -262,7 +340,21 @@ pub fn spawn(
             async move {
                 tokio::select! {
                     _ = rx.changed() => Ok(()),
-                    r = runner => { let _ = r; Err(()) }
+                    r = runner => {
+                        match r {
+                            Ok(()) => tracing::warn!(
+                                task = "stack-runner",
+                                "runner ended (Ok)"
+                            ),
+                            Err(e) => tracing::warn!(
+                                task = "stack-runner",
+                                error = %e,
+                                kind = ?e.kind(),
+                                "runner ended (Err)"
+                            ),
+                        }
+                        Err(())
+                    }
                 }
             },
         );
@@ -327,6 +419,7 @@ pub fn spawn(
     {
         let mut rx = stop_rx.clone();
         let gate2 = gate.clone();
+        let mtu2 = mtu;
         spawn_base(
             &mut managers,
             fatal_tx.clone(),
@@ -342,10 +435,18 @@ pub fn spawn(
                                 if !gate2.network_ready() {
                                     return Ok(());
                                 }
-                                if stack_sink.send(pkt).await.is_err() {
+                                // Extract header fields (Copy, no alloc) before the
+                                // send moves `pkt`, so a failure can log them.
+                                let hdr = parse_pkt_hdr(&pkt);
+                                if let Err(e) = stack_sink.send(pkt).await {
+                                    if let Some(h) = hdr {
+                                        log_pkt_hdr("stack-inject", mtu2, &h);
+                                    }
                                     tracing::warn!(
                                         task = "stack-inject",
-                                        "stack sink closed (runner gone)"
+                                        error = %e,
+                                        kind = ?e.kind(),
+                                        "stack sink send failed"
                                     );
                                     return Err(());
                                 }
