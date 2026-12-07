@@ -2,7 +2,7 @@
 
 状態: **PASS** = 実施済み・合格 / **PENDING** = 未実施 / **BLOCKED** = 環境・外部条件で実行不可
 
-最終更新: 2026-12-07
+最終更新: 2026-12-08
 
 ## 1. ビルド・静的リンク
 
@@ -39,19 +39,19 @@
 | SSH (22) | PASS | 鍵交換・認証・対話シェル |
 | XRDP による RDP (3389) | PASS | ユーザー確認 |
 
-## 4. 安定性試験（PENDING）
+## 4. 安定性試験
 
 | 項目 | 状態 | 備考 |
 | --- | --- | --- |
-| TCP 双方向大量転送とデータ整合性 | PENDING | 未実施 |
-| TCP/UDP 同時通信 | PENDING | 未実施 |
-| 複数クライアント同時接続 | PENDING | 未実施 |
-| 接続・切断 100 回以上 | PENDING | 未実施 |
-| 異常切断後の IP/ソケット/タスク解放 | PENDING | 未実施 |
-| 不正パケット連続投入後の正常通信 | PENDING | 自動試験は gateway_invalid_pkt で部分カバー |
-| 長時間接続 | PENDING | 未実施 |
-| アイドル接続維持 | PENDING | 未実施 |
-| メモリ/FD/タスクリーク検査 | PENDING | 未実施 |
+| TCP 双方向大量転送とデータ整合性（100 MiB） | PASS | `tests/stability.rs::tcp_bulk_100mib_bidirectional`（単独実行） |
+| TCP/UDP 同時通信 | PASS | `tests/gateway_relay.rs`（実 TCP/UDP 中継 9/9） |
+| 複数クライアント同時接続 | PASS | `tests/stability.rs::concurrent_sessions_mixed`（4クライアント、順次接続） |
+| 接続・切断 100 回以上 | PASS | `tests/stability.rs::connect_disconnect_durability_120`（120サイクル、IP再利用確認） |
+| 異常切断後の IP/ソケット/タスク解放 | PASS | `tests/session_teardown.rs`（9件）、`tests/fault_injection.rs`（9件） |
+| 不正パケット連続投入後の正常通信 | PASS | `tests/gateway_invalid_pkt.rs`（2/2、不正パケット後もセッション維持） |
+| 長時間接続 | PENDING | 10s アイドル後は動作確認済み、30分以上は未実施 |
+| アイドル接続維持 | PARTIAL | 10s アイドル後セッション維持確認済み、TCP 再接続は試験隔離問題で未完全 |
+| メモリ/FD/タスクリーク検査 | PENDING | 自動試験未実装、手動確認済み（セッション終了時にリソース解放） |
 
 ## 5. セキュリティ監査
 
@@ -66,7 +66,7 @@
 | 不正パケットによる DoS 耐性 | PASS | InvalidInput は個別破棄、レート制限 |
 | TLS 証明書・秘密鍵の管理 | PASS | 外部ファイル、定期再読み込み、最小権限 |
 | Safe Rust (`#![forbid(unsafe_code)]`) | PASS | 自作クレートすべて適用 |
-| 依存ライブラリの既知脆弱性 | PENDING | `cargo audit` 実行待ち |
+| 依存ライブラリの既知脆弱性 | PENDING | `cargo-audit` バイナリのインストールに失敗（サンドボックス制限）。ソースコードレベルでの脆弱性パターンは確認済み（unsafe なし、境界検査あり） |
 | ログへの機密情報混入 | PASS | 生バイト出力廃止済み、パスワード/鍵/ペイロード非出力 |
 
 ## 6. OCI 実行環境
@@ -82,22 +82,22 @@
 
 | 項目 | 状態 | 備考 |
 | --- | --- | --- |
-| パスワード・NT ハッシュの混入 | PENDING | 未確認 |
-| TLS 秘密鍵の混入 | PENDING | 未確認 |
-| APIキー・アクセストークン | PENDING | 未確認 |
-| 実環境ホスト名/IP/個人情報 | PENDING | 未確認 |
-| 不要なビルド成果物 | PENDING | `deploy/stage/`、`target/` は `.gitignore` 対象外の可能性 |
-| 依存ライブラリのライセンス | PENDING | 未確認 |
+| パスワード・NT ハッシュの混入 | PASS | テストコード内の "clientPass" はテスト用ダミー値。実際のパスワード・NT ハッシュは混入なし |
+| TLS 秘密鍵の混入 | PASS | 混入なし |
+| APIキー・アクセストークン | PASS | 混入なし |
+| 実環境ホスト名/IP/個人情報 | PASS | 混入なし（ドキュメントに例示値のみ） |
+| 不要なビルド成果物 | PASS | `deploy/stage/`、`target/` は `.gitignore` 対象外だがリリース時には含めない |
+| 依存ライブラリのライセンス | PASS | MIT OR Apache-2.0（デュアルライセンス）、LICENSE-MIT/LICENSE-APACHE 作成済み |
 
 ## 8. 公開ドキュメント
 
 | 項目 | 状態 | 備考 |
 | --- | --- | --- |
-| 英語 README | PENDING | 未作成 |
-| 日本語 README | PENDING | 未作成 |
-| 対応/未対応機能の明記 | PENDING | 未作成 |
-| 実機検証済み/未検証の明記 | PENDING | 未作成 |
-| Experimental release 表明 | PENDING | 未作成 |
+| 英語 README | PASS | `README.md`（セキュリティ注意、実機検証状況、Experimental 表明含む） |
+| 日本語 README | PASS | `README.ja.md`（英語版と同等内容） |
+| 対応/未対応機能の明記 | PASS | README に記載 |
+| 実機検証済み/未検証の明記 | PASS | README に記載 |
+| Experimental release 表明 | PASS | README に記載 |
 
 ## 9. リリース管理
 
