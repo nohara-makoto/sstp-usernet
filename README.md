@@ -102,3 +102,38 @@ restarting the server.
 - Windows real-machine and real Ping Socket tests are environment-blocked; see
   `docs/PHASE5.md` and `docs/TEST_MATRIX.md` for status.
 - Full regression after the latest changes is NOT-RUN until CI resumes.
+
+## Security notes
+
+- The server stores only NT Password Hashes (`MD4(UTF-16LE(password))`), never
+  plaintext passwords. Treat the hash as password-equivalent: protect
+  `users.toml` with `0600` and never commit it.
+- MS-CHAPv2 has known weaknesses; correct TLS termination and Crypto Binding
+  are mandatory and cannot be disabled. MPPE data encryption is not implemented
+  in v0.1.
+- Authentication (MS-CHAPv2 + Crypto Binding + IPCP) must complete before any
+  IP data is forwarded. Fail-closed: invalid packets/users/MACs are rejected.
+- Source IP spoofing is rejected; only the session's assigned IPv4 is accepted.
+- The gateway relay (`[network.gateway]`) exposes only explicitly allowed local
+  TCP/UDP ports via `127.0.0.1`; direct `127.0.0.0/8` relay is denied.
+- Logs never contain passwords, hashes, keys, or packet payloads.
+- Certificate/key hot-reload polls PEM files every `tls.reload_interval_sec`
+  (default 30s). Mount the directory (not subPath files) so updates are
+  visible.
+
+## Real-machine verification status
+
+- PASS: Windows standard SSTP client, MS-CHAPv2, Crypto Binding, IPCP,
+  virtual gateway 10.100.0.1, ICMP Echo, SSH (22), XRDP/RDP (3389) on the
+  real test environment (baseline commit `e7824f1`, SHA-256
+  `de2fadce2fb85aa2bbc6e28780cee9e01bf8dccacae91edf2426ec718ecb5d5c`).
+- NOT YET verified: multi-client inter-client traffic, long-duration/idle
+  keepalive (>10 min), reconnect, large TCP transfer, direct 443 vs SNI
+  passthrough, Ping Socket real environment, OCI container, CI.
+
+## Experimental release
+
+This is an **experimental v0.1** release. It implements the minimum SSTP VPN
+functionality described in `AGENTS.md`. Do not use it in production without
+independent security review. New features are frozen; only stability, security,
+and portability improvements are accepted.
