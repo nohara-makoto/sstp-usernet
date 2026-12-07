@@ -215,6 +215,15 @@ pub fn ppp(proto: u16, payload: &[u8]) -> Vec<u8> {
     f
 }
 
+/// Shared scripted SSTP client helpers for teardown tests.
+///
+/// Contract: `read_ppp()` returns the IPv4 packet (PPP protocol already
+/// stripped). The server is started via `serve::run_on_managed`, which returns
+/// a `ServerHandle` so a test can shut the server down and await full teardown.
+///
+/// `Env` is `Clone` so multiple concurrent test clients can share the same
+/// server address and certificate paths.
+#[derive(Clone)]
 pub struct Env {
     pub addr: std::net::SocketAddr,
     pub ca: std::path::PathBuf,
