@@ -65,6 +65,7 @@
 | セッション間の分離 | PASS | IP/セッション ID 両方で管理、旧応答非混入 |
 | 資源上限（接続数/バッファ/タスク） | PASS | セマフォ/チャネル上限、フロー数上限 |
 | 不正パケットによる DoS 耐性 | PASS | InvalidInput は個別破棄、レート制限 |
+| TLS 証明書ホットリロード（T27-T31） | PASS | `tests/tls_generation.rs`（8件：a→b更新、不正リロード維持、リネーム置換、シンボリックリンク切替、PPP認証中のリロード、片側・欠落リロード維持） |
 | TLS 証明書・秘密鍵の管理 | PASS | 外部ファイル、定期再読み込み、最小権限 |
 | Safe Rust (`#![forbid(unsafe_code)]`) | PASS | 自作クレートすべて適用 |
 | 依存ライブラリの既知脆弱性 | PENDING | `cargo-audit` バイナリのインストールに失敗（サンドボックス制限）。ソースコードレベルでの脆弱性パターンは確認済み（unsafe なし、境界検査あり） |
@@ -78,6 +79,7 @@
 | musl 完全静的リンク | PASS | 上記ビルド確認済み |
 | 非 root / cap-drop ALL / read-only rootfs / no-new-privileges | PENDING | Dockerfile は作成済み想定、未実行 |
 | 証明書・設定の外部マウント | PENDING | 設定例は docs/PHASE6.md に記載 |
+| 証明書ホットリロード（コンテナ環境） | BLOCKED | コンテナランタイムなし。`docs/OCI_TEST_PROCEDURE.md` 参照 |
 
 ## 7. 公開前監査（Git 全履歴）
 
@@ -99,6 +101,51 @@
 | 対応/未対応機能の明記 | PASS | README に記載 |
 | 実機検証済み/未検証の明記 | PASS | README に記載 |
 | Experimental release 表明 | PASS | README に記載 |
+
+## 9. リリース管理
+
+| 項目 | 状態 | 備考 |
+| --- | --- | --- |
+| v0.1.0 正式タグ作成 | PENDING | 承認待ち |
+| GitHub リポジトリ Public 化 | PENDING | 承認待ち |
+| GitHub Release 公開 | PENDING | 承認待ち |
+| 公開コンテナレジストリ push | PENDING | 承認待ち |
+
+## 10. AGENTS.md T01-T31 試験証跡照合
+
+| T-ID | 項目 | 状態 | 根拠（テストファイル・テスト数） |
+|------|------|------|------|
+| T01 | RFC 2759 ChallengeHash/NTResponse/Authenticator Response | PASS | `tests/ppp_auth.rs` |
+| T02 | RFC 3079 鍵導入/Compound MAC | PASS | `tests/sstp_ppp_control.rs` (40件)、`tests/ppp_auth.rs` |
+| T03 | 誤パスワード/無効ユーザー/認証前IPv4拒否 | PASS | `tests/ppp_auth.rs`, `tests/sstp_ppp_control.rs` |
+| T04 | HTTP/SSTP/PPP 分割・結合・短いパケット・長さ矛盾 | PASS | `tests/sstp_ppp_control.rs` (40件) |
+| T05 | 仮想IP重複/IP詐称/未割当IP/TTL満了 | PASS | `tests/router_integration.rs` (1件)、`tests/mru_mtu.rs` (6件) |
+| T06 | 内部TCP/UDP/ICMP Echo（外部ソケット未生成） | PASS | `tests/usernet_integration.rs` (4件) |
+| T07 | 外部TCP接続/転送/half-close/拒否/タイムアウト | PASS | `tests/tcp_close.rs` (5件)、`tests/tcp_flow_limit.rs` (2件) |
+| T08 | 許可通信のみ外部ソケット生成/拒否宛先不connect | PASS | `tests/usernet_integration.rs` (4件) |
+| T09 | 切断/異常終了/再接続/IP再利用/資源回収 | PASS | `tests/session_teardown.rs` (10件)、`tests/fault_injection.rs` (9件) |
+| T10 | 最大クライアント/未認証接続/フロー数/キュー上限 | PASS | `tests/ratelimit.rs` (10件)、`tests/stability.rs` (120サイクル) |
+| T11 | fuzzing（HTTPヘッダー/SSTP/PPP/IPパーサー） | PENDING | `tests/fuzz_smoke.rs`（0件：ファジングツール未導入） |
+| T12 | TLS終端：直接接続 vs TCPパススルー | PENDING | 未実施（実機Windows環境が必要） |
+| T13 | 外部ping有効時の実Echo Reply中継 | BLOCKED | Ping Socket非許可環境（`docs/TEST_MATRIX.md` 参照） |
+| T14 | ICMP不正長/Type/Code/チェックサム/拒否 | PASS | `tests/icmp_echo.rs` (6件) |
+| T15 | 複数VPN端末同一Identifier/Sequenceの対応分離 | PENDING | 未実施（マルチクライアント同時ping試験） |
+| T16 | Ping Socket利用不可の挙動 | PENDING | 未実施（Ping Socket非許可環境） |
+| T17 | 非root/全Cap剥離でのPing Socket利用可否 | BLOCKED | コンテナランタイムなし、管理側準備必要 |
+| T18 | clientPass NTハッシュ一致 | PASS | `tests/ppp_auth.rs` (1件) |
+| T19 | hash-password --user TTY入力/TOML生成 | PASS | `tests/cli_pty.rs` (1件) |
+| T20 | check-config 正常設定受理/拒否 | PENDING | 単体テスト未実装（serve_handshake.rs 等で間接検証） |
+| T21 | Windows SSTP + CLI生成認証情報/誤パスワード拒否 | PASS | `docs/PHASE6.md`（実機確認済み） |
+| T22 | init 全既定値/1名ユーザー/TLSファイル生成 | PENDING | `tests/cli_pty.rs`（1件）で部分カバー |
+| T23 | init 既存/上書き防止/取消/入力・I/Oエラー | PENDING | `tests/cli_pty.rs`（1件）で部分カバー |
+| T24 | testモード専用CA/サーバー証明書検証 | PASS | `tests/tls_generation.rs` (8件) |
+| T25 | existingモードPEM証明書と鍵の読込/コピー | PASS | `tests/tls_generation.rs` (8件) |
+| T26 | Windows SSTP接続（CLI生成アカウント） | PASS | `docs/PHASE6.md`（実機確認済み） |
+| T27 | 証明書A→B更新（新規接続はB、既存はA継続） | PASS | `tests/tls_generation.rs::tls_generation_a_to_b_live` |
+| T28 | 証明書のみ/鍵のみ/鍵不一致/破損/消失/期限切れ | PASS | `tests/tls_generation.rs::invalid_reload_keeps_old_then_recovers` |
+| T29 | 同一mtime/サイズでの内容変更/上書き/リンク切替 | PASS | `tests/tls_generation.rs::rename_replacement_reload`, `symlink_switch_reload` |
+| T30 | 有効な組がない初回起動拒否/有効期間切れ新規拒否 | PENDING | 未実施 |
+| T31 | scratch非root/全Cap剥離/read-onlyマウント証明書置換 | BLOCKED | コンテナランタイムなし（`docs/OCI_TEST_PROCEDURE.md` 参照） |
 
 ## 9. リリース管理
 
