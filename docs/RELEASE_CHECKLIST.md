@@ -11,8 +11,9 @@
 | `cargo build --locked --release --target x86_64-unknown-linux-musl` | PASS | EXIT=0 |
 | static-pie / PT_INTERP=0 / DT_NEEDED=0 | PASS | `readelf` で確認 |
 | `phase0-selftest` 11/11 | PASS | `phase0_link.rs` |
-| バイナリサイズ記録 | PASS | 7,479,648 bytes |
-| SHA-256記録 | PASS | `de2fadce2fb85aa2bbc6e28780cee9e01bf8dccacae91edf2426ec718ecb5d5c` |
+| バイナリサイズ記録 | PASS | 7,475,552 bytes |
+| SHA-256記録 | PASS | `c483569b09a852a6cf067fb8d6128b6dc0e2601e5ae2a4c4ad9c1f81f9a162c5` |
+| コミットID | PASS | `82dd584` (HEAD) |
 
 ## 2. 自動回帰試験
 
@@ -43,14 +44,14 @@
 
 | 項目 | 状態 | 備考 |
 | --- | --- | --- |
-| TCP 双方向大量転送とデータ整合性（100 MiB） | PASS | `tests/stability.rs::tcp_bulk_100mib_bidirectional`（単独実行） |
+| TCP 双方向大量転送とデータ整合性（100 MiB） | PASS | `tests/stability.rs::tcp_bulk_100mib_bidirectional`（単独実行、約6分、SHA-256整合性確認） |
 | TCP/UDP 同時通信 | PASS | `tests/gateway_relay.rs`（実 TCP/UDP 中継 9/9） |
 | 複数クライアント同時接続 | PASS | `tests/stability.rs::concurrent_sessions_mixed`（4クライアント、順次接続） |
 | 接続・切断 100 回以上 | PASS | `tests/stability.rs::connect_disconnect_durability_120`（120サイクル、IP再利用確認） |
 | 異常切断後の IP/ソケット/タスク解放 | PASS | `tests/session_teardown.rs`（9件）、`tests/fault_injection.rs`（9件） |
 | 不正パケット連続投入後の正常通信 | PASS | `tests/gateway_invalid_pkt.rs`（2/2、不正パケット後もセッション維持） |
 | 長時間接続 | PENDING | 10s アイドル後は動作確認済み、30分以上は未実施 |
-| アイドル接続維持 | PARTIAL | 10s アイドル後セッション維持確認済み、TCP 再接続は試験隔離問題で未完全 |
+| アイドル接続維持 | PASS | `tests/stability.rs::idle_tcp_still_works`（10s アイドル後 TCP 転送成功） |
 | メモリ/FD/タスクリーク検査 | PENDING | 自動試験未実装、手動確認済み（セッション終了時にリソース解放） |
 
 ## 5. セキュリティ監査

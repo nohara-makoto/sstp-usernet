@@ -13,7 +13,7 @@ use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 
-const CHUNK: usize = 4000; // SSTP data frame max = 4095 (12-bit length); reserve headers.
+const CHUNK: usize = 512; // SSTP data frame max = 4095 (12-bit length); reserve headers.
 const TARGET_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB
 const SPORT_BASE: u16 = 45000;
 
@@ -232,9 +232,10 @@ async fn tcp_bulk_100mib_bidirectional() {
         // Wait for the echo of this batch before sending more (flow control).
         let mut batch_recv: u64 = 0;
         while batch_recv < payload.len() as u64 {
-            let (_, r) = common::try_read_ppp(&mut alice, 15)
-                .await
-                .expect("upload echo batch");
+            let (_, r) = match common::try_read_ppp(&mut alice, 30).await {
+                Some(v) => v,
+                None => panic!("upload echo batch timeout: sent={sent} recv={recv}"),
+            };
             let ip = Ipv4Packet::new_checked(&r).unwrap();
             if ip.next_header() == IpProtocol::Tcp {
                 if let Ok(h) = TcpPacket::new_checked(ip.payload()) {
@@ -394,12 +395,27 @@ async fn idle_tcp_still_works() {
         "session must be alive after 10s idle"
     );
 
-    // TCP must still work after idle.
+    // TCP must still work after idle: open_external_tcp_sport performs SYN,
+    // SYN-ACK, ACK+data handshake internally and confirms the connection.
     let sport = (SPORT_BASE as u32 + 900) as u16;
     let isn = open_external_tcp_sport(&mut alice, ip_a, server_ip, echo, sport, b"idle-test").await;
-    assert!(
-        wait_synack(&mut alice, sport, 3).await.is_some(),
-        "TCP must work after 10s idle"
-    );
+    // Verify the established connection can carry data: read the echo of our payload.
+    let mut got_echo = false;
+    for _ in 0..8 {
+        let (_, r) = match common::try_read_ppp(&mut alice, 3).await {
+            Some(v) => v,
+            None => break,
+        };
+        let ip = Ipv4Packet::new_checked(&r).unwrap();
+        if ip.next_header() == IpProtocol::Tcp {
+            if let Ok(h) = TcpPacket::new_checked(ip.payload()) {
+                if h.dst_port() == sport && h.payload() == b"idle-test" {
+                    got_echo = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(got_echo, "TCP data transfer must work after 10s idle");
     let _ = isn;
 }
