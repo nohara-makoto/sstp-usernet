@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use common::{handshake, open_external_tcp_sport, ppp, send_data, tcp_pkt};
 use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket};
 use sha2::{Digest, Sha256};
+use sstp_usernet::auth::{format_nt_hash, nt_password_hash};
 use tokio::net::TcpListener;
 
 const CHUNK: usize = 512; // SSTP data frame max = 4095 (12-bit length); reserve headers.
@@ -100,6 +101,7 @@ async fn spawn_udp_echo() -> u16 {
 async fn setup_gateway(
     tcp_ports: &[u16],
     udp_ports: &[u16],
+    extra_users: &[(&str, &str)],
 ) -> (common::Env, sstp_usernet::serve::ServerHandle) {
     use sstp_usernet::config::ResolvedConfig;
     use sstp_usernet::init::{generate, CertMode, InitOptions};
@@ -122,6 +124,17 @@ async fn setup_gateway(
         password: "clientPass".into(),
     })
     .unwrap();
+    // Add extra users before starting server.
+    let users_path = info.users_path.clone();
+    let mut body = std::fs::read_to_string(&users_path).unwrap();
+    for (name, pass) in extra_users {
+        let nh = nt_password_hash(pass);
+        body.push_str(&format!(
+            "\n[users.{name}]\nnt_hash = \"{}\"\nenabled = true\n",
+            format_nt_hash(&nh)
+        ));
+    }
+    std::fs::write(&users_path, body).unwrap();
     let cfg_text = std::fs::read_to_string(&info.config_path).unwrap();
     let tcp = tcp_ports
         .iter()
@@ -191,7 +204,7 @@ async fn session_alive(tls: &mut common::Client, ip_a: Ipv4Addr, server_ip: Ipv4
 #[tokio::test]
 async fn tcp_bulk_100mib_bidirectional() {
     let echo = spawn_tcp_echo().await;
-    let (env, _h) = setup_gateway(&[echo], &[]).await;
+    let (env, _h) = setup_gateway(&[echo], &[], &[]).await;
     let (mut alice, ip_a) = handshake(&env, "alice", "clientPass").await;
     let server_ip = Ipv4Addr::new(10, 100, 0, 1);
 
@@ -281,7 +294,7 @@ async fn tcp_bulk_100mib_bidirectional() {
 #[tokio::test]
 async fn connect_disconnect_durability_120() {
     let echo = spawn_tcp_echo().await;
-    let (env, _h) = setup_gateway(&[echo], &[]).await;
+    let (env, _h) = setup_gateway(&[echo], &[], &[]).await;
     let server_ip = Ipv4Addr::new(10, 100, 0, 1);
 
     let mut first_ip: Option<Ipv4Addr> = None;
@@ -325,51 +338,84 @@ async fn connect_disconnect_durability_120() {
     );
 }
 
-/// Concurrent sessions: 4 clients sequential, TCP+UDP mixed.
-/// Connect sequentially to avoid per-user concurrent session limits.
+/// Concurrent sessions: 4 clients simultaneous, TCP+UDP mixed.
+/// All clients are connected simultaneously and run TCP/UDP traffic in
+/// parallel, proving overlapping communication periods.
 #[tokio::test]
 async fn concurrent_sessions_mixed() {
     let echo_tcp = spawn_tcp_echo().await;
     let echo_udp = spawn_udp_echo().await;
-    let (env, _h) = setup_gateway(&[echo_tcp], &[echo_udp]).await;
+    let (env, _h) = setup_gateway(
+        &[echo_tcp],
+        &[echo_udp],
+        &[
+            ("bob", "bobPass"),
+            ("charlie", "charliePass"),
+            ("dave", "davePass"),
+        ],
+    )
+    .await;
     let server_ip = Ipv4Addr::new(10, 100, 0, 1);
 
     let n_clients = 4u32;
-    let mut ips = Vec::with_capacity(n_clients as usize);
+    let users = ["alice", "bob", "charlie", "dave"];
+    let passwords = ["clientPass", "bobPass", "charliePass", "davePass"];
+
+    // Barrier so all clients start at roughly the same time.
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(n_clients as usize));
+
+    let mut handles = Vec::with_capacity(n_clients as usize);
     for c in 0..n_clients {
-        // Connect sequentially to avoid per-user concurrent session limits.
-        let (mut tls, ip) = handshake(&env, "alice", "clientPass").await;
-        // TCP external.
-        let sport = (SPORT_BASE as u32 + c * 100 + 1) as u16;
-        let isn = open_external_tcp_sport(
-            &mut tls,
-            ip,
-            server_ip,
-            echo_tcp,
-            sport,
-            &format!("client-{c}-tcp").into_bytes(),
-        )
-        .await;
-        let _ = wait_synack(&mut tls, sport, 3).await;
-        let _ = isn;
-        // UDP external.
-        let udp_req = common::ipv4_udp_ext(
-            ip,
-            server_ip,
-            echo_udp,
-            64,
-            format!("client-{c}-udp").as_bytes(),
-        );
-        send_data(&mut tls, &ppp(0x0021, &udp_req)).await;
-        // Client-to-client ping via gateway ICMP.
-        let _ = session_alive(&mut tls, ip, server_ip).await;
-        // Normal close before next client.
-        drop(tls);
-        ips.push(ip);
+        let env = env.clone();
+        let barrier = barrier.clone();
+        let user = users[c as usize].to_string();
+        let pass = passwords[c as usize].to_string();
+        let echo_tcp_c = echo_tcp;
+        let echo_udp_c = echo_udp;
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            let (mut tls, ip) = handshake(&env, &user, &pass).await;
+            // TCP external.
+            let sport = (SPORT_BASE as u32 + c * 100 + 1) as u16;
+            let isn = open_external_tcp_sport(
+                &mut tls,
+                ip,
+                server_ip,
+                echo_tcp_c,
+                sport,
+                &format!("client-{c}-tcp").into_bytes(),
+            )
+            .await;
+            let _ = wait_synack(&mut tls, sport, 3).await;
+            let _ = isn;
+            // UDP external.
+            let udp_req = common::ipv4_udp_ext(
+                ip,
+                server_ip,
+                echo_udp_c,
+                64,
+                format!("client-{c}-udp").as_bytes(),
+            );
+            send_data(&mut tls, &ppp(0x0021, &udp_req)).await;
+            // Client-to-client ping via gateway ICMP.
+            let _ = session_alive(&mut tls, ip, server_ip).await;
+            (ip, c)
+        }));
     }
-    // All clients must have completed sessions successfully.
+
+    let mut results = Vec::with_capacity(n_clients as usize);
+    for h in handles {
+        results.push(h.await.expect("client task join"));
+    }
+    // All clients must have completed sessions successfully with distinct IPs.
+    let ips: std::collections::HashSet<Ipv4Addr> = results.iter().map(|(ip, _)| *ip).collect();
     assert_eq!(
         ips.len(),
+        n_clients as usize,
+        "all clients must get distinct IPs"
+    );
+    assert_eq!(
+        results.len(),
         n_clients as usize,
         "all clients must complete sessions"
     );
@@ -382,7 +428,7 @@ async fn concurrent_sessions_mixed() {
 #[tokio::test]
 async fn idle_tcp_still_works() {
     let echo = spawn_tcp_echo().await;
-    let (env, _h) = setup_gateway(&[echo], &[]).await;
+    let (env, _h) = setup_gateway(&[echo], &[], &[]).await;
     let (mut alice, ip_a) = handshake(&env, "alice", "clientPass").await;
     let server_ip = Ipv4Addr::new(10, 100, 0, 1);
 

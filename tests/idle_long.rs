@@ -5,6 +5,7 @@
 
 mod common;
 
+use std::env;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,12 @@ use common::{handshake, open_external_tcp_sport, ppp, send_data, tcp_pkt};
 use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket};
 use tokio::net::TcpListener;
 
-const IDLE_SECONDS: u64 = 30 * 60; // 30分
+fn idle_seconds() -> u64 {
+    env::var("IDLE_SECONDS_OVERRIDE")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(30 * 60) // デフォルト: 30分
+}
 const SPORT_BASE: u16 = 46000;
 
 async fn spawn_tcp_echo() -> u16 {
@@ -46,7 +52,10 @@ async fn spawn_tcp_echo() -> u16 {
     port
 }
 
-async fn setup_gateway(tcp_ports: &[u16], udp_ports: &[u16]) -> (common::Env, sstp_usernet::serve::ServerHandle) {
+async fn setup_gateway(
+    tcp_ports: &[u16],
+    udp_ports: &[u16],
+) -> (common::Env, sstp_usernet::serve::ServerHandle) {
     use sstp_usernet::config::ResolvedConfig;
     use sstp_usernet::init::{generate, CertMode, InitOptions};
     use sstp_usernet::serve;
@@ -69,8 +78,19 @@ async fn setup_gateway(tcp_ports: &[u16], udp_ports: &[u16]) -> (common::Env, ss
     })
     .unwrap();
     let cfg_text = std::fs::read_to_string(&info.config_path).unwrap();
-    let tcp = tcp_ports.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ");
-    let patched = cfg_text.replace("tcp_ports = []", &format!("tcp_ports = [{tcp}]"));
+    let tcp = tcp_ports
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let udp = udp_ports
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let patched = cfg_text
+        .replace("tcp_ports = []", &format!("tcp_ports = [{tcp}]"))
+        .replace("udp_ports = []", &format!("udp_ports = [{udp}]"));
     std::fs::write(&info.config_path, patched).unwrap();
     let cfg = ResolvedConfig::load(&info.config_path).unwrap();
     let store = Arc::new(TlsStore::load(&cfg.cert_file, &cfg.key_file, Some("localhost")).unwrap());
@@ -78,7 +98,12 @@ async fn setup_gateway(tcp_ports: &[u16], udp_ports: &[u16]) -> (common::Env, ss
     let addr = listener.local_addr().unwrap();
     let handle = serve::run_on_managed(listener, store, cfg).await.unwrap();
     (
-        common::Env { addr, ca: info.test_ca_path.unwrap(), cert: info.cert_path, dir },
+        common::Env {
+            addr,
+            ca: info.test_ca_path.unwrap(),
+            cert: info.cert_path,
+            dir,
+        },
         handle,
     )
 }
@@ -142,7 +167,8 @@ async fn idle_30min_tcp_still_works() {
 
     // アイドル前のデータ転送（ベースライン確認）
     let sport = (SPORT_BASE as u32 + 1) as u16;
-    let isn = open_external_tcp_sport(&mut alice, ip_a, server_ip, echo, sport, b"idle-before").await;
+    let isn =
+        open_external_tcp_sport(&mut alice, ip_a, server_ip, echo, sport, b"idle-before").await;
     let mut got_before = false;
     for _ in 0..8 {
         let (_, r) = match common::try_read_ppp(&mut alice, 3).await {
@@ -159,29 +185,37 @@ async fn idle_30min_tcp_still_works() {
             }
         }
     }
-    assert!(
-        got_before,
-        "TCP data transfer must work before idle"
-    );
+    assert!(got_before, "TCP data transfer must work before idle");
 
     // アイドル期間（30分）：通信を行わない
+    // ただし、SSTP keepalive (Echo Request) に応答してセッションを維持する
     let idle_start = Instant::now();
     tracing::info!(
-        idle_seconds = IDLE_SECONDS,
+        idle_seconds = idle_seconds(),
         "idle_30min: starting idle period"
     );
-    tokio::time::sleep(Duration::from_secs(IDLE_SECONDS)).await;
+    while idle_start.elapsed().as_secs() < idle_seconds() {
+        let remaining = idle_seconds() - idle_start.elapsed().as_secs();
+        let poll_secs = remaining.min(5);
+        tokio::time::sleep(Duration::from_secs(poll_secs)).await;
+        // Poll for EchoRequest and respond (keepalive handling, not application data)
+        while common::try_read_ppp(&mut alice, 1).await.is_some() {
+            // EchoResponse already sent by try_read_ppp; continue draining
+        }
+    }
     let idle_elapsed = idle_start.elapsed();
 
     // アイドル後のセッション生存確認
     assert!(
         session_alive(&mut alice, ip_a, server_ip).await,
-        "session must be alive after {}s idle", IDLE_SECONDS
+        "session must be alive after {}s idle",
+        idle_seconds()
     );
 
     // アイドル後のTCPデータ転送（同一TCPコネクション上）
     let sport2 = (SPORT_BASE as u32 + 2) as u16;
-    let isn2 = open_external_tcp_sport(&mut alice, ip_a, server_ip, echo, sport2, b"idle-after").await;
+    let isn2 =
+        open_external_tcp_sport(&mut alice, ip_a, server_ip, echo, sport2, b"idle-after").await;
     let mut got_after = false;
     for _ in 0..8 {
         let (_, r) = match common::try_read_ppp(&mut alice, 3).await {
@@ -200,11 +234,12 @@ async fn idle_30min_tcp_still_works() {
     }
     assert!(
         got_after,
-        "TCP data transfer must work after {}s idle", IDLE_SECONDS
+        "TCP data transfer must work after {}s idle",
+        idle_seconds()
     );
 
     tracing::info!(
-        idle_seconds = IDLE_SECONDS,
+        idle_seconds = idle_seconds(),
         idle_elapsed_secs = idle_elapsed.as_secs_f64(),
         "idle_30min_tcp_still_works: PASS"
     );

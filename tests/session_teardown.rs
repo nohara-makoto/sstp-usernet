@@ -527,6 +527,19 @@ fn open_fd_count() -> usize {
         .unwrap_or(0)
 }
 
+/// Read RSS (resident set size) in kilobytes from /proc/self/status (Linux).
+fn read_rss_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+        .unwrap_or(0)
+}
+
 #[tokio::test]
 async fn repeated_reconnect_does_not_leak_fds_or_ips() {
     // Repeatedly connect and tear down; file descriptors (sockets) and the
@@ -538,9 +551,10 @@ async fn repeated_reconnect_does_not_leak_fds_or_ips() {
         let (tls, _ip) = handshake(&env, "alice", "clientPass").await;
         drop(tls);
     }
-    let baseline = open_fd_count();
+    let baseline_fd = open_fd_count();
+    let baseline_rss = read_rss_kb();
     let mut last_ip = None;
-    for i in 0..5 {
+    for i in 0..120 {
         let (mut tls, ip) = handshake(&env, "alice", "clientPass").await;
         // Same user, single connection: the dynamic IP must be reused.
         if let Some(prev) = last_ip {
@@ -553,10 +567,19 @@ async fn repeated_reconnect_does_not_leak_fds_or_ips() {
         drop(tls);
     }
     // Allow a small delta for unrelated runtime fds, but no per-cycle growth.
-    let after = open_fd_count();
+    let after_fd = open_fd_count();
+    let after_rss = read_rss_kb();
+    eprintln!(
+        "resource_leak: baseline_fd={baseline_fd} after_fd={after_fd} baseline_rss_kb={baseline_rss} after_rss_kb={after_rss}"
+    );
     assert!(
-        after <= baseline + 4,
-        "fd leak: baseline {baseline}, after {after}"
+        after_fd <= baseline_fd + 4,
+        "fd leak: baseline {baseline_fd}, after {after_fd}"
+    );
+    // RSS growth should be bounded (no per-cycle leak). Allow up to 4MB growth.
+    assert!(
+        after_rss <= baseline_rss + 4096,
+        "rss leak: baseline {baseline_rss} KB, after {after_rss} KB"
     );
     // Server still alive: a new connection succeeds.
     let (_tls, _ip) = handshake(&env, "alice", "clientPass").await;

@@ -124,15 +124,28 @@ pub async fn read_raw(tls: &mut Client) -> (Vec<u8>, bool) {
 }
 
 pub async fn read_ppp(tls: &mut Client) -> (u16, Vec<u8>) {
-    let (raw, ctl) = read_raw(tls).await;
-    assert!(!ctl, "expected data");
-    let (f, _) = parse_frame(&raw).unwrap();
-    let d = match f {
-        Frame::Data(d) => d,
-        _ => panic!(),
-    };
-    let (proto, pl) = p::split(&d).unwrap();
-    (proto, pl.to_vec())
+    loop {
+        let (raw, ctl) = read_raw(tls).await;
+        if ctl {
+            // SSTP keepalive: respond to Echo Request and keep reading.
+            if let Ok((f, _)) = parse_frame(&raw) {
+                if let Frame::Control(c) = f {
+                    if c.msg_type == MessageType::EchoRequest {
+                        send_ctrl(tls, MessageType::EchoResponse, &[]).await;
+                        continue;
+                    }
+                }
+            }
+            panic!("unexpected control packet in read_ppp");
+        }
+        let (f, _) = parse_frame(&raw).unwrap();
+        let d = match f {
+            Frame::Data(d) => d,
+            _ => panic!(),
+        };
+        let (proto, pl) = p::split(&d).unwrap();
+        return (proto, pl.to_vec());
+    }
 }
 
 pub async fn read_ctrl(tls: &mut Client) -> ControlPacket {
@@ -190,17 +203,31 @@ pub async fn try_read_ctrl(tls: &mut Client, secs: u64) -> Option<ControlPacket>
 /// Read one data packet (PPP frame) with a timeout. Returns `None` on
 /// timeout/EOF or if the next frame is a control packet.
 pub async fn try_read_ppp(tls: &mut Client, secs: u64) -> Option<(u16, Vec<u8>)> {
-    let (raw, ctl) = try_read_raw(tls, secs).await?;
-    if ctl {
-        return None;
+    loop {
+        let (raw, ctl) = match try_read_raw(tls, secs).await {
+            Some(v) => v,
+            None => return None,
+        };
+        if ctl {
+            // SSTP keepalive: respond to Echo Request and keep reading.
+            if let Ok((f, _)) = parse_frame(&raw) {
+                if let Frame::Control(c) = f {
+                    if c.msg_type == MessageType::EchoRequest {
+                        send_ctrl(tls, MessageType::EchoResponse, &[]).await;
+                        continue;
+                    }
+                }
+            }
+            return None; // unexpected control packet
+        }
+        let (f, _) = parse_frame(&raw).ok()?;
+        let d = match f {
+            Frame::Data(d) => d,
+            _ => return None,
+        };
+        let (proto, pl) = p::split(&d).ok()?;
+        return Some((proto, pl.to_vec()));
     }
-    let (f, _) = parse_frame(&raw).ok()?;
-    let d = match f {
-        Frame::Data(d) => d,
-        _ => return None,
-    };
-    let (proto, pl) = p::split(&d).ok()?;
-    Some((proto, pl.to_vec()))
 }
 
 pub async fn send_data(tls: &mut Client, ppp: &[u8]) {
