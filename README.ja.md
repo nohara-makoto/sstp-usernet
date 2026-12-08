@@ -106,6 +106,8 @@ docker run --rm --cap-drop=ALL \
 
 - PASS：Windows 標準 SSTP クライアント、MS-CHAPv2、Crypto Binding、IPCP、仮想ゲートウェイ 10.100.0.1、ICMP Echo、SSH（22）、XRDP/RDP（3389）。実機試験環境で確認（ベースライン コミット `e7824f1`、SHA-256 `de2fadce2fb85aa2bbc6e28780cee9e01bf8dccacae91edf2426ec718ecb5d5c`）。
 - 未検証：複数クライアント間の相互通信、長時間/アイドル接続維持（10分以上）、再接続、大容量 TCP 転送、直接 443 待ち受け vs SNI パススルー比較、Ping Socket 実環境、OCI コンテナ、CI。
+- 未監査：依存関係の脆弱性監査（cargo-audit はサンドボックス制限で実行不可。`docs/AUDIT_PROCEDURE.md` 参照）。
+- 未最適化：性能最適化（smoltcp バッファサイズ、CHUNK サイズ、TCP_NODELAY、TLS バッチ処理）は v0.2.0+ での課題。`docs/PERFORMANCE_CANDIDATES.md` 参照。
 
 ## 実験的リリース
 

@@ -130,6 +130,11 @@ restarting the server.
 - NOT YET verified: multi-client inter-client traffic, long-duration/idle
   keepalive (>10 min), reconnect, large TCP transfer, direct 443 vs SNI
   passthrough, Ping Socket real environment, OCI container, CI.
+- NOT YET audited: dependency vulnerability scan (cargo-audit blocked in
+  this environment; see docs/AUDIT_PROCEDURE.md).
+- NOT YET optimized: performance tuning (smoltcp buffer sizes, CHUNK size,
+  TCP_NODELAY, TLS batching) is planned for v0.2.0+;
+  see docs/PERFORMANCE_CANDIDATES.md.
 
 ## Experimental release
 
