@@ -157,7 +157,11 @@ rollback() {
       echo "[bin-replace][rollback] FAILED: restored binary SHA-256 ($RB_SHA) differs from original ($CURRENT_SHA)" >&2
       return 1
     fi
-    echo "[bin-replace][rollback] previous binary restored; service restarted" >&2
+    if ! ss -ltn 2>/dev/null | grep -q ":${BACKEND_PORT} "; then
+      echo "[bin-replace][rollback] FAILED: nothing LISTENing on port $BACKEND_PORT after rollback" >&2
+      return 1
+    fi
+    echo "[bin-replace][rollback] previous binary restored; service restarted; LISTEN on port $BACKEND_PORT" >&2
     return 0
   else
     echo "[bin-replace][rollback] no backup binary found" >&2
@@ -247,13 +251,13 @@ if ! ss -ltn 2>/dev/null | grep -q ":${BACKEND_PORT} "; then
 fi
 log "service LISTENing on port $BACKEND_PORT"
 
-# 9. SNIホスト名を指定したTLS証明書検証（verify_hostname + verify_return_error、タイムアウト付き）
+# 9. SNIホスト名を指定したTLS証明書検証（verify_hostname + verify_return_error、外部timeoutコマンド、終了コード判定）
 if [[ -n "$PUBLIC_HOST" ]]; then
   if ! command -v openssl >/dev/null 2>&1; then
     fail "openssl not found; cannot verify TLS handshake"
     exit 1
   fi
-  if ! echo | openssl s_client -connect "127.0.0.1:${HAPROXY_PORT}" -servername "$PUBLIC_HOST" -verify_return_error -verify_hostname "$PUBLIC_HOST" -connect_timeout 10 </dev/null 2>/dev/null | grep -q 'BEGIN CERTIFICATE'; then
+  if ! timeout 10 openssl s_client -connect "127.0.0.1:${HAPROXY_PORT}" -servername "$PUBLIC_HOST" -verify_return_error -verify_hostname "$PUBLIC_HOST" </dev/null 2>/dev/null | grep -q 'BEGIN CERTIFICATE'; then
     fail "TLS handshake through HAProxy :$HAPROXY_PORT (SNI=$PUBLIC_HOST) failed"
     exit 1
   fi
