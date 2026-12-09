@@ -842,6 +842,39 @@ async fn run_session(
     let echo_timeout = Duration::from_secs(cfg.raw.limits.sstp_echo_timeout_sec.max(1));
     let mut next_hello = tokio::time::Instant::now() + hello_interval;
     let mut awaiting_echo = false;
+    // Send one frame to the writer with backpressure. A full writer queue is
+    // normal transient congestion (slow consumer / WAN blockage) and must
+    // NOT tear the session down: wait for space, but stay responsive to the
+    // writer genuinely ending (write timeout), a fatal NAT base task, and
+    // server shutdown, so awaiting here can never stall teardown. Bounded
+    // capacity is preserved: while we wait, `ppp_tx` (also bounded) fills
+    // and the router/NAT drop-on-full becomes the bounded-loss point.
+    macro_rules! send_to_writer {
+        ($frame:expr) => {{
+            tokio::select! {
+                sent = out_tx.send($frame) => {
+                    if sent.is_err() {
+                        break Err("writer ended".into());
+                    }
+                }
+                _ = &mut writer.0 => {
+                    writer_finished = true;
+                    tracing::info!(session_id = sid, "ppp writer ended, closing session");
+                    break Err("writer ended".into());
+                }
+                _ = async {
+                    match nat_fatal.as_mut() {
+                        Some(rx) => { let _ = rx.changed().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    tracing::info!(session_id = sid, "nat base task ended unexpectedly, closing session");
+                    break Err("nat fatal".into());
+                }
+                _ = notify.notified() => break Ok(()),
+            }
+        }};
+    }
     let res = loop {
         // Server-requested shutdown: stop promptly without waiting for input.
         if !gate.network_ready() {
@@ -870,8 +903,10 @@ async fn run_session(
                 break Err("nat fatal".into());
             }
             // Keepalive: send an Echo Request when idle, or close on timeout.
-            // Use try_send so a full writer queue never blocks stop/fatal
-            // detection; a full queue means the writer is stuck -> tear down.
+            // Sending uses backpressure raced against writer-end/fatal/
+            // shutdown (send_to_writer!): a merely full queue waits, while a
+            // genuinely stuck writer still ends the session via its finite
+            // write deadline.
             _ = tokio::time::sleep_until(next_hello), if hello_interval > Duration::ZERO => {
                 if awaiting_echo {
                     tracing::warn!(
@@ -882,9 +917,7 @@ async fn run_session(
                     break Err("sstp echo timeout".into());
                 }
                 let req = crate::sstp::build_control(MessageType::EchoRequest, &[])?;
-                if out_tx.try_send(req).is_err() {
-                    break Err("writer queue full".into());
-                }
+                send_to_writer!(req);
                 tracing::info!(session_id = sid, "sstp keepalive: sending echo request");
                 awaiting_echo = true;
                 next_hello = tokio::time::Instant::now() + echo_timeout;
@@ -899,9 +932,7 @@ async fn run_session(
                             break Ok(());
                         }
                         let frame = crate::sstp::build_data(&p)?;
-                        if out_tx.try_send(frame).is_err() {
-                            break Err("writer queue full".into());
-                        }
+                        send_to_writer!(frame);
                     }
                     None => {
                         tracing::info!(session_id = sid, "router/nat ppp channel closed, closing session");
@@ -1031,9 +1062,7 @@ async fn run_session(
                                         crate::ppp::PROTO_LCP,
                                         &reply,
                                     ))?;
-                                    if out_tx.try_send(frame).is_err() {
-                                        break Err("writer queue full".into());
-                                    }
+                                    send_to_writer!(frame);
                                 } else if code == crate::ppp::LcpCode::TerminateRequest as u8 {
                                     tracing::info!(session_id = sid, "received lcp terminate request");
                                     let ack = crate::ppp::build_lcp(
@@ -1067,9 +1096,7 @@ async fn run_session(
                                     crate::ppp::PROTO_LCP,
                                     &rej,
                                 ))?;
-                                if out_tx.try_send(frame).is_err() {
-                                    break Err("writer queue full".into());
-                                }
+                                send_to_writer!(frame);
                             }
                             // CHAP/IPCP after open is unexpected: close.
                             _ => break Err("unexpected PPP protocol after open".into()),
@@ -1099,9 +1126,7 @@ async fn run_session(
                             MessageType::EchoRequest => {
                                 tracing::info!(session_id = sid, "received sstp echo request");
                                 let resp = crate::sstp::build_control(MessageType::EchoResponse, &[])?;
-                                if out_tx.try_send(resp).is_err() {
-                                    break Err("writer queue full".into());
-                                }
+                                send_to_writer!(resp);
                                 tracing::info!(session_id = sid, "sent sstp echo response");
                             }
                             MessageType::EchoResponse => {

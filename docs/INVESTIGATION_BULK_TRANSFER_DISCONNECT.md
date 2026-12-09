@@ -3,9 +3,10 @@
 - Date: 2026-12-09 (investigation continued with server-log evidence)
 - Symptom: Windows SSTP connects; SSH/RDP work; large transfers disconnect
   the session.
-- Status: root cause identified and reproduced locally (RED). **No product
-  fix applied** — fix direction below awaits approval. Running server and
-  deployment were not touched.
+- Status: **resolved** — root cause identified, reproduced (RED), fixed
+  with bounded backpressure, and verified (GREEN) locally including a
+  30-minute idle test and a full musl static release build. Windows
+  re-verification pending. Running server and deployment were not touched.
 
 ## Server-log evidence
 
@@ -76,23 +77,45 @@ mid-burst. Test runtime ~16 s. A supporting helper
 (`connect_rcvbuf`/`handshake_rcvbuf` in `tests/common/mod.rs`) was added;
 `tests/router_integration.rs::two_sessions_internal_ipv4` still passes.
 
-## Fix direction (NOT applied, pending approval)
+## Fix direction (applied)
 
 Do not merely enlarge the queue or extend timeouts. The minimal correct
-direction is to stop treating transient writer congestion as fatal for
-data frames, e.g.:
+direction is to stop treating transient writer congestion as fatal:
 
-1. For the `ppp_rx -> out_tx` data path, apply backpressure: `await` the
-   send (raced against session-close/shutdown and writer-end signals so
-   teardown stays prompt), letting the existing `ppp_tx` drop-on-full in
-   router/NAT become the bounded-loss point. TCP segments dropped there
-   are recovered by smoltcp retransmission; UDP loss is normal.
-2. Apply the same non-fatal treatment (bounded wait or drop) to the
-   occasional control replies (LCP Echo Reply, Protocol-Reject, SSTP Echo
-   Response/Request) instead of session teardown.
-3. Keep the existing fatal handling for a truly stuck writer (`write_frame`
-   timeout / writer-ended), which is the genuine failure mode.
+1. All `out_tx` sends in `run_session` (data path, SSTP Echo Request/
+   Response, LCP Echo Reply, Protocol-Reject) now go through a
+   `send_to_writer!` macro: `await` the send for backpressure, raced
+   against writer-end, fatal NAT base-task end, and server shutdown
+   (`notify`), so teardown can never stall behind a full queue. Bounded
+   capacity is unchanged (64); while the session loop waits, the bounded
+   `ppp_tx` queue fills and router/NAT drop-on-full is the bounded-loss
+   point (TCP recovers via retransmission; UDP loss is normal).
+2. Control frames are waited on, never dropped.
+3. A genuinely stuck writer still ends the session in finite time via the
+   existing per-write deadline (`write_frame` timeout -> writer ended).
 
-Acceptance after a fix: the RED test above turns GREEN (stream stays open;
-drain ends in silence, not EOF), plus the stability/keepalive suites and a
-30-minute idle test still pass, followed by Windows re-verification.
+## Resolution / verification (2026-12-10)
+
+- The pre-existing stress test deleted in 047358b was restored to
+  `tests/gateway_stress.rs`; the reproducer moved to
+  `tests/writer_backpressure.rs` and was strengthened: after congestion
+  clears it requires real traffic on the same session (ICMP Echo reply),
+  and a second test verifies continuous GatewayLocal TCP transfer
+  (~2 MB patterned stream, byte-exact echo) plus session liveness.
+- RED re-verified against pre-fix code with the final test design
+  (session torn down, EOF after ~1.9 MB drained); GREEN with the fix.
+  (One test-design lesson: the throttled reader must run on its own
+  runtime thread — on the shared test runtime the producer loop can
+  starve the reader's timers until the writer's flush deadline fires,
+  which would mask the exact behaviour under test.)
+- Full regression suite passed post-fix: lib tests, keepalive (9),
+  fault-injection incl. stalled-writer finite termination (9),
+  session teardown (10), gateway relay (9), restored gateway stress (1),
+  icmp echo (6), router integration, stability incl. 100 MiB bidirectional
+  bulk and 120 reconnect cycles (4), protocol/auth suites, MS-MRU/TLS
+  generation, flow limits, CLI PTY; 30-minute idle test passed (1802 s).
+- musl release built and verified static-pie (no PT_INTERP):
+  `x86_64-unknown-linux-musl`, 7,504,448 bytes,
+  SHA-256 `e8096b4e60316321a000167f696a169ae54fde6736bb520bbaf3fe7311e2c176`.
+- Pending: Windows real-machine re-verification of bulk transfer
+  (candidate binary only; no deployment performed).
