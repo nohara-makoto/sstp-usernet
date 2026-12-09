@@ -477,13 +477,39 @@ async fn setup_patch(
 /// Request/Ack. Returns the TLS client, the server leaf certificate DER, and the
 /// 32-byte nonce. Does NOT start LCP — the caller drives PPP.
 pub async fn connect(env: &Env) -> (Client, Vec<u8>, [u8; 32]) {
+    connect_inner(env, None).await
+}
+
+/// Like [`connect`], but sets SO_RCVBUF on the client TCP socket before
+/// connecting. A tiny receive buffer makes the server-side TLS writer block
+/// after only a few queued frames once the client stops reading, which is
+/// how a slow/blocked downstream consumer manifests on a real network path.
+pub async fn connect_rcvbuf(env: &Env, rcvbuf: usize) -> (Client, Vec<u8>, [u8; 32]) {
+    connect_inner(env, Some(rcvbuf)).await
+}
+
+async fn connect_inner(env: &Env, rcvbuf: Option<usize>) -> (Client, Vec<u8>, [u8; 32]) {
     let ca = std::fs::read(&env.ca).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(ca)).unwrap();
     let ccfg = ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let tcp = TcpStream::connect(env.addr).await.unwrap();
+    let tcp = match rcvbuf {
+        Some(n) => {
+            let s = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::STREAM,
+                Some(socket2::Protocol::TCP),
+            )
+            .unwrap();
+            s.set_recv_buffer_size(n).unwrap();
+            s.connect(&env.addr.into()).unwrap();
+            s.set_nonblocking(true).unwrap();
+            TcpStream::from_std(s.into()).unwrap()
+        }
+        None => TcpStream::connect(env.addr).await.unwrap(),
+    };
     let mut tls = TlsConnector::from(Arc::new(ccfg))
         .connect(ServerName::try_from("localhost").unwrap(), tcp)
         .await
@@ -526,6 +552,19 @@ pub async fn connect(env: &Env) -> (Client, Vec<u8>, [u8; 32]) {
 
 pub async fn handshake(env: &Env, username: &str, password: &str) -> (Client, Ipv4Addr) {
     handshake_with_mru(env, username, password, None).await
+}
+
+/// Like [`handshake`], but with a preset client SO_RCVBUF (see
+/// [`connect_rcvbuf`]). For reproducing downstream writer blockage.
+pub async fn handshake_rcvbuf(
+    env: &Env,
+    username: &str,
+    password: &str,
+    rcvbuf: usize,
+) -> (Client, Ipv4Addr) {
+    let (mut tls, leaf, nonce) = connect_rcvbuf(env, rcvbuf).await;
+    let assigned = finish_handshake(&mut tls, &leaf, nonce, username, password, None).await;
+    (tls, assigned)
 }
 
 /// Like [`handshake`], but advertises a specific PPP LCP receive MRU (option
