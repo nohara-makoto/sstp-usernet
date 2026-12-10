@@ -39,6 +39,8 @@
 | ICMP Echo 10.100.0.1 | PASS | 4/4, RTT 5–6ms |
 | SSH (22) | PASS | 鍵交換・認証・対話シェル |
 | XRDP による RDP (3389) | PASS | ユーザー確認 |
+| 1 GB 双方向転送とデータ整合性（Windows実機） | PASS | `4553ca4` / SHA-256 `e8096b4e…176`。往復 `diff` 差分なし、転送前後 SHA-256 完全一致、ダウンロード表示速度 5.22 MB/s（`docs/PHASE6.md` セクション7） |
+| 大量転送時の異常終了なし（journal確認） | PASS | 修正版起動以降 `writer queue full` / `nat fatal` 終了は0件。実機セッションは約22分・約160万フレームを処理し `reason=closed`（クライアント LCP Terminate）で正常終了 |
 
 ## 4. 安定性試験
 
@@ -107,7 +109,7 @@
 | 項目 | 状態 | 備考 |
 | --- | --- | --- |
 | v0.1.0 正式タグ作成 | PENDING | 承認待ち |
-| GitHub リポジトリ Public 化 | PENDING | 承認待ち |
+| GitHub リポジトリ Public 化 | PASS | 公開済み |
 | GitHub Release 公開 | PENDING | 承認待ち |
 | 公開コンテナレジストリ push | PENDING | 承認待ち |
 
@@ -152,7 +154,7 @@
 | 項目 | 状態 | 備考 |
 | --- | --- | --- |
 | v0.1.0 正式タグ作成 | PENDING | 承認待ち |
-| GitHub リポジトリ Public 化 | PENDING | 承認待ち |
+| GitHub リポジトリ Public 化 | PASS | 公開済み |
 | GitHub Release 公開 | PENDING | 承認待ち |
 | 公開コンテナレジストリ push | PENDING | 承認待ち |
 

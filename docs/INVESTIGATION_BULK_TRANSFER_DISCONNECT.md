@@ -4,9 +4,10 @@
 - Symptom: Windows SSTP connects; SSH/RDP work; large transfers disconnect
   the session.
 - Status: **resolved** — root cause identified, reproduced (RED), fixed
-  with bounded backpressure, and verified (GREEN) locally including a
-  30-minute idle test and a full musl static release build. Windows
-  re-verification pending. Running server and deployment were not touched.
+  with bounded backpressure, verified (GREEN) locally including a
+  30-minute idle test, a full musl static release build, and a Windows
+  real-machine 1 GB bidirectional transfer test (see below). The agent
+  did not deploy or restart anything; deployment was by the operator.
 
 ## Server-log evidence
 
@@ -117,5 +118,28 @@ direction is to stop treating transient writer congestion as fatal:
 - musl release built and verified static-pie (no PT_INTERP):
   `x86_64-unknown-linux-musl`, 7,504,448 bytes,
   SHA-256 `e8096b4e60316321a000167f696a169ae54fde6736bb520bbaf3fe7311e2c176`.
-- Pending: Windows real-machine re-verification of bulk transfer
-  (candidate binary only; no deployment performed).
+
+## Windows real-machine verification (2026-12-10, commit `4553ca4`)
+
+The fixed binary above (SHA-256
+`e8096b4e60316321a000167f696a169ae54fde6736bb520bbaf3fe7311e2c176`) was
+verified on a real Windows machine with the built-in SSTP client
+(deployment performed by the operator; details anonymized):
+
+- SSTP connection, SSH and RDP: **PASS**.
+- 1 GB file transfer in both directions: **PASS**; round-trip `diff`
+  empty; SHA-256 identical before/after
+  (`fd1da0903eaa864efdc34034f3060dc72972ba495a75d057af6d579038cb198d`);
+  displayed download speed 5.22 MB/s.
+- Server journal (read-only check after the test): the session ran
+  ~22 minutes with ~1.6M received frames and ended via client-initiated
+  LCP Terminate with `reason=closed`. Zero `writer queue full` and zero
+  `nat fatal` session endings since the fixed binary started. (One
+  stack-runner teardown warning was logged after the client's Terminate,
+  during ordered shutdown of the already-closing session; the session
+  end reason remained `closed`.)
+- This closes the original defect (bulk-transfer disconnect) on real
+  hardware. Still unmeasured on Windows: pure long-idle (local 30-minute
+  test passed), and external ICMP Echo remains unavailable in this
+  server environment (Ping Socket permission denied at startup, logged
+  as a warning; TCP/UDP unaffected).

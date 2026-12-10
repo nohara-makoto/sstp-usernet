@@ -61,11 +61,23 @@ makoto@rd-aristowork-com:~$
 
 ## 5. 未実施・BLOCKED（維持）
 
-- **PENDING（未実施）**: 長時間接続、アイドル維持（10分以上）、再接続、TCP 大量転送、RDP 切断後の VPN 維持、直接 443 待ち受けと SNI の比較（T12）。
+- **PENDING（未実施）**: 実機での純粋な長時間アイドル維持（ローカル30分アイドル試験は PASS。実機では約22分の転送継続セッションを確認）、再接続、RDP 切断後の VPN 維持、直接 443 待ち受けと SNI の比較（T12）。TCP 大量転送は `4553ca4` で実機 PASS（セクション7）。
 - **BLOCKED**: OCI コンテナ試験（docker/podman/nerdctl 無し）、CI 新規実行（課金上限）、Ping Socket 実機、Windows 2 台同時相互通信。
 
 ## 6. ベースライン記録
 
 - 実機確認済みベースライン：`e7824f1` / SHA-256 `de2fadce…` / 7,479,648 bytes。
+- 大量転送修正後ベースライン：`4553ca4` / SHA-256 `e8096b4e60316321a000167f696a169ae54fde6736bb520bbaf3fe7311e2c176` / 7,504,448 bytes（セクション7）。
 - 次回更新時もゲートウェイ許可ポート `[22, 3389, 4200]` を維持。
 - 追加機能開発には進まず、安定化と試験証跡の整理を優先する。
+
+## 7. 大量転送切断の修正と実機再試験（`4553ca4`、2026-12-10）
+
+詳細は `docs/INVESTIGATION_BULK_TRANSFER_DISCONNECT.md`。要約:
+
+- 症状：大量転送時に SSTP セッション全体が切断（journal `reason=writer queue full`）。
+- 原因：`src/serve.rs` が `ppp_rx -> out_tx`（容量64）を `try_send` し、Full 時にセッションを終了していた。
+- 修正：全 `out_tx` 送信を有界バックプレッシャー化（writer 終了・NAT 致命・シャットダウンと競合）。キュー容量は据置き、真に停止した writer は従来通り有限時間で異常終了。
+- 実機再試験（修正版バイナリ SHA-256 `e8096b4e…176`、Windows 標準 SSTP）: 接続・SSH・RDP 成功、1 GB 双方向転送成功、往復後 `diff` 差分なし、転送前後 SHA-256 完全一致（`fd1da0903eaa864efdc34034f3060dc72972ba495a75d057af6d579038cb198d`）、ダウンロード表示速度 5.22 MB/s。
+- サーバー journal（読み取り専用確認）: セッションは約22分間・約160万受信フレームを処理し、クライアントからの LCP Terminate で `reason=closed` と正常終了。修正版起動以降、`writer queue full` および `nat fatal` によるセッション終了は0件だった（Terminate 後の順序付き終了処理で stack-runner の終了警告が1件記録されたが、セッション終了理由は `closed` のまま）。
+- 未解決（環境要因）: 外部 ICMP Echo（Ping Socket 権限なし、起動時警告のみで TCP/UDP 非影響）。

@@ -5,7 +5,7 @@
 状態: **PASS**（実行して合格）/ **FAIL**（実行して不合格）/ **PENDING**（未実装・未実行）/
 **BLOCKED**（環境・外部条件で実行不可）。PASS には試験方法と根拠を残す。
 
-- 最終更新：2026-12-07（Phase 6 Windows標準SSTP単機 実通信 PASS：MS-CHAPv2/CryptoBinding/IPCP/ICMP/SSH/RDP。`docs/PHASE6.md`、ベースライン `e7824f1` / SHA-256 `de2fadce…`。2台相互/長時間/アイドル/再接続/TCP大量転送は PENDING、OCI/CI/Ping Socket実機は BLOCKED）
+- 最終更新：2026-12-10（Phase 6 Windows標準SSTP単機 実通信 PASSに加え、大量転送修正版 `4553ca4` / SHA-256 `e8096b4e…176` で1 GB双方向転送 PASS（diffなし・SHA-256一致）。`docs/PHASE6.md` セクション7。2台相互/実機純アイドル/再接続は PENDING、OCI/CI/Ping Socket実機は BLOCKED）
 
 ## フェーズ合格条件
 
@@ -17,7 +17,7 @@
 | Phase 3 | 制御フレーム正常/異常、分割入力、再送、init、証明書世代 | **進行中** | config/check-config/TLS世代入替/init 完了。SSTP/PPP 制御状態機械（R08c-1/1a/1b）・認証試行制限/未認証接続数制限・TLS 世代（R08c-2・R08c-2a）完了。残：T12（直接 vs SNI）、T31（コンテナ） |
 | Phase 4 | 内部IP転送、分岐、詐称/重複拒否、切断時クリーンアップ | **進行中**（R07a〜R07d・R08a・R08b-1・R08b-2・R08c-1/1a/1b・R08c-2 完了） | 内部L3転送・2セッション実転送・外部TCP/UDP実通信・ACL・資源回収・TCP FIN/half-close/timeout・双方向MRU/MTU/UDP境界・異常終了伝播/タスク所有権/キャンセル安全・**SSTP/PPP制御状態機械/データパス安全（R08c-1/1a/1b）・認証試行制限/未認証接続数制限・TLS 世代（R08c-2・R08c-2a）・外部ICMP Echo（R08d, 実疎通 BLOCKED）** は PASS。残：T09 のタスク数直接計測・ライタ書込停止の直接試験 |
 | Phase 5 | 独立SSTPクライアントでIP割当・内外通信 | **BLOCKED**（Phase 5a） | sstpc 未導入・pppd 実行不可・ppp モジュール/`/dev/ppp` 無し・root 不可。`docs/PHASE5.md` に再現コマンドと段階別結果。Windows 実機も BLOCKED。 |
-| Phase 6 | Windows標準クライアント2台、直接/SNI、相互/外部通信 | **進行中**（単機 実機 PASS） | Windows標準SSTP単機で MS-CHAPv2/CryptoBinding/IPCP/ICMP/SSH(22)/RDP(3389) 実通信 **PASS**（`docs/PHASE6.md`、ベースライン `e7824f1`）。**PENDING**: 2台相互通信・長時間/アイドル維持・再接続・TCP大量転送・直接443 vs SNI比較（T12）。**BLOCKED**: OCI/CI/Ping Socket実機 |
+| Phase 6 | Windows標準クライアント2台、直接/SNI、相互/外部通信 | **進行中**（単機 実機 PASS） | Windows標準SSTP単機で MS-CHAPv2/CryptoBinding/IPCP/ICMP/SSH(22)/RDP(3389) 実通信 **PASS**、1 GB双方向転送（diffなし・SHA-256一致）**PASS**（`docs/PHASE6.md` セクション7、ベースライン `4553ca4` / SHA-256 `e8096b4e…176`）。**PENDING**: 2台相互通信・実機での純粋な長時間アイドル維持（ローカル30分PASS）・再接続・直接443 vs SNI比較（T12）。**BLOCKED**: OCI/CI/Ping Socket実機 |
 | Phase 7 | 非特権musl、scratch、fuzzing、資源制限、依存監査、README | PENDING | 未着手 |
 
 ## 自動試験 T01〜T31
