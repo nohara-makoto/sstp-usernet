@@ -30,13 +30,10 @@ jobs:
       - name: cargo deny check (advisories/licenses/bans/sources)
         run: cargo deny check
       - name: Generate SBOM (SPDX)
-        run: cargo sbom
+        run: cargo sbom > sbom.spdx
       - name: Upload SBOM
         uses: actions/upload-artifact@v4
         with:
           name: sbom
-          path: |
-            *.spdx
-            *.cdx
-          retention-days: 7
-          if-no-files-found: ignore
+          path: sbom.spdx
+          retention-days: 90
