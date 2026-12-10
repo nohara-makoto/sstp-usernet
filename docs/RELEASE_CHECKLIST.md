@@ -11,8 +11,8 @@
 | `cargo build --locked --release --target x86_64-unknown-linux-musl` | PASS | EXIT=0 |
 | static-pie / PT_INTERP=0 / DT_NEEDED=0 | PASS | `readelf` で確認 |
 | `phase0-selftest` 11/11 | PASS | `phase0_link.rs` |
-| バイナリサイズ記録 | PASS | 7,475,552 bytes |
-| SHA-256記録 | PASS | `c483569b09a852a6cf067fb8d6128b6dc0e2601e5ae2a4c4ad9c1f81f9a162c5` |
+| バイナリサイズ記録 | PASS | 7,504,448 bytes（配布対象 `v0.1.0-alpha.1`。旧 `364d272` ビルド 7,475,552 bytes は配布対象外） |
+| SHA-256記録 | PASS | `e8096b4e60316321a000167f696a169ae54fde6736bb520bbaf3fe7311e2c176`（ビルド元コミット `4553ca4`。リリースタグが指すドキュメントコミットとは区別する。旧 `c483569b…` は配布対象外） |
 | コミットID | PASS | `82dd584` (HEAD) |
 
 ## 2. 自動回帰試験
@@ -70,9 +70,9 @@
 | TLS 証明書ホットリロード（T27-T31） | PASS | `tests/tls_generation.rs`（8件：a→b更新、不正リロード維持、リネーム置換、シンボリックリンク切替、PPP認証中のリロード、片側・欠落リロード維持） |
 | TLS 証明書・秘密鍵の管理 | PASS | 外部ファイル、定期再読み込み、最小権限 |
 | Safe Rust (`#![forbid(unsafe_code)]`) | PASS | 自作クレートすべて適用 |
-| 依存ライブラリの既知脆弱性 | PASS | GitHub Actions Audit run 48572743412: `cargo audit` 勧告なし PASS、`cargo deny`（advisories/licenses/bans/sources）PASS（`0BSD` 許可追加後）。ローカル環境には監査バイナリを導入不可のためホストed実行を正とする。注意: `Cargo.lock` の `serde` 1.0.229 系は yanked 警告あり（勧告ではない、将来の lock 更新を推奨）。`docs/AUDIT_v0.1.0-alpha.1.md` |
+| 依存ライブラリの既知脆弱性 | PASS | GitHub Actions Audit run 48572743412: `cargo audit` 勧告なし PASS、`cargo deny`（advisories/licenses/bans/sources）PASS（`0BSD` 許可追加後）。ローカル環境には監査バイナリを導入不可のためホスト実行を正とする。注意: `Cargo.lock` の `serde` 1.0.229 系は yanked 警告あり（勧告ではない、将来の lock 更新を推奨）。`docs/AUDIT_v0.1.0-alpha.1.md` |
 | SBOM | PASS | Audit run 48572743412 で cargo-sbom（SPDX JSON、159パッケージ）を生成し artifact 保存。配布資産 `sbom-v0.1.0-alpha.1.spdx.json` として準備済み |
-| 配布アーカイブ / SHA256SUMS | PASS | `sstp-usernet-v0.1.0-alpha.1-x86_64-unknown-linux-musl.tar.gz`（バイナリ＋LICENSE-MIT/APACHE）を生成し展開・checksum・起動を確認。バイナリ SHA-256 `e8096b4e…176`（コミット `4553ca4`、検証済みビルドをそのまま使用）。資産は `dist/`（Git管理外） |
+| 配布アーカイブ / SHA256SUMS | PASS | `sstp-usernet-v0.1.0-alpha.1-x86_64-unknown-linux-musl.tar.gz`（SHA-256 `961dd424…5c1`、バイナリ＋LICENSE-MIT/APACHE＋NOTICE＋`THIRD-PARTY-LICENSES/` 165クレート/307ファイル）を生成し展開・checksum（バイナリ `e8096b4e…176` 一致）・起動・秘密情報混入なしを確認。`SHA256SUMS`（archive/SBOM/binaryの3エントリ検証済み）と SBOM（SHA-256 `b30ca07c…fa6`）も資産。資産は `dist/`（Git管理外）。バイナリ内に依存クレートのビルドパス文字列が残るが、秘密情報・実IP・ホスト設定は含まない |
 | リリースノート（alpha.1） | PASS | `docs/releases/v0.1.0-alpha.1.md`（Experimental/Pre-release、本番推奨しない旨・既知制限・監査結果を明記） |
 | ログへの機密情報混入 | PASS | 生バイト出力廃止済み、パスワード/鍵/ペイロード非出力 |
 

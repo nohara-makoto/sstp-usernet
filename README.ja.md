@@ -87,7 +87,7 @@ docker run --rm --cap-drop=ALL \
 
 ## 既知の制限（v0.1）
 
-- IPv4 のみ。IPv6、L2、マルチキャスト/ブロードキャスト中継は未対応。
+- IPv4 のみ。IPv6、L2、マルチキャスト/ブロードキャスト中継は未対応。クライアントの IPv6 トラフィックはトンネルでは搬送されず、通常の（VPNを経ない）経路から直接出て行く場合があります。
 - 外部 ICMP は Echo のみ。traceroute や一般 ICMP NAT は未対応。外部 ping は環境依存（非特権 Ping Socket の権限）で、利用不可の場合は外部 ping のみ無効化され、TCP/UDP と内部 ping は動作します。
 - OCI コンテナでの実行は未検証（`docs/OCI_TEST_PROCEDURE.md` 参照）。
 - 状況の詳細は `docs/PHASE6.md` と `docs/TEST_MATRIX.md` を参照。
@@ -104,7 +104,7 @@ docker run --rm --cap-drop=ALL \
 
 ## 実機検証状況
 
-- PASS（Windows 標準 SSTP クライアント、実機）：接続確立、MS-CHAPv2、Crypto Binding、IPCP、仮想ゲートウェイへの ICMP Echo、SSH（22）、XRDP/RDP（3389）、および 1 GB ファイルの双方向転送（往復 `diff` 差分なし、転送前後 SHA-256 完全一致、ダウンロード表示速度 5.22 MB/s）。最新検証ベースライン：コミット `4553ca4`、バイナリ SHA-256 `e8096b4e60316321a000167f696a169ae54fde6736bb520bbaf3fe7311e2c176`（musl static-pie）。そのセッションのサーバー journal では約22分間・約160万フレームを処理し、クライアントからの正常切断（`reason=closed`）で終了。`writer queue full` / `nat fatal` 終了は0件。`docs/PHASE6.md` セクション7および `docs/INVESTIGATION_BULK_TRANSFER_DISCONNECT.md` 参照。
+- PASS（Windows 標準 SSTP クライアント、実機）：接続確立、MS-CHAPv2、Crypto Binding、IPCP、仮想ゲートウェイへの ICMP Echo、SSH（22）、XRDP/RDP（3389）、IPv4 インターネット出口（ユーザーモード NAT 経由の外部 TCP/UDP）、および 1 GB ファイルの双方向転送（往復 `diff` 差分なし、転送前後 SHA-256 完全一致、ダウンロード表示速度 5.22 MB/s）。最新検証ベースライン：コミット `4553ca4`、バイナリ SHA-256 `e8096b4e60316321a000167f696a169ae54fde6736bb520bbaf3fe7311e2c176`（musl static-pie）。そのセッションのサーバー journal では約22分間・約160万フレームを処理し、クライアントからの正常切断（`reason=closed`）で終了。`writer queue full` / `nat fatal` 終了は0件。`docs/PHASE6.md` セクション7および `docs/INVESTIGATION_BULK_TRANSFER_DISCONNECT.md` 参照。
 - 実機未検証：Windows 2台の相互通信、Windows での純粋な長時間アイドル（ローカル30分アイドル試験は PASS）、再接続、直接 443 待ち受けと SNI パススルーの比較、Ping Socket 実環境（権限依存）、OCI コンテナ実行。
 - 依存関係監査：GitHub Actions の `cargo audit` は勧告なしで PASS。全文は `docs/AUDIT_v0.1.0-alpha.1.md`（yanked な `serde` のロック警告や既知の CI 課題を含む）。
 - 未最適化：性能最適化（smoltcp バッファサイズ、CHUNK サイズ、TCP_NODELAY、TLS バッチ処理）は v0.2.0+ での課題。`docs/PERFORMANCE_CANDIDATES.md` 参照。

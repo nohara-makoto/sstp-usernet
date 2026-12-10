@@ -97,7 +97,9 @@ restarting the server.
 
 ## Known limitations (v0.1)
 
-- IPv4 only; no IPv6, no L2, no multicast/broadcast relay.
+- IPv4 only; no IPv6, no L2, no multicast/broadcast relay. Client IPv6
+  traffic is not carried by the tunnel and may leave via the client's
+  normal non-VPN path (direct connection).
 - External ICMP is Echo only; no traceroute, no general ICMP NAT. External
   ping depends on the environment (unprivileged Ping Socket permission);
   where it is unavailable, only external ping is disabled and TCP/UDP and
@@ -127,7 +129,8 @@ restarting the server.
 
 - PASS (Windows built-in SSTP client, real machine): SSTP connection,
   MS-CHAPv2, Crypto Binding, IPCP, virtual-gateway ICMP Echo, SSH (22),
-  XRDP/RDP (3389), and a 1 GB bidirectional file transfer (round-trip
+  XRDP/RDP (3389), IPv4 internet egress (external TCP/UDP through the
+  userspace NAT), and a 1 GB bidirectional file transfer (round-trip
   `diff` empty; SHA-256 identical before/after; displayed download speed
   5.22 MB/s). Latest verified baseline: commit `4553ca4`, binary SHA-256
   `e8096b4e60316321a000167f696a169ae54fde6736bb520bbaf3fe7311e2c176`
