@@ -98,10 +98,12 @@ restarting the server.
 ## Known limitations (v0.1)
 
 - IPv4 only; no IPv6, no L2, no multicast/broadcast relay.
-- External ICMP is Echo only; no traceroute, no general ICMP NAT.
-- Windows real-machine and real Ping Socket tests are environment-blocked; see
-  `docs/PHASE5.md` and `docs/TEST_MATRIX.md` for status.
-- Full regression after the latest changes is NOT-RUN until CI resumes.
+- External ICMP is Echo only; no traceroute, no general ICMP NAT. External
+  ping depends on the environment (unprivileged Ping Socket permission);
+  where it is unavailable, only external ping is disabled and TCP/UDP and
+  internal ping keep working.
+- OCI container execution is not yet verified (`docs/OCI_TEST_PROCEDURE.md`).
+- Status details: `docs/PHASE6.md` and `docs/TEST_MATRIX.md`.
 
 ## Security notes
 
@@ -123,22 +125,30 @@ restarting the server.
 
 ## Real-machine verification status
 
-- PASS: Windows standard SSTP client, MS-CHAPv2, Crypto Binding, IPCP,
-  virtual gateway 10.100.0.1, ICMP Echo, SSH (22), XRDP/RDP (3389) on the
-  real test environment (baseline commit `e7824f1`, SHA-256
-  `de2fadce2fb85aa2bbc6e28780cee9e01bf8dccacae91edf2426ec718ecb5d5c`).
-- NOT YET verified: multi-client inter-client traffic, long-duration/idle
-  keepalive (>10 min), reconnect, large TCP transfer, direct 443 vs SNI
-  passthrough, Ping Socket real environment, OCI container, CI.
-- NOT YET audited: dependency vulnerability scan (cargo-audit blocked in
-  this environment; see docs/AUDIT_PROCEDURE.md).
+- PASS (Windows built-in SSTP client, real machine): SSTP connection,
+  MS-CHAPv2, Crypto Binding, IPCP, virtual-gateway ICMP Echo, SSH (22),
+  XRDP/RDP (3389), and a 1 GB bidirectional file transfer (round-trip
+  `diff` empty; SHA-256 identical before/after; displayed download speed
+  5.22 MB/s). Latest verified baseline: commit `4553ca4`, binary SHA-256
+  `e8096b4e60316321a000167f696a169ae54fde6736bb520bbaf3fe7311e2c176`
+  (musl static-pie). Server journal for that session: ~22 min, ~1.6M
+  received frames, normal client-initiated disconnect (`reason=closed`);
+  zero `writer queue full` / `nat fatal` endings. See `docs/PHASE6.md` §7
+  and `docs/INVESTIGATION_BULK_TRANSFER_DISCONNECT.md`.
+- NOT YET verified on a real machine: two-client inter-client traffic,
+  pure long idle on Windows (local 30-minute idle test passed), reconnect,
+  direct port-443 vs SNI passthrough comparison, Ping Socket real
+  environment (permission-dependent), OCI container execution.
+- Dependency audit: `cargo audit` via GitHub Actions passed with no
+  advisories. See `docs/AUDIT_v0.1.0-alpha.1.md` for the full report
+  (yanked-`serde` lockfile warning and known CI issues included).
 - NOT YET optimized: performance tuning (smoltcp buffer sizes, CHUNK size,
   TCP_NODELAY, TLS batching) is planned for v0.2.0+;
   see docs/PERFORMANCE_CANDIDATES.md.
 
 ## Experimental release
 
-This is an **experimental v0.1** release. It implements the minimum SSTP VPN
+This is an **experimental pre-release (v0.1.0-alpha.1)**. It implements the minimum SSTP VPN
 functionality described in `AGENTS.md`. Do not use it in production without
 independent security review. New features are frozen; only stability, security,
 and portability improvements are accepted.

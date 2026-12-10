@@ -70,7 +70,10 @@
 | TLS 証明書ホットリロード（T27-T31） | PASS | `tests/tls_generation.rs`（8件：a→b更新、不正リロード維持、リネーム置換、シンボリックリンク切替、PPP認証中のリロード、片側・欠落リロード維持） |
 | TLS 証明書・秘密鍵の管理 | PASS | 外部ファイル、定期再読み込み、最小権限 |
 | Safe Rust (`#![forbid(unsafe_code)]`) | PASS | 自作クレートすべて適用 |
-| 依存ライブラリの既知脆弱性 | PENDING | `cargo-audit` バイナリのインストールに失敗（サンドボックス制限）。ソースコードレベルでの脆弱性パターンは確認済み（unsafe なし、境界検査あり） |
+| 依存ライブラリの既知脆弱性 | PASS | GitHub Actions Audit run 48572743412: `cargo audit` 勧告なし PASS、`cargo deny`（advisories/licenses/bans/sources）PASS（`0BSD` 許可追加後）。ローカル環境には監査バイナリを導入不可のためホストed実行を正とする。注意: `Cargo.lock` の `serde` 1.0.229 系は yanked 警告あり（勧告ではない、将来の lock 更新を推奨）。`docs/AUDIT_v0.1.0-alpha.1.md` |
+| SBOM | PASS | Audit run 48572743412 で cargo-sbom（SPDX JSON、159パッケージ）を生成し artifact 保存。配布資産 `sbom-v0.1.0-alpha.1.spdx.json` として準備済み |
+| 配布アーカイブ / SHA256SUMS | PASS | `sstp-usernet-v0.1.0-alpha.1-x86_64-unknown-linux-musl.tar.gz`（バイナリ＋LICENSE-MIT/APACHE）を生成し展開・checksum・起動を確認。バイナリ SHA-256 `e8096b4e…176`（コミット `4553ca4`、検証済みビルドをそのまま使用）。資産は `dist/`（Git管理外） |
+| リリースノート（alpha.1） | PASS | `docs/releases/v0.1.0-alpha.1.md`（Experimental/Pre-release、本番推奨しない旨・既知制限・監査結果を明記） |
 | ログへの機密情報混入 | PASS | 生バイト出力廃止済み、パスワード/鍵/ペイロード非出力 |
 
 ## 6. OCI 実行環境

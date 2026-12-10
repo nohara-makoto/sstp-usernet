@@ -87,10 +87,10 @@ docker run --rm --cap-drop=ALL \
 
 ## 既知の制限（v0.1）
 
-- IPv のみ。IPv6、L2、マルチキャスト/ブロードキャスト中継は未対応。
-- 外部 ICMP は Echo のみ。traceroute や一般 ICMP NAT は未対応。
-- Windows 実機および実 Ping Socket の試験は環境でブロック済み。状況は `docs/PHASE5.md` と `docs/TEST_MATRIX.md` を参照。
-- 最新変更後の完全回帰は CI 再開まで未実施。
+- IPv4 のみ。IPv6、L2、マルチキャスト/ブロードキャスト中継は未対応。
+- 外部 ICMP は Echo のみ。traceroute や一般 ICMP NAT は未対応。外部 ping は環境依存（非特権 Ping Socket の権限）で、利用不可の場合は外部 ping のみ無効化され、TCP/UDP と内部 ping は動作します。
+- OCI コンテナでの実行は未検証（`docs/OCI_TEST_PROCEDURE.md` 参照）。
+- 状況の詳細は `docs/PHASE6.md` と `docs/TEST_MATRIX.md` を参照。
 
 ## セキュリティ上の注意
 
@@ -104,11 +104,11 @@ docker run --rm --cap-drop=ALL \
 
 ## 実機検証状況
 
-- PASS：Windows 標準 SSTP クライアント、MS-CHAPv2、Crypto Binding、IPCP、仮想ゲートウェイ 10.100.0.1、ICMP Echo、SSH（22）、XRDP/RDP（3389）。実機試験環境で確認（ベースライン コミット `e7824f1`、SHA-256 `de2fadce2fb85aa2bbc6e28780cee9e01bf8dccacae91edf2426ec718ecb5d5c`）。
-- 未検証：複数クライアント間の相互通信、長時間/アイドル接続維持（10分以上）、再接続、大容量 TCP 転送、直接 443 待ち受け vs SNI パススルー比較、Ping Socket 実環境、OCI コンテナ、CI。
-- 未監査：依存関係の脆弱性監査（cargo-audit はサンドボックス制限で実行不可。`docs/AUDIT_PROCEDURE.md` 参照）。
+- PASS（Windows 標準 SSTP クライアント、実機）：接続確立、MS-CHAPv2、Crypto Binding、IPCP、仮想ゲートウェイへの ICMP Echo、SSH（22）、XRDP/RDP（3389）、および 1 GB ファイルの双方向転送（往復 `diff` 差分なし、転送前後 SHA-256 完全一致、ダウンロード表示速度 5.22 MB/s）。最新検証ベースライン：コミット `4553ca4`、バイナリ SHA-256 `e8096b4e60316321a000167f696a169ae54fde6736bb520bbaf3fe7311e2c176`（musl static-pie）。そのセッションのサーバー journal では約22分間・約160万フレームを処理し、クライアントからの正常切断（`reason=closed`）で終了。`writer queue full` / `nat fatal` 終了は0件。`docs/PHASE6.md` セクション7および `docs/INVESTIGATION_BULK_TRANSFER_DISCONNECT.md` 参照。
+- 実機未検証：Windows 2台の相互通信、Windows での純粋な長時間アイドル（ローカル30分アイドル試験は PASS）、再接続、直接 443 待ち受けと SNI パススルーの比較、Ping Socket 実環境（権限依存）、OCI コンテナ実行。
+- 依存関係監査：GitHub Actions の `cargo audit` は勧告なしで PASS。全文は `docs/AUDIT_v0.1.0-alpha.1.md`（yanked な `serde` のロック警告や既知の CI 課題を含む）。
 - 未最適化：性能最適化（smoltcp バッファサイズ、CHUNK サイズ、TCP_NODELAY、TLS バッチ処理）は v0.2.0+ での課題。`docs/PERFORMANCE_CANDIDATES.md` 参照。
 
 ## 実験的リリース
 
-これは **実験的な v0.1 リリース** です。`AGENTS.md` で記述された最小限の SSTP VPN 機能を実装しています。本番利用には独立したセキュリティレビューなしには使用しないでください。新機能は凍結されており、安定性・セキュリティ・可搬性の改善のみが受け入れられます。
+これは **実験的プレリリース（v0.1.0-alpha.1）** です。`AGENTS.md` で記述された最小限の SSTP VPN 機能を実装しています。本番利用には独立したセキュリティレビューなしには使用しないでください。新機能は凍結されており、安定性・セキュリティ・可搬性の改善のみが受け入れられます。
