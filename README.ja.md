@@ -50,6 +50,28 @@ Set-VpnConnection -Name "My SSTP VPN" -SplitTunneling $true
 Add-VpnConnectionRoute -ConnectionName "My SSTP VPN" -DestinationPrefix "10.100.0.0/24"
 ```
 
+### フルトンネル（IPv4 インターネット出口）
+
+スプリットトンネルでは VPN サブネット宛ての通信のみがトンネルを通り、それ以外は通常の接続を使用します。フルトンネルでは、クライアントの IPv4 インターネット通信も VPN 経由となり、外部 IPv4 の TCP/UDP はサーバーホストから出て行きます。使用するには、先に VPN を切断し、PowerShell で次を実行してから再接続してください。
+
+```powershell
+Set-VpnConnection -Name "My SSTP VPN" -SplitTunneling $false
+```
+
+`-Name` には実際の VPN プロファイル名を指定してください。要件と注意:
+
+- サーバー側: `network.external_access = true`、`egress.allow_public = true` が必要で、宛先は egress ACL（`egress.allow_cidrs` / `deny_cidrs`）で許可されている必要があります。拒否された宛先は中継されません。
+- 出口方向の通信は sstp-usernet のユーザー空間 NAT が中継します（サーバープロセスが通常の OS TCP/UDP ソケットを生成）。ホスト側の IP Forwarding や iptables による NAT 設定、追加の Linux Capability は sstp-usernet のためには不要です。
+- 接続中に出口アドレスを確認できます（通常接続ではなくサーバーホストのアドレスになるはずです）:
+
+  ```powershell
+  curl.exe -4 https://api.ipify.org
+  ```
+
+- IPv6 はトンネルでは搬送されず、クライアントの IPv6 トラフィックは通常の（VPNを経ない）経路から直接出て行く場合があります。
+- 外部 ping（VPN 外アドレスへの `ping`）は環境依存です（非特権 Ping Socket の権限。下記参照）。TCP/UDP 出口はこれに依存しません。
+- スプリットトンネルに戻すには、切断して `Set-VpnConnection -Name "My SSTP VPN" -SplitTunneling $true`（プロファイル名は実際のもの）を実行し、再接続してください。
+
 ## 外部 ping（オプション）
 
 外部 ICMP Echo は Linux の非特権 Ping Socket

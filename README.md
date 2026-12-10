@@ -50,6 +50,43 @@ Set-VpnConnection -Name "My SSTP VPN" -SplitTunneling $true
 Add-VpnConnectionRoute -ConnectionName "My SSTP VPN" -DestinationPrefix "10.100.0.0/24"
 ```
 
+### Full tunnel (IPv4 Internet egress)
+
+Split tunneling sends only the VPN subnet's traffic through the tunnel;
+everything else uses the normal connection. A full tunnel instead routes
+the client's IPv4 Internet traffic through the VPN, so external IPv4
+TCP/UDP egresses from the server host. To use it, disconnect the VPN
+first, run the following in PowerShell, then reconnect:
+
+```powershell
+Set-VpnConnection -Name "My SSTP VPN" -SplitTunneling $false
+```
+
+Use your actual VPN profile name in `-Name`. Requirements and notes:
+
+- Server side: `network.external_access = true`, `egress.allow_public = true`,
+  and the destination must be permitted by the egress ACL
+  (`egress.allow_cidrs` / `deny_cidrs`). Denied destinations are not relayed.
+- Egress traffic is relayed by sstp-usernet's userspace NAT: the server
+  process creates ordinary OS TCP/UDP sockets. You do **not** need host IP
+  forwarding, iptables NAT rules, or additional Linux capabilities for
+  sstp-usernet.
+- Check the egress address while connected (it should be the server
+  host's address, not your normal connection's):
+
+  ```powershell
+  curl.exe -4 https://api.ipify.org
+  ```
+
+- IPv6 is not carried by the tunnel; client IPv6 traffic may leave via
+  the normal non-VPN path (direct connection).
+- External ping (`ping` to non-VPN addresses) remains environment-dependent
+  (unprivileged Ping Socket permission); see below. TCP/UDP egress does
+  not depend on it.
+- To return to split tunneling, disconnect, run
+  `Set-VpnConnection -Name "My SSTP VPN" -SplitTunneling $true`
+  (with your profile name), and reconnect.
+
 ## External ping (optional)
 
 External ICMP Echo uses the Linux unprivileged Ping Socket

@@ -81,3 +81,21 @@ makoto@rd-aristowork-com:~$
 - 実機再試験（修正版バイナリ SHA-256 `e8096b4e…176`、Windows 標準 SSTP）: 接続・SSH・RDP 成功、1 GB 双方向転送成功、往復後 `diff` 差分なし、転送前後 SHA-256 完全一致（`fd1da0903eaa864efdc34034f3060dc72972ba495a75d057af6d579038cb198d`）、ダウンロード表示速度 5.22 MB/s。
 - サーバー journal（読み取り専用確認）: セッションは約22分間・約160万受信フレームを処理し、クライアントからの LCP Terminate で `reason=closed` と正常終了。修正版起動以降、`writer queue full` および `nat fatal` によるセッション終了は0件だった（Terminate 後の順序付き終了処理で stack-runner の終了警告が1件記録されたが、セッション終了理由は `closed` のまま）。
 - 未解決（環境要因）: 外部 ICMP Echo（Ping Socket 権限なし、起動時警告のみで TCP/UDP 非影響）。
+
+## 8. フルトンネル（IPv4 インターネット出口）の実機検証手順
+
+Windows 標準クライアントをインターネット出口 VPN として使う手順（実機検証の再現手順として記録。英語版は `README.md`、日本語版は `README.ja.md` の「Full tunnel / フルトンネル」節と同一内容）:
+
+1. VPN を切断する。
+2. PowerShell で次を実行し（`-Name` は実際の VPN プロファイル名）、再接続する。
+
+   ```powershell
+   Set-VpnConnection -Name "My SSTP VPN" -SplitTunneling $false
+   ```
+
+3. サーバー側の前提: `network.external_access = true`、`egress.allow_public = true`、および宛先が egress ACL（`allow_cidrs` / `deny_cidrs`）で許可されていること。外部 IPv4 TCP/UDP は sstp-usernet のユーザー空間 NAT が中継する（サーバープロセスが通常の OS ソケットを生成）。ホスト側の IP Forwarding、iptables による NAT 設定、追加 Capability は sstp-usernet のためには不要。
+4. 出口確認: 接続中に `curl.exe -4 https://api.ipify.org` を実行し、表示されるアドレスがサーバーホストのものであることを確認する（実測アドレス自体は記録しない）。
+5. 制約の確認: IPv6 はトンネル外の直接回線を経由し得ること。外部 ping は環境依存（Ping Socket 権限）であり、TCP/UDP 出口の成否とは独立であること。
+6. 復帰: 切断後 `Set-VpnConnection -Name "My SSTP VPN" -SplitTunneling $true` を実行して再接続すると、内部サブネットのみを通すスプリットトンネル運用に戻れる。
+
+スプリットトンネル（内部サブネットのみを VPN 経由）との用途の違いは、手順2の `$true` / `$false` の切り替えで表される。実機ではこの設定により IPv4 インターネット出口の利用が確認されている（自動試験での外部 TCP/UDP 検証とは別証跡。区別は `docs/releases/v0.1.0-alpha.1.md` の検証状況参照）。
