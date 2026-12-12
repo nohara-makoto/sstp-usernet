@@ -12,7 +12,8 @@
 - 残課題（未修正・成功扱いしない）: 並行 `cargo test` の `gateway_invalid_pkt` 作業ディレクトリ競合（直列ではPASS）も記録済み。
 - **Phase 7a-3c 着手済み（2026-12-12）**: clippy残件を修正（製品側は `src/usernet.rs` の同値lint修正2件＋既存様式の `too_many_arguments` 許可2件、残りはテスト側の同値修正）。`cargo clippy --locked --all-targets -- -D warnings` が default / fault-injection 両構成でクリーン化。影響範囲テスト（gateway系・keepalive・stability・usernet/tcp/udpフロー・oci_client）直列PASS。フレッシュリビルド SHA-256 `fc0980af…`。
 - 資源直接計測（アイドル）: serve単独で RSS 6,244 kB / threads 7 / FD 10（当該ホスト6コア構成。SIGINTで正常終了 exit=0）。スループット詳細計測・24h長時間運転は CI `soak.yml`（Self-hosted）および後続作業で実施する。
-- **次工程: Phase 7a-3c 続き（資源直接計測の詳細・長時間運転・TLS運用品質残修正）。** 以下は 2026-12-04〜05 の旧Handoff（履歴として保持）。
+- **Phase 7a-3c 続き（2026-12-13）**: ハーネス並行競合を修正（5ファイルへ一意ディレクトリ）し、既定並行の全回帰 host/musl 各325 PASS・clippy両構成クリーン・OCI run-all全フェーズPASS・musl SHA `fc0980af…` を再確認。スループット実測（外部TCP 0.027 MiB/s＝スクリプト方式律速、gateway内TCP 約0.83 MiB/s、外部UDP 973 datagrams/s・1.11 MiB/sで損失なし）。同時接続資源計測: 8セッションで RSS +279kB/件・FD +1/件、切断後はFDベースラインへ完全回収・IP再利用確認。TLS T31はコンテナ相当（Phase G `tls-reload-test.sh` 7/7 PASS、実K8sはBLOCKED）。24h Soakは `tests/soak-local.sh`（systemd-runで MemoryMax512M/CPUQuota25%/Nice19、150秒スモークPASS）を準備済み、24h実績は未取得。
+- **次工程: 24h Soak実績取得（`tests/soak-local.sh` 独立実行またはCI `soak.yml` Self-hosted）、Phase 5/6残（Windows実機BLOCKED）。** 以下は 2026-12-04〜05 の旧Handoff（履歴として保持）。
 
 ---
 # 【移行Handoff 2026-12-12】開発ホスト移行による緊急中断・10.4

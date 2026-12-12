@@ -54,7 +54,7 @@
 | T28 | 証明書のみ/鍵のみ/不一致/破損/消失/サイズ/期限/名前/途中 で旧世代維持 | **PASS**（R08c-2＋7a-3a） | `one_sided_and_missing_reloads_keep_old_then_recover`（cert/key 片側・鍵消失・不一致で旧維持→回復）、`invalid_reload_keeps_old_then_recovers`（破損鍵）。期限切れ/未有効・名前不一致・サイズ・鍵破損は `tls` 単体。 |
 | T29 | 同一mtime/サイズ変更, 上書き, rename, リンク切替, 重複監視なし | **PASS**（7a-3a） | `same_mtime_content_change_applies`（同一 mtime 内容変更を内容ハッシュで検出）、`rename_replacement_reload`、`symlink_switch_reload`（ローカル FS の Secret 相当リンク切替; 実 K8s は BLOCKED）、`no_change_cycles_no_regeneration`（変更なしで世代非増加）。 |
 | T30 | 有効組なし初回拒否, 期限切れで新規拒否, 更新後再接続, init/checkは監視非起動 | **PASS**（7a-3a） | `no_valid_pair_fails_initial_load`、`reload_keeps_old_on_expired_candidate`、`TlsGeneration::is_valid_at`（接続毎期限, serve が `is_valid_at` で新規拒否）、`reloader_ends_on_shutdown`。init/check-config は監視非起動（既存構造）。 |
-| T31 | scratch非root・全Cap剥奪・読取専用で外部PEM置換→新規接続反映 | BLOCKED | コンテナランタイムなし |
+| T31 | scratch非root・全Cap剥奪・読取専用で外部PEM置換→新規接続反映 | **PASS（コンテナ相当、2026-12-13）** / 実K8sはBLOCKED | `tests/oci/tls-reload-test.sh`（Phase G）7/7: 読取専用bind mountへ外部PEM置換→新規TLSが新証明書を使用・PID不変。実Kubernetes Secret伝播は未検証 |
 
 ## Phase 7a-3b-1 の判定
 
@@ -69,7 +69,8 @@
 
 ## 環境起因で恒常的に BLOCKED な項目
 
-- T13, T17（許可側）, T21, T26, T31：Windows実機・コンテナランタイム・Ping Socket許可環境が必要。
+- T21, T26：Windows実機が必要（BLOCKED）。T31の実Kubernetesクラスタ分もBLOCKED（コンテナ相当はPASS）。
+  なおT13/T17（許可側）は新環境（host `mail`、ping_group_range実効値で許可）でOCI Phase Fにより実Echo Replyを確認済み。
 - これらは「未検証」として記録し、依存しない作業（Phase 1〜5 のローカル試験）を継続する。
 - 未達の合格条件に依存する後続実装へは進まない（例：T13/T15 の実疎通を確認せずに外部ping完成を宣言しない）。
 

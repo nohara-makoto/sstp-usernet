@@ -241,3 +241,72 @@ two-client競合の再発なし、フレッシュリビルドでのsmoke/integra
 Kubernetes実クラスタ、init existingモードOCI、証明書ホットリロード長期OCI）。
 次工程は旧Handoff記載の Phase 7a-3c（資源直接計測・長時間運転・
 TLS運用品質残修正、上記clippy残件を含む）。
+
+---
+
+## Phase 7a-3c 実施記録（2026-12-13、新環境）
+
+前提作業（push・ハーネス修正）は別コミットで完了。以下はその後の実測。
+
+### テストハーネス並行競合の解消
+
+作業ディレクトリ名に一意性が無かった5ファイル
+（`gateway_invalid_pkt` / `idle_long` / `gateway_windows_syn` /
+`gateway_stress` / `stability`）へ確立済みパターン
+（`AtomicU64`カウンタ＋PID）を適用。修正後、既定並行度の
+`cargo test`（host / musl）で全スイートPASS（下記）。
+
+### 全回帰（clippy修正後・並行実行）
+
+| 項目 | 結果 |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo clippy --locked --all-targets -- -D warnings`（default / fault-injection） | 両構成 PASS |
+| `cargo test --locked`（既定並行、`CARGO_BUILD_JOBS=3`） | **325 passed / 0 failed** |
+| `cargo test --locked --target x86_64-unknown-linux-musl`（既定並行） | **325 passed / 0 failed** |
+| fault-injection（直列） | **9 passed** |
+| musl release 再ビルド | SHA-256 `fc0980afc16c37562f812b4038393a0020ad1b6cfd702fd8098fadd32339e809`（7,504,384 bytes、`readelf`でPT_INTERP/DT_NEEDEDなし、`ldd` statically linked、phase0 11/11・phase1 3/3） |
+| OCI `run-all.sh` 通し（再実行） | 全フェーズ exit=0（A15/B7/C13/D15/E7/F16） |
+
+### スループット測定（`tests/phase7_measure.rs`、ignored・手動実行）
+
+| 経路 | 方法 | 実測 |
+|---|---|---|
+| 外部TCP中継（VPN→OS echo） | 16 MiB、1,200Bセグメント×32窓、即時ACK | 621.9 s / **0.027 MiB/s**（再現性あり。スクリプトクライアントのACK往復・遅延が律速） |
+| ゲートウェイ内TCP（既存 `stability`） | 100 MiB bidirectional、512B ping-pong | 120.5 s / **約0.83 MiB/s** |
+| 外部UDP中継 | 2,000 datagrams×1,200B（50件バッチ） | 受信2,000/2,000、2.06 s / **973 datagrams/s・1.11 MiB/s**（損失なし） |
+
+注記: TCP値はスクリプトクライアント方式の測定であり、実Windowsクライアントの
+スループットを代表しない。バッファ最適化候補は `docs/PERFORMANCE_CANDIDATES.md` 参照。
+
+### 同時接続数別 資源計測（外部serve実プロセス、`hold_sessions`使用）
+
+musl静的バイナリのserveプロセスを `/proc` で直接計測（8ユーザー生成config）:
+
+| 状態 | VmRSS | Threads | FDs |
+|---|---:|---:|---:|
+| アイドル（接続なし） | 6,248 kB | 7 | 10 |
+| 8セッション接続中 | 8,480 kB（+2,232 kB ≒ +279 kB/セッション） | 7（不変） | 18（+8 = セッション毎1本の受付ソケット） |
+| 全切断後 | 7,832 kB（アロケータ保持分を含む） | 7 | **10（ベースラインへ完全回収）** |
+
+切断後の再接続では割当IP（alice .100 / user2 .101）が再利用され、
+SIGINTで正常終了（exit 0）を確認。FD・IP・セッションのリークなし。
+
+### TLS運用品質（T31コンテナ相当）
+
+`tests/oci/tls-reload-test.sh`（Phase G）を新設し実行: **7 PASS / 0 FAIL**。
+scratch・非root・全Cap剥奪・読取専用マウントのコンテナで、ホスト側から
+PEMペアを rename 置換すると再起動なしに新規TLS接続が新証明書（フィンガープリント一致）
+を使用し、コンテナPID不変を確認。初回実行では置換ファイルの所有者により
+新鍵が読めず旧世代が維持された（製品のfail-safeが正常動作）が、所有権を
+揃えた再実行でPASS。実Kubernetesクラスタは引き続きBLOCKED。
+T27〜T30はネイティブ試験でPASS済み（`docs/TEST_MATRIX.md` 参照）。
+
+### 24時間Soakの準備
+
+- 既存ci: `.github/workflows/soak.yml`（Self-hosted `sstp-soak`、4×360分ステップ、24h）
+- 新規ローカル版: `tests/soak-local.sh`。開発作業と独立に `nohup` で起動でき、
+  serveは `systemd-run --user`（MemoryMax=512M / CPUQuota=25% / Nice=19、フォールバック時はnice+nohup）で
+  メールサーバー共存ホストへの影響を抑える。150秒スモーク実行PASS
+  （5サイクル、TLS probe全成功、各サンプルでFD=10へ回帰・RSS安定、unit自動回収）。
+- 24時間の実績は未取得（PASSとしない）。実行手順はスクリプト冒頭参照。
