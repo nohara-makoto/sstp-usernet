@@ -9,7 +9,7 @@ use std::env;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
-use common::{handshake, open_external_tcp_sport, ppp, send_data, tcp_pkt};
+use common::{open_external_tcp_sport, ppp, send_data};
 use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket};
 use tokio::net::TcpListener;
 

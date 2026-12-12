@@ -128,12 +128,10 @@ pub async fn read_ppp(tls: &mut Client) -> (u16, Vec<u8>) {
         let (raw, ctl) = read_raw(tls).await;
         if ctl {
             // SSTP keepalive: respond to Echo Request and keep reading.
-            if let Ok((f, _)) = parse_frame(&raw) {
-                if let Frame::Control(c) = f {
-                    if c.msg_type == MessageType::EchoRequest {
-                        send_ctrl(tls, MessageType::EchoResponse, &[]).await;
-                        continue;
-                    }
+            if let Ok((Frame::Control(c), _)) = parse_frame(&raw) {
+                if c.msg_type == MessageType::EchoRequest {
+                    send_ctrl(tls, MessageType::EchoResponse, &[]).await;
+                    continue;
                 }
             }
             panic!("unexpected control packet in read_ppp");
@@ -210,12 +208,10 @@ pub async fn try_read_ppp(tls: &mut Client, secs: u64) -> Option<(u16, Vec<u8>)>
         };
         if ctl {
             // SSTP keepalive: respond to Echo Request and keep reading.
-            if let Ok((f, _)) = parse_frame(&raw) {
-                if let Frame::Control(c) = f {
-                    if c.msg_type == MessageType::EchoRequest {
-                        send_ctrl(tls, MessageType::EchoResponse, &[]).await;
-                        continue;
-                    }
+            if let Ok((Frame::Control(c), _)) = parse_frame(&raw) {
+                if c.msg_type == MessageType::EchoRequest {
+                    send_ctrl(tls, MessageType::EchoResponse, &[]).await;
+                    continue;
                 }
             }
             return None; // unexpected control packet

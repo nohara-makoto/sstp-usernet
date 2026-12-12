@@ -9,8 +9,10 @@
 - Rust 1.100.1 を rustup で導入（移行時未導入だった）。フレッシュリビルド musl バイナリ SHA-256 `23745b50…`（7,504,384 bytes、static-pie）。`deploy/stage/` の旧バイナリは現行ソースと不一致のため未使用。
 - OCI試験: 個別 A15/B7/C13/D15/E7/F16 = **73 PASS / 0 FAIL / 0 BLOCKED**。`run-all.sh` 通し実行も全フェーズ exit=0（旧環境で未完了だった項目を解消）。two-client は個別+通し+繰り返し3回+フレッシュバイナリで **6回連続PASS**、残存コンテナ/ネットワークなし。
 - 全回帰: fmt PASS / host `cargo test` 直列 **325 PASS** / musl直列 **325 PASS** / fault-injection **9 PASS** / phase0 11/11・phase1 3/3。
-- 残課題（未修正・成功扱いしない）: clippy `-D warnings` が `src/usernet.rs` の4件（Phase 6b由来）でFAIL。本作業は製品コード無変更方針のため未修正。並行 `cargo test` の `gateway_invalid_pkt` 作業ディレクトリ競合（直列ではPASS）も記録済み。
-- **次工程: Phase 7a-3c（資源直接計測・長時間運転・TLS運用品質残修正、clippy残件を含む）。** 以下は 2026-12-04〜05 の旧Handoff（履歴として保持）。
+- 残課題（未修正・成功扱いしない）: 並行 `cargo test` の `gateway_invalid_pkt` 作業ディレクトリ競合（直列ではPASS）も記録済み。
+- **Phase 7a-3c 着手済み（2026-12-12）**: clippy残件を修正（製品側は `src/usernet.rs` の同値lint修正2件＋既存様式の `too_many_arguments` 許可2件、残りはテスト側の同値修正）。`cargo clippy --locked --all-targets -- -D warnings` が default / fault-injection 両構成でクリーン化。影響範囲テスト（gateway系・keepalive・stability・usernet/tcp/udpフロー・oci_client）直列PASS。フレッシュリビルド SHA-256 `fc0980af…`。
+- 資源直接計測（アイドル）: serve単独で RSS 6,244 kB / threads 7 / FD 10（当該ホスト6コア構成。SIGINTで正常終了 exit=0）。スループット詳細計測・24h長時間運転は CI `soak.yml`（Self-hosted）および後続作業で実施する。
+- **次工程: Phase 7a-3c 続き（資源直接計測の詳細・長時間運転・TLS運用品質残修正）。** 以下は 2026-12-04〜05 の旧Handoff（履歴として保持）。
 
 ---
 # 【移行Handoff 2026-12-12】開発ホスト移行による緊急中断・10.4

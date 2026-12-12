@@ -86,13 +86,8 @@ async fn spawn_udp_echo() -> u16 {
     let port = s.local_addr().unwrap().port();
     tokio::spawn(async move {
         let mut buf = [0u8; 4096];
-        loop {
-            match s.recv_from(&mut buf).await {
-                Ok((n, from)) => {
-                    let _ = s.send_to(&buf[..n], from).await;
-                }
-                Err(_) => break,
-            }
+        while let Ok((n, from)) = s.recv_from(&mut buf).await {
+            let _ = s.send_to(&buf[..n], from).await;
         }
     });
     port
@@ -222,8 +217,8 @@ async fn tcp_bulk_100mib_bidirectional() {
     let mut recv: u64 = 0;
     let start = Instant::now();
     let mut buf = vec![0u8; CHUNK];
-    for i in 0..CHUNK {
-        buf[i] = (i.wrapping_mul(31) ^ 0x5A) as u8;
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(31) ^ 0x5A) as u8;
     }
     while sent < TARGET_BYTES {
         let this = CHUNK.min((TARGET_BYTES - sent) as usize);
@@ -262,7 +257,7 @@ async fn tcp_bulk_100mib_bidirectional() {
                 }
             }
         }
-        if sent % (CHUNK as u64 * 100) == 0 {
+        if sent.is_multiple_of(CHUNK as u64 * 100) {
             tracing::debug!("upload progress: sent={sent} recv={recv}");
         }
     }

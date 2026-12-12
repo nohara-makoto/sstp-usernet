@@ -9,7 +9,7 @@
 //! - `SSTP_OCI_ADDR`  e.g. `127.0.0.1:18443` (unset => BLOCKED(optional), return)
 //! - `SSTP_OCI_CA`    path to the test CA certificate (DER, `test-ca.crt`)
 //! - `SSTP_OCI_SCENARIO`  basic | auth-fail | two-client | external |
-//!                        external-denied | icmp
+//!   external-denied | icmp
 //! - `SSTP_OCI_EXT_IP`, `SSTP_OCI_EXT_TCP_PORT`, `SSTP_OCI_EXT_UDP_PORT`,
 //!   `SSTP_OCI_DNS_IP`    controlled echo targets (external scenario)
 //! - `SSTP_OCI_ICMP_TARGET`, `SSTP_OCI_ICMP_EXPECT` (reply|none) (icmp scenario)
@@ -104,6 +104,7 @@ fn parse_echo(pkt: &[u8]) -> (Ipv4Addr, Ipv4Addr, bool, u16, u16, Vec<u8>) {
 
 /// Send an ICMP Echo Request through the VPN and assert on the reply shape.
 /// `expect_reply` false asserts no (pseudo-)reply arrives.
+#[allow(clippy::too_many_arguments)]
 async fn ping_through(
     tls: &mut Client,
     src: Ipv4Addr,

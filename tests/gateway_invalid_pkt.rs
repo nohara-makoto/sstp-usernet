@@ -13,7 +13,7 @@ mod common;
 
 use std::net::Ipv4Addr;
 
-use common::{handshake, ppp, send_data, tcp_pkt};
+use common::{ppp, send_data, tcp_pkt};
 use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket};
 use tokio::net::TcpListener;
 

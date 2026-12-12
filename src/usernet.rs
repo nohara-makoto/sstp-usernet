@@ -155,7 +155,7 @@ fn parse_pkt_hdr(pkt: &[u8]) -> Option<PktHdr> {
             if let Ok(t) = TcpPacket::new_checked(ip.payload()) {
                 h.sport = t.src_port();
                 h.dport = t.dst_port();
-                h.tcp_off = t.header_len() as u8 * 4;
+                h.tcp_off = t.header_len() * 4;
                 h.flags = (t.syn() as u8)
                     | (t.ack() as u8) << 1
                     | (t.fin() as u8) << 2
@@ -475,7 +475,7 @@ pub fn spawn(
                                         // clean (sink_buf unset) by start_send, so
                                         // it is reused for the next packet.
                                         dropped += 1;
-                                        if dropped <= 5 || dropped % 60 == 0 {
+                                        if dropped <= 5 || dropped.is_multiple_of(60) {
                                             log_pkt_invalid(
                                                 "stack-inject", mtu2, pkt_len,
                                                 hdr.as_ref(), &e,
@@ -694,6 +694,7 @@ impl Usernet {
 
 // ------------------------------- TCP -------------------------------
 
+#[allow(clippy::too_many_arguments)]
 async fn tcp_relay(
     tcp: netstack_smoltcp::tcp::TcpListener,
     acl: Arc<Acl>,
@@ -910,6 +911,7 @@ fn gateway_udp_target(
     remote
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn udp_relay(
     udp: netstack_smoltcp::udp::UdpSocket,
     acl: Arc<Acl>,

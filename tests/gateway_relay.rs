@@ -126,14 +126,9 @@ async fn spawn_udp_echo() -> u16 {
     let port = s.local_addr().unwrap().port();
     tokio::spawn(async move {
         let mut b = [0u8; 512];
-        loop {
-            match s.recv_from(&mut b).await {
-                Ok((n, from)) => {
-                    if s.send_to(&b[..n], from).await.is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
+        while let Ok((n, from)) = s.recv_from(&mut b).await {
+            if s.send_to(&b[..n], from).await.is_err() {
+                break;
             }
         }
     });
@@ -259,7 +254,7 @@ async fn gateway_tcp_relay_bidirectional_and_half_close() {
         let ip = netstack_smoltcp::smoltcp::wire::Ipv4Packet::new_checked(&r).unwrap();
         if ip.next_header() == netstack_smoltcp::smoltcp::wire::IpProtocol::Tcp {
             let h = netstack_smoltcp::smoltcp::wire::TcpPacket::new_checked(ip.payload()).unwrap();
-            if h.payload().len() == payload.len() && &h.payload()[..] == &payload[..] {
+            if h.payload().len() == payload.len() && h.payload() == payload.as_slice() {
                 echoed = true;
                 break;
             }
@@ -331,7 +326,7 @@ async fn gateway_udp_relay_send_receive() {
         let ip = netstack_smoltcp::smoltcp::wire::Ipv4Packet::new_checked(&r).unwrap();
         if ip.next_header() == netstack_smoltcp::smoltcp::wire::IpProtocol::Udp {
             let u = netstack_smoltcp::smoltcp::wire::UdpPacket::new_checked(ip.payload()).unwrap();
-            if &u.payload()[..] == &payload[..] {
+            if u.payload() == payload.as_slice() {
                 echoed = true;
                 break;
             }
@@ -482,7 +477,7 @@ async fn gateway_service_absent_keeps_session() {
             if ip.next_header() == netstack_smoltcp::smoltcp::wire::IpProtocol::Tcp {
                 let h =
                     netstack_smoltcp::smoltcp::wire::TcpPacket::new_checked(ip.payload()).unwrap();
-                if &h.payload()[..] == b"x" {
+                if h.payload() == b"x".as_slice() {
                     echoed = true;
                     break;
                 }
@@ -600,7 +595,7 @@ async fn tcp_relay_echoes(
         let ip = netstack_smoltcp::smoltcp::wire::Ipv4Packet::new_checked(&r).unwrap();
         if ip.next_header() == netstack_smoltcp::smoltcp::wire::IpProtocol::Tcp {
             let h = netstack_smoltcp::smoltcp::wire::TcpPacket::new_checked(ip.payload()).unwrap();
-            if &h.payload()[..] == payload {
+            if h.payload() == payload {
                 return true;
             }
         }

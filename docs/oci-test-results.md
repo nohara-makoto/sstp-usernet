@@ -221,6 +221,11 @@ two-client競合の再発確認: 個別E、run-all通し、integration繰り返�
   `too_many_arguments`（697行 `tcp_relay` 9/7、913行 `udp_relay` 11/7）。
   Phase 6b gateway追加由来の既存lintであり、本作業では製品コード無変更の
   方針に従い未修正。Phase 7a-3c で対処する。
+  → **追記（2026-12-12、Phase 7a-3c着手時に修正済み）**: 製品側は同値修正
+  2件＋既存様式の許可2件、テスト側は同値のlint修正を実施し、両構成で
+  clippy クリーン化。影響範囲テスト直列PASS。フレッシュリビルド
+  SHA-256 `fc0980afc16c37562f812b4038393a0020ad1b6cfd702fd8098fadd32339e809`。
+  資源直接計測（アイドル）: RSS 6,244 kB / threads 7 / FD 10。
 - 既定並行度の `cargo test` では `tests/gateway_invalid_pkt.rs` が
   プロセスID由来の同一作業ディレクトリ競合で1件FAILする
   （`create dir: File exists`）。確立手順どおり直列実行ではPASS。

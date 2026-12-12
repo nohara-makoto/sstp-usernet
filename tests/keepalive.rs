@@ -136,7 +136,7 @@ async fn normal_ppp_data_resets_hello_timer() {
                 } else if let Ok((Frame::Data(d), _)) = parse_frame(&raw) {
                     if let Ok((proto, pl)) = p::split(&d) {
                         if proto == p::PROTO_LCP {
-                            if let Ok(l) = p::parse_lcp(&pl) {
+                            if let Ok(l) = p::parse_lcp(pl) {
                                 if l.code == p::LcpCode::EchoReply as u8 && l.id == 20 + i {
                                     replies += 1;
                                     break;
@@ -203,7 +203,7 @@ async fn data_while_awaiting_echo_prevents_timeout() {
             } else if let Ok((Frame::Data(d), _)) = parse_frame(&raw) {
                 if let Ok((proto, pl)) = p::split(&d) {
                     if proto == p::PROTO_LCP {
-                        if let Ok(l) = p::parse_lcp(&pl) {
+                        if let Ok(l) = p::parse_lcp(pl) {
                             if l.code == p::LcpCode::EchoReply as u8 && l.id == 50 {
                                 data_replies += 1;
                             }
@@ -303,7 +303,7 @@ async fn established_session_not_bounded_by_handshake_deadline() {
                     if let Ok((Frame::Data(d), _)) = parse_frame(&raw) {
                         if let Ok((proto, pl)) = p::split(&d) {
                             if proto == p::PROTO_LCP {
-                                if let Ok(l) = p::parse_lcp(&pl) {
+                                if let Ok(l) = p::parse_lcp(pl) {
                                     if l.code == p::LcpCode::EchoReply as u8 && l.id == 60 + i {
                                         replies += 1;
                                         break;
