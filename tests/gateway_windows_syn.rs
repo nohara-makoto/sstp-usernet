@@ -115,8 +115,11 @@ async fn setup_gateway(tcp_ports: &[u16]) -> (common::Env, sstp_usernet::serve::
     use sstp_usernet::init::{generate, CertMode, InitOptions};
     use sstp_usernet::serve;
     use sstp_usernet::tls::TlsStore;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
-    let dir = std::env::temp_dir().join(format!("sstp-winsyn-{}", std::process::id()));
+    static N: AtomicU64 = AtomicU64::new(0);
+    let id = N.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("sstp-winsyn-{}-{}", std::process::id(), id));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let info = generate(&InitOptions {
