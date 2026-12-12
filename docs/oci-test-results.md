@@ -139,3 +139,100 @@ bash tests/oci/run-all.sh
 #       integration-test / icmp-test
 # SSTP_BUILD=1 で再ビルド、OCI_PUBLISH_PORT / OCI_RESULTS_DIR で調整可
 ```
+
+---
+
+## 新環境での再実行（2026-12-12、host `mail` / Debian 13）
+
+移行先環境（`docs/oci-test-environment.md`「新環境」参照）で中断地点から
+再開した実測記録。製品コード `src/` は無変更。
+
+### 成果物識別子（新環境）
+
+| 項目 | 値 |
+|---|---|
+| Git commit | `28fb4a56158ea9c6cf3908136ac5f6a6dcdb2d63`（branch `handoff/oci-20261212`） |
+| フェーズ個別+run-allで使用したバイナリ | SHA-256 `e8096b4e60316321a000167f696a169ae54fde6736bb520bbaf3fe7311e2c176`（7,504,448 bytes。`src/` が `9348f5a` 以降無変更であり cargo fingerprint も現行ソースと一致） |
+| 現行ソースからのフレッシュリビルド | SHA-256 `23745b503c7f9634afbc1ad83e343ba6a7c9026645c2be8cd4c8b53af80a2477`（7,504,384 bytes、static-pie、PT_INTERP/DT_NEEDEDなし。差は埋め込みパス等のメタデータのみ） |
+| 製品イメージ（フレッシュ） | `localhost/sstp-usernet:test` ID `43798f1d71a14ed1abc4d90697057e44f76ca644a3b123b28f221fe8026d5e2a`、digest `sha256:cc591bd13af029a798ae93ef3cf96eb9a674e0e0aa869086542144f1264a48cc` |
+| 製品イメージ（run-all時） | ID `5f3c17ad42203eb0b6e06cceb1c913d719b2f28c9c7709ff58c3d0052c6c65f7`、digest `sha256:64ea3c40ff2717ac4c9645f2f2f9cde3bc327bcc89b7a8d294ca3b0617998e64`（migrate後も同一IDで利用可を確認） |
+| Alpine digest | `sha256:9a02d613f3a6d99870f9a9dd74a8cd2fe7cd1e61ff8d0b44381464e26b8b8d0d`（`latest`、再実行時に記録） |
+| python digest | `sha256:33739afe4a33b86553ae44e38e31b4b587186adadc77d8199a24207188f77a3b`（`3-alpine`） |
+| `deploy/stage/sstp-usernet` | SHA `c483569b…`、旧 `e7824f1` 由来で現行ソースと不一致。最終検証には未使用（フレッシュリビルドを使用） |
+
+静的リンク・非特権証跡（新環境）: PT_INTERPなし / DT_NEEDEDなし /
+`ldd` statically linked。製品コンテナ pid 1 は host `Uid/Gid 265531`
+（container 65532 のマップ先）、`CapPrm/CapEff/CapBnd 0000000000000000`、
+`NoNewPrivs: 1`、inspect `ReadonlyRootfs=true`。
+
+なお移行直後・subuid設定前の preflight は 3 PASS / 0 FAIL / 5 BLOCKED
+（イメージunpack時の `lchown: invalid argument`）であり、管理者が
+`makoto:200000:65536` を設定し `podman system migrate` を実施した後に
+解消した。旧環境のUID/GID・sysctl値は流用していない。
+
+### フェーズ別結果（新環境・個別実行）
+
+| Phase | スクリプト | PASS | FAIL | BLOCKED |
+|---|---|---:|---:|---:|
+| A | `preflight.sh` | 15 | 0 | 0 |
+| B | `build-image.sh` | 7 | 0 | 0 |
+| C | `smoke-test.sh` | 13 | 0 | 0 |
+| D | `network-test.sh` | 15 | 0 | 0 |
+| E | `integration-test.sh` | 7 | 0 | 0 |
+| F | `icmp-test.sh` | 16 | 0 | 0 |
+
+合計 **73 PASS / 0 FAIL / 0 BLOCKED**（旧環境の個別実行と同数）。
+
+- Phase B はUIDマッピング変更後も同一イメージIDで再ビルド・利用可能。
+  フレッシュリビルドバイナリでも 7/7 PASS、smoke 13/13、integration 7/7 を再確認。
+- Phase F では pasta / slirp4netns 両backend・許可範囲で実Echo Reply、
+  不許可範囲で permission denied を再確認（Alpine較正つき）。
+
+### run-all.sh 通し実行（新環境）
+
+`bash tests/oci/run-all.sh` を通しで完了: **全6フェーズ exit=0、OVERALL PASS**
+（旧環境で未完了だった最大の未検証事項を解消）。
+
+two-client競合の再発確認: 個別E、run-all通し、integration繰り返し3回、
+フレッシュバイナリでのintegration の計**6回連続で `oci_client/two-client` PASS**。
+旧環境初回通し時の1回FAIL（セッション登録前の送信競合）は再発せず、
+ハーネスの再送リトライ修正が有効であることを確認した。製品側の欠陥ではない。
+
+試験後の残存リソース: 製品コンテナ・試験ネットワークは全て除去され、
+既定ネットワーク `podman` のみが残存。ホストのsysctl・ルーティング・
+ファイアウォール・既存サービス（メールサーバー）は変更していない。
+
+### 全回帰試験・静的リンク検証（新環境）
+
+| 項目 | 結果 |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo test --locked`（`--test-threads=1`、`RUST_TEST_THREADS=1`） | **325 passed / 0 failed**（BLOCKED出力なし） |
+| `cargo test --locked --target x86_64-unknown-linux-musl`（直列） | **325 passed / 0 failed** |
+| `cargo test --features fault-injection --test fault_injection`（直列） | **9 passed / 0 failed** |
+| フレッシュ musl バイナリ `phase0-selftest` / `phase1-poc` | 11/11・3/3 PASS（ICMPv4ソケット生成も成功） |
+| 静的リンク（`readelf`/`file`/`ldd`） | PT_INTERPなし・DT_NEEDEDなし・static-pie |
+
+既知の残課題（OCI基盤の完成判定には影響しないが、成功扱いしない）:
+
+- `cargo clippy --locked --all-targets -- -D warnings`（default /
+  fault-injection共通に4件FAIL）: `src/usernet.rs` の
+  `unnecessary_cast`（158行）、`manual_is_multiple_of`（478行）、
+  `too_many_arguments`（697行 `tcp_relay` 9/7、913行 `udp_relay` 11/7）。
+  Phase 6b gateway追加由来の既存lintであり、本作業では製品コード無変更の
+  方針に従い未修正。Phase 7a-3c で対処する。
+- 既定並行度の `cargo test` では `tests/gateway_invalid_pkt.rs` が
+  プロセスID由来の同一作業ディレクトリ競合で1件FAILする
+  （`create dir: File exists`）。確立手順どおり直列実行ではPASS。
+  テストハーネス側の制約として記録する（製品欠陥ではない）。
+
+### 完成判定（新環境）
+
+rootless OCI試験基盤は完成と判定する: 個別73件PASS、run-all通し実行完了、
+two-client競合の再発なし、フレッシュリビルドでのsmoke/integration再確認、
+全回帰（host/musl各325件＋fault-injection 9件）PASS。
+
+未検証・BLOCKED・NOT RUN は従来どおり（Windows実機、OCI内sstpc+pppd、
+Kubernetes実クラスタ、init existingモードOCI、証明書ホットリロード長期OCI）。
+次工程は旧Handoff記載の Phase 7a-3c（資源直接計測・長時間運転・
+TLS運用品質残修正、上記clippy残件を含む）。

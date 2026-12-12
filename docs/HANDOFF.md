@@ -1,8 +1,21 @@
 ---
+# 【新環境再開完了 2026-12-12】OCI試験基盤完成・次はPhase 7a-3c
+
+> **この節が最新状態。以下は履歴として保持。**
+> 新環境（host `mail`, Debian 13, uid 1000, subuid `200000:65536`）で中断地点から再開し完了した。
+> 詳細は `docs/oci-test-results.md` の「新環境での再実行」節、`docs/oci-test-environment.md` の「新環境（現行）」節。
+
+- 管理者設定: `makoto:200000:65536`（subuid/subgid）+ `podman system migrate` 済み。旧環境のUID/GID・sysctlは流用していない（ホスト `ping_group_range` は当該ホスト実効値 `0 2147483647`、リグは変更しない）。本ホストはメールサーバーと共存し、ホスト側sysctl・ルーティング・ファイアウォール・既存サービスは無変更。sudo/rootful/追加Capabilityは未使用。
+- Rust 1.100.1 を rustup で導入（移行時未導入だった）。フレッシュリビルド musl バイナリ SHA-256 `23745b50…`（7,504,384 bytes、static-pie）。`deploy/stage/` の旧バイナリは現行ソースと不一致のため未使用。
+- OCI試験: 個別 A15/B7/C13/D15/E7/F16 = **73 PASS / 0 FAIL / 0 BLOCKED**。`run-all.sh` 通し実行も全フェーズ exit=0（旧環境で未完了だった項目を解消）。two-client は個別+通し+繰り返し3回+フレッシュバイナリで **6回連続PASS**、残存コンテナ/ネットワークなし。
+- 全回帰: fmt PASS / host `cargo test` 直列 **325 PASS** / musl直列 **325 PASS** / fault-injection **9 PASS** / phase0 11/11・phase1 3/3。
+- 残課題（未修正・成功扱いしない）: clippy `-D warnings` が `src/usernet.rs` の4件（Phase 6b由来）でFAIL。本作業は製品コード無変更方針のため未修正。並行 `cargo test` の `gateway_invalid_pkt` 作業ディレクトリ競合（直列ではPASS）も記録済み。
+- **次工程: Phase 7a-3c（資源直接計測・長時間運転・TLS運用品質残修正、clippy残件を含む）。** 以下は 2026-12-04〜05 の旧Handoff（履歴として保持）。
+
+---
 # 【移行Handoff 2026-12-12】開発ホスト移行による緊急中断・10.4
 
-> **この節が最新状態。以下は 2026-12-04〜05 の旧Handoff（履歴として保持）。**
-> 目的は実装完遂ではなく「別環境から安全に再開できる状態」を作ること。
+> 以下は移行時点の記録（履歴）。目的は実装完遂ではなく「別環境から安全に再開できる状態」を作ること。
 
 ## 概要
 

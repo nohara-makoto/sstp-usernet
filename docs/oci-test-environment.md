@@ -1,9 +1,33 @@
 # Rootless OCI test environment (sstp-usernet rig)
 
 - 記録日: 2026-12-12
+- 初版: 旧・低メモリVPS（Ubuntu 24.04、Podman 4.9.3）。下記「新環境（現行）」へ移行済み。
 - 対象: `tests/oci/` リグの前提環境とトポロジ。実測結果は `docs/oci-test-results.md`。
 
-## ホスト前提（管理者準備済み・実測一致）
+## 新環境（現行、2026-12-12 実測）
+
+| 項目 | 値（実測） |
+|---|---|
+| ホスト | `mail`, Debian GNU/Linux 13 (trixie), kernel `6.12.121+deb13-amd64`, x86_64 |
+| CPU / RAM / Swap | 6コア / 約10 GiB / 511 MiB。ディスク 100 GiB（空き約70 GiB） |
+| 実行ユーザー | `makoto` 1000:1000 |
+| Podman | 5.4.2, rootless=true, crun 1.21, cgroup v2, netavark |
+| Storage | overlay |
+| subuid/subgid | `makoto:200000:65536`（管理者が当該環境向けに設定し `podman system migrate` 実施済み。旧環境の `231072` / UID `1002` は流用していない。`dnsmasq:100000:65536` と競合しない範囲） |
+| pasta / slirp4netns | 導入済み（`/usr/bin/pasta`, `/usr/bin/slirp4netns`） |
+| ホスト `ping_group_range` | `0 2147483647`（当該ホストの実効値。リグは変更しない） |
+| Rust | 1.100.1（rustupで当該環境へ導入。`rust-toolchain.toml` 固定値、muslターゲット導入済み） |
+
+rootless UID マッピング: container uid 65532 は host uid
+`200000 + (65532-1) = 265531`。製品コンテナ pid 1 の `/proc/<pid>/status` 上
+`Uid: 265531 …`、`CapPrm/CapEff/CapBnd=0`、`NoNewPrivs: 1`、`ReadonlyRootfs=true` を確認済み。
+
+このホストは既存のメールサーバーと共存している。リグはホストの sysctl・
+ルーティング・ファイアウォール・既存サービスを変更せず、ICMP試験の
+`ping_group_range` はコンテナ netns 内のみに設定する。sudo・rootful Podman・
+追加Capabilityは使用しない。
+
+## ホスト前提（旧環境の記録・履歴として保持）
 
 | 項目 | 値（実測） |
 |---|---|
