@@ -1,3 +1,60 @@
+---
+# 【移行Handoff 2026-12-12】開発ホスト移行による緊急中断・10.4
+
+> **この節が最新状態。以下は 2026-12-04〜05 の旧Handoff（履歴として保持）。**
+> 目的は実装完遂ではなく「別環境から安全に再開できる状態」を作ること。
+
+## 概要
+
+- 作業目的: rootless OCI（Podman）試験基盤の開発・検証（`tests/oci/`）と結果記録。
+- 開発開始時 commit: `9348f5abdf794b02b664676a071fb62349440d9b`（= 中断時点 HEAD、master と同期、追跡ファイルに変更なし）。
+- 中断理由: 現開発ホスト（RAM 約1GiB / Swap 2GiB）がメモリ不足でアボート頻発。移行指示により実装・ビルド・試験を即時中断。なお作業中ホストが再起動した痕跡あり（`uptime` 4分を確認、後述 ping_group_range の相違と整合）。
+- 中断時対応: 残存していた前セッションの `cargo fmt --check` および実行中 `tests/oci/run-all.sh` ツリーを終了し、本作業生成の試験専用コンテナ `sstp-oci-*` を全て除去済み（`podman system prune` 等は未使用、既存イメージ/ボリューム/ネットワークへ干渉なし）。sysctl・ファイアウォール・ルーティングも変更していない。
+
+## 実装状況
+
+- 製品コード `src/` は**無変更**。未コミット作業は全て未追跡の新規ファイルのみ:
+  - `tests/oci/`（`lib.sh`, `preflight.sh`, `build-image.sh`, `smoke-test.sh`, `network-test.sh`, `icmp-test.sh`, `integration-test.sh`, `run-all.sh`, `echo_server.py`, `net_client.py`, `README.md`）— rootless Podman 上のフェーズ別試験リグ。
+  - `tests/oci_client.rs` — コンテナ内製品に対する Rust スクリプトクライアント（VPN経由 TCP/UDP/DNS、2端末間通信、ACL）。
+  - `docs/oci-test-environment.md` / `docs/oci-test-results.md` — 環境前提とフェーズ別結果（詳細は各文書）。
+  - `test.sh` — 旧・別VPS移行プロンプトメモ（秘密情報なし）。そのまま保存。
+- 既知の不具合: `run-all.sh` 通し実行の初回に `integration/two-client` が1回失敗（セッション登録前の送信競合をハーネス再送リトライで解消、製品欠陥ではないと記録）。修正後の通し実行は未完了（下記）。
+- 仕様上の未確定事項は従来どおり `AGENTS.md` §14。新環境では Phase 7a-3c から再開（旧Handoff参照）。
+
+## 試験状況（本セッションでは再実行していない＝PASSとしない）
+
+- 個別フェーズ A〜F は **PASS 73 / FAIL 0 / BLOCKED 0** と `docs/oci-test-results.md` に前セッションが記録（preflight 15, build-image 7, smoke 13, network 15, integration 7, icmp 16）。
+- `bash tests/oci/run-all.sh` の通し実行: **ABORTED / NOT RUN（完了まで未実行）**。初回は上記 two-client の1回FAIL後ハーネス修正済みと言記録はあるが、修正後の最終結果は記録されず、実行中だった再実行を移行指示で停止した。したがって通し実行の PASS は主張しない。
+- NOT RUN/BLOCKED: `sstpc`+`pppd` OCI内（TUN/特権が必要）、Windows実機、Kubernetes実クラスタ、init existingモード（OCI）、証明書ホットリロード長期（OCI）。詳細は `docs/oci-test-results.md` 末尾表。
+- 全体回帰（`cargo test` 等）・musl再ビルドは本移行作業では未実行（NOT RUN）。
+- アボート状況: ホストRAM約1GiBで作業中アボートが頻発し、ホスト再起動（uptime 4分を観測）も発生。残存 `cargo fmt`（D状態）を見つけて終了させた。
+
+## OCI環境情報（旧ホスト実測。数値は自動適用しないこと）
+
+- Podman 4.9.3（rootless=true、NetworkBackend=netavark）、OCIランタイム crun 1.14.1（runcなし）。
+- pasta / slirp4netns 導入済み（slirp4netns 1.2.1 と記録）。
+- UID/GID: 実行ユーザー `makoto` 1002:1002（旧ホスト固有。新環境のUIDが異なることは前提としてよい）。subuid/subgid `231072:65536`、container 65532 → host 296603。
+- Capability剥奪確認済み: `--cap-drop=ALL`、pid1 の CapPrm/CapEff/CapBnd=0、NoNewPrivs=1、ReadonlyRootfs=true。
+- ICMP: 両backend（pasta/slirp4netns）で許可range時に Ping Socket生成＋実Echo Reply、不許可時に permission denied を確認（Phase A/F、詳細は結果文書の行列参照）。
+- ホスト `net.ipv4.ping_group_range`: 本日 earlier には `1002 1002`（一時設定）だったが、再起動後の移行作業時実測は **`1 0`** であった。**1002 は旧ホストのUIDであり、新環境へ固定値として自動適用してはならない。** 新環境では管理者がその環境の実行UIDに合わせて設定し、リグは読戻し値と実際のソケット成否で判定する（`tests/oci/lib.sh` 参照）。
+- イメージ（Git外・ローカルのみ、新環境では再生成）: `localhost/sstp-usernet:test` ID `cfe1e4ae…`、`alpine:latest`、`python:3-alpine` は浮動タグ（記録digestと現物IDに差異が出得る。再実行時はdigestを記録し、固定を推奨）。
+- 生成・起動手順と再実行: `bash tests/oci/run-all.sh`（個別: `tests/oci/{preflight,build-image,smoke-test,network-test,integration-test,icmp-test}.sh`、`SSTP_BUILD=1` で再ビルド）。設定ディレクトリの渡し方・権限モデル（`podman unshare chown`）は `docs/oci-test-environment.md` 必読。
+
+## Git外で移行が必要なもの
+
+- `deploy/stage/`（静的バイナリ 7,475,552 bytes、SHA-256 `c483569b09a852a6cf067fb8d6128b6dc0e2601e5ae2a4c4ad9c1f81f9a162c5`、BUILD-INFO は旧commit `e7824f1` 時点のビルド）— **Gitには含めていない**（大容量ビルド成果物）。必要なら別手段で移送するか新環境で再ビルドする。
+- `target/`（約3GiB）— Git外。再ビルド可能、移行不要。
+- Podmanイメージ・試験用一時設定はリグが実行時に生成するため移行不要。証跡として必要な結果は `docs/oci-test-results.md` に記録され、このブランチに含まれる。
+
+## 次の環境での再開手順（優先順）
+
+1. `git fetch origin && git checkout handoff/oci-20261212` し、本節と `docs/oci-test-environment.md`、`docs/oci-test-results.md`、`AGENTS.md`、`docs/PROGRESS.md`、`docs/TEST_MATRIX.md` を読む。master (`9348f5a`) には製品コードの未コミット変更はないため、やり直しは不要。
+2. 新環境を調査する（RAM/CPU、Podman rootless 可否、crun、pasta/slirp4netns、`ping_group_range` の実効値）。ping_group_range は新UIDに合わせ管理者が設定し、1002 をコピーしない。
+3. 低メモリ前提で順次実行する: `bash tests/oci/preflight.sh` → `build-image.sh` → 個別フェーズ → 最後に `bash tests/oci/run-all.sh` を通しで完了させ、結果を `docs/oci-test-results.md` に確定記録する（現在は通し未完了が最大の未検証事項）。
+4. OCI試験が確定したら、旧Handoff の Phase 7a-3c（資源直接計測・長時間運転・TLS運用品質残修正）へ戻る。全回帰・musl完全静的ビルドは低メモリ環境では GitHub Actions への移管を検討（`test.sh` メモ参照）し、試験要件・安全性は弱めない。
+
+---
+
 # sstp-usernet — 開発引き継ぎ文書 (HANDOFF)
 
 - 作成: 2026-12-04（第1開発セッション終了時）
