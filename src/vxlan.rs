@@ -612,7 +612,9 @@ impl VxlanUplink {
         )
         .await
         {
-            Ok(Ok(_)) => {}
+            Ok(Ok(n)) => {
+                tracing::debug!(sid, bytes = n, "vxlan frame sent to peer");
+            }
             Ok(Err(e)) => return Err(format!("vxlan send: {e}")),
             Err(_) => return Err("vxlan send timeout".into()),
         }
@@ -673,6 +675,7 @@ impl VxlanUplink {
     }
 
     async fn handle_frame(&self, frame: &[u8], from: SocketAddr) {
+        tracing::debug!(from = %from, len = frame.len(), "vxlan frame received");
         // Fixed peer only: source IP must be the configured VTEP
         // (source port is not assumed fixed, RFC 7348).
         if from.ip() != self.cfg.peer.ip() {
