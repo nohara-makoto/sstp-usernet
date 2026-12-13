@@ -18,6 +18,7 @@
 - **master統合前レビュー完了（最終HEAD回帰全PASS）**: 差分は製品lint4行＋試験/文書のみ、秘密・生成物混入なし、NODELAY残存なし、AGENDA/AGENTS不変。統合可否は条件付き可（`test.sh` の扱いと「24h証跡なし」を承認者が判断）とし、**統合操作は未実施（承認待ち）**。
 - **master統合完了（2026-12-13）**: 統合前 master `9348f5a` → `handoff/oci-20261212` `a4d4548` をfast-forward統合しpush済み（両ブランチ一致）。統合前整理として移行メモ `test.sh` を削除（参照なし・内容は本書等へ移管済み）。統合後masterで最終回帰を実施し全PASS（host/musl各325、fault-injection 9、OCI run-all、Phase G/H）。
 - **24h Soak再実施中（run2）**: 統合後master `a4d4548` から生成したバイナリ（SHA-256 `f3f12f94…`、musl release、別ターゲットでビルド）を使用。証跡はディスク側 `/home/makoto/sstp-soak-results/run2/`、開始時空き容量約52.8GBを記録しサンプル毎に監視。**完了判定は24時間経過後に最終集計（`tests/soak_aggregate.py --archive`）で行う。** 前回12時間01分の中止証跡は `/home/makoto/soak-archive/20261213023905/` に保全（上書きしていない）。
+- **Phase 7a-3cクローズ承認（2026-12-13）**: master `f0f3762` を開発基準として確定。Soak対象 `a4d4548` との差分は文書のみ（`docs/HANDOFF.md`・`docs/oci-test-results.md`、製品コード差分なし）であることを確認済み。Soak run2は実行中のため判定保留（完了後に最終集計を報告する）。前回12時間01分の証跡は `/home/makoto/soak-archive/20261213023905/` に独立した部分試験結果として維持する。未追跡の `deploy/stage/` は統合対象外として残置する。v0.1の正式完成宣言・リリースタグは行わない。未検証事項（Windows実機、独立クライアントiperf3、K8s実クラスタ、pasta/slirp固有性能、Soak完遂）は引き続き維持する。
 - **次工程: Soak run2完了後の最終集計、独立クライアント環境でのiperf3実測、Phase 5/6残（Windows実機BLOCKED）。** 以下は 2026-12-04〜05 の旧Handoff（履歴として保持）。
 
 ---
