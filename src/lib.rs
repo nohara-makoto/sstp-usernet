@@ -63,3 +63,6 @@ pub mod acl;
 
 /// Per-session user-mode NAT (Phase 4b, AGENTS.md §6.3).
 pub mod usernet;
+
+/// Cyrus SASL saslauthd delegation client (Phase 9, AGENTS.md §15.2).
+pub mod saslauthd;
