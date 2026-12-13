@@ -51,6 +51,41 @@ jobs:
       - name: musl check (static link surface)
         if: always()
         run: cargo check --locked --all-targets --target x86_64-unknown-linux-musl
+      - name: debug-plaintext refused in release build (T37)
+        if: always()
+        run: cargo test --locked --release --features insecure-debug-pap --lib auth_mode_defaults_and_validation
+
+  short-soak:
+    name: short soak 240s (not the 24h soak)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup show
+          rustup target add x86_64-unknown-linux-musl
+      - name: Build musl release binary
+        run: cargo build --locked --release --target x86_64-unknown-linux-musl
+      - name: Short soak run (240s)
+        env:
+          SSTP_BIN: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/release/sstp-usernet
+          SOAK_RESULTS_DIR: ${{ runner.temp }}/soak-short
+          TMPDIR: ${{ runner.temp }}/soak-tmp
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          set -e
+          mkdir -p "$TMPDIR" "$SOAK_RESULTS_DIR"
+          bash tests/soak-local.sh 240
+          echo "--- evidence ---"
+          cat "$SOAK_RESULTS_DIR/evidence.log"
+          if grep -q 'FAIL' "$SOAK_RESULTS_DIR/evidence.log"; then
+            echo "short soak recorded failures"
+            exit 1
+          fi
+          grep -q 'SUMMARY' "$SOAK_RESULTS_DIR/evidence.log"
 
   real-saslauthd:
     name: real saslauthd interop
