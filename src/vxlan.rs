@@ -718,13 +718,22 @@ impl VxlanUplink {
         let payload = &parsed.payload[..];
         let ip = match Ipv4Packet::new_checked(payload) {
             Ok(ip) => ip,
-            Err(_) => return,
+            Err(_) => {
+                tracing::debug!("vxlan drop: inner ipv4 parse");
+                return;
+            }
         };
         if !ip.verify_checksum() {
+            tracing::debug!("vxlan drop: inner ipv4 checksum");
             return;
         }
         let total_len = ip.total_len() as usize;
         if total_len < 20 || total_len > payload.len() {
+            tracing::debug!(
+                total_len,
+                payload_len = payload.len(),
+                "vxlan drop: inner total_len"
+            );
             return;
         }
         if total_len > inner_mtu(self.cfg.underlay_mtu) {
@@ -743,6 +752,7 @@ impl VxlanUplink {
         let src = ip.src_addr();
         let dst = ip.dst_addr();
         if src == dst || self.router.is_in_subnet(src) {
+            tracing::debug!(src = %src, "vxlan drop: subnet spoof");
             return; // VPN-subnet spoof from the underlay: drop
         }
         if !self.cfg.routes.iter().any(|r| in_cidr(src, *r)) {
@@ -753,12 +763,16 @@ impl VxlanUplink {
             return; // deny/special-address policy applies to return flows too
         }
         let Some(dst_sid) = self.router.lookup_sid(dst) else {
+            tracing::debug!(dst = %dst, "vxlan drop: no session for dst");
             return; // unassigned / reserved / not a VPN endpoint
         };
         // Flow / ingress admission (typed keys; ICMP direction-correct).
         let parts = match flow_key_of(payload, true) {
             Ok(v) => v,
-            Err(_) => return,
+            Err(e) => {
+                tracing::debug!(error = %e, "vxlan drop: flow parse");
+                return;
+            }
         };
         let (key_in, is_reply, syn, ack, fin, rst) = (
             parts.key,
@@ -812,7 +826,10 @@ impl VxlanUplink {
                             }
                         }
                     }
-                    Err(_) => return,
+                    Err(e) => {
+                        tracing::debug!(error = %e, "vxlan drop: tcp inbound transition");
+                        return;
+                    }
                 }
             } else if is_icmp_reply {
                 // Echo Reply: only against an existing VPN-initiated flow.
@@ -877,7 +894,11 @@ impl VxlanUplink {
             p.set_checksum(0);
             p.fill_checksum();
         }
-        if self.router.deliver_to_session(dst_sid, dst, &out).is_ok() && remove_flow {
+        let delivered = self.router.deliver_to_session(dst_sid, dst, &out);
+        if let Err(e) = &delivered {
+            tracing::debug!(sid = dst_sid, error = %e, "vxlan drop: deliver failed");
+        }
+        if delivered.is_ok() && remove_flow {
             let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
             flows.remove(&outbound_key);
         }
