@@ -272,7 +272,7 @@ async fn outbound_flow_cap_enforced() {
         let counter = counter.clone();
         tokio::spawn(async move {
             let mut b = [0u8; 2048];
-            while let Ok(_) = peer.recv_from(&mut b).await {
+            while peer.recv_from(&mut b).await.is_ok() {
                 counter.fetch_add(1, Ordering::SeqCst);
             }
         });
