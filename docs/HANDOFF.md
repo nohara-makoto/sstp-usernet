@@ -1,10 +1,13 @@
 ---
 # 【feature/pap-saslauthd-vxlan 進行中】Phase 8/9/10実装、外部CI feature-check全PASS
 
-> 追記（2026-12-14）: 外部CI feature-check run `49128076330`（HEAD `171bcea`）は
-> fmt・clippy3構成・lib単体・PAP/saslauthd統合・VXLAN統合・musl check の全ステップPASS。
-> メインCI（ci.yml）dispatch run `49128480910`（HEAD `171bcea`）も全7ジョブPASS
-> （rustfmt/clippy/host tests 42m/musl tests 41m/fault-injection/release musl静的検証/container TLS）。
+> 追記（2026-12-14）: 外部CI feature-check run `49158609615`（HEAD `9da71be`）は
+> fmt・clippy3構成・lib単体・PAP/saslauthdモック統合・VXLAN統合（モックVTEP）・musl check に加え、
+> **実LinuxカーネルVXLAN VTEP相互運用（peer netns上のvxlanデバイス＋ブリッジ、UDP/TCP実通信）もPASS**。
+> 実saslauthd相互運用はランナーイメージ（Ubuntu 26.04）にパッケージが無く**BLOCKED**
+> （ジョブはBLOCKED明示で成功扱い。ワイヤ/peer UIDはモックで検証済み）。
+> レビューP1〜P5対応済み（VXLAN受信検証・ACL徹底・セッション厳密配送・TCP状態機械・型別ICMPキー・
+> ライフサイクル・PAP再送のMAC照合と各フェーズ処理・秘密RAII化）。
 > ローカルビルドはSoak完了まで引き続き行わない（完了後に同一コマンド群でローカル再確認する）。
 > 既知の仕様相違: 現行Crypto Binding実装はSHA-256のみ対応でありSHA-1互換処理は存在しない
 > （AGENTS.md §15.1.1の「既存のSHA-1互換処理」との相違として記録する。SHA-256の既存動作を維持し、
@@ -74,14 +77,31 @@ cargo build --locked --release --target x86_64-unknown-linux-musl   # 静的リ�
 # 合格後: OCI run-all + G/H
 ```
 
+## 試験ステータス（T32〜T45）
+
+| ID | 状態 | 根拠 |
+|---|---|---|
+| T32 PAPフレーム/交渉 | PASS | ppp単体＋pap_auth統合（CI） |
+| T33 ゼロHLAK/CB | PASS | pap_auth（正しいMACでIPCP到達）＋既存CHAP回帰（メインCI） |
+| T34 Argon2id/PHC | PASS | auth単体（往復・誤パスワード・プロファイル拒否）＋users検証 |
+| T35 CLI/init | PARTIAL | 既存NT経路のPTY試験は維持。PAP/Argon2idのPTY経路は未追加 |
+| T36 並列制限 | PARTIAL | permit保持は構造で担保。実測タイミング試験は未追加 |
+| T37 平文デバッグ隔離 | PARTIAL | 設定ゲート（feature+debug_assertions+loopback）の単体試験。release拒否の実バイナリ確認は未実施 |
+| T38 saslauthd wire/peer | PASS（モック） | saslauthd_mock（OK/NO/UID不一致で無送信/欠落） |
+| T39 実saslauthd相互運用 | BLOCKED | ランナーイメージにパッケージなし（手順はfeature-checkジョブに記録） |
+| T40 VXLAN codec | PASS | vxlan単体（既知フレーム・拒否系・ARP） |
+| T41 VXLAN実通信 | PASS | モックVTEP統合＋実カーネルVTEP（UDP/TCP、CI real-vxlan） |
+| T42 VXLAN ACL/フロー | PARTIAL | ingress既定拒否・明示許可・deny優先・フロー上限/期限は実装済み。外部新規着信の実通信試験は限定的 |
+| T43 musl/scratch | PARTIAL | musl check＋メインCIのcontainer TLSジョブ。PAP/VXLANのOCI実通信は未実施 |
+| T44 Windows実機 | BLOCKED | 実機なし |
+| T45 長時間/追加機能Soak | BLOCKED | 旧Soak run2実行中（新機能の証跡には流用しない）。実クラスタ・物理VTEP・独立性能は未検証 |
+
 ## 未解決事項
 
-- Cargo.lock未更新（argon2依存）。初回ビルドで解決し、差分をレビューすること。
-- 上記API仮定1〜4の未検証（コンパイル未実施）。
-- Phase 9b: 実saslauthd相互運用・OCI共有ソケット・backend_authorized実証（環境BLOCKED）。
-- Phase 10b/10c: VXLAN UDPトランスポート・双方向ACL/フローテーブル・Router統合・Linux対向VTEP試験（未実装）。
-- Phase 11: Windows実機・独立iperf3・K8s実クラスタ・物理VTEP・長時間試験（未検証）。
-- T35〜T45の自動試験のうち上記以外の項目（CLI PTYのPAP/Argon2id経路、平文モードのrelease拒否の実行確認、並列上限の実測等）は初回ビルド後に追加・実行する。
+- Phase 9b: 実saslauthd相互運用（パッケージのある環境が必要）とOCI共有ソケット実証。
+- Phase 10c残: 実Linux VTEPはCIで検証済み。物理スイッチ/実クラスタでの検証は未実施。
+- Phase 11: Windows実機・独立iperf3・K8s実クラスタ・長時間試験（未検証）。
+- T35/T36/T37/T42/T43のPARTIAL項目（PTYのPAP経路、並列上限の実測、release拒否の実バイナリ確認、ingress実通信、OCIでのPAP/VXLAN実通信）。
 
 ---
 # 【新環境再開完了 2026-12-12】OCI試験基盤完成・次はPhase 7a-3c

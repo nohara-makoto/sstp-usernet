@@ -1041,7 +1041,7 @@ overflow-checks = true
 
 RFC 1334 §2 とRFC 1661に従いLCP Authentication-ProtocolとしてPAPを交渉し、Authenticate-Request/Ack/Nak、Identifier、16-bit Length、Peer-ID-Length/Passwd-Length（各1 octet、最大255 octets）、宣言長外のPPP padding、重複/再送/切断/再交渉/タイムアウトを検証する。LCP未確立、未交渉のPAP、異常順序、認証拒否は成功扱いしない。PAPはサーバー自身が終端する有効なTLS内に限定。パスワードはバイト列として扱い、初期CLIとの共通入力はUTF-8の1〜255バイト（NUL拒否、空白保持、正規化/切詰め/非可逆変換禁止）。PAP非ASCIIのWindows相互運用性は別途実測し、未検証なら明記。MS-CHAPv2の既存入力制限は変更しない。
 
-PAPの認証成功後に限り、PPP認証鍵を生成しない方式としてMS-SSTP規定のHLAK 32オクテットの0x00を使う。これは認証省略ではない。SHA-256優先、既存のSHA-1互換処理、Nonce、接続が実際に使用したTLS証明書ハッシュ、Compound MACを同じ検証経路で検証する。MS-CHAPv2の鍵導出失敗時にゼロHLAKへフォールバックしない。PAPのゼロHLAKは秘密鍵による認証結合と同等ではなく、資格情報の通信保護は正しいTLSと信頼境界に依存する。
+PAPの認証成功後に限り、PPP認証鍵を生成しない方式としてMS-SSTP規定のHLAK 32オクテットの0x00を使う。これは認証省略ではない。既存実装のCrypto BindingはSHA-256のみ対応である（SHA-1互換処理は存在しない。2026-12-13訂正: 従来の「既存のSHA-1互換処理」との前提は誤り）。SHA-1互換の追加は優先せず、Windows実機との相互運用に必要と判明した場合に別途判断する。Nonce、接続が実際に使用したTLS証明書ハッシュ、Compound MACを同じ検証経路で検証する。MS-CHAPv2の鍵導出失敗時にゼロHLAKへフォールバックしない。PAPのゼロHLAKは秘密鍵による認証結合と同等ではなく、資格情報の通信保護は正しいTLSと信頼境界に依存する。
 
 既存の network_ready = authenticated && crypto_binding_verified && lcp_opened && ipcp_opened && unique_ip_reserved && !closing を変更しない。非同期認証はセッションID/世代に紐付け、切断・期限切れ・LCP再交渉後の遅延成功では認証を復活させない。重複要求中の並行検証は禁止。RFCの再送（Identifier変更を含む）では同一交換の同一資格情報に限り結果を再利用し、外部認証やOTP消費を二重に行わない。必要な照合にはセッションごとのランダム鍵を持つ既存HMACの短命な照合値を利用し、平文を再送用に保持しない。異なる要求は拒否/新しい正規の認証交換として処理し、既存結果で成功させない。認証終了・再交渉・切断で照合状態を破棄する。ログ、エラー、PPP応答に秘密を含めない。
 
