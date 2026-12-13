@@ -866,12 +866,11 @@ impl VxlanUplink {
                 );
             } else {
                 // UDP (or ICMP request matching an existing flow).
-                let has_flow = flows.contains_key(&outbound_key);
-                tracing::debug!(?outbound_key, has_flow, "vxlan udp admission");
-                &&flows
+                let has_flow = flows
                     .get(&outbound_key)
                     .map(|e| e.sid == dst_sid && e.expires > now)
                     .unwrap_or(false);
+                tracing::debug!(?outbound_key, has_flow, "vxlan udp admission");
                 if !has_flow {
                     if !self.ingress_allowed(&outbound_key, src, dst)
                         || !self.acl.is_external_allowed(src)
