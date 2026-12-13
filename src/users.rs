@@ -74,6 +74,12 @@ impl UsersFile {
         let mut used_ips: BTreeMap<Ipv4Addr, String> = BTreeMap::new();
         for (name, user) in &self.users {
             validate_username(name).map_err(|e| format!("user '{name}': {e}"))?;
+            // In saslauthd mode every local identity is also an external ID,
+            // so the stricter canonical lowercase rule applies to metadata too.
+            if cfg.auth_mode == AuthMode::PapSaslauthd {
+                crate::auth::validate_canonical_external_id(name)
+                    .map_err(|e| format!("user '{name}': {e}"))?;
+            }
             validate_credential_fields(user, cfg.auth_mode)
                 .map_err(|e| format!("user '{name}': {e}"))?;
             if let Some(ip) = &user.ip {

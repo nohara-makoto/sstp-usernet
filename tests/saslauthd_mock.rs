@@ -82,18 +82,37 @@ async fn mock_ok_and_no() {
 
 #[tokio::test]
 async fn peer_uid_mismatch_fails_closed() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
     let path = mock_path("uid");
-    // Server accepts but the client must reject on peer UID before sending.
+    // Server accepts but the client must reject on peer UID before sending:
+    // assert the server received zero credential bytes.
+    let received = Arc::new(AtomicUsize::new(0));
+    let received2 = received.clone();
     let listener = UnixListener::bind(&path).unwrap();
-    std::thread::spawn(move || {
+    let server = std::thread::spawn(move || {
         let Ok((mut conn, _)) = listener.accept() else {
             return;
         };
+        let _ = conn.set_read_timeout(Some(std::time::Duration::from_secs(3)));
         let mut buf = [0u8; 64];
-        let _ = conn.read(&mut buf);
+        loop {
+            match conn.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    received2.fetch_add(n, Ordering::SeqCst);
+                }
+            }
+        }
     });
     let c = client(&path, current_uid().wrapping_add(1));
     assert!(c.authenticate("alice", b"clientPass").await.is_err());
+    let _ = server.join();
+    assert_eq!(
+        received.load(Ordering::SeqCst),
+        0,
+        "no credential bytes may be sent to a mismatched peer uid"
+    );
     let _ = std::fs::remove_file(&path);
 }
 

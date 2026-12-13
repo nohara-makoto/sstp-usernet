@@ -79,24 +79,35 @@ pub fn parse_response(payload: &[u8]) -> Result<bool, String> {
     }
 }
 
-/// Verify the connected peer's UID using socket2's credentials API on a
-/// cloned std socket (no unsafe code in this crate). Called immediately
-/// after connect, before any credential bytes are sent.
+/// Verify the connected peer's UID via Tokio's safe `peer_cred()` API.
+/// Called immediately after connect, before any credential bytes are sent.
 fn check_peer_uid(stream: &UnixStream, expected: u32) -> Result<(), String> {
-    let cloned = stream
-        .try_clone()
-        .map_err(|_| "saslauthd peer check failed".to_string())?;
-    let std_stream = cloned
-        .into_std()
-        .map_err(|_| "saslauthd peer check failed".to_string())?;
-    let sock = socket2::SockRef::from(&std_stream);
-    let cred = sock
-        .ucred()
+    let cred = stream
+        .peer_cred()
         .map_err(|_| "saslauthd peer credentials unavailable".to_string())?;
     if cred.uid != expected {
         return Err("saslauthd peer uid mismatch".into());
     }
     Ok(())
+}
+
+/// Admission decision for a PAP attempt in saslauthd mode (A2):
+/// a locally registered user is admitted iff enabled (a disabled local
+/// account is refused even when the backend would accept it); an
+/// unregistered user is admitted only under `backend_authorized` and only
+/// with a canonical lowercase external ID.
+pub fn admission_allowed(
+    admission: crate::config::SaslAdmission,
+    local_present: bool,
+    local_enabled: bool,
+    username: &str,
+) -> bool {
+    if local_present {
+        local_enabled
+    } else {
+        matches!(admission, crate::config::SaslAdmission::BackendAuthorized)
+            && crate::auth::validate_canonical_external_id(username).is_ok()
+    }
 }
 
 /// Thin blocking-budget client for one saslauthd mux endpoint.
@@ -124,12 +135,14 @@ impl SaslauthdClient {
             .clone()
             .try_acquire_owned()
             .map_err(|_| "saslauthd busy".to_string())?;
-        let request = build_request(
+        // Zeroizing wrapper: the request buffer (which contains the
+        // password) is wiped on drop, including timeout/cancel paths.
+        let request = zeroize::Zeroizing::new(build_request(
             login.as_bytes(),
             password,
             self.cfg.service.as_bytes(),
             self.cfg.realm.as_bytes(),
-        )?;
+        )?);
         let timeout = Duration::from_secs(self.cfg.timeout_sec.max(1));
         let expected_uid = self.cfg.expected_peer_uid;
         let socket_path = self.cfg.socket_path.clone();
@@ -196,6 +209,69 @@ mod tests {
         assert!(build_request(b"alice", &[b'x'; 256], b"sstp", b"").is_err());
         assert!(build_request(b"al\0ice", b"x", b"sstp", b"").is_err());
         assert!(build_request(b"alice", b"x", b"sstp", &[b'r'; 255]).is_ok());
+    }
+
+    #[test]
+    fn admission_rules() {
+        use crate::config::SaslAdmission;
+        // Disabled local user: never admitted, either mode.
+        assert!(!admission_allowed(
+            SaslAdmission::LocalAllowlist,
+            true,
+            false,
+            "alice"
+        ));
+        assert!(!admission_allowed(
+            SaslAdmission::BackendAuthorized,
+            true,
+            false,
+            "alice"
+        ));
+        // Enabled local user: admitted in both modes.
+        assert!(admission_allowed(
+            SaslAdmission::LocalAllowlist,
+            true,
+            true,
+            "alice"
+        ));
+        assert!(admission_allowed(
+            SaslAdmission::BackendAuthorized,
+            true,
+            true,
+            "alice"
+        ));
+        // Unregistered canonical ID: only backend_authorized.
+        assert!(!admission_allowed(
+            SaslAdmission::LocalAllowlist,
+            false,
+            false,
+            "alice"
+        ));
+        assert!(admission_allowed(
+            SaslAdmission::BackendAuthorized,
+            false,
+            false,
+            "alice"
+        ));
+        // Unregistered non-canonical IDs never admitted.
+        assert!(!admission_allowed(
+            SaslAdmission::BackendAuthorized,
+            false,
+            false,
+            "Alice"
+        ));
+        assert!(!admission_allowed(
+            SaslAdmission::BackendAuthorized,
+            false,
+            false,
+            "alice@dom"
+        ));
+        assert!(!admission_allowed(
+            SaslAdmission::BackendAuthorized,
+            false,
+            false,
+            "DOM\\alice"
+        ));
     }
 
     #[test]

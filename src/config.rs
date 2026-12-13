@@ -505,6 +505,12 @@ impl ResolvedConfig {
         } else {
             None
         };
+        // Plaintext debug mode additionally requires a loopback listener
+        // (AGENTS.md §15.1.3): dummy credentials must never be reachable
+        // from another host. Enforced here and again at listener handoff.
+        if raw.auth.mode == AuthMode::PapDebugPlaintext && !listen.ip().is_loopback() {
+            return Err("auth.mode pap_debug_plaintext requires a loopback listen address".into());
+        }
         if raw.tls.reload_interval_sec < 1 || raw.tls.reload_interval_sec > 3600 {
             return Err("tls.reload_interval_sec must be 1..=3600".into());
         }
@@ -1088,6 +1094,28 @@ max_tcp_per_client = 128
         // Relative socket path rejected.
         let sasl_rel = sasl_ok.replace("/run/saslauthd/mux", "relative/mux");
         assert!(ResolvedConfig::load(&write_tmp("authsasl3", &sasl_rel)).is_err());
+    }
+
+    #[cfg(feature = "insecure-debug-pap")]
+    #[test]
+    fn debug_plaintext_requires_loopback() {
+        // Only compiled into the gated debug build (feature +
+        // debug_assertions both required for acceptance at all).
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let ok = GOOD.replace(
+            "users_file = \"users.toml\"",
+            "users_file = \"users.toml\"\nmode = \"pap_debug_plaintext\"",
+        );
+        assert_eq!(
+            ResolvedConfig::load(&write_tmp("dbgloop", &ok))
+                .unwrap()
+                .auth_mode,
+            AuthMode::PapDebugPlaintext
+        );
+        let bad = ok.replace("127.0.0.1:8443", "0.0.0.0:8443");
+        assert!(ResolvedConfig::load(&write_tmp("dbgbind", &bad)).is_err());
     }
 
     #[test]

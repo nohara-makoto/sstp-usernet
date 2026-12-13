@@ -59,6 +59,28 @@ pub fn validate_username(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate a canonical external identity for saslauthd delegation
+/// (AGENTS.md §15.2): lowercase ASCII only — first char `[a-z0-9]`, rest
+/// `[a-z0-9_-]`, length 1..=64. Uppercase, domain-qualified names, UPNs and
+/// any ambiguous aliasing are rejected so one local identity cannot be
+/// reached under multiple external spellings.
+pub fn validate_canonical_external_id(name: &str) -> Result<(), String> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return Err("external id must be 1..=64 bytes".into());
+    }
+    if !matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9') {
+        return Err("external id must start with lowercase letter or digit".into());
+    }
+    if !bytes
+        .iter()
+        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+    {
+        return Err("external id must be lowercase ASCII [a-z0-9_-] only".into());
+    }
+    Ok(())
+}
+
 /// Validate a password per AGENTS.md §7.4: non-empty, no NUL, and within the
 /// RFC 2759 limit of 256 UTF-16 code units. Surrounding whitespace is preserved.
 pub fn validate_password(password: &str) -> Result<(), String> {
@@ -188,13 +210,20 @@ pub fn validate_argon2id_phc(phc: &str) -> Result<(), String> {
     {
         return Err("password_hash costs must be the approved profile m=65536,t=3,p=4".into());
     }
-    let salt_ok = hash
-        .salt
-        .as_ref()
-        .map(|s| s.as_str().len() == 22)
-        .unwrap_or(false);
-    if !salt_ok {
-        return Err("password_hash salt must be 16 bytes".into());
+    // Salt must be canonical B64Crypt decoding to exactly 16 bytes, not
+    // merely 22 characters long.
+    let salt_ok = hash.salt.as_ref().map(|s| {
+        argon2::password_hash::SaltString::from_b64(s.as_str())
+            .map(|decoded| {
+                decoded
+                    .decode()
+                    .map(|b| b.len() == ARGON2ID_SALT_LEN)
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false)
+    });
+    if salt_ok != Some(true) {
+        return Err("password_hash salt must decode to 16 bytes".into());
     }
     let out_ok = hash
         .hash
@@ -295,6 +324,18 @@ mod tests {
         let s = format_nt_hash(&h);
         assert_eq!(parse_nt_hash(&s).unwrap(), h);
         assert!(parse_nt_hash("xyz").is_err());
+    }
+
+    #[test]
+    fn canonical_external_id_rules() {
+        assert!(validate_canonical_external_id("alice").is_ok());
+        assert!(validate_canonical_external_id("a1_-x").is_ok());
+        assert!(validate_canonical_external_id("Alice").is_err());
+        assert!(validate_canonical_external_id("alice@example.com").is_err());
+        assert!(validate_canonical_external_id("DOMAIN\\alice").is_err());
+        assert!(validate_canonical_external_id("alice@domain").is_err());
+        assert!(validate_canonical_external_id("_alice").is_err());
+        assert!(validate_canonical_external_id("").is_err());
     }
 
     #[test]

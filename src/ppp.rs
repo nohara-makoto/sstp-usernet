@@ -388,11 +388,21 @@ pub const PAP_AUTH_NAK: u8 = 3;
 
 /// A PAP Authenticate-Request. Username/password are raw octets (no
 /// encoding is assumed at this layer).
-#[derive(Debug)]
 pub struct PapRequest {
     pub id: u8,
     pub username: Vec<u8>,
     pub password: Vec<u8>,
+}
+
+/// Never expose the password through Debug (presence/length only).
+impl std::fmt::Debug for PapRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PapRequest")
+            .field("id", &self.id)
+            .field("username_len", &self.username.len())
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 /// A parsed PAP packet.
@@ -405,7 +415,9 @@ pub enum PapMessage {
 
 /// Parse a PAP packet (RFC 1334 §2). The declared 16-bit Length bounds the
 /// packet; PPP padding beyond it is ignored. Within the declared length
-/// the Peer-ID/Passwd fields must consume the packet exactly.
+/// the Peer-ID/Passwd fields must consume the packet exactly. Ack/Nak
+/// carry a Msg-Length octet (RFC 1334 §2.2.2): Length is at least 5 and
+/// the message bytes must exactly fill the declared length.
 pub fn parse_pap(payload: &[u8]) -> Result<PapMessage, String> {
     if payload.len() < 4 {
         return Err("PAP shorter than 4-byte header".into());
@@ -436,8 +448,20 @@ pub fn parse_pap(payload: &[u8]) -> Result<PapMessage, String> {
                 password: payload[pw_len_at + 1..len].to_vec(),
             }))
         }
-        PAP_AUTH_ACK => Ok(PapMessage::Ack { id }),
-        PAP_AUTH_NAK => Ok(PapMessage::Nak { id }),
+        PAP_AUTH_ACK | PAP_AUTH_NAK => {
+            if len < 5 {
+                return Err("PAP Ack/Nak missing Msg-Length".into());
+            }
+            let msg_len = payload[4] as usize;
+            if 5 + msg_len != len {
+                return Err("PAP Ack/Nak Msg-Length does not fill packet".into());
+            }
+            if code == PAP_AUTH_ACK {
+                Ok(PapMessage::Ack { id })
+            } else {
+                Ok(PapMessage::Nak { id })
+            }
+        }
         _ => Err(format!("unknown PAP code {code}")),
     }
 }
@@ -453,14 +477,14 @@ pub fn build_pap_request(id: u8, username: &[u8], password: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Build a PAP Authenticate-Ack packet.
+/// Build a PAP Authenticate-Ack packet (Msg-Length 0, RFC 1334 §2.2.2).
 pub fn build_pap_ack(id: u8) -> Vec<u8> {
-    vec![PAP_AUTH_ACK, id, 0, 4]
+    vec![PAP_AUTH_ACK, id, 0, 5, 0]
 }
 
-/// Build a PAP Authenticate-Nak packet.
+/// Build a PAP Authenticate-Nak packet (Msg-Length 0, RFC 1334 §2.2.2).
 pub fn build_pap_nak(id: u8) -> Vec<u8> {
-    vec![PAP_AUTH_NAK, id, 0, 4]
+    vec![PAP_AUTH_NAK, id, 0, 5, 0]
 }
 
 #[cfg(test)]
@@ -692,6 +716,23 @@ mod tests {
             parse_pap(&build_pap_nak(4)),
             Ok(PapMessage::Nak { id: 4 })
         ));
+        // Independent fixed vectors (RFC 1334 §2.2.2): Ack/Nak always carry
+        // a Msg-Length octet, so an empty message is Length=5, byte4=0.
+        assert_eq!(build_pap_ack(3), vec![2, 3, 0, 5, 0]);
+        assert_eq!(build_pap_nak(4), vec![3, 4, 0, 5, 0]);
+        assert!(matches!(
+            parse_pap(&[2, 9, 0, 5, 0]),
+            Ok(PapMessage::Ack { id: 9 })
+        ));
+        assert!(matches!(
+            parse_pap(&[3, 9, 0, 7, 2, b'n', b'o']),
+            Ok(PapMessage::Nak { id: 9 })
+        ));
+        // Length=4 (no Msg-Length) is malformed.
+        assert!(parse_pap(&[2, 9, 0, 4]).is_err());
+        // Msg-Length inconsistent with declared Length.
+        assert!(parse_pap(&[2, 9, 0, 5, 1]).is_err());
+        assert!(parse_pap(&[3, 9, 0, 6, 3, b'x']).is_err());
     }
 
     #[test]

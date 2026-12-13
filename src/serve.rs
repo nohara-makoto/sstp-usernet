@@ -399,6 +399,17 @@ pub async fn run_on_managed(
     store: Arc<TlsStore>,
     mut cfg: ResolvedConfig,
 ) -> Result<ServerHandle, String> {
+    // Defense in depth for the plaintext debug mode: the actual listener
+    // handed to us must be loopback, whatever the config file claimed
+    // (config load enforces the same rule for file-based configs).
+    if cfg.auth_mode == crate::config::AuthMode::PapDebugPlaintext {
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("listener local addr: {e}"))?;
+        if !addr.ip().is_loopback() {
+            return Err("pap_debug_plaintext requires a loopback listener".into());
+        }
+    }
     let sem = Arc::new(Semaphore::new(cfg.raw.server.max_clients.max(1)));
     let unauth = Arc::new(Semaphore::new(cfg.raw.server.max_unauthenticated.max(1)));
     let limiter = crate::auth_limit::AuthLimiter::new(
@@ -1528,7 +1539,7 @@ async fn ppp_negotiate(
 
     // Authentication: exactly one mode, selected by server configuration
     // only (AGENTS.md §15.1). No fallback between modes.
-    let (username, hlak, fixed_ip) = match cfg.auth_mode {
+    let (username, hlak, fixed_ip, pap_state) = match cfg.auth_mode {
         crate::config::AuthMode::Mschapv2 => {
             // ---- MS-CHAPv2 ----
             let server_challenge = crate::auth::random_bytes::<16>();
@@ -1579,7 +1590,8 @@ async fn ppp_negotiate(
                 .users
                 .get(&username)
                 .filter(|u| u.enabled)
-                .and_then(|u| crate::auth::parse_nt_hash(&u.nt_hash).ok())
+                .and_then(|u| u.nt_hash.as_deref())
+                .and_then(|h| crate::auth::parse_nt_hash(h).ok())
                 .unwrap_or([0u8; 16]);
             let peer_challenge: [u8; 16] = cr.value[0..16].try_into().unwrap();
             let mut nt_response = [0u8; 24];
@@ -1606,7 +1618,11 @@ async fn ppp_negotiate(
                 .users
                 .get(&username)
                 .ok_or_else(|| "unknown user".to_string())?;
-            let nt_hash = crate::auth::parse_nt_hash(&user.nt_hash)?;
+            let nt_hash = crate::auth::parse_nt_hash(
+                user.nt_hash
+                    .as_deref()
+                    .ok_or("nt_hash missing in mschapv2 mode")?,
+            )?;
             let peer_challenge: [u8; 16] = cr.value[0..16].try_into().unwrap();
             let mut nt_response = [0u8; 24];
             nt_response.copy_from_slice(&cr.value[24..48]);
@@ -1629,7 +1645,7 @@ async fn ppp_negotiate(
                 .ip
                 .as_ref()
                 .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
-            (username, hlak, fixed_ip)
+            (username, hlak, fixed_ip, None)
         }
         pap_mode => {
             pap_authenticate(
@@ -1648,7 +1664,7 @@ async fn ppp_negotiate(
     };
 
     // ---- Call Connected (Crypto Binding) ----
-    let (cc, cc_raw) = read_control(tls, buf, deadline).await?;
+    let (cc, cc_raw) = read_control_with_pap(tls, buf, deadline, pap_state.as_ref()).await?;
     if cc.msg_type != MessageType::CallConnected {
         return Err("expected Call Connected".into());
     }
@@ -1753,13 +1769,51 @@ struct LcpNegotiated {
     local_recv_mru: usize,
 }
 
+/// Session-scoped PAP retransmit state (AGENTS.md §15.1.1, reworked per
+/// reviewer A3): identifies a retransmitted exchange by a keyed MAC of the
+/// credentials only, because RFC 1334 retransmits carry a *new* Identifier.
+/// The key and MAC are zeroized on drop (RAII).
+pub struct PapReuseState {
+    key: zeroize::Zeroizing<[u8; 32]>,
+    mac: zeroize::Zeroizing<[u8; 32]>,
+}
+
+/// HMAC-SHA256 over (username || 0x00 || password) under the session key.
+fn pap_cred_mac(key: &[u8; 32], username: &[u8], password: &[u8]) -> [u8; 32] {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let mut m = HmacSha256::new_from_slice(key).expect("hmac accepts any key");
+    m.update(username);
+    m.update(&[0]);
+    m.update(password);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&m.finalize().into_bytes());
+    out
+}
+
+async fn pap_send_frame(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    packet: Vec<u8>,
+) -> Result<(), String> {
+    let mut frame = crate::ppp::PROTO_PAP.to_be_bytes().to_vec();
+    frame.extend_from_slice(&packet);
+    write_data(tls, &frame).await
+}
+
 /// PAP authentication loop (AGENTS.md §15.1.1, RFC 1334). On success the
 /// HLAK is 32 zero octets per MS-SSTP (PAP produces no PPP authentication
-/// key); Crypto Binding verification downstream is unchanged. Retransmits
-/// of the same exchange (same Identifier + same credentials) reuse the
-/// first result via a session-scoped HMAC of the credentials, so password
-/// bytes are never retained for resend and backends (incl. OTP-consuming
-/// saslauthd deployments) are never invoked twice for one exchange.
+/// key); Crypto Binding verification downstream is unchanged.
+///
+/// Retransmits: the same credentials under any Identifier reuse the first
+/// backend result (identified by a session-keyed credential MAC), so an
+/// OTP-consuming backend is never invoked twice for one exchange. After a
+/// Nak the peer may retry with a new Identifier or terminate; we keep the
+/// exchange open subject to the attempt limiter and the handshake deadline
+/// (RFC 1661 permits the authenticator to terminate after Nak, but bounded
+/// retries are the interoperable choice). The returned reuse state lets
+/// the Call Connected / IPCP phases re-Ack in-flight retransmits without
+/// re-verifying.
 #[allow(clippy::too_many_arguments)]
 async fn pap_authenticate(
     tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
@@ -1771,84 +1825,81 @@ async fn pap_authenticate(
     hash_sem: &Arc<Semaphore>,
     sasl_client: Option<&Arc<crate::saslauthd::SaslauthdClient>>,
     mode: crate::config::AuthMode,
-) -> Result<(String, [u8; 32], Option<std::net::Ipv4Addr>), String> {
+) -> Result<(String, [u8; 32], Option<std::net::Ipv4Addr>, PapReuseState), String> {
     use crate::ppp as p;
-    use hmac::{Hmac, Mac};
-    use sha2::Sha256;
     use subtle::ConstantTimeEq;
     use zeroize::Zeroize;
 
-    type HmacSha256 = Hmac<Sha256>;
-    let key = crate::auth::random_bytes::<32>();
-    // (identifier, username, credential HMAC, result)
-    let mut reuse: Option<(u8, String, [u8; 32], bool)> = None;
-
-    let send_pap = |tls: &mut tokio_rustls::server::TlsStream<TcpStream>, packet: Vec<u8>| async move {
-        let mut frame = p::PROTO_PAP.to_be_bytes().to_vec();
-        frame.extend_from_slice(&packet);
-        write_data(tls, &frame).await
-    };
+    let key = zeroize::Zeroizing::new(crate::auth::random_bytes::<32>());
+    // (credential MAC, result) of the most recent verified exchange.
+    let mut reuse: Option<(zeroize::Zeroizing<[u8; 32]>, bool)> = None;
 
     loop {
-        let resp = read_proto(tls, buf, deadline, p::PROTO_PAP).await?;
+        let mut resp = read_proto(tls, buf, deadline, p::PROTO_PAP).await?;
         let (_proto, payload) = p::split(&resp)?;
-        let mut req = match p::parse_pap(payload)? {
-            p::PapMessage::Request(r) => r,
-            _ => return Err("expected PAP Authenticate-Request".into()),
+        let mut req = match p::parse_pap(payload) {
+            Ok(p::PapMessage::Request(r)) => r,
+            Ok(_) => {
+                resp.zeroize();
+                return Err("expected PAP Authenticate-Request".into());
+            }
+            Err(e) => {
+                resp.zeroize();
+                return Err(e);
+            }
         };
+        resp.zeroize();
         let username = match String::from_utf8(req.username.clone()) {
             Ok(u) => u,
             Err(_) => {
-                send_pap(tls, p::build_pap_nak(req.id)).await?;
+                pap_send_frame(tls, p::build_pap_nak(req.id)).await?;
                 req.password.zeroize();
                 continue;
             }
         };
+        // Retransmit identification comes first: same credentials (any
+        // Identifier) reuse the recorded result without touching the
+        // limiter or any backend (no OTP double-spend).
+        let mac = pap_cred_mac(&key, username.as_bytes(), &req.password);
+        if let Some((rmac, rok)) = &reuse {
+            if bool::from((&*rmac).ct_eq(&mac)) {
+                let ok = *rok;
+                req.password.zeroize();
+                if ok {
+                    pap_send_frame(tls, p::build_pap_ack(req.id)).await?;
+                    let fixed = pap_fixed_ip(users, &username);
+                    return Ok((
+                        username,
+                        [0u8; 32],
+                        fixed,
+                        PapReuseState {
+                            key,
+                            mac: zeroize::Zeroizing::new(mac),
+                        },
+                    ));
+                }
+                pap_send_frame(tls, p::build_pap_nak(req.id)).await?;
+                continue;
+            }
+        }
         // Limiter reservation precedes any backend/KDF/IPC work.
         let guard = match limiter.try_begin(&username) {
             Some(g) => g,
             None => {
-                send_pap(tls, p::build_pap_nak(req.id)).await?;
+                pap_send_frame(tls, p::build_pap_nak(req.id)).await?;
                 req.password.zeroize();
                 return Err("authentication locked".into());
             }
         };
-        // Short-lived credential MAC for retransmit identification.
-        let mac: [u8; 32] = {
-            let mut m = HmacSha256::new_from_slice(&key).expect("hmac accepts any key");
-            m.update(username.as_bytes());
-            m.update(&[0]);
-            m.update(&req.password);
-            let mut out = [0u8; 32];
-            out.copy_from_slice(&m.finalize().into_bytes());
-            out
-        };
-        if let Some((rid, ruser, rmac, rok)) = &reuse {
-            if *rid == req.id {
-                if *ruser == username && bool::from(rmac.ct_eq(&mac)) {
-                    let ok = *rok;
-                    req.password.zeroize();
-                    if ok {
-                        send_pap(tls, p::build_pap_ack(req.id)).await?;
-                        let fixed = pap_fixed_ip(users, &username);
-                        return Ok((username, [0u8; 32], fixed));
-                    }
-                    send_pap(tls, p::build_pap_nak(req.id)).await?;
-                    continue;
-                }
-                send_pap(tls, p::build_pap_nak(req.id)).await?;
-                req.password.zeroize();
-                return Err("pap identifier reused with different credentials".into());
-            }
-        }
         if crate::auth::validate_pap_password(&req.password).is_err() {
             guard.failure();
-            reuse = Some((req.id, username.clone(), mac, false));
-            send_pap(tls, p::build_pap_nak(req.id)).await?;
+            reuse = Some((zeroize::Zeroizing::new(mac), false));
+            pap_send_frame(tls, p::build_pap_nak(req.id)).await?;
             req.password.zeroize();
             continue;
         }
-        let local_user = users.users.get(&username).filter(|u| u.enabled);
+        let local_entry = users.users.get(&username);
+        let local_user = local_entry.filter(|u| u.enabled);
         let ok: bool = match mode {
             crate::config::AuthMode::PapArgon2id => {
                 let known = local_user.is_some();
@@ -1859,7 +1910,7 @@ async fn pap_authenticate(
                 let permit = match hash_sem.clone().try_acquire_owned() {
                     Ok(p) => p,
                     Err(_) => {
-                        send_pap(tls, p::build_pap_nak(req.id)).await?;
+                        pap_send_frame(tls, p::build_pap_nak(req.id)).await?;
                         req.password.zeroize();
                         continue;
                     }
@@ -1873,10 +1924,10 @@ async fn pap_authenticate(
                     pw.zeroize();
                     r
                 });
-                match tokio::time::timeout_at(deadline, task).await {
+                match timeout_at(deadline, task).await {
                     Ok(Ok(r)) => known && r,
                     _ => {
-                        send_pap(tls, p::build_pap_nak(req.id)).await?;
+                        pap_send_frame(tls, p::build_pap_nak(req.id)).await?;
                         return Err("pap verification timeout".into());
                     }
                 }
@@ -1897,21 +1948,27 @@ async fn pap_authenticate(
                 }
             }
             crate::config::AuthMode::PapSaslauthd => {
+                // A locally registered-but-disabled user is always refused,
+                // even if the backend would accept the credentials (A2).
+                // backend_authorized may admit *unregistered* users only
+                // under the canonical lowercase external ID shape.
                 let admission = cfg
                     .saslauthd
                     .as_ref()
                     .map(|s| s.admission)
                     .unwrap_or(crate::config::SaslAdmission::LocalAllowlist);
-                let allowed = match admission {
-                    crate::config::SaslAdmission::LocalAllowlist => local_user.is_some(),
-                    crate::config::SaslAdmission::BackendAuthorized => true,
-                };
+                let allowed = crate::saslauthd::admission_allowed(
+                    admission,
+                    local_entry.is_some(),
+                    local_user.is_some(),
+                    &username,
+                );
                 if !allowed {
                     false
                 } else {
                     match sasl_client {
                         Some(client) => {
-                            match tokio::time::timeout_at(
+                            match timeout_at(
                                 deadline,
                                 client.authenticate(&username, &req.password),
                             )
@@ -1919,8 +1976,8 @@ async fn pap_authenticate(
                             {
                                 Ok(Ok(r)) => r,
                                 Ok(Err(_)) => false,
-                                Err(_) => {
-                                    send_pap(tls, p::build_pap_nak(req.id)).await?;
+                                Err(()) => {
+                                    pap_send_frame(tls, p::build_pap_nak(req.id)).await?;
                                     req.password.zeroize();
                                     return Err("pap authentication timeout".into());
                                 }
@@ -1932,17 +1989,104 @@ async fn pap_authenticate(
             }
             crate::config::AuthMode::Mschapv2 => false,
         };
-        reuse = Some((req.id, username.clone(), mac, ok));
+        reuse = Some((zeroize::Zeroizing::new(mac), ok));
         req.password.zeroize();
         if ok {
             guard.success();
             tracing::info!(user = %username, "ppp authentication complete (pap)");
-            send_pap(tls, p::build_pap_ack(req.id)).await?;
+            pap_send_frame(tls, p::build_pap_ack(req.id)).await?;
             let fixed = pap_fixed_ip(users, &username);
-            return Ok((username, [0u8; 32], fixed));
+            return Ok((
+                username,
+                [0u8; 32],
+                fixed,
+                PapReuseState {
+                    key,
+                    mac: zeroize::Zeroizing::new(mac),
+                },
+            ));
         }
         guard.failure();
-        send_pap(tls, p::build_pap_nak(req.id)).await?;
+        pap_send_frame(tls, p::build_pap_nak(req.id)).await?;
+    }
+}
+
+/// Handle a stray PAP Authenticate-Request arriving after PAP success
+/// (Call Connected / IPCP phases): the same credentials get a fresh Ack
+/// under the new Identifier without any backend re-verification; different
+/// credentials are Nak'd and fail the session. Returns Ok(true) when the
+/// frame was a handled PAP retransmit, Ok(false) when it was not PAP.
+async fn pap_handle_retransmit(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    frame: &[u8],
+    state: &PapReuseState,
+) -> Result<bool, String> {
+    use zeroize::Zeroize;
+    let mut frame_buf = frame.to_vec();
+    let result = pap_handle_retransmit_inner(tls, &frame_buf, state);
+    let r = result.await;
+    frame_buf.zeroize();
+    r
+}
+
+async fn pap_handle_retransmit_inner(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    frame: &[u8],
+    state: &PapReuseState,
+) -> Result<bool, String> {
+    use crate::ppp as p;
+    use subtle::ConstantTimeEq;
+    use zeroize::Zeroize;
+    let (proto, payload) = p::split(frame)?;
+    if proto != p::PROTO_PAP {
+        return Ok(false);
+    }
+    let mut req = match p::parse_pap(payload)? {
+        p::PapMessage::Request(r) => r,
+        _ => return Err("unexpected PAP packet after authentication".into()),
+    };
+    let mac = pap_cred_mac(&state.key, &req.username, &req.password);
+    req.password.zeroize();
+    if bool::from((&*state.mac).ct_eq(&mac)) {
+        pap_send_frame(tls, p::build_pap_ack(req.id)).await?;
+        Ok(true)
+    } else {
+        pap_send_frame(tls, p::build_pap_nak(req.id)).await?;
+        Err("PAP credentials changed after authentication".into())
+    }
+}
+
+/// Like [`read_control`], but transparently re-Acks PAP retransmits of the
+/// authenticated exchange instead of failing the session (A3).
+async fn read_control_with_pap(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    buf: &mut Vec<u8>,
+    deadline: Instant,
+    pap_state: Option<&PapReuseState>,
+) -> Result<(ControlPacket, Vec<u8>), String> {
+    loop {
+        match parse_frame(buf) {
+            Ok((f, n)) => {
+                if let Frame::Control(c) = f {
+                    let raw = buf[..n].to_vec();
+                    buf.drain(..n);
+                    return Ok((c, raw));
+                }
+                let frame = buf[..n].to_vec();
+                buf.drain(..n);
+                match pap_state {
+                    Some(state) => {
+                        if pap_handle_retransmit(tls, &frame, state).await? {
+                            continue;
+                        }
+                        return Err("expected control packet".into());
+                    }
+                    None => return Err("expected control packet".into()),
+                }
+            }
+            Err(ParseError::Incomplete) => read_more(tls, buf, deadline).await?,
+            Err(e) => return Err(format!("bad frame: {e:?}")),
+        }
     }
 }
 
