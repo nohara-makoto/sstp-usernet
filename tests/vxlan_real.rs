@@ -43,7 +43,7 @@ async fn setup_real_vxlan() -> (common::Env, sstp_usernet::serve::ServerHandle) 
     // Product binds the link-local IP itself (assigned to the CI bridge);
     // the kernel VXLAN device listens on 127.0.0.1:4789 (see CI job).
     cfg_text.push_str(
-        "\n[network.vxlan]\nenabled = true\nbind = \"172.31.255.1:4789\"\npeer = \"127.0.0.1:4789\"\nvni = 100\nlink_cidr = \"172.31.255.0/30\"\nlocal_ip = \"172.31.255.1\"\nlocal_mac = \"02:00:00:00:00:01\"\ngateway_ip = \"172.31.255.2\"\ngateway_mac = \"02:00:00:00:00:02\"\nroutes = [\"10.20.0.0/16\"]\nunderlay_mtu = 1500\n",
+        "\n[network.vxlan]\nenabled = true\nbind = \"172.31.255.1:4789\"\npeer = \"127.0.0.1:4788\"\nvni = 100\nlink_cidr = \"172.31.255.0/30\"\nlocal_ip = \"172.31.255.1\"\nlocal_mac = \"02:00:00:00:00:01\"\ngateway_ip = \"172.31.255.2\"\ngateway_mac = \"02:00:00:00:00:02\"\nroutes = [\"10.20.0.0/16\"]\nunderlay_mtu = 1500\n",
     );
     std::fs::write(&info.config_path, cfg_text).unwrap();
     let cfg = ResolvedConfig::load(&info.config_path).unwrap();
