@@ -391,7 +391,8 @@ pub const PAP_AUTH_NAK: u8 = 3;
 pub struct PapRequest {
     pub id: u8,
     pub username: Vec<u8>,
-    pub password: Vec<u8>,
+    /// Zeroized on drop (RAII), including error/cancel paths.
+    pub password: zeroize::Zeroizing<Vec<u8>>,
 }
 
 /// Never expose the password through Debug (presence/length only).
@@ -445,7 +446,7 @@ pub fn parse_pap(payload: &[u8]) -> Result<PapMessage, String> {
             Ok(PapMessage::Request(PapRequest {
                 id,
                 username: payload[5..5 + id_len].to_vec(),
-                password: payload[pw_len_at + 1..len].to_vec(),
+                password: zeroize::Zeroizing::new(payload[pw_len_at + 1..len].to_vec()),
             }))
         }
         PAP_AUTH_ACK | PAP_AUTH_NAK => {
@@ -699,7 +700,7 @@ mod tests {
             PapMessage::Request(r) => {
                 assert_eq!(r.id, 7);
                 assert_eq!(r.username, b"alice");
-                assert_eq!(r.password, b"clientPass");
+                assert_eq!(r.password.as_slice(), b"clientPass");
             }
             _ => panic!("expected PAP request"),
         }

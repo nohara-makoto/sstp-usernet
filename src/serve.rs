@@ -628,6 +628,7 @@ struct EstablishedSession {
     cfg: ResolvedConfig,
     notify: Arc<Notify>,
     vxlan: Option<Arc<crate::vxlan::VxlanUplink>>,
+    pap_state: Option<PapReuseState>,
 }
 
 impl EstablishedSession {
@@ -642,6 +643,7 @@ impl EstablishedSession {
             &self.cfg,
             self.notify,
             self.vxlan,
+            self.pap_state,
         )
         .await
     }
@@ -738,7 +740,7 @@ async fn connection(
 
     // ---- PPP LCP / MS-CHAPv2 / Crypto Binding / IPCP (R03-05) ----
     state = State::Ppp;
-    let (gate, reservation, mru) = ppp_negotiate(
+    let (gate, reservation, mru, pap_state) = ppp_negotiate(
         &mut tls,
         &mut buf,
         deadline,
@@ -769,6 +771,7 @@ async fn connection(
         cfg: cfg.clone(),
         notify,
         vxlan,
+        pap_state,
     })
 }
 
@@ -791,6 +794,7 @@ async fn run_session(
     cfg: &ResolvedConfig,
     notify: Arc<Notify>,
     vxlan: Option<Arc<crate::vxlan::VxlanUplink>>,
+    pap_state: Option<PapReuseState>,
 ) -> Result<(), String> {
     if !gate.network_ready() {
         return Err("network not ready".into());
@@ -1168,6 +1172,44 @@ async fn run_session(
                                     // Any other LCP frame after open is a
                                     // renegotiation attempt: fail-closed.
                                     break Err("unexpected LCP frame after open".into());
+                                }
+                            }
+                            crate::ppp::PROTO_PAP => {
+                                // Post-authentication PAP retransmit
+                                // (RFC 1334 §2.2.1): same credentials get a
+                                // fresh Ack under the new Identifier with no
+                                // backend re-verification; changed credentials
+                                // fail the session without changing identity.
+                                match &pap_state {
+                                    Some(state) => {
+                                        match pap_post_auth_decision(&data, state) {
+                                            Ok(PapPostAuth::Ack(pkt)) => {
+                                                let frame = crate::sstp::build_data(&ppp(
+                                                    crate::ppp::PROTO_PAP,
+                                                    &pkt,
+                                                ))?;
+                                                send_to_writer!(frame);
+                                            }
+                                            Ok(PapPostAuth::Reject(nak)) => {
+                                                let frame = crate::sstp::build_data(&ppp(
+                                                    crate::ppp::PROTO_PAP,
+                                                    &nak,
+                                                ))?;
+                                                send_to_writer!(frame);
+                                                break Err(
+                                                    "PAP credentials changed after authentication"
+                                                        .into(),
+                                                );
+                                            }
+                                            Ok(PapPostAuth::NotPap) => {
+                                                break Err("unexpected PAP frame".into())
+                                            }
+                                            Err(e) => break Err(e),
+                                        }
+                                    }
+                                    None => {
+                                        break Err("unexpected PAP frame after open".into())
+                                    }
                                 }
                             }
                             crate::ppp::PROTO_CCP | crate::ppp::PROTO_IPV6CP => {
@@ -1552,6 +1594,7 @@ async fn ppp_negotiate(
         crate::session::SessionGate,
         crate::session::Reservation,
         MruSet,
+        Option<PapReuseState>,
     ),
     String,
 > {
@@ -1786,6 +1829,7 @@ async fn ppp_negotiate(
         &dns_opts,
         restart,
         max_configure,
+        pap_state.as_ref(),
     )
     .await?;
     // IPCP is Opened only now (both sides acknowledged).
@@ -1803,7 +1847,7 @@ async fn ppp_negotiate(
         .with_ipcp_opened()
         .with_unique_ip_reserved(reservation.alive_flag())
         .with_closing(closing);
-    Ok((gate, reservation, mru))
+    Ok((gate, reservation, mru, pap_state))
 }
 
 /// Result of LCP negotiation.
@@ -1885,25 +1929,25 @@ async fn pap_authenticate(
     let mut reuse: Option<(zeroize::Zeroizing<[u8; 32]>, bool)> = None;
 
     loop {
-        let mut resp = read_proto(tls, buf, deadline, p::PROTO_PAP).await?;
+        let mut resp = zeroize::Zeroizing::new(read_proto(tls, buf, deadline, p::PROTO_PAP).await?);
         let (_proto, payload) = p::split(&resp)?;
         let mut req = match p::parse_pap(payload) {
             Ok(p::PapMessage::Request(r)) => r,
             Ok(_) => {
-                resp.zeroize();
+                zeroize::Zeroize::zeroize(&mut *resp);
                 return Err("expected PAP Authenticate-Request".into());
             }
             Err(e) => {
-                resp.zeroize();
+                zeroize::Zeroize::zeroize(&mut *resp);
                 return Err(e);
             }
         };
-        resp.zeroize();
+        zeroize::Zeroize::zeroize(&mut *resp);
         let username = match String::from_utf8(req.username.clone()) {
             Ok(u) => u,
             Err(_) => {
                 pap_send_frame(tls, p::build_pap_nak(req.id)).await?;
-                req.password.zeroize();
+                zeroize::Zeroize::zeroize(&mut *req.password);
                 continue;
             }
         };
@@ -1914,7 +1958,7 @@ async fn pap_authenticate(
         if let Some((rmac, rok)) = &reuse {
             if bool::from(rmac.ct_eq(&mac)) {
                 let ok = *rok;
-                req.password.zeroize();
+                zeroize::Zeroize::zeroize(&mut *req.password);
                 if ok {
                     pap_send_frame(tls, p::build_pap_ack(req.id)).await?;
                     let fixed = pap_fixed_ip(users, &username);
@@ -1937,7 +1981,7 @@ async fn pap_authenticate(
             Some(g) => g,
             None => {
                 pap_send_frame(tls, p::build_pap_nak(req.id)).await?;
-                req.password.zeroize();
+                zeroize::Zeroize::zeroize(&mut *req.password);
                 return Err("authentication locked".into());
             }
         };
@@ -1945,7 +1989,7 @@ async fn pap_authenticate(
             guard.failure();
             reuse = Some((zeroize::Zeroizing::new(mac), false));
             pap_send_frame(tls, p::build_pap_nak(req.id)).await?;
-            req.password.zeroize();
+            zeroize::Zeroize::zeroize(&mut *req.password);
             continue;
         }
         let local_entry = users.users.get(&username);
@@ -1961,17 +2005,17 @@ async fn pap_authenticate(
                     Ok(p) => p,
                     Err(_) => {
                         pap_send_frame(tls, p::build_pap_nak(req.id)).await?;
-                        req.password.zeroize();
+                        zeroize::Zeroize::zeroize(&mut *req.password);
                         continue;
                     }
                 };
-                let mut pw = std::mem::take(&mut req.password);
+                let mut pw = zeroize::Zeroizing::new(std::mem::take(&mut *req.password));
                 let task = tokio::task::spawn_blocking(move || {
                     // Permit is held until the KDF actually finishes, even
                     // if the session task has already gone away.
                     let _permit = permit;
                     let r = crate::auth::verify_password_argon2id(&pw, &phc);
-                    pw.zeroize();
+                    zeroize::Zeroize::zeroize(&mut *pw);
                     r
                 });
                 match timeout_at(deadline, task).await {
@@ -2028,7 +2072,7 @@ async fn pap_authenticate(
                                 Ok(Err(_)) => false,
                                 Err(()) => {
                                     pap_send_frame(tls, p::build_pap_nak(req.id)).await?;
-                                    req.password.zeroize();
+                                    zeroize::Zeroize::zeroize(&mut *req.password);
                                     return Err("pap authentication timeout".into());
                                 }
                             }
@@ -2040,7 +2084,7 @@ async fn pap_authenticate(
             crate::config::AuthMode::Mschapv2 => false,
         };
         reuse = Some((zeroize::Zeroizing::new(mac), ok));
-        req.password.zeroize();
+        zeroize::Zeroize::zeroize(&mut *req.password);
         if ok {
             guard.success();
             tracing::info!(user = %username, "ppp authentication complete (pap)");
@@ -2061,48 +2105,57 @@ async fn pap_authenticate(
     }
 }
 
-/// Handle a stray PAP Authenticate-Request arriving after PAP success
-/// (Call Connected / IPCP phases): the same credentials get a fresh Ack
-/// under the new Identifier without any backend re-verification; different
-/// credentials are Nak'd and fail the session. Returns Ok(true) when the
-/// frame was a handled PAP retransmit, Ok(false) when it was not PAP.
-async fn pap_handle_retransmit(
-    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
-    frame: &[u8],
-    state: &PapReuseState,
-) -> Result<bool, String> {
-    use zeroize::Zeroize;
-    let mut frame_buf = frame.to_vec();
-    let result = pap_handle_retransmit_inner(tls, &frame_buf, state);
-    let r = result.await;
-    frame_buf.zeroize();
-    r
+/// Decision for a post-authentication PAP frame (pure, transport-free):
+/// re-Ack the same credentials under the new Identifier (never re-verify),
+/// or reject changed credentials.
+enum PapPostAuth {
+    NotPap,
+    Ack(Vec<u8>),
+    Reject(Vec<u8>),
 }
 
-async fn pap_handle_retransmit_inner(
-    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
-    frame: &[u8],
-    state: &PapReuseState,
-) -> Result<bool, String> {
+/// Classify a PPP frame (protocol field included, SSTP header already
+/// stripped by the caller) arriving after PAP authentication succeeded.
+fn pap_post_auth_decision(frame: &[u8], state: &PapReuseState) -> Result<PapPostAuth, String> {
     use crate::ppp as p;
     use subtle::ConstantTimeEq;
     use zeroize::Zeroize;
-    let (proto, payload) = p::split(frame)?;
+    let mut frame_buf = zeroize::Zeroizing::new(frame.to_vec());
+    let (proto, payload) = p::split(&frame_buf)?;
     if proto != p::PROTO_PAP {
-        return Ok(false);
+        return Ok(PapPostAuth::NotPap);
     }
     let mut req = match p::parse_pap(payload)? {
         p::PapMessage::Request(r) => r,
         _ => return Err("unexpected PAP packet after authentication".into()),
     };
     let mac = pap_cred_mac(&state.key, &req.username, &req.password);
-    req.password.zeroize();
+    zeroize::Zeroize::zeroize(&mut *req.password);
     if bool::from(state.mac.ct_eq(&mac)) {
-        pap_send_frame(tls, p::build_pap_ack(req.id)).await?;
-        Ok(true)
+        Ok(PapPostAuth::Ack(p::build_pap_ack(req.id)))
     } else {
-        pap_send_frame(tls, p::build_pap_nak(req.id)).await?;
-        Err("PAP credentials changed after authentication".into())
+        Ok(PapPostAuth::Reject(p::build_pap_nak(req.id)))
+    }
+}
+
+/// Handle a stray PAP retransmit during negotiation phases where the TLS
+/// stream is still directly owned (Call Connected / IPCP). Returns
+/// Ok(true) when handled, Ok(false) when the frame was not PAP.
+async fn pap_handle_retransmit(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    frame: &[u8],
+    state: &PapReuseState,
+) -> Result<bool, String> {
+    match pap_post_auth_decision(frame, state)? {
+        PapPostAuth::NotPap => Ok(false),
+        PapPostAuth::Ack(packet) => {
+            pap_send_frame(tls, packet).await?;
+            Ok(true)
+        }
+        PapPostAuth::Reject(nak) => {
+            let _ = pap_send_frame(tls, nak).await;
+            Err("PAP credentials changed after authentication".into())
+        }
     }
 }
 
@@ -2117,21 +2170,26 @@ async fn read_control_with_pap(
     loop {
         match parse_frame(buf) {
             Ok((f, n)) => {
-                if let Frame::Control(c) = f {
-                    let raw = buf[..n].to_vec();
-                    buf.drain(..n);
-                    return Ok((c, raw));
-                }
-                let frame = buf[..n].to_vec();
-                buf.drain(..n);
-                match pap_state {
-                    Some(state) => {
-                        if pap_handle_retransmit(tls, &frame, state).await? {
-                            continue;
-                        }
-                        return Err("expected control packet".into());
+                match f {
+                    Frame::Control(c) => {
+                        let raw = buf[..n].to_vec();
+                        buf.drain(..n);
+                        return Ok((c, raw));
                     }
-                    None => return Err("expected control packet".into()),
+                    Frame::Data(d) => {
+                        // d is the PPP frame with the SSTP header stripped
+                        // by parse_frame -- exactly what the PAP parser wants.
+                        buf.drain(..n);
+                        match pap_state {
+                            Some(state) => {
+                                if pap_handle_retransmit(tls, &d, state).await? {
+                                    continue;
+                                }
+                                return Err("expected control packet".into());
+                            }
+                            None => return Err("expected control packet".into()),
+                        }
+                    }
                 }
             }
             Err(ParseError::Incomplete) => read_more(tls, buf, deadline).await?,
@@ -2600,6 +2658,7 @@ async fn ipcp_negotiate(
     dns_opts: &[(u8, Vec<u8>)],
     restart_interval: Duration,
     max_configure: u8,
+    pap_state: Option<&PapReuseState>,
 ) -> Result<(), String> {
     use crate::ppp as p;
 
@@ -2636,6 +2695,16 @@ async fn ipcp_negotiate(
         };
         let (proto, payload) = p::split(&d)?;
         if proto != p::PROTO_IPCP {
+            // PAP retransmit of the authenticated exchange: re-Ack under the
+            // new Identifier without re-verifying (RFC 1334 §2.2.1); changed
+            // credentials fail the session. `d` is the PPP frame (SSTP
+            // header already stripped by read_data).
+            if proto == p::PROTO_PAP {
+                if let Some(state) = pap_state {
+                    pap_handle_retransmit(tls, &d, state).await?;
+                }
+                continue;
+            }
             if proto == p::PROTO_LCP {
                 // LCP renegotiation during IPCP: fail closed (do not open the
                 // data path with stale LCP state).
