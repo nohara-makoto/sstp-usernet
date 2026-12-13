@@ -133,9 +133,12 @@ jobs:
           sudo ip netns exec peer ip link add br0 type bridge
           sudo ip netns exec peer ip link set br0 up
           sudo ip netns exec peer ip link add vx0 type vxlan id 100 local 10.99.0.2 remote 10.99.0.1 dstport 4789 dev veth1
-          sudo ip netns exec peer ip link set vx0 address 02:00:00:00:00:02
+          sudo ip netns exec peer ip link set vx0 address 02:00:00:00:00:09
           sudo ip netns exec peer ip link set vx0 up
           sudo ip netns exec peer ip link set vx0 master br0
+          GW_MAC=$(sudo ip netns exec peer ip link show br0 | awk '/link\/ether/{print $2}')
+          echo "bridge mac=$GW_MAC"
+          echo "SSTP_VXLAN_REAL_GW_MAC=$GW_MAC" >> "$GITHUB_ENV"
           sudo ip netns exec peer ip addr add 172.31.255.2/30 dev br0
           sudo ip netns exec peer ip addr add 10.20.0.5/32 dev br0
           sudo ip netns exec peer ip route add 10.100.0.0/24 dev vx0
