@@ -277,10 +277,10 @@ fn tcp_outbound(
         Some((TcpState::SynSent, Initiator::Peer)) => {
             if rst {
                 Ok(None)
-            } else if ack && !syn {
+            } else if syn && ack {
                 Ok(Some((TcpState::Established, Initiator::Peer)))
             } else {
-                Err("tcp outbound not answering peer SYN".into())
+                Err("tcp outbound not answering peer SYN with SYN-ACK".into())
             }
         }
         Some((TcpState::Established, ini)) => {
@@ -465,28 +465,14 @@ impl VxlanUplink {
         acl: Arc<Acl>,
         router: Arc<Router>,
     ) -> Result<(Arc<Self>, JoinHandle<()>), String> {
-        // SO_REUSEADDR: allows coexisting with a kernel VXLAN device bound
-        // to the same underlay port on the same host (CI real-VTEP rig);
-        // delivery to this specific bind address still applies.
-        let sock2 = socket2::Socket::new(
-            socket2::Domain::IPV4,
-            socket2::Type::DGRAM,
-            Some(socket2::Protocol::UDP),
-        )
-        .map_err(|e| format!("vxlan socket create: {e}"))?;
-        sock2
-            .set_reuse_address(true)
-            .map_err(|e| format!("vxlan socket reuse: {e}"))?;
-        sock2
-            .set_nonblocking(true)
-            .map_err(|e| format!("vxlan socket nonblocking: {e}"))?;
-        sock2
-            .bind(&cfg.bind.into())
+        // Plain bind (no SO_REUSEADDR): a second instance must not be able
+        // to silently co-bind the underlay port (Q4). Real-VTEP rigs put
+        // the kernel device in a separate netns instead.
+        let sock = std::net::UdpSocket::bind(cfg.bind)
             .map_err(|e| format!("vxlan bind {}: {e}", cfg.bind))?;
-        let sock = Arc::new(
-            UdpSocket::from_std(std::net::UdpSocket::from(sock2))
-                .map_err(|e| format!("vxlan socket: {e}"))?,
-        );
+        sock.set_nonblocking(true)
+            .map_err(|e| format!("vxlan socket nonblocking: {e}"))?;
+        let sock = Arc::new(UdpSocket::from_std(sock).map_err(|e| format!("vxlan socket: {e}"))?);
         let up = Arc::new(Self {
             cfg,
             acl,
@@ -513,6 +499,29 @@ impl VxlanUplink {
             FlowKey::Udp { .. } => FLOW_TTL_UDP,
             FlowKey::IcmpEcho { .. } => FLOW_TTL_ICMP,
         }
+    }
+
+    /// Insert/refresh a flow under the global + per-session caps (Q2):
+    /// expired entries are purged first; returns true when a *new* entry
+    /// was created (callers remove it again if the packet then fails
+    /// delivery, so unestablished flows never linger).
+    fn insert_flow_capped(
+        flows: &mut HashMap<FlowKey, FlowEntry>,
+        key: FlowKey,
+        entry: FlowEntry,
+    ) -> Result<bool, String> {
+        let now = tokio::time::Instant::now();
+        flows.retain(|_, v| v.expires > now);
+        if let Some(existing) = flows.get_mut(&key) {
+            *existing = entry;
+            return Ok(false);
+        }
+        let per_session = flows.values().filter(|v| v.sid == entry.sid).count();
+        if per_session >= MAX_FLOWS_PER_SESSION || flows.len() >= MAX_FLOWS_GLOBAL {
+            return Err("vxlan flow table full".into());
+        }
+        flows.insert(key, entry);
+        Ok(true)
     }
 
     /// Drop all flows belonging to a disconnected session (IP-reuse safety:
@@ -552,7 +561,7 @@ impl VxlanUplink {
             return Err("vxlan inner packet exceeds underlay mtu".into());
         }
         // Flow bookkeeping with TCP state tracking.
-        let (_applied_tcp, remove_after) = {
+        let (_applied_tcp, remove_after, created_new) = {
             let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
             let now = tokio::time::Instant::now();
             flows.retain(|_, v| v.expires > now);
@@ -565,8 +574,13 @@ impl VxlanUplink {
                 (next, remove)
             } else if is_reply {
                 // ICMP Echo Reply from the VPN side: only against an
-                // existing (ingress-created) flow, never mint a new one.
-                if flows.contains_key(&key) {
+                // existing ingress-created flow owned by *this* session
+                // (sid + expiry); never mint a new one (Q3c).
+                let has = flows
+                    .get(&key)
+                    .map(|e| e.sid == sid && e.expires > now)
+                    .unwrap_or(false);
+                if has {
                     (None, false)
                 } else {
                     return Err("icmp echo reply without flow".into());
@@ -576,27 +590,18 @@ impl VxlanUplink {
             };
             if remove_after {
                 // RST: flow is removed after this packet is sent (below).
-                (new_tcp, true)
+                (new_tcp, true, false)
             } else {
-                if let Some(existing) = flows.get_mut(&key) {
-                    existing.sid = sid;
-                    existing.tcp = new_tcp;
-                    existing.expires = now + Self::flow_ttl(&key, new_tcp);
-                } else {
-                    let per_session = flows.values().filter(|v| v.sid == sid).count();
-                    if per_session >= MAX_FLOWS_PER_SESSION || flows.len() >= MAX_FLOWS_GLOBAL {
-                        return Err("vxlan flow table full".into());
-                    }
-                    flows.insert(
-                        key,
-                        FlowEntry {
-                            sid,
-                            expires: now + Self::flow_ttl(&key, new_tcp),
-                            tcp: new_tcp,
-                        },
-                    );
-                }
-                (new_tcp, false)
+                let created = Self::insert_flow_capped(
+                    &mut flows,
+                    key,
+                    FlowEntry {
+                        sid,
+                        expires: now + Self::flow_ttl(&key, new_tcp),
+                        tcp: new_tcp,
+                    },
+                )?;
+                (new_tcp, false, created)
             }
         };
         let frame = build_packet(
@@ -606,17 +611,33 @@ impl VxlanUplink {
             ETHERTYPE_IPV4,
             ipv4,
         );
-        match tokio::time::timeout(
+        let send_result = tokio::time::timeout(
             Duration::from_secs(5),
             self.sock.send_to(&frame, self.cfg.peer),
         )
-        .await
-        {
+        .await;
+        match send_result {
             Ok(Ok(n)) => {
                 tracing::debug!(sid, bytes = n, "vxlan frame sent to peer");
             }
-            Ok(Err(e)) => return Err(format!("vxlan send: {e}")),
-            Err(_) => return Err("vxlan send timeout".into()),
+            Ok(Err(e)) => {
+                if created_new {
+                    self.flows
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .remove(&key);
+                }
+                return Err(format!("vxlan send: {e}"));
+            }
+            Err(_) => {
+                if created_new {
+                    self.flows
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .remove(&key);
+                }
+                return Err("vxlan send timeout".into());
+            }
         }
         if remove_after {
             let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
@@ -627,12 +648,12 @@ impl VxlanUplink {
 
     fn ingress_allowed(&self, key: &FlowKey, src: Ipv4Addr, dst: Ipv4Addr) -> bool {
         let (want, dport) = match key {
-            FlowKey::Tcp { remote_port, .. } => (IngressProto::Tcp, *remote_port),
-            FlowKey::Udp { remote_port, .. } => (IngressProto::Udp, *remote_port),
+            FlowKey::Tcp { local_port, .. } => (IngressProto::Tcp, *local_port),
+            FlowKey::Udp { local_port, .. } => (IngressProto::Udp, *local_port),
             FlowKey::IcmpEcho { .. } => (IngressProto::IcmpEcho, 0),
         };
-        // NOTE: `key` here is the reversed (outbound) key, so for TCP/UDP
-        // remote_port is the VPN-side destination port the rule governs.
+        // NOTE: `key` here is the reversed (outbound) key: local_port is the
+        // VPN-side destination port the ingress rule governs (Q3a).
         self.cfg
             .ingress_allow
             .iter()
@@ -698,11 +719,10 @@ impl VxlanUplink {
             if let Ok(req) = parse_arp(&parsed.payload) {
                 let from_gateway = req.sender_mac == self.cfg.gateway_mac
                     && req.sender_ip == self.cfg.gateway_ip.octets();
-                if req.opcode == 1
-                    && from_gateway
-                    && req.target_ip == self.cfg.local_ip.octets()
-                    && req.target_mac == self.cfg.local_mac
-                {
+                // Any target MAC is accepted: a normal ARP Request has an
+                // unresolved (often zero) target MAC. Sender identity and
+                // target IP remain strict (Q4).
+                if req.opcode == 1 && from_gateway && req.target_ip == self.cfg.local_ip.octets() {
                     let reply_payload =
                         build_arp_reply(&req, self.cfg.local_mac, self.cfg.local_ip.octets());
                     let out = build_packet(
@@ -712,7 +732,11 @@ impl VxlanUplink {
                         ETHERTYPE_ARP,
                         &reply_payload,
                     );
-                    let _ = self.sock.send_to(&out, self.cfg.peer).await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        self.sock.send_to(&out, self.cfg.peer),
+                    )
+                    .await;
                 }
             }
             return;
@@ -791,6 +815,7 @@ impl VxlanUplink {
         );
         let outbound_key = key_in.reversed();
         let mut remove_flow = false;
+        let mut created_new_flow = false;
         {
             let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
             let now = tokio::time::Instant::now();
@@ -819,7 +844,8 @@ impl VxlanUplink {
                         }
                         match next {
                             Some(state) => {
-                                flows.insert(
+                                let created = Self::insert_flow_capped(
+                                    &mut flows,
                                     outbound_key,
                                     FlowEntry {
                                         sid: dst_sid,
@@ -827,6 +853,14 @@ impl VxlanUplink {
                                         tcp: Some(state),
                                     },
                                 );
+                                match created {
+                                    Ok(c) => {
+                                        if existing.is_none() && c {
+                                            created_new_flow = true;
+                                        }
+                                    }
+                                    Err(_) => return,
+                                }
                             }
                             None => {
                                 remove_flow = true;
@@ -856,14 +890,18 @@ impl VxlanUplink {
                 {
                     return;
                 }
-                flows.insert(
+                match Self::insert_flow_capped(
+                    &mut flows,
                     outbound_key,
                     FlowEntry {
                         sid: dst_sid,
                         expires: now + Self::flow_ttl(&outbound_key, None),
                         tcp: None,
                     },
-                );
+                ) {
+                    Ok(c) => created_new_flow = c,
+                    Err(_) => return,
+                }
             } else {
                 // UDP (or ICMP request matching an existing flow).
                 let has_flow = flows
@@ -877,14 +915,18 @@ impl VxlanUplink {
                     {
                         return;
                     }
-                    flows.insert(
+                    match Self::insert_flow_capped(
+                        &mut flows,
                         outbound_key,
                         FlowEntry {
                             sid: dst_sid,
                             expires: now + Self::flow_ttl(&outbound_key, None),
                             tcp: None,
                         },
-                    );
+                    ) {
+                        Ok(c) => created_new_flow = c,
+                        Err(_) => return,
+                    }
                 }
             }
         }
@@ -908,6 +950,10 @@ impl VxlanUplink {
         }
         if delivered.is_ok() {
             tracing::debug!(sid = dst_sid, "vxlan delivered to session");
+        }
+        if delivered.is_err() && created_new_flow {
+            let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+            flows.remove(&outbound_key);
         }
         if delivered.is_ok() && remove_flow {
             let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
@@ -999,12 +1045,14 @@ mod tests {
             tcp_inbound(Some((Established, Vpn)), false, true, false, true).unwrap(),
             None
         );
-        // Peer-initiated via ingress: SYN -> (outbound ACK) Established.
+        // Peer-initiated via ingress: SYN -> (outbound SYN-ACK) Established.
         let p = tcp_inbound(None, true, false, false, false).unwrap();
         assert_eq!(p, Some((SynSent, Peer)));
         assert!(tcp_inbound(None, true, true, false, false).is_err()); // SYN-ACK unsolicited
+                                                                       // A bare ACK does not answer a peer SYN; only SYN-ACK progresses.
+        assert!(tcp_outbound(p, false, true, false, false).is_err());
         assert_eq!(
-            tcp_outbound(p, false, true, false, false).unwrap(),
+            tcp_outbound(p, true, true, false, false).unwrap(),
             Some((Established, Peer))
         );
         assert!(tcp_outbound(None, true, true, false, false).is_err());

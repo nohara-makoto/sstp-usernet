@@ -142,8 +142,7 @@ jobs:
           echo "SSTP_VXLAN_REAL_GW_MAC=$GW_MAC" >> "$GITHUB_ENV"
           sudo ip netns exec peer ip addr add 172.31.255.2/30 dev br0
           sudo ip netns exec peer ip addr add 10.20.0.5/32 dev br0
-          sudo ip netns exec peer ip route add 10.100.0.0/24 dev vx0
-          sudo ip netns exec peer ip neigh add 10.100.0.100 lladdr 02:00:00:00:00:01 dev vx0
+          sudo ip netns exec peer ip route add 10.100.0.0/24 via 172.31.255.1 dev br0
           sudo sysctl -w net.ipv4.conf.all.rp_filter=0 || true
           sudo ip netns exec peer python3 -B "$GITHUB_WORKSPACE/tests/oci/echo_lan.py" 10.20.0.5 > /tmp/echo-server.log 2>&1 &
           sleep 1
