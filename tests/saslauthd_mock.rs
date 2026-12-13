@@ -53,9 +53,9 @@ fn spawn_mock(path: PathBuf, expected_password: &'static str) {
     });
 }
 
-fn client(path: &PathBuf, expected_uid: u32) -> SaslauthdClient {
+fn client(path: &std::path::Path, expected_uid: u32) -> SaslauthdClient {
     SaslauthdClient::new(ResolvedSaslauthd {
-        socket_path: path.clone(),
+        socket_path: path.to_path_buf(),
         service: "sstp".into(),
         realm: String::new(),
         expected_peer_uid: expected_uid,
