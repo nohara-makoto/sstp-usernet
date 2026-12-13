@@ -6,6 +6,9 @@
 > メインCI（ci.yml）dispatch run `49128480910`（HEAD `171bcea`）も全7ジョブPASS
 > （rustfmt/clippy/host tests 42m/musl tests 41m/fault-injection/release musl静的検証/container TLS）。
 > ローカルビルドはSoak完了まで引き続き行わない（完了後に同一コマンド群でローカル再確認する）。
+> 既知の仕様相違: 現行Crypto Binding実装はSHA-256のみ対応でありSHA-1互換処理は存在しない
+> （AGENTS.md §15.1.1の「既存のSHA-1互換処理」との相違として記録する。SHA-256の既存動作を維持し、
+> SHA-1追加の要否は別途判断する）。
 
 > **この節が最新状態。以下は履歴として保持。**
 > 基準: master `27817e0`（feature文書 `df921e5` から分岐）。作業は専用worktree `/home/makoto/sstp-feature`。
