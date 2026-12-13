@@ -222,6 +222,36 @@ pub struct VxlanConfig {
     pub routes: Vec<String>,
     #[serde(default = "default_underlay_mtu")]
     pub underlay_mtu: usize,
+    /// Explicit new-inbound allowances (default empty = deny all new flows).
+    #[serde(default)]
+    pub ingress_allow: Vec<VxlanIngressRule>,
+}
+
+/// One `[network.vxlan.ingress_allow]` rule (AGENTS.md §15.3.1).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VxlanIngressRule {
+    pub source_cidr: String,
+    pub destination_cidr: String,
+    /// "tcp" | "udp" | "icmp_echo"
+    pub protocol: String,
+    #[serde(default)]
+    pub destination_ports: Vec<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngressProto {
+    Tcp,
+    Udp,
+    IcmpEcho,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedIngressRule {
+    pub source: (Ipv4Addr, u8),
+    pub destination: (Ipv4Addr, u8),
+    pub protocol: IngressProto,
+    pub ports: Vec<u16>,
 }
 
 fn default_underlay_mtu() -> usize {
@@ -241,6 +271,7 @@ pub struct ResolvedVxlan {
     pub gateway_mac: [u8; 6],
     pub routes: Vec<(Ipv4Addr, u8)>,
     pub underlay_mtu: usize,
+    pub ingress_allow: Vec<ResolvedIngressRule>,
 }
 
 fn default_mru() -> usize {
@@ -622,6 +653,8 @@ impl ResolvedConfig {
             return Err("limits.max_configure_retries must be 1..=20".into());
         }
 
+        let auth_mode = raw.auth.mode;
+        let max_parallel_hashes = raw.auth.max_parallel_hashes;
         Ok(Self {
             raw,
             base_dir,
@@ -637,8 +670,8 @@ impl ResolvedConfig {
             icmp_echo_enabled: false,
             gateway_tcp_ports,
             gateway_udp_ports,
-            auth_mode: raw.auth.mode,
-            max_parallel_hashes: raw.auth.max_parallel_hashes,
+            auth_mode,
+            max_parallel_hashes,
             saslauthd,
             vxlan,
         })
@@ -775,6 +808,45 @@ fn resolve_vxlan(
         }
         routes.push(route);
     }
+    let mut ingress_allow = Vec::new();
+    for r in &v.ingress_allow {
+        let source = parse_subnet(&r.source_cidr)
+            .map_err(|e| format!("network.vxlan.ingress_allow source_cidr: {e}"))?;
+        let destination = parse_subnet(&r.destination_cidr)
+            .map_err(|e| format!("network.vxlan.ingress_allow destination_cidr: {e}"))?;
+        // Destination must lie inside the VPN subnet (subset check).
+        let (dlo, dhi) = cidr_range(destination.0, destination.1);
+        let (slo, shi) = cidr_range(subnet, subnet_prefix);
+        if dlo < slo || dhi > shi {
+            return Err(
+                "network.vxlan.ingress_allow destination_cidr must be within the VPN subnet".into(),
+            );
+        }
+        let protocol = match r.protocol.as_str() {
+            "tcp" => IngressProto::Tcp,
+            "udp" => IngressProto::Udp,
+            "icmp_echo" => IngressProto::IcmpEcho,
+            other => {
+                return Err(format!(
+                    "network.vxlan.ingress_allow protocol must be tcp/udp/icmp_echo, got '{other}'"
+                ))
+            }
+        };
+        if protocol == IngressProto::IcmpEcho && !r.destination_ports.is_empty() {
+            return Err(
+                "network.vxlan.ingress_allow destination_ports is not valid for icmp_echo".into(),
+            );
+        }
+        if r.destination_ports.contains(&0) {
+            return Err("network.vxlan.ingress_allow ports must be 1..=65535".into());
+        }
+        ingress_allow.push(ResolvedIngressRule {
+            source,
+            destination,
+            protocol,
+            ports: r.destination_ports.clone(),
+        });
+    }
     Ok(ResolvedVxlan {
         bind,
         peer,
@@ -786,6 +858,7 @@ fn resolve_vxlan(
         gateway_mac,
         routes,
         underlay_mtu: v.underlay_mtu,
+        ingress_allow,
     })
 }
 

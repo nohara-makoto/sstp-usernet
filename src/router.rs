@@ -78,6 +78,10 @@ pub struct Router {
     local_recv_mru: usize,
     /// Rate limiter for ICMP error generation (bounded per second).
     icmp_err: Mutex<IcmpErrWindow>,
+    /// Explicit VXLAN routes (destination CIDRs). Empty = VXLAN disabled.
+    vxlan_routes: Vec<(Ipv4Addr, u8)>,
+    /// Inner MTU toward VXLAN (underlay_mtu - 50), when VXLAN is enabled.
+    vxlan_inner_mtu: Option<usize>,
 }
 
 /// Outcome of routing one inbound PPP frame (AGENTS.md §6.2, R07a).
@@ -104,6 +108,13 @@ pub enum Route {
         ipv4: Vec<u8>,
     },
     External {
+        dst: Ipv4Addr,
+        ipv4: Vec<u8>,
+    },
+    /// Destination matches an explicit VXLAN route. The packet has already
+    /// had its TTL decremented by the router; the caller must still apply
+    /// the egress ACL and must NOT fall back to NAT on any failure.
+    Vxlan {
         dst: Ipv4Addr,
         ipv4: Vec<u8>,
     },
@@ -138,6 +149,8 @@ impl Router {
             local_recv_mru,
             Vec::new(),
             Vec::new(),
+            Vec::new(),
+            None,
         )
     }
 
@@ -150,6 +163,8 @@ impl Router {
         local_recv_mru: usize,
         gateway_tcp_ports: Vec<u16>,
         gateway_udp_ports: Vec<u16>,
+        vxlan_routes: Vec<(Ipv4Addr, u8)>,
+        vxlan_inner_mtu: Option<usize>,
     ) -> Arc<Self> {
         let mask = if subnet_prefix == 0 {
             0
@@ -168,6 +183,8 @@ impl Router {
             gateway_udp_ports: Arc::new(gateway_udp_ports.into_iter().collect()),
             local_recv_mru: local_recv_mru.min(SSTP_MAX_IPV4),
             icmp_err: Mutex::new(IcmpErrWindow::default()),
+            vxlan_routes,
+            vxlan_inner_mtu,
         })
     }
 
@@ -223,6 +240,15 @@ impl Router {
     fn in_subnet(&self, ip: Ipv4Addr) -> bool {
         let (net, mask) = self.subnet;
         u32::from(ip) & mask == net
+    }
+
+    fn in_cidr(ip: Ipv4Addr, cidr: (Ipv4Addr, u8)) -> bool {
+        let mask = if cidr.1 == 0 {
+            0
+        } else {
+            u32::MAX << (32 - cidr.1)
+        };
+        u32::from(ip) & mask == u32::from(cidr.0) & mask
     }
 
     /// Route one PPP frame (must carry IPv4) from `from_sid`.
@@ -417,11 +443,66 @@ impl Router {
             return Route::Dropped;
         }
 
+        // Explicit VXLAN routes take precedence over NAT classification:
+        // a VXLAN-routed packet that fails VXLAN-side checks is dropped
+        // here and must never fall back to the NAT (AGENTS.md §15.3).
+        if self.vxlan_routes.iter().any(|r| Self::in_cidr(dst, *r)) {
+            if hop <= 1 {
+                return self.send_icmp_error(
+                    from_sid,
+                    src,
+                    Icmpv4Message::TimeExceeded,
+                    0,
+                    None,
+                    ipbuf,
+                );
+            }
+            if let Some(mtu) = self.vxlan_inner_mtu {
+                if ipbuf.len() > mtu {
+                    if ip.dont_frag() {
+                        return self.send_icmp_error(
+                            from_sid,
+                            src,
+                            Icmpv4Message::DstUnreachable,
+                            4,
+                            Some(mtu as u16),
+                            ipbuf,
+                        );
+                    }
+                    return Route::Dropped;
+                }
+            }
+            let mut out = ipbuf.to_vec();
+            {
+                let mut p = Ipv4Packet::new_unchecked(&mut out);
+                p.set_hop_limit(hop - 1);
+                p.set_checksum(0);
+                p.fill_checksum();
+            }
+            return Route::Vxlan { dst, ipv4: out };
+        }
+
         // Validated external destination.
         Route::External {
             dst,
             ipv4: ipbuf.to_vec(),
         }
+    }
+
+    /// Session ID currently registered for `ip`, if any (VXLAN ingress
+    /// reverse-flow validation).
+    pub fn lookup_sid(&self, ip: Ipv4Addr) -> Option<u64> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.by_ip.get(&ip).copied()
+    }
+
+    /// Deliver an externally-originated IPv4 packet (VXLAN ingress) to the
+    /// session owning `ip`, enforcing readiness/MRU via [`Self::deliver`].
+    /// Returns the receiving session ID on success.
+    pub fn deliver_to_ip(&self, ip: Ipv4Addr, ip_packet: &[u8]) -> Result<u64, String> {
+        let sid = self.lookup_sid(ip).ok_or("no endpoint for ip")?;
+        self.deliver(sid, ip_packet)?;
+        Ok(sid)
     }
 
     /// Deliver an IPv4 packet to a session, enforcing that session's advertised

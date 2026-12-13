@@ -153,6 +153,7 @@ async fn supervisor(
     limiter: Arc<crate::auth_limit::AuthLimiter>,
     hash_sem: Arc<Semaphore>,
     sasl_client: Option<Arc<crate::saslauthd::SaslauthdClient>>,
+    vxlan: Option<Arc<crate::vxlan::VxlanUplink>>,
 ) {
     tracing::info!(listen = %cfg.listen, max_clients = cfg.raw.server.max_clients, "sstp-usernet listening");
     loop {
@@ -203,10 +204,11 @@ async fn supervisor(
                     let limiter = limiter.clone();
                     let hash_sem = hash_sem.clone();
                     let sasl_client = sasl_client.clone();
+                    let vxlan = vxlan.clone();
                     let abort = set.spawn(async move {
                         handle_connection(
                             tcp, store, cfg, permit, unauth_permit, reg, alloc, users, router,
-                            closing, notify, limiter, hash_sem, sasl_client,
+                            closing, notify, limiter, hash_sem, sasl_client, vxlan,
                         )
                         .await;
                         id
@@ -290,6 +292,7 @@ pub struct ServerHandle {
     supervisor: Option<JoinHandle<()>>,
     stop: watch::Sender<bool>,
     reloader: Option<JoinHandle<()>>,
+    vxlan_task: Option<JoinHandle<()>>,
     store: Arc<TlsStore>,
 }
 
@@ -303,6 +306,9 @@ impl Drop for ServerHandle {
             h.abort();
         }
         if let Some(h) = self.reloader.take() {
+            h.abort();
+        }
+        if let Some(h) = self.vxlan_task.take() {
             h.abort();
         }
     }
@@ -438,7 +444,25 @@ pub async fn run_on_managed(
         cfg.raw.network.mru.min(4089),
         cfg.gateway_tcp_ports.clone(),
         cfg.gateway_udp_ports.clone(),
+        cfg.vxlan
+            .as_ref()
+            .map(|v| v.routes.clone())
+            .unwrap_or_default(),
+        cfg.vxlan
+            .as_ref()
+            .map(|v| crate::vxlan::inner_mtu(v.underlay_mtu)),
     );
+    // Optional VXLAN uplink: created before the supervisor so a bind
+    // failure fails startup cleanly (no half-started server).
+    let (vxlan, vxlan_task) = match &cfg.vxlan {
+        Some(vcfg) => {
+            let vx_acl = Arc::new(crate::acl::Acl::new(&cfg)?);
+            let (up, task) =
+                crate::vxlan::VxlanUplink::spawn(vcfg.clone(), vx_acl, router.clone())?;
+            (Some(up), Some(task))
+        }
+        None => (None, None),
+    };
     // Resolve external ICMP Echo availability BEFORE starting the TLS reload
     // monitor, so an `enabled`-mode startup failure leaves no monitor task or
     // probe socket behind (AGENTS.md §6.4, R08d-1).
@@ -470,11 +494,13 @@ pub async fn run_on_managed(
         limiter,
         hash_sem,
         sasl_client,
+        vxlan,
     ));
     Ok(ServerHandle {
         supervisor: Some(supervisor),
         stop: stop_tx,
         reloader: Some(reloader),
+        vxlan_task,
         store,
     })
 }
@@ -545,6 +571,7 @@ async fn handle_connection(
     limiter: Arc<crate::auth_limit::AuthLimiter>,
     hash_sem: Arc<Semaphore>,
     sasl_client: Option<Arc<crate::saslauthd::SaslauthdClient>>,
+    vxlan: Option<Arc<crate::vxlan::VxlanUplink>>,
 ) {
     let peer = tcp.peer_addr().ok();
     tracing::info!(peer = ?peer, "connection accepted");
@@ -569,6 +596,7 @@ async fn handle_connection(
             limiter,
             hash_sem,
             sasl_client,
+            vxlan,
         ),
     )
     .await
@@ -599,6 +627,7 @@ struct EstablishedSession {
     mru: MruSet,
     cfg: ResolvedConfig,
     notify: Arc<Notify>,
+    vxlan: Option<Arc<crate::vxlan::VxlanUplink>>,
 }
 
 impl EstablishedSession {
@@ -612,6 +641,7 @@ impl EstablishedSession {
             self.mru,
             &self.cfg,
             self.notify,
+            self.vxlan,
         )
         .await
     }
@@ -634,6 +664,7 @@ async fn connection(
     limiter: Arc<crate::auth_limit::AuthLimiter>,
     hash_sem: Arc<Semaphore>,
     sasl_client: Option<Arc<crate::saslauthd::SaslauthdClient>>,
+    vxlan: Option<Arc<crate::vxlan::VxlanUplink>>,
 ) -> Result<EstablishedSession, String> {
     let mut state = State::ReadingHttp;
 
@@ -737,6 +768,7 @@ async fn connection(
         mru,
         cfg: cfg.clone(),
         notify,
+        vxlan,
     })
 }
 
@@ -749,6 +781,7 @@ async fn connection(
 /// reaps the PPP writer (bounded), then (5) drops the reservation (releases
 /// the virtual IP and session id). No step waits indefinitely.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn run_session(
     tls: tokio_rustls::server::TlsStream<TcpStream>,
     buf: Vec<u8>,
@@ -758,6 +791,7 @@ async fn run_session(
     mru: MruSet,
     cfg: &ResolvedConfig,
     notify: Arc<Notify>,
+    vxlan: Option<Arc<crate::vxlan::VxlanUplink>>,
 ) -> Result<(), String> {
     if !gate.network_ready() {
         return Err("network not ready".into());
@@ -1033,6 +1067,17 @@ async fn run_session(
                                             }
                                         }
                                     }
+                                    crate::router::Route::Vxlan { dst, ipv4 } => {
+                                        // VXLAN-routed: ACL + readiness gate,
+                                        // never a NAT fallback (AGENTS.md §15.3).
+                                        if gate.network_ready() && acl.is_external_allowed(dst) {
+                                            if let Some(up) = &vxlan {
+                                                if let Err(e) = up.send_from_vpn(sid, &ipv4).await {
+                                                    tracing::debug!("vxlan send: {e}");
+                                                }
+                                            }
+                                        }
+                                    }
                                     crate::router::Route::External { dst, ipv4 } => {
                                         if gate.network_ready() {
                                             if let Some(nat) = &nat {
@@ -1222,6 +1267,11 @@ async fn run_session(
     drop(out_tx);
     drop(ppp_rx);
     drop(reg); // 2. unregister: stop router delivery, drop router's PPP sender
+    if let Some(up) = &vxlan {
+        // VXLAN return flows die with the session, so an IP reused by a new
+        // session can never inherit stale flow state.
+        up.purge_session(sid);
+    }
     if let Some(mut nat) = nat.take() {
         // 3. stop NAT: abort+reap runner, TCP/UDP children and OS sockets.
         // Returns false if some task could not be confirmed within the grace
@@ -1648,7 +1698,7 @@ async fn ppp_negotiate(
             (username, hlak, fixed_ip, None)
         }
         pap_mode => {
-            pap_authenticate(
+            let (u, h, f, s) = pap_authenticate(
                 tls,
                 buf,
                 deadline,
@@ -1659,7 +1709,8 @@ async fn ppp_negotiate(
                 sasl_client,
                 pap_mode,
             )
-            .await?
+            .await?;
+            (u, h, f, Some(s))
         }
     };
 

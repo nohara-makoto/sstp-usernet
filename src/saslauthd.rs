@@ -85,7 +85,7 @@ fn check_peer_uid(stream: &UnixStream, expected: u32) -> Result<(), String> {
     let cred = stream
         .peer_cred()
         .map_err(|_| "saslauthd peer credentials unavailable".to_string())?;
-    if cred.uid != expected {
+    if cred.uid() != expected {
         return Err("saslauthd peer uid mismatch".into());
     }
     Ok(())
@@ -196,7 +196,10 @@ mod tests {
     #[test]
     fn request_encoding_roundtrip() {
         let req = build_request(b"alice", b"secret", b"sstp", b"").unwrap();
-        assert_eq!(split_fields(&req), vec![b"alice", b"secret", b"sstp", b""]);
+        assert_eq!(
+            split_fields(&req),
+            vec![&b"alice"[..], &b"secret"[..], &b"sstp"[..], &b""[..]]
+        );
         // Big-endian lengths: first field len 5.
         assert_eq!(&req[0..2], &[0, 5]);
     }

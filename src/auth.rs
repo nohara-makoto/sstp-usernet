@@ -193,16 +193,17 @@ fn argon2_profile() -> Result<argon2::Argon2<'static>, String> {
 /// cheaper profile chosen by the stored string).
 pub fn validate_argon2id_phc(phc: &str) -> Result<(), String> {
     use argon2::password_hash::PasswordHash;
-    use std::str::FromStr;
     if phc.is_empty() || phc.len() > ARGON2ID_PHC_MAX_LEN {
         return Err("password_hash length out of range (max 256)".into());
     }
-    let hash =
-        PasswordHash::from_str(phc).map_err(|_| "password_hash is not a valid PHC string")?;
+    let hash = PasswordHash::new(phc).map_err(|_| "password_hash is not a valid PHC string")?;
     if hash.algorithm.id() != "argon2id" {
         return Err("password_hash algorithm must be argon2id".into());
     }
-    if hash.version != Some(argon2::password_hash::Version::V0x13) {
+    // Version segment checked textually (password-hash 0.5 does not export
+    // its Version enum at the path one might expect; the PHC string is the
+    // stable contract here).
+    if phc.split('$').nth(2) != Some("v=19") {
         return Err("password_hash version must be 19 (0x13)".into());
     }
     if hash.params.to_string()
@@ -215,8 +216,9 @@ pub fn validate_argon2id_phc(phc: &str) -> Result<(), String> {
     let salt_ok = hash.salt.as_ref().map(|s| {
         argon2::password_hash::SaltString::from_b64(s.as_str())
             .map(|decoded| {
+                let mut buf = [0u8; 64];
                 decoded
-                    .decode()
+                    .b64_decode(&mut buf)
                     .map(|b| b.len() == ARGON2ID_SALT_LEN)
                     .unwrap_or(false)
             })
@@ -251,11 +253,10 @@ pub fn hash_password_argon2id(password: &[u8]) -> Result<String, String> {
 /// malformed or off-profile strings fail closed without KDF work).
 pub fn verify_password_argon2id(password: &[u8], phc: &str) -> bool {
     use argon2::password_hash::{PasswordHash, PasswordVerifier};
-    use std::str::FromStr;
     if validate_argon2id_phc(phc).is_err() {
         return false;
     }
-    let Ok(hash) = PasswordHash::from_str(phc) else {
+    let Ok(hash) = PasswordHash::new(phc) else {
         return false;
     };
     argon2_profile()
