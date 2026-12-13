@@ -119,7 +119,7 @@ jobs:
         run: |
           rustup show
           rustup target add x86_64-unknown-linux-musl
-      - name: Kernel VXLAN rig (peer netns: bridge + vxlan + echo server)
+      - name: "Kernel VXLAN rig (peer netns: bridge + vxlan + echo server)"
         run: |
           set -e
           sudo modprobe vxlan || true
