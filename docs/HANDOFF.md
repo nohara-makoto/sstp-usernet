@@ -16,7 +16,9 @@
 - **TCP性能検証の確定（2026-12-13）**: 旧0.027 MiB/sは製品値として扱わない。piggyback方式は限定測定、真のバルク性能は未検証、製品ボトルネック不存在とは断定しない。TCP_NODELAYは別バイナリA/Bで効果なしを実証し製品既定動作は変更せず（パッチはrevert済み、`src/`無変更）。独立クライアント(iperf3)性能試験は手順を `docs/PERFORMANCE_TEST.md` に整備し本ホストではBLOCKED。Soakは実行中で中間集計はRSS安定・FD不変・TLS失敗0（`tests/soak_aggregate.py` で完了後最終集計・証跡保存）。
 - **Soak最終記録（2026-12-13）**: 24h Soakは約12時間01分で中止（証跡先tmpfs満杯によるドライバ終了、製品異常なし）。**24h PASSとは判定しない。** 証跡は `/home/makoto/soak-archive/20261213023905/` へ保全済み（RSS安定・FD不変・TLS失敗0）。再実施は修正済み `tests/soak-local.sh`（ディスク保存）を使用する。
 - **master統合前レビュー完了（最終HEAD回帰全PASS）**: 差分は製品lint4行＋試験/文書のみ、秘密・生成物混入なし、NODELAY残存なし、AGENDA/AGENTS不変。統合可否は条件付き可（`test.sh` の扱いと「24h証跡なし」を承認者が判断）とし、**統合操作は未実施（承認待ち）**。
-- **次工程: 管理者承認後のmaster統合、（必要なら）24h Soak再実施、独立クライアント環境でのiperf3実測、Phase 5/6残（Windows実機BLOCKED）。** 以下は 2026-12-04〜05 の旧Handoff（履歴として保持）。
+- **master統合完了（2026-12-13）**: 統合前 master `9348f5a` → `handoff/oci-20261212` `a4d4548` をfast-forward統合しpush済み（両ブランチ一致）。統合前整理として移行メモ `test.sh` を削除（参照なし・内容は本書等へ移管済み）。統合後masterで最終回帰を実施し全PASS（host/musl各325、fault-injection 9、OCI run-all、Phase G/H）。
+- **24h Soak再実施中（run2）**: 統合後master `a4d4548` から生成したバイナリ（SHA-256 `f3f12f94…`、musl release、別ターゲットでビルド）を使用。証跡はディスク側 `/home/makoto/sstp-soak-results/run2/`、開始時空き容量約52.8GBを記録しサンプル毎に監視。**完了判定は24時間経過後に最終集計（`tests/soak_aggregate.py --archive`）で行う。** 前回12時間01分の中止証跡は `/home/makoto/soak-archive/20261213023905/` に保全（上書きしていない）。
+- **次工程: Soak run2完了後の最終集計、独立クライアント環境でのiperf3実測、Phase 5/6残（Windows実機BLOCKED）。** 以下は 2026-12-04〜05 の旧Handoff（履歴として保持）。
 
 ---
 # 【移行Handoff 2026-12-12】開発ホスト移行による緊急中断・10.4

@@ -518,6 +518,27 @@ masterへの統合は行っていない）。
 - Kubernetes実クラスタ試験（コンテナ相当はPASS）
 - pasta/slirp4netns固有の転送性能比較
 
+### master統合とSoak再実施（2026-12-13）
+
+- 統合前整理: 移行メモ `test.sh` を削除（コード/CIから未参照、内容は
+  本書・移管文書に残存）。`tests/soak-local.sh` に開始前・実行中の
+  ディスク空き容量チェックを追加し、証跡失敗を製品失敗と区別する
+  `infra_fail` を集計対象にした。製品コードへの追加変更なし。
+- 統合: master `9348f5ab…` → fast-forward で `a4d45485…` へ統合しpush。
+  履歴の書き換え・force pushなし。統合後の最終回帰（別ターゲット・
+  ディスク側TMPDIR）: fmt/clippy PASS、host 325 PASS、musl 325 PASS、
+  fault-injection 9 PASS、OCI run-all全PASS、Phase G 7/7・H 2/2 PASS。
+  musl release（masterから生成）: SHA-256 `f3f12f94…`、static-pie、
+  PT_INTERP/DT_NEEDEDなし、phase0 11/11・phase1 3/3。
+  なお `src/` は Soak前回対象（`68c840c`）と同一内容であることを確認済み。
+- Soak再実施（run2、実行中）: 対象は上記masterバイナリの保全コピー
+  （`/home/makoto/sstp-soak-results/sstp-usernet.f3f12f94`）。
+  開始時空き容量 52,834,168 KiB を記録し、サンプル毎に
+  `disk_avail_kb` を証跡へ記録する。`TMPDIR` とビルドターゲットは
+  ディスク上に配置済み。前回証跡
+  （`/home/makoto/soak-archive/20261213023905/`）は上書き・削除していない。
+  **判定は24時間経過後の最終集計で行う。**
+
 ### pasta / slirp4netns 経路について
 
 pastaゲストからホストLAN IP（192.168.110.200）への直接接続は届かない
