@@ -724,14 +724,12 @@ impl VxlanUplink {
         if parsed.ethertype == ETHERTYPE_ARP {
             tracing::debug!(len = parsed.payload.len(), "vxlan arp candidate");
             if let Ok(req) = parse_arp(&parsed.payload) {
-                tracing::debug!(
-                    opcode = req.opcode,
-                    sender_ip = %std::net::Ipv4Addr::from(req.sender_ip),
-                    target_ip = %std::net::Ipv4Addr::from(req.target_ip),
-                    "vxlan arp parsed"
-                );
+                // Real kernels ARP from the LAN host's own IP (not the
+                // gateway/next-hop IP), so sender identity is the fixed
+                // gateway MAC plus a route-member sender IP (Q4).
+                let sender_ip = Ipv4Addr::from(req.sender_ip);
                 let from_gateway = req.sender_mac == self.cfg.gateway_mac
-                    && req.sender_ip == self.cfg.gateway_ip.octets();
+                    && self.cfg.routes.iter().any(|r| in_cidr(sender_ip, *r));
                 // Any target MAC is accepted: a normal ARP Request has an
                 // unresolved (often zero) target MAC. Sender identity and
                 // target IP remain strict (Q4).
