@@ -16,7 +16,7 @@ use rcgen::{
     KeyUsagePurpose,
 };
 
-use crate::config::{Config, ResolvedConfig};
+use crate::config::{AuthMode, Config, ResolvedConfig};
 use crate::users::UsersFile;
 
 #[derive(Debug, Clone)]
@@ -54,9 +54,20 @@ pub struct GeneratedInfo {
 /// Generate the configuration set. Fails if the output dir already exists.
 /// On any error, files created by this call are removed.
 pub fn generate(opts: &InitOptions) -> Result<GeneratedInfo, String> {
+    generate_with_auth(opts, AuthMode::Mschapv2)
+}
+
+/// Like [`generate`], with an explicit authentication mode (AGENTS.md §15.1).
+/// Only local credential modes can be generated here; saslauthd delegation
+/// and the plaintext debug mode never create credentials via `init`.
+pub fn generate_with_auth(opts: &InitOptions, mode: AuthMode) -> Result<GeneratedInfo, String> {
     // Validate inputs up front (before touching the filesystem).
     crate::auth::validate_username(&opts.username)?;
-    crate::auth::validate_password(&opts.password)?;
+    match mode {
+        AuthMode::Mschapv2 => crate::auth::validate_password(&opts.password)?,
+        AuthMode::PapArgon2id => crate::auth::validate_pap_password(opts.password.as_bytes())?,
+        _ => return Err("init cannot generate credentials for this auth mode".into()),
+    }
     if opts.output_dir.exists() {
         return Err(format!(
             "output directory already exists: {}",
@@ -65,9 +76,9 @@ pub fn generate(opts: &InitOptions) -> Result<GeneratedInfo, String> {
     }
 
     // Build the config + users documents in memory first.
-    let config = build_config(opts);
+    let config = build_config(opts, mode);
     let config_toml = toml::to_string(&config).map_err(|e| format!("config encode: {e}"))?;
-    let users = build_users(opts)?;
+    let users = build_users(opts, mode)?;
     let users_toml = toml::to_string(&users).map_err(|e| format!("users encode: {e}"))?;
 
     // Prepare TLS material in memory (test) or read source (existing).
@@ -163,7 +174,7 @@ fn fingerprint(data: &[u8]) -> [u8; 32] {
     out
 }
 
-fn build_config(opts: &InitOptions) -> Config {
+fn build_config(opts: &InitOptions, mode: AuthMode) -> Config {
     Config {
         server: crate::config::Server {
             listen: opts.listen.clone(),
@@ -177,7 +188,7 @@ fn build_config(opts: &InitOptions) -> Config {
             reload_interval_sec: 30,
         },
         auth: crate::config::Auth {
-            mode: crate::config::AuthMode::Mschapv2,
+            mode,
             users_file: "users.toml".into(),
             max_parallel_hashes: 2,
             saslauthd: None,
@@ -209,21 +220,34 @@ fn build_config(opts: &InitOptions) -> Config {
     }
 }
 
-fn build_users(opts: &InitOptions) -> Result<UsersFile, String> {
-    let mut nt = crate::auth::nt_password_hash(&opts.password);
-    let fragment = crate::auth::format_nt_hash(&nt);
-    nt.zeroize();
+fn build_users(opts: &InitOptions, mode: AuthMode) -> Result<UsersFile, String> {
     let mut users = UsersFile::default();
-    users.users.insert(
-        opts.username.clone(),
-        crate::users::User {
-            nt_hash: Some(fragment),
-            password_hash: None,
-            password_plaintext: None,
-            enabled: true,
-            ip: None,
-        },
-    );
+    let user = match mode {
+        AuthMode::Mschapv2 => {
+            let mut nt = crate::auth::nt_password_hash(&opts.password);
+            let fragment = crate::auth::format_nt_hash(&nt);
+            nt.zeroize();
+            crate::users::User {
+                nt_hash: Some(fragment),
+                password_hash: None,
+                password_plaintext: None,
+                enabled: true,
+                ip: None,
+            }
+        }
+        AuthMode::PapArgon2id => {
+            let phc = crate::auth::hash_password_argon2id(opts.password.as_bytes())?;
+            crate::users::User {
+                nt_hash: None,
+                password_hash: Some(phc),
+                password_plaintext: None,
+                enabled: true,
+                ip: None,
+            }
+        }
+        _ => return Err("init cannot generate credentials for this auth mode".into()),
+    };
+    users.users.insert(opts.username.clone(), user);
     Ok(users)
 }
 
@@ -327,7 +351,10 @@ fn ask_confirm(stdin: &std::io::Stdin, prompt: &str, default: bool) -> Result<bo
 /// Interactive driver: prompt for each field (Enter accepts the default),
 /// read the password twice (hidden), show a non-secret summary with a final
 /// yes/no confirmation, then generate. `no`/EOF/interrupt generate nothing.
-pub fn run_interactive(output_dir: Option<PathBuf>) -> Result<GeneratedInfo, String> {
+pub fn run_interactive(
+    output_dir: Option<PathBuf>,
+    auth_mode: AuthMode,
+) -> Result<GeneratedInfo, String> {
     use std::io::BufRead;
     let stdin = std::io::stdin();
     let mut line = String::new();
@@ -453,6 +480,7 @@ pub fn run_interactive(output_dir: Option<PathBuf>) -> Result<GeneratedInfo, Str
     println!();
     println!("Output directory: {}", output_dir.display());
     println!("Listen: {}", listen);
+    println!("Auth mode: {:?}", auth_mode);
     println!("VPN subnet: 10.100.0.0/24");
     match &cert_mode {
         CertMode::Test => {
@@ -477,7 +505,7 @@ pub fn run_interactive(output_dir: Option<PathBuf>) -> Result<GeneratedInfo, Str
         username,
         password,
     };
-    let res = generate(&opts);
+    let res = generate_with_auth(&opts, auth_mode);
     opts.password.zeroize();
     res
 }

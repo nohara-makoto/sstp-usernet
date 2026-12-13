@@ -72,8 +72,23 @@ fn main() -> ExitCode {
 
 /// `hash-password --user NAME`: read a password twice (hidden), emit a TOML
 /// fragment for `users.toml`. Never touches config/cert files or the network.
+/// Parse a CLI `--auth-mode` value for credential generation. Only local
+/// credential modes can be generated; saslauthd/debug modes never mint
+/// credentials from the CLI (AGENTS.md §15.1.2/§15.1.3).
+fn parse_cli_auth_mode(v: &str) -> Result<sstp_usernet::config::AuthMode, String> {
+    use sstp_usernet::config::AuthMode;
+    match v {
+        "mschapv2" => Ok(AuthMode::Mschapv2),
+        "pap_argon2id" => Ok(AuthMode::PapArgon2id),
+        _ => Err(format!(
+            "unsupported --auth-mode '{v}' (expected mschapv2 or pap_argon2id)"
+        )),
+    }
+}
+
 fn cmd_hash_password(rest: &[String]) -> ExitCode {
     let mut user: Option<String> = None;
+    let mut mode = sstp_usernet::config::AuthMode::Mschapv2;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -83,6 +98,20 @@ fn cmd_hash_password(rest: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
                 user = Some(rest[i + 1].clone());
+                i += 2;
+            }
+            "--auth-mode" => {
+                if i + 1 >= rest.len() {
+                    eprintln!("hash-password: --auth-mode requires a value");
+                    return ExitCode::from(2);
+                }
+                match parse_cli_auth_mode(&rest[i + 1]) {
+                    Ok(m) => mode = m,
+                    Err(e) => {
+                        eprintln!("hash-password: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
                 i += 2;
             }
             other => {
@@ -114,14 +143,36 @@ fn cmd_hash_password(rest: &[String]) -> ExitCode {
         }
     };
 
-    if let Err(e) = sstp_usernet::auth::validate_password(&password) {
-        eprintln!("hash-password: invalid password: {e}");
-        return ExitCode::FAILURE;
-    }
-
-    let mut nt_hash = sstp_usernet::auth::nt_password_hash(&password);
-    let fragment = render_user_fragment(&username, &nt_hash);
-    nt_hash.zeroize();
+    use sstp_usernet::config::AuthMode;
+    let fragment = match mode {
+        AuthMode::Mschapv2 => {
+            if let Err(e) = sstp_usernet::auth::validate_password(&password) {
+                eprintln!("hash-password: invalid password: {e}");
+                return ExitCode::FAILURE;
+            }
+            let mut nt_hash = sstp_usernet::auth::nt_password_hash(&password);
+            let f = render_user_fragment(&username, &nt_hash);
+            nt_hash.zeroize();
+            f
+        }
+        AuthMode::PapArgon2id => {
+            if let Err(e) = sstp_usernet::auth::validate_pap_password(password.as_bytes()) {
+                eprintln!("hash-password: invalid password: {e}");
+                return ExitCode::FAILURE;
+            }
+            match sstp_usernet::auth::hash_password_argon2id(password.as_bytes()) {
+                Ok(phc) => render_user_fragment_phc(&username, &phc),
+                Err(e) => {
+                    eprintln!("hash-password: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        _ => {
+            eprintln!("hash-password: unsupported auth mode for credential generation");
+            return ExitCode::from(2);
+        }
+    };
 
     // Only the TOML fragment goes to stdout.
     print!("{fragment}");
@@ -172,6 +223,7 @@ fn cmd_check_config(rest: &[String]) -> ExitCode {
 /// `init [--output-dir PATH]`: interactive initial setup.
 fn cmd_init(rest: &[String]) -> ExitCode {
     let mut output: Option<PathBuf> = None;
+    let mut mode = sstp_usernet::config::AuthMode::Mschapv2;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -183,13 +235,27 @@ fn cmd_init(rest: &[String]) -> ExitCode {
                 output = Some(PathBuf::from(&rest[i + 1]));
                 i += 2;
             }
+            "--auth-mode" => {
+                if i + 1 >= rest.len() {
+                    eprintln!("init: --auth-mode requires a value");
+                    return ExitCode::from(2);
+                }
+                match parse_cli_auth_mode(&rest[i + 1]) {
+                    Ok(m) => mode = m,
+                    Err(e) => {
+                        eprintln!("init: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
             other => {
                 eprintln!("init: unexpected argument '{other}'");
                 return ExitCode::from(2);
             }
         }
     }
-    match sstp_usernet::init::run_interactive(output) {
+    match sstp_usernet::init::run_interactive(output, mode) {
         Ok(info) => {
             println!("Created:");
             println!("  {}", info.config_path.display());
@@ -292,7 +358,10 @@ fn read_password_twice() -> Result<String, String> {
 
 #[derive(Serialize)]
 struct UserEntry {
-    nt_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nt_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    password_hash: Option<String>,
     enabled: bool,
 }
 
@@ -307,7 +376,23 @@ fn render_user_fragment(username: &str, nt_hash: &[u8; 16]) -> String {
     users.insert(
         username.to_string(),
         UserEntry {
-            nt_hash: sstp_usernet::auth::format_nt_hash(nt_hash),
+            nt_hash: Some(sstp_usernet::auth::format_nt_hash(nt_hash)),
+            password_hash: None,
+            enabled: true,
+        },
+    );
+    let doc = UsersDoc { users };
+    toml::to_string(&doc).unwrap_or_default()
+}
+
+/// Render an Argon2id `[users.<name>]` fragment (PHC string only).
+fn render_user_fragment_phc(username: &str, phc: &str) -> String {
+    let mut users = BTreeMap::new();
+    users.insert(
+        username.to_string(),
+        UserEntry {
+            nt_hash: None,
+            password_hash: Some(phc.to_string()),
             enabled: true,
         },
     );
@@ -323,10 +408,12 @@ USAGE:
     sstp-usernet <COMMAND> [OPTIONS]
 
 COMMANDS (v0.1 target):
-    init [--output-dir PATH]      Interactive initial setup
+    init [--output-dir PATH] [--auth-mode MODE]
+                                Interactive initial setup
     serve --config PATH           Start the server
     check-config --config PATH    Validate configuration
-    hash-password --user NAME     Generate an NT hash TOML fragment
+    hash-password --user NAME [--auth-mode MODE]
+                                Generate a credential TOML fragment
     --version, -V                 Print version
     --help, -h                    Print this help
 
