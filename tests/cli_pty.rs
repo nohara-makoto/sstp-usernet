@@ -172,6 +172,116 @@ fn hash_password_too_long_rejected() {
     assert!(!out.contains("nt_hash"));
 }
 
+#[test]
+fn hash_password_argon2id_pty() {
+    if !have_script() {
+        eprintln!("BLOCKED: script(1) unavailable");
+        return;
+    }
+    let (out, code) = run_pty(
+        &[
+            "hash-password",
+            "--user",
+            "alice",
+            "--auth-mode",
+            "pap_argon2id",
+        ],
+        &["clientPass", "clientPass"],
+    );
+    assert_eq!(code, 0, "exit 0, output: {out}");
+    assert!(!out.contains("clientPass"), "password leaked: {out}");
+    assert!(
+        !out.contains("nt_hash"),
+        "PAP mode must not emit nt_hash: {out}"
+    );
+    // Extract the PHC string between quotes.
+    let start = out.find("\"$argon2id$").expect("PHC string in output");
+    let rest = &out[start + 1..];
+    let end = rest.find('"').expect("closing quote");
+    let phc = &rest[..end];
+    assert!(
+        sstp_usernet::auth::validate_argon2id_phc(phc).is_ok(),
+        "generated PHC must pass profile validation: {phc}"
+    );
+    assert!(sstp_usernet::auth::verify_password_argon2id(
+        b"clientPass",
+        phc
+    ));
+    assert!(!sstp_usernet::auth::verify_password_argon2id(
+        b"wrongPass",
+        phc
+    ));
+    // The fragment must load as a users.toml entry.
+    let users: sstp_usernet::users::UsersFile =
+        toml::from_str(&out[out.find("[users.alice]").unwrap_or(0)..]).unwrap_or_default();
+    assert!(users.users.contains_key("alice"), "fragment parses: {out}");
+}
+
+#[test]
+fn hash_password_rejects_nonlocal_modes() {
+    if !have_script() {
+        eprintln!("BLOCKED: script(1) unavailable");
+        return;
+    }
+    for mode in ["pap_saslauthd", "pap_debug_plaintext", "bogus"] {
+        let (out, code) = run_pty(
+            &["hash-password", "--user", "alice", "--auth-mode", mode],
+            &["clientPass", "clientPass"],
+        );
+        assert_eq!(code, 2, "mode {mode} must exit 2: {out}");
+        assert!(
+            !out.contains("password_hash"),
+            "no TOML for mode {mode}: {out}"
+        );
+        assert!(!out.contains("nt_hash"), "no TOML for mode {mode}: {out}");
+    }
+}
+
+#[test]
+fn init_argon2id_pty() {
+    if !have_script() {
+        eprintln!("BLOCKED: script(1) unavailable");
+        return;
+    }
+    let parent = tmpdir("initargon");
+    let out_dir = parent.join("config");
+    let lines = init_lines("alice", "clientPass");
+    let (out, code) = run_pty(
+        &[
+            "init",
+            "--output-dir",
+            out_dir.to_str().unwrap(),
+            "--auth-mode",
+            "pap_argon2id",
+        ],
+        &lines,
+    );
+    assert_eq!(code, 0, "init --auth-mode pap_argon2id exit 0: {out}");
+    assert!(!out.contains("clientPass"), "password leaked: {out}");
+    let cfg_text = std::fs::read_to_string(out_dir.join("config.toml")).unwrap();
+    assert!(
+        cfg_text.contains("mode = \"pap_argon2id\""),
+        "generated config must select pap_argon2id: {cfg_text}"
+    );
+    let users_text = std::fs::read_to_string(out_dir.join("users.toml")).unwrap();
+    assert!(
+        users_text.contains("password_hash"),
+        "users.toml: {users_text}"
+    );
+    assert!(
+        !users_text.contains("nt_hash"),
+        "no nt_hash in PAP mode: {users_text}"
+    );
+    assert_eq!(mode(&out_dir.join("users.toml")), 0o600, "users mode");
+    let (out, code) = run_no_tty(&[
+        "check-config",
+        "--config",
+        out_dir.join("config.toml").to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "check-config OK: {out}");
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
 // --------------------------------- init ----------------------------------
 
 const INIT_DEFAULTS: &[&str] = &[
