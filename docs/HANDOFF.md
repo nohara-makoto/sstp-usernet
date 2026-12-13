@@ -1,11 +1,11 @@
 ---
-# 【feature/pap-saslauthd-vxlan 進行中】Phase 8a/8b/8c・9a・10a 実装済み（ビルド未実施）
+# 【feature/pap-saslauthd-vxlan 進行中】Phase 8/9/10実装、外部CIでコンパイル・対象試験PASS
 
 > **この節が最新状態。以下は履歴として保持。**
 > 基準: master `27817e0`（feature文書 `df921e5` から分岐）。作業は専用worktree `/home/makoto/sstp-feature`。
-> 旧masterの24h Soak run2（対象 `a4d4548` / SHA `f3f12f94…`、証跡 `/home/makoto/sstp-soak-results/run2/`）は同一ホストで実行中。
-> AGENTS.md §15.5に従い、**Soak完遂・集計まではビルド/負荷試験を行わず、ソース・テストコードの編集とレビューまで**とした。
-> したがって以下の実装は **未コンパイル** であり、試験結果は全て NOT RUN である（PASSと扱わない）。
+> 旧masterの24h Soak run2（対象 `a4d4548` / SHA `f3f12f94…`、証跡 `/home/makoto/sstp-soak-results/run2/`）は同一ホストで実行中であり、
+> ローカルでのビルド/負荷試験はSoak完遂まで行わない（AGENTS.md §15.5）。コンパイルと対象試験は
+> GitHub-hosted Actions（feature-check）で実施し、メインCIもdispatch済み（結果は本節末尾に追記する）。
 
 ## 実装済み（commit順）
 
@@ -17,31 +17,52 @@
 - `28cc52a` Phase 10a: `src/vxlan.rs` RFC7348コーデック＋最小ARP、`[network.vxlan]`設定と検証（VNI範囲・非特権ポート・重複排除・VPNサブネット/リンクとの非重複・デフォルトルート拒否）。
 - `9806327` 設定/ユーザー検証の単体テスト追加（T34の一部）。
 
-## 初回コンパイル時に必ず確認するAPI仮定（未検証）
+## 初回コンパイル確認結果（外部CI、2026-12-13）
 
-1. `argon2` 0.5 / `password-hash` 0.5: `Params::new(m,t,p,Some(out))`、`SaltString::generate(&mut OsRng)`（`password_hash::rand_core::OsRng` 経由）、`PasswordHasher::hash_password(&[u8], &SaltString)`、`PasswordVerifier::verify_password`、`PasswordHash` の `algorithm.id()` / `version` / `params.to_string()` / `salt.as_str()`（16バイト=22文字）/ `hash.as_bytes()`。差異があれば `src/auth.rs` のヘルパーだけを直す。
-2. `socket2` 0.6: `SockRef::from(&std::os::unix::net::UnixStream)` と `SockRef::ucred()`（`Ucred.uid`）。存在しない場合はpeer UID確認の実装方法を再検討する（`unsafe` は使わない。代替が無ければfail-closedを維持しBLOCKEDとして報告）。
-3. `hmac` 0.12 の `finalize().into_bytes()` からの `[u8;32]` コピー（`copy_from_slice` で回避済み）。
-4. async closure（`send_pap`）の借用規則。
+GitHub-hosted Actions の feature-check（run `49126811410`、HEAD `c84b891`）で
+fmt・clippy3構成・lib単体・PAP/saslauthd統合・musl check が全PASS。
+誤っていたAPI仮定は以下に修正済み（再掲は不要）:
 
-## Soak完了後に実行する正確なコマンド（再開点）
+1. `PasswordHash::new`（`FromStr`ではない）、`Version` は `password_hash` に無い
+   → PHC文字列セグメントで版/方式を確認。ソルトは `SaltString::from_b64` +
+   `decode_b64`（`b64_decode`は非推奨）で16バイト復号を検証。
+2. peer UIDは Tokio `UnixStream::peer_cred()` + `UCred::uid()` メソッド（socket2変換は不要・廃止）。
+3. smoltcp wire は `more_frags()` / `frag_offset()`。
+4. `hmac` の `into_bytes()` は `copy_from_slice` で回避済み（コンパイル確認済み）。
+5. async closureは通常関数 `pap_send_frame` に置換済み。
+
+Cargo.lock は解決済み（argon2 0.5.3 / password-hash 0.5.0 / base64ct 1.8.3 /
+blake2 0.10.6 の4パッケージ追加のみ、既存依存の更新なし）。
+
+### Phase 10b実装（`3640d6d`）
+
+VXLANトランスポート（固定peer/VNI/MAC検証・可変送信元ポート許容）、
+Routerへの `Route::Vxlan` 追加（明示ルート障害時のNATフォールバック禁止）、
+TTL減算・MTU/DF処理（既存ICMPエラー経路）、双方向フロー表
+（上限・期限・切断時purge）、新規着信の既定拒否と `ingress_allow` 明示許可、
+最小ARP応答を実装。`tests/vxlan_integration.rs` を追加（モックVTEPで
+往復＋非ルート先の非漏洩を検証）。実行結果はCIラウンドで確認する。
+
+## 再開点（Soak完了後または外部CI優先）
+
+外部CI（feature-check / dispatchしたメインCI）でコンパイル・試験を優先する。
+ローカルでの初回確認手順（Soak完了後・同一ホストの場合）:
 
 ```bash
-cd /home/makoto/sstp-feature   # または別ホストの同ブランチworktree
+cd /home/makoto/sstp-feature
 export CARGO_TARGET_DIR=/home/makoto/feature-target TMPDIR=/home/makoto/feature-tmp
 mkdir -p "$CARGO_TARGET_DIR" "$TMPDIR"
-cargo update -p argon2 -p password-hash   # Cargo.lockを解決して固定（差分をレビューしてcommit）
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --features fault-injection -- -D warnings
 cargo clippy --locked --all-targets --features insecure-debug-pap -- -D warnings
 cargo test --locked --lib -- --test-threads=2
-cargo test --locked --test pap_auth --test saslauthd_mock -- --test-threads=1
-cargo test --locked 2>&1 | tee /tmp/opencode/feature-host.log
+cargo test --locked --test pap_auth --test saslauthd_mock --test vxlan_integration
+cargo test --locked 2>&1 | tee "$HOME/feature-host.log"   # teeの失敗を見落とさないこと
 cargo test --locked --features fault-injection --test fault_injection -- --test-threads=1
 cargo test --locked --target x86_64-unknown-linux-musl -- --test-threads=2
 cargo build --locked --release --target x86_64-unknown-linux-musl   # 静的リンク確認
-# 合格後: OCI run-all + G/H、Phase 10b（VXLAN transport/router統合）へ進む
+# 合格後: OCI run-all + G/H
 ```
 
 ## 未解決事項

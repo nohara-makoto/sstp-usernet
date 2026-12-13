@@ -45,6 +45,9 @@ jobs:
       - name: PAP + saslauthd mock integration tests
         if: always()
         run: cargo test --locked --test pap_auth --test saslauthd_mock
+      - name: VXLAN integration test
+        if: always()
+        run: cargo test --locked --test vxlan_integration
       - name: musl check (static link surface)
         if: always()
         run: cargo check --locked --all-targets --target x86_64-unknown-linux-musl
