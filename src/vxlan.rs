@@ -684,7 +684,10 @@ impl VxlanUplink {
         }
         let parsed = match parse_packet(frame, self.cfg.vni) {
             Ok(p) => p,
-            Err(_) => return,
+            Err(e) => {
+                tracing::debug!(error = %e, "vxlan drop: parse_packet");
+                return;
+            }
         };
         // Ethernet addressing must match the fixed link endpoints.
         if parsed.src_mac != self.cfg.gateway_mac || parsed.dst_mac != self.cfg.local_mac {
@@ -859,7 +862,8 @@ impl VxlanUplink {
                 );
             } else {
                 // UDP (or ICMP request matching an existing flow).
-                let has_flow = flows.contains_key(&outbound_key)
+                let has_flow = flows.contains_key(&outbound_key);
+                tracing::debug!(?outbound_key, has_flow, "vxlan udp admission");
                     && flows
                         .get(&outbound_key)
                         .map(|e| e.sid == dst_sid && e.expires > now)
