@@ -72,6 +72,12 @@ async fn setup_real_vxlan() -> (common::Env, sstp_usernet::serve::ServerHandle) 
 
 #[tokio::test]
 async fn real_kernel_vxlan_udp_and_tcp() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("debug")),
+        )
+        .try_init();
     if std::env::var("SSTP_VXLAN_REAL").is_err() {
         println!("BLOCKED(optional): SSTP_VXLAN_REAL unset (no kernel VTEP rig)");
         return;

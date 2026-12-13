@@ -676,6 +676,7 @@ impl VxlanUplink {
         // Fixed peer only: source IP must be the configured VTEP
         // (source port is not assumed fixed, RFC 7348).
         if from.ip() != self.cfg.peer.ip() {
+            tracing::debug!(from = %from, "vxlan drop: peer ip mismatch");
             return;
         }
         let parsed = match parse_packet(frame, self.cfg.vni) {
@@ -684,6 +685,7 @@ impl VxlanUplink {
         };
         // Ethernet addressing must match the fixed link endpoints.
         if parsed.src_mac != self.cfg.gateway_mac || parsed.dst_mac != self.cfg.local_mac {
+            tracing::debug!("vxlan drop: eth mac mismatch");
             return;
         }
         if parsed.ethertype == ETHERTYPE_ARP {
@@ -744,6 +746,7 @@ impl VxlanUplink {
             return; // ingress source must lie in a configured external route
         }
         if !self.acl.is_external_allowed(src) {
+            tracing::debug!(src = %src, "vxlan drop: acl");
             return; // deny/special-address policy applies to return flows too
         }
         let Some(dst_sid) = self.router.lookup_sid(dst) else {
