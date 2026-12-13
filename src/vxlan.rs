@@ -722,7 +722,14 @@ impl VxlanUplink {
             return;
         }
         if parsed.ethertype == ETHERTYPE_ARP {
+            tracing::debug!(len = parsed.payload.len(), "vxlan arp candidate");
             if let Ok(req) = parse_arp(&parsed.payload) {
+                tracing::debug!(
+                    opcode = req.opcode,
+                    sender_ip = %std::net::Ipv4Addr::from(req.sender_ip),
+                    target_ip = %std::net::Ipv4Addr::from(req.target_ip),
+                    "vxlan arp parsed"
+                );
                 let from_gateway = req.sender_mac == self.cfg.gateway_mac
                     && req.sender_ip == self.cfg.gateway_ip.octets();
                 // Any target MAC is accepted: a normal ARP Request has an
