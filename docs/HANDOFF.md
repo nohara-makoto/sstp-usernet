@@ -1,4 +1,59 @@
 ---
+# 【feature/pap-saslauthd-vxlan 進行中】Phase 8a/8b/8c・9a・10a 実装済み（ビルド未実施）
+
+> **この節が最新状態。以下は履歴として保持。**
+> 基準: master `27817e0`（feature文書 `df921e5` から分岐）。作業は専用worktree `/home/makoto/sstp-feature`。
+> 旧masterの24h Soak run2（対象 `a4d4548` / SHA `f3f12f94…`、証跡 `/home/makoto/sstp-soak-results/run2/`）は同一ホストで実行中。
+> AGENTS.md §15.5に従い、**Soak完遂・集計まではビルド/負荷試験を行わず、ソース・テストコードの編集とレビューまで**とした。
+> したがって以下の実装は **未コンパイル** であり、試験結果は全て NOT RUN である（PASSと扱わない）。
+
+## 実装済み（commit順）
+
+- `8ecc830` Phase 8a/8b基盤: `[auth].mode`（既定mschapv2・後方互換）、`max_parallel_hashes`（1..=4既定2）、`[auth.saslauthd]`設定と検証、users.tomlのモード別資格情報検証、Argon2id PHC検証/生成/照合ヘルパー、PAPパスワード検証、ダミーPHC。依存追加は `argon2`（password-hash feature）のみ。**Cargo.lockは未更新**（初回ビルド時に解決・固定する）。
+- `1f10534` Phase 9a中核: `src/saslauthd.rs` ワイヤ形式コーデックとTokio UnixStreamクライアント（1接続1要求、全体タイムアウト、同時要求は非ブロッキング拒否、peer UID確認を送信前に実施）。
+- `95f58b7` Phase 8a/8c中核: PPP PAPコーデック（RFC1334）、LCP認証方式の設定連動（PAP=`0xC023`）、PAP認証ループ（再送再利用=HMAC照合、ゼロHLAKでのCrypto Binding、既存network_ready条件不変）、Argon2idバックエンド（spawn_blocking＋permitを計算終了まで保持、未知ユーザーも同コストのダミー照合）、平文デバッグバックエンド（feature＋debug_assertionsの二重ゲート）、saslauthdバックエンド（local_allowlist/backend_authorized）。
+- `a728c1f` CLI: `hash-password`/`init` へ `--auth-mode mschapv2|pap_argon2id`（既定mschapv2で後方互換）。
+- `871d135` テスト追加: `tests/pap_auth.rs`（T32/T33相当の統合）、`tests/saslauthd_mock.rs`（T38相当のモック、peer UID不一致・欠落ソケット含む）。
+- `28cc52a` Phase 10a: `src/vxlan.rs` RFC7348コーデック＋最小ARP、`[network.vxlan]`設定と検証（VNI範囲・非特権ポート・重複排除・VPNサブネット/リンクとの非重複・デフォルトルート拒否）。
+- `9806327` 設定/ユーザー検証の単体テスト追加（T34の一部）。
+
+## 初回コンパイル時に必ず確認するAPI仮定（未検証）
+
+1. `argon2` 0.5 / `password-hash` 0.5: `Params::new(m,t,p,Some(out))`、`SaltString::generate(&mut OsRng)`（`password_hash::rand_core::OsRng` 経由）、`PasswordHasher::hash_password(&[u8], &SaltString)`、`PasswordVerifier::verify_password`、`PasswordHash` の `algorithm.id()` / `version` / `params.to_string()` / `salt.as_str()`（16バイト=22文字）/ `hash.as_bytes()`。差異があれば `src/auth.rs` のヘルパーだけを直す。
+2. `socket2` 0.6: `SockRef::from(&std::os::unix::net::UnixStream)` と `SockRef::ucred()`（`Ucred.uid`）。存在しない場合はpeer UID確認の実装方法を再検討する（`unsafe` は使わない。代替が無ければfail-closedを維持しBLOCKEDとして報告）。
+3. `hmac` 0.12 の `finalize().into_bytes()` からの `[u8;32]` コピー（`copy_from_slice` で回避済み）。
+4. async closure（`send_pap`）の借用規則。
+
+## Soak完了後に実行する正確なコマンド（再開点）
+
+```bash
+cd /home/makoto/sstp-feature   # または別ホストの同ブランチworktree
+export CARGO_TARGET_DIR=/home/makoto/feature-target TMPDIR=/home/makoto/feature-tmp
+mkdir -p "$CARGO_TARGET_DIR" "$TMPDIR"
+cargo update -p argon2 -p password-hash   # Cargo.lockを解決して固定（差分をレビューしてcommit）
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-targets --features fault-injection -- -D warnings
+cargo clippy --locked --all-targets --features insecure-debug-pap -- -D warnings
+cargo test --locked --lib -- --test-threads=2
+cargo test --locked --test pap_auth --test saslauthd_mock -- --test-threads=1
+cargo test --locked 2>&1 | tee /tmp/opencode/feature-host.log
+cargo test --locked --features fault-injection --test fault_injection -- --test-threads=1
+cargo test --locked --target x86_64-unknown-linux-musl -- --test-threads=2
+cargo build --locked --release --target x86_64-unknown-linux-musl   # 静的リンク確認
+# 合格後: OCI run-all + G/H、Phase 10b（VXLAN transport/router統合）へ進む
+```
+
+## 未解決事項
+
+- Cargo.lock未更新（argon2依存）。初回ビルドで解決し、差分をレビューすること。
+- 上記API仮定1〜4の未検証（コンパイル未実施）。
+- Phase 9b: 実saslauthd相互運用・OCI共有ソケット・backend_authorized実証（環境BLOCKED）。
+- Phase 10b/10c: VXLAN UDPトランスポート・双方向ACL/フローテーブル・Router統合・Linux対向VTEP試験（未実装）。
+- Phase 11: Windows実機・独立iperf3・K8s実クラスタ・物理VTEP・長時間試験（未検証）。
+- T35〜T45の自動試験のうち上記以外の項目（CLI PTYのPAP/Argon2id経路、平文モードのrelease拒否の実行確認、並列上限の実測等）は初回ビルド後に追加・実行する。
+
+---
 # 【新環境再開完了 2026-12-12】OCI試験基盤完成・次はPhase 7a-3c
 
 > **この節が最新状態。以下は履歴として保持。**
