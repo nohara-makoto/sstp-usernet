@@ -781,7 +781,6 @@ async fn connection(
 /// reaps the PPP writer (bounded), then (5) drops the reservation (releases
 /// the virtual IP and session id). No step waits indefinitely.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 async fn run_session(
     tls: tokio_rustls::server::TlsStream<TcpStream>,
     buf: Vec<u8>,
@@ -1913,7 +1912,7 @@ async fn pap_authenticate(
         // limiter or any backend (no OTP double-spend).
         let mac = pap_cred_mac(&key, username.as_bytes(), &req.password);
         if let Some((rmac, rok)) = &reuse {
-            if bool::from((&*rmac).ct_eq(&mac)) {
+            if bool::from(rmac.ct_eq(&mac)) {
                 let ok = *rok;
                 req.password.zeroize();
                 if ok {
@@ -2098,7 +2097,7 @@ async fn pap_handle_retransmit_inner(
     };
     let mac = pap_cred_mac(&state.key, &req.username, &req.password);
     req.password.zeroize();
-    if bool::from((&*state.mac).ct_eq(&mac)) {
+    if bool::from(state.mac.ct_eq(&mac)) {
         pap_send_frame(tls, p::build_pap_ack(req.id)).await?;
         Ok(true)
     } else {
