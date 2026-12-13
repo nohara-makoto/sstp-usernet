@@ -710,8 +710,14 @@ impl VxlanUplink {
                 return;
             }
         };
-        // Ethernet addressing must match the fixed link endpoints.
-        if parsed.src_mac != self.cfg.gateway_mac || parsed.dst_mac != self.cfg.local_mac {
+        // Ethernet addressing must match the fixed link endpoints. ARP
+        // requests legitimately use the broadcast MAC as destination
+        // (target MAC is unresolved by definition), so the dst check is
+        // waived for ARP only; sender identity stays strict (Q4).
+        const BROADCAST_MAC: [u8; 6] = [0xFF; 6];
+        let dst_ok = parsed.dst_mac == self.cfg.local_mac
+            || (parsed.ethertype == ETHERTYPE_ARP && parsed.dst_mac == BROADCAST_MAC);
+        if parsed.src_mac != self.cfg.gateway_mac || !dst_ok {
             tracing::debug!("vxlan drop: eth mac mismatch");
             return;
         }
