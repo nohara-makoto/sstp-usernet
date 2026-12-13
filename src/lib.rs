@@ -66,3 +66,6 @@ pub mod usernet;
 
 /// Cyrus SASL saslauthd delegation client (Phase 9, AGENTS.md §15.2).
 pub mod saslauthd;
+
+/// Userspace VXLAN codec (Phase 10a, AGENTS.md §15.3).
+pub mod vxlan;

@@ -198,6 +198,49 @@ pub struct Network {
     pub nat: Nat,
     #[serde(default)]
     pub gateway: Gateway,
+    /// Optional userspace VXLAN uplink (AGENTS.md §15.3). Absent = disabled;
+    /// `enabled = false` also creates no socket.
+    #[serde(default)]
+    pub vxlan: Option<VxlanConfig>,
+}
+
+/// `[network.vxlan]` raw config (single fixed VTEP / fixed VNI).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VxlanConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    pub bind: String,
+    pub peer: String,
+    pub vni: u32,
+    pub link_cidr: String,
+    pub local_ip: String,
+    pub local_mac: String,
+    pub gateway_ip: String,
+    pub gateway_mac: String,
+    #[serde(default)]
+    pub routes: Vec<String>,
+    #[serde(default = "default_underlay_mtu")]
+    pub underlay_mtu: usize,
+}
+
+fn default_underlay_mtu() -> usize {
+    1500
+}
+
+/// Resolved VXLAN uplink settings (validated; present only when enabled).
+#[derive(Debug, Clone)]
+pub struct ResolvedVxlan {
+    pub bind: SocketAddr,
+    pub peer: SocketAddr,
+    pub vni: u32,
+    pub link_cidr: (Ipv4Addr, u8),
+    pub local_ip: Ipv4Addr,
+    pub local_mac: [u8; 6],
+    pub gateway_ip: Ipv4Addr,
+    pub gateway_mac: [u8; 6],
+    pub routes: Vec<(Ipv4Addr, u8)>,
+    pub underlay_mtu: usize,
 }
 
 fn default_mru() -> usize {
@@ -367,6 +410,8 @@ pub struct ResolvedConfig {
     pub max_parallel_hashes: usize,
     /// Present only in pap_saslauthd mode.
     pub saslauthd: Option<ResolvedSaslauthd>,
+    /// Present only when network.vxlan is enabled (Phase 10).
+    pub vxlan: Option<ResolvedVxlan>,
 }
 
 impl ResolvedConfig {
@@ -473,6 +518,21 @@ impl ResolvedConfig {
         let pool_end = parse_ipv4(&raw.network.pool_end, "network.pool_end")?;
         validate_pool(subnet, subnet_prefix, server_ip, pool_start, pool_end)?;
 
+        // VXLAN uplink validation (AGENTS.md §15.3). Only when the section
+        // is present; resolved only when enabled.
+        let vxlan = match &raw.network.vxlan {
+            None => None,
+            Some(v) => {
+                let resolved =
+                    resolve_vxlan(v, subnet, subnet_prefix, server_ip, pool_start, pool_end)?;
+                if v.enabled {
+                    Some(resolved)
+                } else {
+                    None
+                }
+            }
+        };
+
         if raw.network.mru < 576 || raw.network.mru > 4095 {
             return Err("network.mru must be 576..=4095 (SSTP 12-bit length limit)".into());
         }
@@ -574,6 +634,7 @@ impl ResolvedConfig {
             auth_mode: raw.auth.mode,
             max_parallel_hashes: raw.auth.max_parallel_hashes,
             saslauthd,
+            vxlan,
         })
     }
 }
@@ -581,6 +642,145 @@ impl ResolvedConfig {
 fn parse_ipv4(s: &str, field: &str) -> Result<Ipv4Addr, String> {
     s.parse::<Ipv4Addr>()
         .map_err(|_| format!("{field}: invalid IPv4 address '{s}'"))
+}
+
+fn parse_mac(s: &str, field: &str) -> Result<[u8; 6], String> {
+    let mut out = [0u8; 6];
+    let mut parts = s.split(':');
+    for slot in out.iter_mut() {
+        let p = parts
+            .next()
+            .ok_or_else(|| format!("{field}: invalid MAC '{s}'"))?;
+        if p.len() != 2 {
+            return Err(format!("{field}: invalid MAC '{s}'"));
+        }
+        *slot = u8::from_str_radix(p, 16).map_err(|_| format!("{field}: invalid MAC '{s}'"))?;
+    }
+    if parts.next().is_some() {
+        return Err(format!("{field}: invalid MAC '{s}'"));
+    }
+    if out[0] & 0x01 != 0 {
+        return Err(format!("{field}: MAC must be unicast"));
+    }
+    if out.iter().all(|b| *b == 0) {
+        return Err(format!("{field}: MAC must not be all-zero"));
+    }
+    Ok(out)
+}
+
+fn cidr_range(net: Ipv4Addr, prefix: u8) -> (u32, u32) {
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    let lo = u32::from(net) & mask;
+    (lo, lo | !mask)
+}
+
+fn cidr_overlaps(a: (Ipv4Addr, u8), b: (Ipv4Addr, u8)) -> bool {
+    let (alo, ahi) = cidr_range(a.0, a.1);
+    let (blo, bhi) = cidr_range(b.0, b.1);
+    alo <= bhi && blo <= ahi
+}
+
+fn in_cidr(ip: Ipv4Addr, cidr: (Ipv4Addr, u8)) -> bool {
+    let (lo, hi) = cidr_range(cidr.0, cidr.1);
+    let v = u32::from(ip);
+    (lo..=hi).contains(&v)
+}
+
+/// Validate + resolve `[network.vxlan]` (AGENTS.md §15.3): fixed peer/VNI,
+/// unprivileged bind port, distinct link hosts, unicast MACs, explicit
+/// routes that never overlap the VPN subnet or the overlay link, and no
+/// default route.
+fn resolve_vxlan(
+    v: &VxlanConfig,
+    subnet: Ipv4Addr,
+    subnet_prefix: u8,
+    server_ip: Ipv4Addr,
+    pool_start: Ipv4Addr,
+    pool_end: Ipv4Addr,
+) -> Result<ResolvedVxlan, String> {
+    let bind: SocketAddr = v
+        .bind
+        .parse()
+        .map_err(|_| format!("network.vxlan.bind: invalid socket address '{}'", v.bind))?;
+    let peer: SocketAddr = v
+        .peer
+        .parse()
+        .map_err(|_| format!("network.vxlan.peer: invalid socket address '{}'", v.peer))?;
+    if !bind.is_ipv4() || !peer.is_ipv4() {
+        return Err("network.vxlan addresses must be IPv4".into());
+    }
+    if bind.port() < 1024 {
+        return Err("network.vxlan.bind port must be unprivileged (>=1024)".into());
+    }
+    if peer.port() == 0 {
+        return Err("network.vxlan.peer port must be non-zero".into());
+    }
+    if v.vni == 0 || v.vni > 0xFF_FFFF {
+        return Err("network.vxlan.vni must be 1..=16777215".into());
+    }
+    let link = parse_subnet(&v.link_cidr).map_err(|e| format!("network.vxlan.link_cidr: {e}"))?;
+    if cidr_overlaps(link, (subnet, subnet_prefix)) {
+        return Err("network.vxlan.link_cidr overlaps the VPN subnet".into());
+    }
+    let local_ip = parse_ipv4(&v.local_ip, "network.vxlan.local_ip")?;
+    let gateway_ip = parse_ipv4(&v.gateway_ip, "network.vxlan.gateway_ip")?;
+    if local_ip == gateway_ip {
+        return Err("network.vxlan local_ip and gateway_ip must differ".into());
+    }
+    for (name, ip) in [("local_ip", local_ip), ("gateway_ip", gateway_ip)] {
+        if !in_cidr(ip, link) {
+            return Err(format!("network.vxlan.{name} is not inside link_cidr"));
+        }
+        if !is_unicast_host(ip) || ip == server_ip || ip == subnet {
+            return Err(format!("network.vxlan.{name} is not a usable unicast host"));
+        }
+        if ip == pool_start || ip == pool_end {
+            return Err(format!("network.vxlan.{name} collides with the VPN pool"));
+        }
+    }
+    let local_mac = parse_mac(&v.local_mac, "network.vxlan.local_mac")?;
+    let gateway_mac = parse_mac(&v.gateway_mac, "network.vxlan.gateway_mac")?;
+    if local_mac == gateway_mac {
+        return Err("network.vxlan MACs must differ".into());
+    }
+    if !(576..=9000).contains(&v.underlay_mtu) {
+        return Err("network.vxlan.underlay_mtu must be 576..=9000".into());
+    }
+    let mut routes = Vec::new();
+    for r in &v.routes {
+        let route = parse_subnet(r).map_err(|e| format!("network.vxlan route '{r}': {e}"))?;
+        if route.1 == 0 {
+            return Err("network.vxlan routes must not include 0.0.0.0/0".into());
+        }
+        if cidr_overlaps(route, (subnet, subnet_prefix)) {
+            return Err(format!("network.vxlan route '{r}' overlaps the VPN subnet"));
+        }
+        if cidr_overlaps(route, link) {
+            return Err(format!("network.vxlan route '{r}' overlaps link_cidr"));
+        }
+        if routes.iter().any(|prev| cidr_overlaps(route, *prev)) {
+            return Err(format!(
+                "network.vxlan route '{r}' overlaps an earlier route"
+            ));
+        }
+        routes.push(route);
+    }
+    Ok(ResolvedVxlan {
+        bind,
+        peer,
+        vni: v.vni,
+        link_cidr: link,
+        local_ip,
+        local_mac,
+        gateway_ip,
+        gateway_mac,
+        routes,
+        underlay_mtu: v.underlay_mtu,
+    })
 }
 
 fn validate_pool(

@@ -210,6 +210,7 @@ fn build_config(opts: &InitOptions, mode: AuthMode) -> Config {
                 icmp_echo: opts.icmp_echo.clone(),
             },
             gateway: Default::default(),
+            vxlan: None,
         },
         egress: crate::config::Egress {
             allow_public: true,
