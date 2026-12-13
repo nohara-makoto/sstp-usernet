@@ -571,7 +571,7 @@ impl VxlanUplink {
                         return Err("vxlan flow table full".into());
                     }
                     flows.insert(
-                        key.clone(),
+                        key,
                         FlowEntry {
                             sid,
                             expires: now + Self::flow_ttl(&key, new_tcp),
@@ -776,7 +776,7 @@ impl VxlanUplink {
                         match next {
                             Some(state) => {
                                 flows.insert(
-                                    outbound_key.clone(),
+                                    outbound_key,
                                     FlowEntry {
                                         sid: dst_sid,
                                         expires: now + Self::flow_ttl(&outbound_key, Some(state)),
@@ -810,7 +810,7 @@ impl VxlanUplink {
                     return;
                 }
                 flows.insert(
-                    outbound_key.clone(),
+                    outbound_key,
                     FlowEntry {
                         sid: dst_sid,
                         expires: now + Self::flow_ttl(&outbound_key, None),
@@ -831,7 +831,7 @@ impl VxlanUplink {
                         return;
                     }
                     flows.insert(
-                        outbound_key.clone(),
+                        outbound_key,
                         FlowEntry {
                             sid: dst_sid,
                             expires: now + Self::flow_ttl(&outbound_key, None),
