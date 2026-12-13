@@ -357,6 +357,19 @@ impl ServerHandle {
                 );
             }
         }
+        if let Some(h) = self.vxlan_task.take() {
+            let mut h = AbortOnDrop(h);
+            h.0.abort();
+            if tokio::time::timeout(SUPERVISOR_ABORT_JOIN_GRACE, &mut h.0)
+                .await
+                .is_err()
+            {
+                tracing::error!(
+                    "server: vxlan task did not confirm reaping within {:?} after abort",
+                    SUPERVISOR_ABORT_JOIN_GRACE
+                );
+            }
+        }
     }
 
     /// Await the supervisor (runs until the server is signalled to stop).
@@ -451,18 +464,8 @@ pub async fn run_on_managed(
         cfg.vxlan
             .as_ref()
             .map(|v| crate::vxlan::inner_mtu(v.underlay_mtu)),
+        cfg.vxlan.as_ref().map(|v| v.link_cidr),
     );
-    // Optional VXLAN uplink: created before the supervisor so a bind
-    // failure fails startup cleanly (no half-started server).
-    let (vxlan, vxlan_task) = match &cfg.vxlan {
-        Some(vcfg) => {
-            let vx_acl = Arc::new(crate::acl::Acl::new(&cfg)?);
-            let (up, task) =
-                crate::vxlan::VxlanUplink::spawn(vcfg.clone(), vx_acl, router.clone())?;
-            (Some(up), Some(task))
-        }
-        None => (None, None),
-    };
     // Resolve external ICMP Echo availability BEFORE starting the TLS reload
     // monitor, so an `enabled`-mode startup failure leaves no monitor task or
     // probe socket behind (AGENTS.md §6.4, R08d-1).
@@ -475,6 +478,29 @@ pub async fn run_on_managed(
         cfg.raw.tls.server_name.clone(),
         Duration::from_secs(cfg.raw.tls.reload_interval_sec),
     );
+    // Optional VXLAN uplink: spawned only after ICMP resolution and the
+    // reloader are up, so an enabled-mode ICMP failure leaves no VXLAN
+    // task/socket behind. On failure the reloader is stopped via the
+    // store shutdown flag before returning.
+    let (vxlan, vxlan_task) = match &cfg.vxlan {
+        Some(vcfg) => {
+            let vx_acl = match crate::acl::Acl::new(&cfg) {
+                Ok(a) => Arc::new(a),
+                Err(e) => {
+                    store.shutdown();
+                    return Err(e);
+                }
+            };
+            match crate::vxlan::VxlanUplink::spawn(vcfg.clone(), vx_acl, router.clone()) {
+                Ok((up, task)) => (Some(up), Some(task)),
+                Err(e) => {
+                    store.shutdown();
+                    return Err(e);
+                }
+            }
+        }
+        None => (None, None),
+    };
     let (stop_tx, stop_rx) = watch::channel(false);
     let supervisor = tokio::spawn(supervisor(
         JoinSet::new(),
@@ -820,6 +846,9 @@ async fn run_session(
         }
     }
     let sid = reservation.session_id();
+    // RAII purge: VXLAN return flows die with this session scope even on
+    // panic/abort unwind (in addition to the explicit teardown purge).
+    let _vxlan_guard = crate::vxlan::VxlanPurgeGuard::new(vxlan.clone(), sid);
     let ip = reservation.ip;
     let user = reservation.username.clone();
     // Diagnostics only (no secrets/payloads): session lifetime, received-frame

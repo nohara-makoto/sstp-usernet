@@ -82,6 +82,9 @@ pub struct Router {
     vxlan_routes: Vec<(Ipv4Addr, u8)>,
     /// Inner MTU toward VXLAN (underlay_mtu - 50), when VXLAN is enabled.
     vxlan_inner_mtu: Option<usize>,
+    /// VXLAN control link CIDR: VPN clients must never reach it (not even
+    /// via NAT); destinations inside it are dropped at classification.
+    vxlan_link: Option<(Ipv4Addr, u8)>,
 }
 
 /// Outcome of routing one inbound PPP frame (AGENTS.md §6.2, R07a).
@@ -151,6 +154,7 @@ impl Router {
             Vec::new(),
             Vec::new(),
             None,
+            None,
         )
     }
 
@@ -165,6 +169,7 @@ impl Router {
         gateway_udp_ports: Vec<u16>,
         vxlan_routes: Vec<(Ipv4Addr, u8)>,
         vxlan_inner_mtu: Option<usize>,
+        vxlan_link: Option<(Ipv4Addr, u8)>,
     ) -> Arc<Self> {
         let mask = if subnet_prefix == 0 {
             0
@@ -185,6 +190,7 @@ impl Router {
             icmp_err: Mutex::new(IcmpErrWindow::default()),
             vxlan_routes,
             vxlan_inner_mtu,
+            vxlan_link,
         })
     }
 
@@ -443,6 +449,14 @@ impl Router {
             return Route::Dropped;
         }
 
+        // The VXLAN control link is never a VPN destination (not even via
+        // NAT or an explicit allow_cidr): control-plane isolation.
+        if let Some(link) = self.vxlan_link {
+            if Self::in_cidr(dst, link) {
+                return Route::Dropped;
+            }
+        }
+
         // Explicit VXLAN routes take precedence over NAT classification:
         // a VXLAN-routed packet that fails VXLAN-side checks is dropped
         // here and must never fall back to the NAT (AGENTS.md §15.3).
@@ -503,6 +517,31 @@ impl Router {
         let sid = self.lookup_sid(ip).ok_or("no endpoint for ip")?;
         self.deliver(sid, ip_packet)?;
         Ok(sid)
+    }
+
+    /// Whether `ip` lies inside the virtual VPN subnet (any address,
+    /// assigned or not; used to reject underlay spoofing of the pool).
+    pub fn is_in_subnet(&self, ip: Ipv4Addr) -> bool {
+        self.in_subnet(ip)
+    }
+
+    /// Deliver to a session only if it still owns `ip` at delivery time
+    /// (P2a: eliminates the check-then-deliver IP-reuse race by keeping
+    /// the validated sid bound to the address until enqueue).
+    pub fn deliver_to_session(
+        &self,
+        sid: u64,
+        ip: Ipv4Addr,
+        ip_packet: &[u8],
+    ) -> Result<(), String> {
+        let bound = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.eps.get(&sid).map(|e| e.ip)
+        };
+        if bound != Some(ip) {
+            return Err("session no longer owns destination ip".into());
+        }
+        self.deliver(sid, ip_packet)
     }
 
     /// Deliver an IPv4 packet to a session, enforcing that session's advertised

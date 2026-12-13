@@ -155,24 +155,286 @@ use crate::config::{IngressProto, ResolvedIngressRule, ResolvedVxlan};
 use crate::router::Router;
 
 const FLOW_TTL_TCP: Duration = Duration::from_secs(300);
+const FLOW_TTL_TCP_CLOSING: Duration = Duration::from_secs(30);
 const FLOW_TTL_UDP: Duration = Duration::from_secs(60);
 const FLOW_TTL_ICMP: Duration = Duration::from_secs(30);
 const MAX_FLOWS_GLOBAL: usize = 4096;
 const MAX_FLOWS_PER_SESSION: usize = 128;
 
+/// Typed reverse-flow keys (P2c): TCP, UDP and ICMP Echo never alias each
+/// other. `remote` is the underlay-side endpoint, `local` the VPN endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct FlowKey {
-    proto: u8, // 6 TCP, 17 UDP, 1 ICMP
-    remote: Ipv4Addr,
-    remote_port: u16,
-    local: Ipv4Addr,
-    local_port: u16,
+enum FlowKey {
+    Tcp {
+        remote: Ipv4Addr,
+        remote_port: u16,
+        local: Ipv4Addr,
+        local_port: u16,
+    },
+    Udp {
+        remote: Ipv4Addr,
+        remote_port: u16,
+        local: Ipv4Addr,
+        local_port: u16,
+    },
+    IcmpEcho {
+        remote: Ipv4Addr,
+        local: Ipv4Addr,
+        ident: u16,
+        seq: u16,
+    },
+}
+
+impl FlowKey {
+    }
+
+    /// The same exchange seen from the opposite direction.
+    fn reversed(&self) -> FlowKey {
+        match *self {
+            FlowKey::Tcp {
+                remote,
+                remote_port,
+                local,
+                local_port,
+            } => FlowKey::Tcp {
+                remote: local,
+                remote_port: local_port,
+                local: remote,
+                local_port: remote_port,
+            },
+            FlowKey::Udp {
+                remote,
+                remote_port,
+                local,
+                local_port,
+            } => FlowKey::Udp {
+                remote: local,
+                remote_port: local_port,
+                local: remote,
+                local_port: remote_port,
+            },
+            FlowKey::IcmpEcho {
+                remote,
+                local,
+                ident,
+                seq,
+            } => FlowKey::IcmpEcho {
+                remote: local,
+                local: remote,
+                ident,
+                seq,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TcpState {
+    SynSent,
+    Established,
+    Closing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Initiator {
+    Vpn,
+    Peer,
 }
 
 #[derive(Debug, Clone)]
 struct FlowEntry {
     sid: u64,
     expires: tokio::time::Instant,
+    tcp: Option<(TcpState, Initiator)>,
+}
+
+/// Minimal TCP flow state machine (P2b): not a general firewall, but a
+/// bare tuple match never admits arbitrary TCP packets.
+/// Returns the new state: Some(state) to keep, None to remove after this
+/// packet, Err to reject the packet.
+fn tcp_outbound(
+    cur: Option<(TcpState, Initiator)>,
+    syn: bool,
+    ack: bool,
+    fin: bool,
+    rst: bool,
+) -> Result<Option<(TcpState, Initiator)>, String> {
+    match cur {
+        None => {
+            if syn && !ack {
+                Ok(Some((TcpState::SynSent, Initiator::Vpn)))
+            } else {
+                Err("tcp outbound without SYN and no flow".into())
+            }
+        }
+        Some((TcpState::SynSent, Initiator::Vpn)) => {
+            if rst {
+                Ok(None)
+            } else if syn && !ack {
+                Ok(Some((TcpState::SynSent, Initiator::Vpn))) // SYN retransmit
+            } else {
+                Err("tcp outbound before SYN-ACK".into())
+            }
+        }
+        Some((TcpState::SynSent, Initiator::Peer)) => {
+            if rst {
+                Ok(None)
+            } else if ack && !syn {
+                Ok(Some((TcpState::Established, Initiator::Peer)))
+            } else {
+                Err("tcp outbound not answering peer SYN".into())
+            }
+        }
+        Some((TcpState::Established, ini)) => {
+            if rst {
+                Ok(None)
+            } else if fin {
+                Ok(Some((TcpState::Closing, ini)))
+            } else {
+                Ok(Some((TcpState::Established, ini)))
+            }
+        }
+        Some((TcpState::Closing, ini)) => {
+            if rst {
+                Ok(None)
+            } else {
+                Ok(Some((TcpState::Closing, ini)))
+            }
+        }
+    }
+}
+
+fn tcp_inbound(
+    cur: Option<(TcpState, Initiator)>,
+    syn: bool,
+    ack: bool,
+    fin: bool,
+    rst: bool,
+) -> Result<Option<(TcpState, Initiator)>, String> {
+    match cur {
+        None => {
+            if syn && !ack {
+                Ok(Some((TcpState::SynSent, Initiator::Peer)))
+            } else {
+                Err("tcp inbound without SYN and no flow".into())
+            }
+        }
+        Some((TcpState::SynSent, Initiator::Vpn)) => {
+            if rst {
+                Ok(None)
+            } else if syn && ack {
+                Ok(Some((TcpState::Established, Initiator::Vpn)))
+            } else {
+                Err("tcp inbound before SYN-ACK".into())
+            }
+        }
+        Some((TcpState::SynSent, Initiator::Peer)) => {
+            if rst {
+                Ok(None)
+            } else if syn && !ack {
+                Ok(Some((TcpState::SynSent, Initiator::Peer))) // SYN retransmit
+            } else {
+                Err("tcp inbound not ACKing peer SYN".into())
+            }
+        }
+        Some((TcpState::Established, ini)) => {
+            if rst {
+                Ok(None)
+            } else if fin {
+                Ok(Some((TcpState::Closing, ini)))
+            } else {
+                Ok(Some((TcpState::Established, ini)))
+            }
+        }
+        Some((TcpState::Closing, ini)) => {
+            if rst {
+                Ok(None)
+            } else {
+                Ok(Some((TcpState::Closing, ini)))
+            }
+        }
+    }
+}
+
+/// Parsed transport endpoints of one inner IPv4 packet.
+/// `key` is in packet perspective (remote = destination side).
+struct FlowParts {
+    key: FlowKey,
+    is_echo_reply: bool,
+    syn: bool,
+    ack: bool,
+    fin: bool,
+    rst: bool,
+}
+
+fn flow_key_of(ipv4: &[u8], inbound: bool) -> Result<FlowParts, String> {
+    let ip = Ipv4Packet::new_checked(ipv4).map_err(|_| "bad inner ipv4".to_string())?;
+    let src = ip.src_addr();
+    let dst = ip.dst_addr();
+    match ip.next_header() {
+        IpProtocol::Tcp => {
+            let t = TcpPacket::new_checked(ip.payload())
+                .map_err(|_| "bad inner tcp".to_string())?;
+            Ok(FlowParts {
+                key: FlowKey::Tcp {
+                    remote: dst,
+                    remote_port: t.dst_port(),
+                    local: src,
+                    local_port: t.src_port(),
+                },
+                is_echo_reply: false,
+                syn: t.syn(),
+                ack: t.ack(),
+                fin: t.fin(),
+                rst: t.rst(),
+            })
+        }
+        IpProtocol::Udp => {
+            let u = UdpPacket::new_checked(ip.payload())
+                .map_err(|_| "bad inner udp".to_string())?;
+            Ok(FlowParts {
+                key: FlowKey::Udp {
+                    remote: dst,
+                    remote_port: u.dst_port(),
+                    local: src,
+                    local_port: u.src_port(),
+                },
+                is_echo_reply: false,
+                syn: false,
+                ack: false,
+                fin: false,
+                rst: false,
+            })
+        }
+        IpProtocol::Icmp => {
+            let ic = netstack_smoltcp::smoltcp::wire::Icmpv4Packet::new_checked(ip.payload())
+                .map_err(|_| "bad inner icmp".to_string())?;
+            use netstack_smoltcp::smoltcp::wire::Icmpv4Message;
+            let is_reply = ic.msg_type() == Icmpv4Message::EchoReply;
+            let ok_type = if inbound {
+                matches!(ic.msg_type(), Icmpv4Message::EchoRequest | Icmpv4Message::EchoReply)
+            } else {
+                ic.msg_type() == Icmpv4Message::EchoRequest || is_reply
+            };
+            if !ok_type || ic.msg_code() != 0 {
+                return Err("vxlan carries TCP/UDP/ICMP-Echo only".into());
+            }
+            Ok(FlowParts {
+                key: FlowKey::IcmpEcho {
+                    remote: dst,
+                    local: src,
+                    ident: ic.echo_ident(),
+                    seq: ic.echo_seq_no(),
+                },
+                is_echo_reply: is_reply,
+                syn: false,
+                ack: false,
+                fin: false,
+                rst: false,
+            })
+        }
+        _ => Err("vxlan carries TCP/UDP/ICMP-Echo only".into()),
+    }
 }
 
 fn in_cidr(ip: Ipv4Addr, cidr: (Ipv4Addr, u8)) -> bool {
@@ -182,61 +444,6 @@ fn in_cidr(ip: Ipv4Addr, cidr: (Ipv4Addr, u8)) -> bool {
         u32::MAX << (32 - cidr.1)
     };
     u32::from(ip) & mask == u32::from(cidr.0) & mask
-}
-
-/// Parse transport ports for flow keys. For ICMP Echo the identifier and
-/// sequence are packed into the port fields (id -> remote_port side is the
-/// peer, seq -> local_port) so an echo reply matches its request key.
-fn flow_parts(ipv4: &[u8], inbound: bool) -> Result<(u8, Ipv4Addr, u16, Ipv4Addr, u16), String> {
-    let ip = Ipv4Packet::new_checked(ipv4).map_err(|_| "bad inner ipv4".to_string())?;
-    let src = ip.src_addr();
-    let dst = ip.dst_addr();
-    match ip.next_header() {
-        IpProtocol::Tcp => {
-            let t =
-                TcpPacket::new_checked(ip.payload()).map_err(|_| "bad inner tcp".to_string())?;
-            Ok((6, dst, t.dst_port(), src, t.src_port()))
-        }
-        IpProtocol::Udp => {
-            let u =
-                UdpPacket::new_checked(ip.payload()).map_err(|_| "bad inner udp".to_string())?;
-            Ok((17, dst, u.dst_port(), src, u.src_port()))
-        }
-        IpProtocol::Icmp => {
-            let ic = netstack_smoltcp::smoltcp::wire::Icmpv4Packet::new_checked(ip.payload())
-                .map_err(|_| "bad inner icmp".to_string())?;
-            let ok_type = if inbound {
-                matches!(
-                    ic.msg_type(),
-                    netstack_smoltcp::smoltcp::wire::Icmpv4Message::EchoRequest
-                        | netstack_smoltcp::smoltcp::wire::Icmpv4Message::EchoReply
-                )
-            } else {
-                ic.msg_type() == netstack_smoltcp::smoltcp::wire::Icmpv4Message::EchoRequest
-            };
-            if !ok_type || ic.msg_code() != 0 {
-                return Err("vxlan carries TCP/UDP/ICMP-Echo only".into());
-            }
-            Ok((1, dst, ic.echo_ident(), src, ic.echo_seq_no()))
-        }
-        _ => Err("vxlan carries TCP/UDP/ICMP-Echo only".into()),
-    }
-}
-
-/// Re-express an ingress packet's flow tuple as the outbound key it
-/// reverses: flow_parts returns (proto, dst, dport, src, sport) in
-/// "packet order"; the stored outbound key is (remote=dst, …) from the
-/// VPN side's perspective, which for a reply is exactly this packet's
-/// (src, sport) as remote and (dst, dport) as local.
-fn ingress_outbound_key(ipv4: &[u8]) -> Result<FlowKey, String> {
-    let (proto, dst, dport, src, sport) = flow_parts(ipv4, true)?;
-    Ok(FlowKey {
-        proto,
-        remote: src,
-        remote_port: sport,
-        local: dst,
-        local_port: dport,
-    })
 }
 
 /// Fixed single-VTEP VXLAN uplink (Phase 10b). Owns one UDP socket and the
@@ -276,35 +483,18 @@ impl VxlanUplink {
         Ok((up, task))
     }
 
-    fn flow_ttl(proto: u8) -> Duration {
-        match proto {
-            6 => FLOW_TTL_TCP,
-            17 => FLOW_TTL_UDP,
-            _ => FLOW_TTL_ICMP,
+    fn flow_ttl(key: &FlowKey, tcp: Option<(TcpState, Initiator)>) -> Duration {
+        match key {
+            FlowKey::Tcp { .. } => {
+                if matches!(tcp, Some((TcpState::Closing, _))) {
+                    FLOW_TTL_TCP_CLOSING
+                } else {
+                    FLOW_TTL_TCP
+                }
+            }
+            FlowKey::Udp { .. } => FLOW_TTL_UDP,
+            FlowKey::IcmpEcho { .. } => FLOW_TTL_ICMP,
         }
-    }
-
-    /// Insert/refresh the return flow for an outbound VPN->VXLAN packet.
-    /// Fails closed at the per-session/global caps (no queueing).
-    fn register_flow(&self, sid: u64, key: FlowKey) -> Result<(), String> {
-        let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
-        let now = tokio::time::Instant::now();
-        flows.retain(|_, v| v.expires > now);
-        let entry = FlowEntry {
-            sid,
-            expires: now + Self::flow_ttl(key.proto),
-        };
-        if let Some(existing) = flows.get_mut(&key) {
-            existing.sid = sid;
-            existing.expires = entry.expires;
-            return Ok(());
-        }
-        let per_session = flows.values().filter(|v| v.sid == sid).count();
-        if per_session >= MAX_FLOWS_PER_SESSION || flows.len() >= MAX_FLOWS_GLOBAL {
-            return Err("vxlan flow table full".into());
-        }
-        flows.insert(key, entry);
-        Ok(())
     }
 
     /// Drop all flows belonging to a disconnected session (IP-reuse safety:
@@ -316,24 +506,87 @@ impl VxlanUplink {
 
     /// Send one validated IPv4 packet from a VPN session toward the VXLAN
     /// peer. Caller (Router classification + ACL) has already authorized
-    /// the destination; this re-checks the route membership so a packet
-    /// can never fall back to another path from here.
+    /// the destination; this re-checks route membership, flow state and
+    /// (for ICMP replies) an existing ingress-created flow, and never
+    /// falls back to another path.
     pub async fn send_from_vpn(&self, sid: u64, ipv4: &[u8]) -> Result<(), String> {
-        let (proto, remote, remote_port, local, local_port) = flow_parts(ipv4, false)?;
+        let parts = flow_key_of(ipv4, false)?;
+        let key = parts.key;
+        let is_reply = parts.is_echo_reply;
+        let (syn, ack, fin, rst) = (parts.syn, parts.ack, parts.fin, parts.rst);
+        let (remote, _rport) = match &key {
+            FlowKey::Tcp {
+                remote,
+                remote_port,
+                ..
+            }
+            | FlowKey::Udp {
+                remote,
+                remote_port,
+                ..
+            } => (*remote, *remote_port),
+            FlowKey::IcmpEcho { remote, .. } => (*remote, 0),
+        };
         if !self.cfg.routes.iter().any(|r| in_cidr(remote, *r)) {
             return Err("vxlan destination not in routes".into());
         }
         if ipv4.len() > inner_mtu(self.cfg.underlay_mtu) {
             return Err("vxlan inner packet exceeds underlay mtu".into());
         }
-        let key = FlowKey {
-            proto,
-            remote,
-            remote_port,
-            local,
-            local_port,
+        // Flow bookkeeping with TCP state tracking.
+        let remove_after = {
+            let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+            let now = tokio::time::Instant::now();
+            flows.retain(|_, v| v.expires > now);
+            let cur = flows.get(&key).and_then(|e| {
+                if e.sid == sid {
+                    e.tcp
+                } else {
+                    None
+                }
+            });
+            let (new_tcp, remove_after) = if matches!(key, FlowKey::Tcp { .. }) {
+                let next = tcp_outbound(cur, syn, ack, fin, rst)?;
+                let remove = next.is_none();
+                (next, remove)
+            } else if is_reply {
+                // ICMP Echo Reply from the VPN side: only against an
+                // existing (ingress-created) flow, never mint a new one.
+                if flows.contains_key(&key) {
+                    (None, false)
+                } else {
+                    return Err("icmp echo reply without flow".into());
+                }
+            } else {
+                (None, false)
+            };
+            if remove_after {
+                // RST: flow is removed after this packet is sent (below).
+                (new_tcp, true)
+            } else {
+                if let Some(existing) = flows.get_mut(&key) {
+                    existing.sid = sid;
+                    existing.tcp = new_tcp;
+                    existing.expires = now + Self::flow_ttl(&key, new_tcp);
+                } else {
+                    let per_session = flows.values().filter(|v| v.sid == sid).count();
+                    if per_session >= MAX_FLOWS_PER_SESSION
+                        || flows.len() >= MAX_FLOWS_GLOBAL
+                    {
+                        return Err("vxlan flow table full".into());
+                    }
+                    flows.insert(
+                        key.clone(),
+                        FlowEntry {
+                            sid,
+                            expires: now + Self::flow_ttl(&key, new_tcp),
+                            tcp: new_tcp,
+                        },
+                    );
+                }
+                (new_tcp, false)
+            }
         };
-        self.register_flow(sid, key)?;
         let frame = build_packet(
             self.cfg.vni,
             self.cfg.local_mac,
@@ -341,36 +594,37 @@ impl VxlanUplink {
             ETHERTYPE_IPV4,
             ipv4,
         );
-        self.sock
-            .send_to(&frame, self.cfg.peer)
-            .await
-            .map_err(|e| format!("vxlan send: {e}"))?;
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            self.sock.send_to(&frame, self.cfg.peer),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Err(format!("vxlan send: {e}")),
+            Err(_) => return Err("vxlan send timeout".into()),
+        }
+        if remove_after {
+            let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+            flows.remove(&key);
+        }
         Ok(())
     }
 
-    fn ingress_allowed(&self, parsed: &ParsedPacket, src: Ipv4Addr, dst: Ipv4Addr) -> bool {
-        let (proto, rport, _dport) = match parsed.ethertype {
-            ETHERTYPE_IPV4 => match flow_parts(&parsed.payload, true) {
-                Ok((p, _, rp, _, _)) => (p, rp, 0u16),
-                Err(_) => return false,
-            },
-            _ => return false,
+    fn ingress_allowed(&self, key: &FlowKey, src: Ipv4Addr, dst: Ipv4Addr) -> bool {
+        let (want, dport) = match key {
+            FlowKey::Tcp { remote_port, .. } => (IngressProto::Tcp, *remote_port),
+            FlowKey::Udp { remote_port, .. } => (IngressProto::Udp, *remote_port),
+            FlowKey::IcmpEcho { .. } => (IngressProto::IcmpEcho, 0),
         };
-        let want = match proto {
-            6 => IngressProto::Tcp,
-            17 => IngressProto::Udp,
-            1 => IngressProto::IcmpEcho,
-            _ => return false,
-        };
-        self.cfg
-            .ingress_allow
-            .iter()
-            .any(|r: &ResolvedIngressRule| {
-                r.protocol == want
-                    && in_cidr(src, r.source)
-                    && in_cidr(dst, r.destination)
-                    && (r.ports.is_empty() || r.ports.contains(&rport))
-            })
+        // NOTE: `key` here is the reversed (outbound) key, so for TCP/UDP
+        // remote_port is the VPN-side destination port the rule governs.
+        self.cfg.ingress_allow.iter().any(|r: &ResolvedIngressRule| {
+            r.protocol == want
+                && in_cidr(src, r.source)
+                && in_cidr(dst, r.destination)
+                && (r.ports.is_empty() || r.ports.contains(&dport))
+        })
     }
 
     async fn recv_loop(self: Arc<Self>) {
@@ -381,7 +635,6 @@ impl VxlanUplink {
                 tokio::time::timeout(Duration::from_secs(1), self.sock.recv_from(&mut buf)).await;
             match recv {
                 Err(_) => {
-                    // Idle tick: purge expired flows.
                     let now = tokio::time::Instant::now();
                     self.flows
                         .lock()
@@ -389,8 +642,15 @@ impl VxlanUplink {
                         .retain(|_, v| v.expires > now);
                     continue;
                 }
-                Ok(Err(_)) => continue,
+                Ok(Err(_)) => {
+                    // Back off instead of busy-looping on a broken socket.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
                 Ok(Ok((n, from))) => {
+                    if n >= buf_cap {
+                        continue; // possibly truncated oversize datagram
+                    }
                     self.handle_frame(&buf[..n], from).await;
                 }
             }
@@ -407,9 +667,19 @@ impl VxlanUplink {
             Ok(p) => p,
             Err(_) => return,
         };
+        // Ethernet addressing must match the fixed link endpoints.
+        if parsed.src_mac != self.cfg.gateway_mac || parsed.dst_mac != self.cfg.local_mac {
+            return;
+        }
         if parsed.ethertype == ETHERTYPE_ARP {
             if let Ok(req) = parse_arp(&parsed.payload) {
-                if req.opcode == 1 && req.target_ip == self.cfg.local_ip.octets() {
+                let from_gateway = req.sender_mac == self.cfg.gateway_mac
+                    && req.sender_ip == self.cfg.gateway_ip.octets();
+                if req.opcode == 1
+                    && from_gateway
+                    && req.target_ip == self.cfg.local_ip.octets()
+                    && req.target_mac == self.cfg.local_mac
+                {
                     let reply_payload =
                         build_arp_reply(&req, self.cfg.local_mac, self.cfg.local_ip.octets());
                     let out = build_packet(
@@ -424,64 +694,198 @@ impl VxlanUplink {
             }
             return;
         }
-        // IPv4 ingress.
-        let ip = match Ipv4Packet::new_checked(&parsed.payload) {
+        // IPv4 ingress: full inner validation.
+        let payload = &parsed.payload[..];
+        let ip = match Ipv4Packet::new_checked(payload) {
             Ok(ip) => ip,
             Err(_) => return,
         };
-        if ip.total_len() as usize != parsed.payload.len() {
+        if !ip.verify_checksum() {
             return;
         }
+        let total_len = ip.total_len() as usize;
+        if total_len < 20 || total_len > payload.len() {
+            return;
+        }
+        if total_len > inner_mtu(self.cfg.underlay_mtu) {
+            return;
+        }
+        // Ethernet padding beyond the IP total length is tolerated only
+        // when it is all zero (minimum-frame padding from real hardware);
+        // anything else is a malformed datagram, not slack to relax into.
+        if total_len < payload.len() && payload[total_len..].iter().any(|b| *b != 0) {
+            return;
+        }
+        let payload = &payload[..total_len];
         if ip.more_frags() || ip.frag_offset() != 0 {
             return; // no reassembly (Phase 10b)
         }
         let src = ip.src_addr();
         let dst = ip.dst_addr();
-        if self.router.lookup_sid(dst).is_none() {
+        if src == dst || self.router.is_in_subnet(src) {
+            return; // VPN-subnet spoof from the underlay: drop
+        }
+        if !self.cfg.routes.iter().any(|r| in_cidr(src, *r)) {
+            return; // ingress source must lie in a configured external route
+        }
+        if !self.acl.is_external_allowed(src) {
+            return; // deny/special-address policy applies to return flows too
+        }
+        let Some(dst_sid) = self.router.lookup_sid(dst) else {
             return; // unassigned / reserved / not a VPN endpoint
-        }
-        if self.router.lookup_sid(src).is_some() {
-            return; // spoofed VPN-pool source from the underlay
-        }
-        // Reverse-flow match first.
-        let flow_ok = match ingress_outbound_key(&parsed.payload) {
-            Ok(fwd) => {
-                let flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
-                match flows.get(&fwd) {
-                    Some(entry) => {
-                        entry.expires > tokio::time::Instant::now()
-                            && Some(entry.sid) == self.router.lookup_sid(dst)
+        };
+        // Flow / ingress admission (typed keys; ICMP direction-correct).
+        let parts = match flow_key_of(payload, true) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let (key_in, is_reply, syn, ack, fin, rst) = (
+            parts.key,
+            parts.is_echo_reply,
+            parts.syn,
+            parts.ack,
+            parts.fin,
+            parts.rst,
+        );
+        let outbound_key = key_in.reversed();
+        let mut remove_flow = false;
+        {
+            let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+            let now = tokio::time::Instant::now();
+            let existing = flows.get(&outbound_key).and_then(|e| {
+                if e.expires > now && e.sid == dst_sid {
+                    Some(e.tcp)
+                } else {
+                    None
+                }
+            });
+            let is_tcp = matches!(outbound_key, FlowKey::Tcp { .. });
+            let is_icmp_new = matches!(outbound_key, FlowKey::IcmpEcho { .. })
+                && !is_reply
+                && existing.is_none();
+            let is_icmp_reply = matches!(outbound_key, FlowKey::IcmpEcho { .. }) && is_reply;
+            if is_tcp {
+                match tcp_inbound(existing, syn, ack, fin, rst) {
+                    Ok(next) => {
+                        if existing.is_none() {
+                            // New inbound flow: needs an explicit ingress rule.
+                            if !self.ingress_allowed(&outbound_key, src, dst) {
+                                return;
+                            }
+                            if !self.acl.is_external_allowed(src) {
+                                return;
+                            }
+                        }
+                        match next {
+                            Some(state) => {
+                                flows.insert(
+                                    outbound_key.clone(),
+                                    FlowEntry {
+                                        sid: dst_sid,
+                                        expires: now
+                                            + Self::flow_ttl(&outbound_key, Some(state)),
+                                        tcp: Some(state),
+                                    },
+                                );
+                            }
+                            None => {
+                                remove_flow = true;
+                            }
+                        }
                     }
-                    None => false,
+                    Err(_) => return,
+                }
+            } else if is_icmp_reply {
+                // Echo Reply: only against an existing VPN-initiated flow.
+                let has_flow = flows
+                    .get(&outbound_key)
+                    .map(|e| e.sid == dst_sid && e.expires > now)
+                    .unwrap_or(false);
+                if !has_flow {
+                    return;
+                }
+                if !self.acl.is_external_allowed(src) {
+                    return;
+                }
+            } else if is_icmp_new {
+                if !self.ingress_allowed(&outbound_key, src, dst)
+                    || !self.acl.is_external_allowed(src)
+                {
+                    return;
+                }
+                flows.insert(
+                    outbound_key.clone(),
+                    FlowEntry {
+                        sid: dst_sid,
+                        expires: now + Self::flow_ttl(&outbound_key, None),
+                        tcp: None,
+                    },
+                );
+            } else {
+                // UDP (or ICMP request matching an existing flow).
+                let has_flow = flows.contains_key(&outbound_key)
+                    && flows
+                        .get(&outbound_key)
+                        .map(|e| e.sid == dst_sid && e.expires > now)
+                        .unwrap_or(false);
+                if !has_flow {
+                    if !self.ingress_allowed(&outbound_key, src, dst)
+                        || !self.acl.is_external_allowed(src)
+                    {
+                        return;
+                    }
+                    flows.insert(
+                        outbound_key.clone(),
+                        FlowEntry {
+                            sid: dst_sid,
+                            expires: now + Self::flow_ttl(&outbound_key, None),
+                            tcp: None,
+                        },
+                    );
                 }
             }
-            Err(_) => false,
-        };
-        if !flow_ok {
-            if !self.ingress_allowed(&parsed, src, dst) {
-                return;
-            }
-            // New inbound flow: the same egress deny/special-address policy
-            // applies to the source (spec: deny priority, no exceptions).
-            if !self.acl.is_external_allowed(src) {
-                return;
-            }
         }
-        // Router hop: TTL decrement + checksum (drop at TTL 1).
+        // Router hop: TTL decrement + checksum (drop at TTL 1), then strict
+        // session-bound delivery (sid re-validated at delivery time, P2a).
         let hop = ip.hop_limit();
         if hop <= 1 {
             return;
         }
-        let mut out = parsed.payload.clone();
+        let mut out = payload.to_vec();
         {
             let mut p = Ipv4Packet::new_unchecked(&mut out);
             p.set_hop_limit(hop - 1);
             p.set_checksum(0);
             p.fill_checksum();
         }
-        let _ = self.router.deliver_to_ip(dst, &out);
+        if self.router.deliver_to_session(dst_sid, dst, &out).is_ok() && remove_flow {
+            let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+            flows.remove(&outbound_key);
+        }
     }
 }
+
+/// RAII session-flow purge guard: drops VXLAN return flows when the owning
+/// session scope ends for any reason (including panic unwind).
+pub struct VxlanPurgeGuard {
+    up: Option<Arc<VxlanUplink>>,
+    sid: u64,
+}
+
+impl VxlanPurgeGuard {
+    pub fn new(up: Option<Arc<VxlanUplink>>, sid: u64) -> Self {
+        Self { up, sid }
+    }
+}
+
+impl Drop for VxlanPurgeGuard {
+    fn drop(&mut self) {
+        if let Some(up) = &self.up {
+            up.purge_session(self.sid);
+        }
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -521,6 +925,36 @@ mod tests {
         assert_eq!(inner_mtu(1500), 1450);
         assert_eq!(inner_mtu(50), 0);
         assert_eq!(inner_mtu(10), 0);
+    }
+
+    #[test]
+    fn tcp_state_transitions() {
+        use super::Initiator::*;
+        use super::TcpState::*;
+        // VPN-initiated: SYN -> (inbound SYN-ACK) Established -> FIN -> Closing.
+        let s = tcp_outbound(None, true, false, false, false).unwrap();
+        assert_eq!(s, Some((SynSent, Vpn)));
+        assert!(tcp_outbound(None, false, true, false, false).is_err()); // ACK w/o SYN
+        assert!(tcp_outbound(None, false, false, false, false).is_err());
+        assert_eq!(
+            tcp_inbound(s, true, true, false, false).unwrap(),
+            Some((Established, Vpn))
+        );
+        assert!(tcp_inbound(s, false, true, false, false).is_err()); // data before SYN-ACK
+        assert_eq!(
+            tcp_outbound(Some((Established, Vpn)), false, true, true, false).unwrap(),
+            Some((Closing, Vpn))
+        );
+        assert_eq!(tcp_inbound(Some((Established, Vpn)), false, true, false, true).unwrap(), None);
+        // Peer-initiated via ingress: SYN -> (outbound ACK) Established.
+        let p = tcp_inbound(None, true, false, false, false).unwrap();
+        assert_eq!(p, Some((SynSent, Peer)));
+        assert!(tcp_inbound(None, true, true, false, false).is_err()); // SYN-ACK unsolicited
+        assert_eq!(
+            tcp_outbound(p, false, true, false, false).unwrap(),
+            Some((Established, Peer))
+        );
+        assert!(tcp_outbound(None, true, true, false, false).is_err());
     }
 
     #[test]

@@ -560,6 +560,9 @@ impl ResolvedConfig {
         let vxlan = match &raw.network.vxlan {
             None => None,
             Some(v) => {
+                if v.enabled && !raw.network.external_access {
+                    return Err("network.vxlan requires network.external_access = true".into());
+                }
                 let resolved =
                     resolve_vxlan(v, subnet, subnet_prefix, server_ip, pool_start, pool_end)?;
                 if v.enabled {
@@ -839,6 +842,18 @@ fn resolve_vxlan(
         }
         if r.destination_ports.contains(&0) {
             return Err("network.vxlan.ingress_allow ports must be 1..=65535".into());
+        }
+        // Ingress sources must be reachable via a configured VXLAN route
+        // (consistency between ingress_allow and the return route set).
+        let (slo2, shi2) = cidr_range(source.0, source.1);
+        let covered = routes.iter().any(|route| {
+            let (lo, hi) = cidr_range(route.0, route.1);
+            slo2 >= lo && shi2 <= hi
+        });
+        if !covered {
+            return Err(
+                "network.vxlan.ingress_allow source_cidr must be within a vxlan route".into(),
+            );
         }
         ingress_allow.push(ResolvedIngressRule {
             source,
