@@ -20,9 +20,10 @@ use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 use common::{
-    egress_ipv4_opt, handshake, ipv4_udp_ext_sport, ppp, read_ppp, send_data, setup_tcp, setup_udp,
-    tcp_pkt, try_read_ppp,
+    egress_ipv4_opt, handshake, ipv4_udp_ext_sport, open_external_tcp_sport, ppp, read_ppp,
+    send_data, setup_tcp, setup_udp, tcp_pkt, try_read_ppp,
 };
+use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket};
 use tokio::net::{TcpListener, UdpSocket};
 
 const CLIENT_ISN: u32 = 1000;
@@ -252,6 +253,114 @@ async fn measure_udp_bulk() {
         received as f64 * PAYLOAD as f64 / secs / (1024.0 * 1024.0)
     );
     let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+/// External TCP relay throughput with the stability-style client pattern:
+/// stop-and-wait per 512B chunk, ACKs piggybacked on the next data segment
+/// (no pure-ACK segments). A/B against `measure_tcp_bulk` (per-segment pure
+/// ACKs + 32-segment windows) on the same external relay path. With
+/// SSTP_MEASURE_ADDR/CA/CERT set, targets an external serve process
+/// (native or container); otherwise an in-process server.
+#[tokio::test]
+#[ignore = "manual Phase 7a-3c measurement"]
+async fn measure_tcp_bulk_piggyback() {
+    // Echo target: SSTP_MEASURE_ECHO_IP/PORT override (echo co-located with
+    // an external serve process, e.g. OCI named-network rig), else a local
+    // echo server on the host egress IP.
+    let (egress, echo_port) = if let Ok(ip) = std::env::var("SSTP_MEASURE_ECHO_IP") {
+        let port: u16 = std::env::var("SSTP_MEASURE_ECHO_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(9999);
+        (ip.parse().expect("SSTP_MEASURE_ECHO_IP"), port)
+    } else {
+        let Some(egress) = egress_ipv4_opt() else {
+            println!("MEASURE_TCP_PIGGYBACK BLOCKED no egress IPv4");
+            return;
+        };
+        let port = spawn_tcp_echo(egress).await;
+        (egress, port)
+    };
+    let external = std::env::var("SSTP_MEASURE_ADDR").ok();
+    let (env, _handle) = if let Some(addr_raw) = external {
+        let addr: std::net::SocketAddr = addr_raw.parse().expect("SSTP_MEASURE_ADDR host:port");
+        (
+            common::Env {
+                addr,
+                ca: std::env::var("SSTP_MEASURE_CA")
+                    .expect("SSTP_MEASURE_CA required")
+                    .into(),
+                cert: std::env::var("SSTP_MEASURE_CERT")
+                    .expect("SSTP_MEASURE_CERT required")
+                    .into(),
+                dir: std::path::PathBuf::new(),
+            },
+            None,
+        )
+    } else {
+        let cidr = format!("{egress}/32");
+        let (env, h) = setup_tcp(16, 128, true, &[&cidr]).await;
+        (env, Some(h))
+    };
+    let _ = &_handle;
+    let (mut tls, ip) = handshake(&env, "alice", "clientPass").await;
+    const SPORT: u16 = 47011;
+    let server_isn = open_external_tcp_sport(&mut tls, ip, egress, echo_port, SPORT, &[]).await;
+    let mut client_seq: u32 = CLIENT_ISN + 1;
+    let mut server_seq: u32 = server_isn + 1;
+
+    const CHUNK: usize = 512;
+    const TOTAL: usize = 4 * 1024 * 1024;
+    let buf = vec![0x5Au8; CHUNK];
+    let start = Instant::now();
+    let mut sent = 0usize;
+    let mut recv = 0usize;
+    while sent < TOTAL {
+        let this = CHUNK.min(TOTAL - sent);
+        let payload = &buf[..this];
+        send_data(
+            &mut tls,
+            &ppp(
+                0x0021,
+                &tcp_pkt(
+                    ip, egress, SPORT, echo_port, client_seq, server_seq, 0x18, payload,
+                ),
+            ),
+        )
+        .await;
+        client_seq += payload.len() as u32;
+        sent += payload.len();
+        let mut batch_recv = 0usize;
+        while batch_recv < payload.len() {
+            let (_, r) = try_read_ppp(&mut tls, 5)
+                .await
+                .expect("piggyback echo batch timeout");
+            let ip_pkt = Ipv4Packet::new_checked(&r).unwrap();
+            if ip_pkt.next_header() == IpProtocol::Tcp {
+                if let Ok(h) = TcpPacket::new_checked(ip_pkt.payload()) {
+                    if h.dst_port() == SPORT && !h.payload().is_empty() {
+                        let pl = h.payload().len();
+                        batch_recv += pl;
+                        recv += pl;
+                        server_seq = h.seq_number().0 as u32 + pl as u32;
+                    }
+                }
+            }
+        }
+    }
+    let secs = start.elapsed().as_secs_f64();
+    assert_eq!(recv, TOTAL, "piggyback echo byte count mismatch");
+    println!(
+        "MEASURE_TCP_PIGGYBACK bytes={} secs={:.3} mib_per_sec={:.3}",
+        TOTAL,
+        secs,
+        TOTAL as f64 / secs / (1024.0 * 1024.0)
+    );
+    if env.dir.as_os_str().is_empty() {
+        // external mode: nothing to clean up
+    } else {
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
 }
 
 /// Hold N sessions to an external serve process for /proc sampling.

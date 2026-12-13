@@ -24,6 +24,7 @@ bash tests/oci/network-test.sh       # Phase D: independent echo rig
 bash tests/oci/integration-test.sh   # Phase E: SSTP through the container
 bash tests/oci/icmp-test.sh          # Phase F: pasta/slirp x allow/deny x modes
 bash tests/oci/tls-reload-test.sh    # Phase G: external PEM replace -> reload (T31 equiv.)
+bash tests/oci/throughput-test.sh    # Phase H: release piggyback TCP throughput via container
 ```
 
 Environment knobs: `SSTP_BIN` (binary path), `SSTP_BUILD=1` (rebuild the
@@ -78,6 +79,7 @@ run in this environment — never a silent pass). Exit codes: `0` all pass,
 | `integration-test.sh` | Phase E (uses `tests/oci_client.rs`) |
 | `icmp-test.sh` | Phase F matrix (OCI-ICMP-01..04 x auto/enabled/disabled) |
 | `tls-reload-test.sh` | Phase G: T31 container-equivalent external PEM replacement + hot reload |
+| `throughput-test.sh` | Phase H: TCP throughput via container (echo co-located in named network) |
 | `run-all.sh` | sequential driver, per-phase logs + overall exit code |
 
 See `docs/oci-test-environment.md` (environment/topology) and

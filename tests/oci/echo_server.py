@@ -22,6 +22,7 @@ def tcp_echo():
         conn, _ = srv.accept()
 
         def handle(c=conn):
+            c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             try:
                 while True:
                     data = c.recv(65536)

@@ -310,3 +310,82 @@ T27〜T30はネイティブ試験でPASS済み（`docs/TEST_MATRIX.md` 参照）
   メールサーバー共存ホストへの影響を抑える。150秒スモーク実行PASS
   （5サイクル、TLS probe全成功、各サンプルでFD=10へ回帰・RSS安定、unit自動回収）。
 - 24時間の実績は未取得（PASSとしない）。実行手順はスクリプト冒頭参照。
+
+---
+
+## TCP性能測定の妥当性検証（2026-12-13）
+
+外部TCP 0.027 MiB/s の測定値がハーネスの制約か製品の性能か切り分けた。
+製品コードは変更していない（変更は測定ハーネスのみ）。
+Soak（unit `sstp-soak-local`, serve PID 82247, 証跡
+`/tmp/opencode/sstp-soak/20261213023905/evidence.log`）は干渉なし:
+対象バイナリは SHA-256 `fc0980af…` / commit `68c840c` 対応を
+`binary-identity.txt` に記録し、musl release は再ビルド・上書きしていない
+（release計測は gnu ターゲットを使用）。計測中もSoakのRSSは 7,496 kB で安定。
+
+### 既存測定方式（`measure_tcp_bulk`）の構造的制約
+
+- 1セグメント（1,200B）ごとに**純粋ACKセグメントを即時送信**し、
+  32セグメント送信後に全エコーを回収する stop-and-wait 寄りの方式。
+- 計測は **debugビルド**の `cargo test` で実行していた。
+- 結果 16 MiB / 621 s = **0.027 MiB/s**（約44 ms/セグメント、2回再現）。
+
+### ACK往復律速の根拠（A/B実測）
+
+| 条件 | 方式 | 結果 |
+|---|---|---|
+| sstp外部経路（debug） | pure-ACK即時・窓32 | 0.027 MiB/s（44 ms/seg） |
+| sstp外部経路（debug） | piggyback ACK（純ACKなし）・stop-and-wait 512B | **0.841 MiB/s**（0.58 ms/chunk） |
+| sstp外部経路（release/in-process） | 同 piggyback | **7.10 MiB/s**（69 µs/chunk） |
+| sstp外部経路（release/musl外部プロセス） | 同 piggyback | 1.36 MiB/s |
+| sstpゲートウェイ内（debug、既存stability） | 同 piggyback 512B | 約0.83 MiB/s（100 MiB/120.5 s） |
+| sstpコンテナ経路（release、pasta公開ポート+名前付きNW echo同居） | 同 piggyback | 0.84 MiB/s |
+| ホスト loopback 生TCP（python） | streaming 16MiB / ping-pong 1200B | 459 MiB/s / 8,304 iter/s |
+| Podman loopback 生TCP（python） | 同上 | 222 MiB/s / 6,908 iter/s |
+
+同一製品経路でACK方式だけで **31倍**、debug→releaseでさらに **8.4倍**。
+すなわち 0.027 MiB/s は製品の性能上限ではなく、(1) pure-ACK往復が
+核心経路の遅延ACK（smoltcp既定10ms＋Linux 40ms級）とNagle（製品はOS
+リレーソケットにTCP_NODELAYを設定しない）と相互作用して律速したこと、
+(2) debugビルドの処理コスト、の合成である。piggyback方式ではACKは
+次データに相乗りし、その相互作用が消える。
+
+### 製品側の確認項目
+
+- smoltcpバッファ: `StackBuilder::default()` のまま。TCPソケット送受信
+  バッファは送受信各 `0x3FFF*20` ≒ 1.25 MiB（512/1024はバイトでなく
+  チャネル容量（パケット数））。`docs/PERFORMANCE_CANDIDATES.md` の
+  記述はこの点で訂正した。窓律速は起きていない。
+- runner: upstreamは `poll_delay` または5msフォールバックでparkし、
+  パケット到着でnotifyされる。sleep等の不要な待ちは無い。
+- 書込み粒度: PPP writerはフレーム毎に `write_all`+`flush`
+  （意図的な低遅延設計）。channel容量は64等で有限・背圧あり。
+- CPU: 計測中も低負荷で、CPU律速の形跡はない。Nice/CPUQuotaは
+  計測側にのみ適用（nice 15、build jobs 2）し、製品値には影響しない。
+
+### 結論と修正候補（今回は未実施）
+
+製品本体のボトルネックは実証されなかった（release piggybackで
+外部経路 7.1 MiB/s、debugでもgatewayと同等の0.84 MiB/s）。
+性能改善候補として記録するにとどめる:
+
+1. OSリレーソケットへの `TCP_NODELAY` 設定（pure-ACK型クライアントの
+   Nagle相互作用を緩和。ただし低遅延用途では既にflush毎送信のため効果は限定的）
+2. smoltcp delayed ACK（既定10ms）の調整可否（upstream APIでは設定不可、
+   StackBuilder経由の露出なし。upstream無改変原則のため対象外）
+3. writerのflush集約（スループット優先モード等。現設計は低遅延優先）
+
+真のバルク性能（実TCPクライアントでのpipeliningスループット）は
+スクリプトクライアントでは測れない（0秒タイムアウトでの部分読み等、
+ハーネス上の限界を確認済み）。実測には `sstpc+pppd`（CI phase5-probe資産）+
+iperf3 等の実クライアント経路が必要で、未検証事項として残す。
+
+### pasta / slirp4netns 経路について
+
+pastaゲストからホストLAN IP（192.168.110.200）への直接接続は届かない
+ことを実測確認したため、コンテナ計測は integration と同じ
+「製品+echo同居の名前付きネットワーク」トポロジとした
+（`tests/oci/throughput-test.sh` Phase H）。この場合 product→echo は
+bridge上で完結し pasta/slirp のNATは経由しない。pasta/slirp自体の
+転送性能は Phase A/D の到達性確認の範囲であり、スループット比較としては
+未検証である。

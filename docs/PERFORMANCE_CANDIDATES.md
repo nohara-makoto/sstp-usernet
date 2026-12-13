@@ -5,7 +5,11 @@
 ## 1. smoltcp バッファ設定の最適化
 
 ### 現状
-`StackBuilder` のデフォルトバッファサイズが小さく（`tcp_buffer_size=512`、`stack_buffer_size=1024`）、大容量転送時にボトルネックになる可能性がある。
+`StackBuilder::default()` を使用している。`tcp_buffer_size=512` /
+`stack_buffer_size=1024` はバイト数ではなく内部チャネルのパケット容量であり、
+TCPソケットの送受信バッファは各 `0x3FFF*20` ≒ 1.25 MiB が既定である
+（2026-12-13訂正: 当初「512バイト」と誤記していた）。実測では窓律速は
+確認されなかった（`docs/oci-test-results.md` TCP性能測定の妥当性検証参照）。
 
 ### 改善案
 - `tcp_recv_buffer_size`、`tcp_send_buffer_size` を増やす（例：64 KiB〜256 KiB）
