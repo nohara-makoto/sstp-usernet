@@ -1,5 +1,10 @@
 ---
-# 【feature/pap-saslauthd-vxlan 進行中】Phase 8/9/10実装、外部CIでコンパイル・対象試験PASS
+# 【feature/pap-saslauthd-vxlan 進行中】Phase 8/9/10実装、外部CI feature-check全PASS
+
+> 追記（2026-12-14）: 外部CI feature-check run `49128076330`（HEAD `171bcea`）は
+> fmt・clippy3構成・lib単体・PAP/saslauthd統合・VXLAN統合・musl check の全ステップPASS。
+> メインCI（ci.yml）dispatch run `49128480910` は実行中（結果は完了後に本節へ追記）。
+> ローカルビルドはSoak完了まで引き続き行わない。
 
 > **この節が最新状態。以下は履歴として保持。**
 > 基準: master `27817e0`（feature文書 `df921e5` から分岐）。作業は専用worktree `/home/makoto/sstp-feature`。
