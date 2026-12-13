@@ -186,8 +186,6 @@ enum FlowKey {
 }
 
 impl FlowKey {
-    }
-
     /// The same exchange seen from the opposite direction.
     fn reversed(&self) -> FlowKey {
         match *self {
@@ -373,8 +371,8 @@ fn flow_key_of(ipv4: &[u8], inbound: bool) -> Result<FlowParts, String> {
     let dst = ip.dst_addr();
     match ip.next_header() {
         IpProtocol::Tcp => {
-            let t = TcpPacket::new_checked(ip.payload())
-                .map_err(|_| "bad inner tcp".to_string())?;
+            let t =
+                TcpPacket::new_checked(ip.payload()).map_err(|_| "bad inner tcp".to_string())?;
             Ok(FlowParts {
                 key: FlowKey::Tcp {
                     remote: dst,
@@ -390,8 +388,8 @@ fn flow_key_of(ipv4: &[u8], inbound: bool) -> Result<FlowParts, String> {
             })
         }
         IpProtocol::Udp => {
-            let u = UdpPacket::new_checked(ip.payload())
-                .map_err(|_| "bad inner udp".to_string())?;
+            let u =
+                UdpPacket::new_checked(ip.payload()).map_err(|_| "bad inner udp".to_string())?;
             Ok(FlowParts {
                 key: FlowKey::Udp {
                     remote: dst,
@@ -412,7 +410,10 @@ fn flow_key_of(ipv4: &[u8], inbound: bool) -> Result<FlowParts, String> {
             use netstack_smoltcp::smoltcp::wire::Icmpv4Message;
             let is_reply = ic.msg_type() == Icmpv4Message::EchoReply;
             let ok_type = if inbound {
-                matches!(ic.msg_type(), Icmpv4Message::EchoRequest | Icmpv4Message::EchoReply)
+                matches!(
+                    ic.msg_type(),
+                    Icmpv4Message::EchoRequest | Icmpv4Message::EchoReply
+                )
             } else {
                 ic.msg_type() == Icmpv4Message::EchoRequest || is_reply
             };
@@ -538,13 +539,9 @@ impl VxlanUplink {
             let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
             let now = tokio::time::Instant::now();
             flows.retain(|_, v| v.expires > now);
-            let cur = flows.get(&key).and_then(|e| {
-                if e.sid == sid {
-                    e.tcp
-                } else {
-                    None
-                }
-            });
+            let cur = flows
+                .get(&key)
+                .and_then(|e| if e.sid == sid { e.tcp } else { None });
             let (new_tcp, remove_after) = if matches!(key, FlowKey::Tcp { .. }) {
                 let next = tcp_outbound(cur, syn, ack, fin, rst)?;
                 let remove = next.is_none();
@@ -570,9 +567,7 @@ impl VxlanUplink {
                     existing.expires = now + Self::flow_ttl(&key, new_tcp);
                 } else {
                     let per_session = flows.values().filter(|v| v.sid == sid).count();
-                    if per_session >= MAX_FLOWS_PER_SESSION
-                        || flows.len() >= MAX_FLOWS_GLOBAL
-                    {
+                    if per_session >= MAX_FLOWS_PER_SESSION || flows.len() >= MAX_FLOWS_GLOBAL {
                         return Err("vxlan flow table full".into());
                     }
                     flows.insert(
@@ -619,12 +614,15 @@ impl VxlanUplink {
         };
         // NOTE: `key` here is the reversed (outbound) key, so for TCP/UDP
         // remote_port is the VPN-side destination port the rule governs.
-        self.cfg.ingress_allow.iter().any(|r: &ResolvedIngressRule| {
-            r.protocol == want
-                && in_cidr(src, r.source)
-                && in_cidr(dst, r.destination)
-                && (r.ports.is_empty() || r.ports.contains(&dport))
-        })
+        self.cfg
+            .ingress_allow
+            .iter()
+            .any(|r: &ResolvedIngressRule| {
+                r.protocol == want
+                    && in_cidr(src, r.source)
+                    && in_cidr(dst, r.destination)
+                    && (r.ports.is_empty() || r.ports.contains(&dport))
+            })
     }
 
     async fn recv_loop(self: Arc<Self>) {
@@ -760,9 +758,8 @@ impl VxlanUplink {
                 }
             });
             let is_tcp = matches!(outbound_key, FlowKey::Tcp { .. });
-            let is_icmp_new = matches!(outbound_key, FlowKey::IcmpEcho { .. })
-                && !is_reply
-                && existing.is_none();
+            let is_icmp_new =
+                matches!(outbound_key, FlowKey::IcmpEcho { .. }) && !is_reply && existing.is_none();
             let is_icmp_reply = matches!(outbound_key, FlowKey::IcmpEcho { .. }) && is_reply;
             if is_tcp {
                 match tcp_inbound(existing, syn, ack, fin, rst) {
@@ -782,8 +779,7 @@ impl VxlanUplink {
                                     outbound_key.clone(),
                                     FlowEntry {
                                         sid: dst_sid,
-                                        expires: now
-                                            + Self::flow_ttl(&outbound_key, Some(state)),
+                                        expires: now + Self::flow_ttl(&outbound_key, Some(state)),
                                         tcp: Some(state),
                                     },
                                 );
@@ -886,7 +882,6 @@ impl Drop for VxlanPurgeGuard {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -945,7 +940,10 @@ mod tests {
             tcp_outbound(Some((Established, Vpn)), false, true, true, false).unwrap(),
             Some((Closing, Vpn))
         );
-        assert_eq!(tcp_inbound(Some((Established, Vpn)), false, true, false, true).unwrap(), None);
+        assert_eq!(
+            tcp_inbound(Some((Established, Vpn)), false, true, false, true).unwrap(),
+            None
+        );
         // Peer-initiated via ingress: SYN -> (outbound ACK) Established.
         let p = tcp_inbound(None, true, false, false, false).unwrap();
         assert_eq!(p, Some((SynSent, Peer)));
