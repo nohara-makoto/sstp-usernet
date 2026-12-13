@@ -380,6 +380,68 @@ Soak（unit `sstp-soak-local`, serve PID 82247, 証跡
 ハーネス上の限界を確認済み）。実測には `sstpc+pppd`（CI phase5-probe資産）+
 iperf3 等の実クライアント経路が必要で、未検証事項として残す。
 
+### 確定事項（2026-12-13）
+
+- 旧測定値 0.027 MiB/s はハーネス（pure-ACK往復＋debug）による律速であり、
+  製品性能の上限として扱わない。
+- piggyback方式の数値は限定された測定方式（stop-and-wait）の値であり、
+  真のバルクストリーミング性能は未検証とする。
+- 製品側に性能ボトルネックが存在しないとは断定しない（本検証で実証されたのは
+  旧測定値の無効性と、piggyback条件での動作値のみ）。
+- 名前付きネットワークでのコンテナ計測値と、pasta/slirp4netns固有の
+  転送性能は区別する（後者は到達性のみ確認済みで性能は未検証）。
+
+### TCP_NODELAY検証（2026-12-13、製品既定動作は変更しない）
+
+検証案: OSリレーソケットへの `TCP_NODELAY` 設定を標準API
+（tokio `TcpStream::set_nodelay`）でのみ実現し、別バイナリ・別ポートで
+ベースラインと比較する。smoltcpの改造・フォークはしない。
+
+実施: `tcp_conn` のOSソケット接続直後に `set_nodelay(true)` を追加した
+バリアント（musl release、別ターゲットディレクトリでビルド、
+SHA-256 `a2aa61e0…`）とベースライン（Soak対象コピー `fc0980af…`）を
+別ポート（18446/18447）で比較。実験後は製品パッチをrevertし
+`src/` 無変更を確認した。
+
+| 測定（外部muslプロセス、releaseクライアント） | ベースライン | NODELAYバリアント |
+|---|---|---|
+| pure-ACK 4MiB | 156.1 s / 0.03 MiB/s | 156.3 s / 0.03 MiB/s |
+| piggyback 4MiB | 2.95 s / 1.357 MiB/s | 2.94 s / 1.363 MiB/s |
+| ループバックパケット数（piggyback、lo合算） | — | rx=tx=33,282（4MiB時） |
+| アイドルRSS/FD | 5,600 kB / 10 | 5,832 kB / 10（アロケータ差の範囲） |
+
+結論: TCP_NODELAYでは律速は解消しない（pure-ACK方式の停滞はOSリレー側の
+Nagleではなく遅延ACK相互作用側にあると判断できる）。
+**効果が実証されなかったため、製品の既定動作は変更しない。**
+候補としては記録し続ける（`docs/PERFORMANCE_CANDIDATES.md` 参照）。
+
+### 独立クライアント性能試験の準備: BLOCKED（本ホスト）
+
+手順は `docs/PERFORMANCE_TEST.md` に整備した（sstpc+pppd + iperf3、
+単一/複数/双方向/UDP、資源計測項目含む）。本ホストでは iperf3/sstpc 未導入、
+pppd は group `dip` 必須、sudo不可、追加特権は禁止方針のため BLOCKED とする。
+自作TCPクライアントの拡張では代替しない。実施場所は管理者準備環境
+（phase5-probe資産または分離VM）とする。
+
+### Soak中間集計（2026-12-13時点）
+
+集計スクリプト `tests/soak_aggregate.py` を整備。本節執筆時点で
+24h Soak は実行中（開始 2026-12-13T02:39:05+09:00、対象バイナリ
+SHA-256 `fc0980af…` / commit `68c840c`、unit `sstp-soak-local`）。
+
+- 経過観測時間: 30,380秒（約8.4時間、1015サンプル）
+- TLS probe失敗: **0**（`FAIL tls probe` 行なし）
+- RSS: 6,168 → 7,496 kB で横ばい（min 6,168 / max 7,496）
+- FD: 全サンプル **10**（開始・最小・最大・終了とも不変、リークなし）
+- スレッド: {2}（CPUQuota 25% 下）
+- churn: 1,012サイクル / セッション生成 4,048回
+- serveログ: WARN/ERROR 0行、異常終了なし
+
+完了後に同スクリプトで最終集計し、`--archive` で証跡一式
+（evidence/churn/serveログ、binary-identity）を永続ディレクトリへ
+保存する手順とした。最終値（実稼働時間・成功失敗サイクル・
+RSS/FD/スレッドの最終推移・異常終了の有無）はSoak完了時に確定記録する。
+
 ### pasta / slirp4netns 経路について
 
 pastaゲストからホストLAN IP（192.168.110.200）への直接接続は届かない

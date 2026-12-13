@@ -150,6 +150,52 @@ async fn spawn_tcp_echo(bind_ip: Ipv4Addr) -> u16 {
     port
 }
 
+/// Resolve (env, optional in-process server handle, echo dst ip, echo port)
+/// for the external-relay measurements. External mode is selected by
+/// SSTP_MEASURE_ADDR; the echo target by SSTP_MEASURE_ECHO_IP/PORT
+/// (default: a locally spawned echo server on the host egress IP).
+async fn resolve_echo_env(
+    what: &str,
+) -> Option<(
+    common::Env,
+    Option<sstp_usernet::serve::ServerHandle>,
+    Ipv4Addr,
+    u16,
+)> {
+    let (dst, echo_port) = if let Ok(ip) = std::env::var("SSTP_MEASURE_ECHO_IP") {
+        let port: u16 = std::env::var("SSTP_MEASURE_ECHO_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(9999);
+        (ip.parse().expect("SSTP_MEASURE_ECHO_IP"), port)
+    } else {
+        let Some(egress) = egress_ipv4_opt() else {
+            println!("MEASURE_{what} BLOCKED no egress IPv4");
+            return None;
+        };
+        let port = spawn_tcp_echo(egress).await;
+        (egress, port)
+    };
+    if let Ok(addr_raw) = std::env::var("SSTP_MEASURE_ADDR") {
+        let addr: std::net::SocketAddr = addr_raw.parse().expect("SSTP_MEASURE_ADDR host:port");
+        let env = common::Env {
+            addr,
+            ca: std::env::var("SSTP_MEASURE_CA")
+                .expect("SSTP_MEASURE_CA required")
+                .into(),
+            cert: std::env::var("SSTP_MEASURE_CERT")
+                .expect("SSTP_MEASURE_CERT required")
+                .into(),
+            dir: std::path::PathBuf::new(),
+        };
+        Some((env, None, dst, echo_port))
+    } else {
+        let cidr = format!("{dst}/32");
+        let (env, h) = setup_tcp(16, 128, true, &[&cidr]).await;
+        Some((env, Some(h), dst, echo_port))
+    }
+}
+
 async fn spawn_udp_echo(bind_ip: Ipv4Addr) -> u16 {
     let s = UdpSocket::bind((bind_ip, 0)).await.unwrap();
     let port = s.local_addr().unwrap().port();
@@ -166,27 +212,27 @@ async fn spawn_udp_echo(bind_ip: Ipv4Addr) -> u16 {
 #[tokio::test]
 #[ignore = "manual Phase 7a-3c measurement"]
 async fn measure_tcp_bulk() {
-    let Some(egress) = egress_ipv4_opt() else {
-        println!("MEASURE_TCP BLOCKED no egress IPv4");
+    let Some((env, _h, egress, echo_port)) = resolve_echo_env("TCP").await else {
         return;
     };
-    let echo_port = spawn_tcp_echo(egress).await;
-    let cidr = format!("{egress}/32");
-    let (env, _h) = setup_tcp(16, 128, true, &[&cidr]).await;
     let (mut tls, ip) = handshake(&env, "alice", "clientPass").await;
     let mut tcp = ScriptedTcp::new(ip, egress, 47001, echo_port);
     tcp.connect(&mut tls).await;
 
     const CHUNK: usize = 1200;
     const WINDOW: usize = 32;
-    const TOTAL: usize = 16 * 1024 * 1024;
+    let total: usize = std::env::var("SSTP_MEASURE_TOTAL_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16 * 1024 * 1024);
+    let total = total - (total % CHUNK);
     let payload = vec![0xABu8; CHUNK];
     let start = Instant::now();
     let mut sent = 0usize;
     let mut echoed = 0usize;
-    while echoed < TOTAL {
+    while echoed < total {
         let mut win = 0usize;
-        while win < WINDOW && sent < TOTAL {
+        while win < WINDOW && sent < total {
             tcp.send(&mut tls, &payload).await;
             sent += CHUNK;
             win += CHUNK;
@@ -200,11 +246,13 @@ async fn measure_tcp_bulk() {
     let secs = start.elapsed().as_secs_f64();
     println!(
         "MEASURE_TCP bytes={} secs={:.3} mib_per_sec={:.2}",
-        TOTAL,
+        total,
         secs,
-        TOTAL as f64 / secs / (1024.0 * 1024.0)
+        total as f64 / secs / (1024.0 * 1024.0)
     );
-    let _ = std::fs::remove_dir_all(&env.dir);
+    if !env.dir.as_os_str().is_empty() {
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
 }
 
 /// External UDP relay throughput (batched send/drain).
@@ -266,41 +314,9 @@ async fn measure_udp_bulk() {
 async fn measure_tcp_bulk_piggyback() {
     // Echo target: SSTP_MEASURE_ECHO_IP/PORT override (echo co-located with
     // an external serve process, e.g. OCI named-network rig), else a local
-    // echo server on the host egress IP.
-    let (egress, echo_port) = if let Ok(ip) = std::env::var("SSTP_MEASURE_ECHO_IP") {
-        let port: u16 = std::env::var("SSTP_MEASURE_ECHO_PORT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(9999);
-        (ip.parse().expect("SSTP_MEASURE_ECHO_IP"), port)
-    } else {
-        let Some(egress) = egress_ipv4_opt() else {
-            println!("MEASURE_TCP_PIGGYBACK BLOCKED no egress IPv4");
-            return;
-        };
-        let port = spawn_tcp_echo(egress).await;
-        (egress, port)
-    };
-    let external = std::env::var("SSTP_MEASURE_ADDR").ok();
-    let (env, _handle) = if let Some(addr_raw) = external {
-        let addr: std::net::SocketAddr = addr_raw.parse().expect("SSTP_MEASURE_ADDR host:port");
-        (
-            common::Env {
-                addr,
-                ca: std::env::var("SSTP_MEASURE_CA")
-                    .expect("SSTP_MEASURE_CA required")
-                    .into(),
-                cert: std::env::var("SSTP_MEASURE_CERT")
-                    .expect("SSTP_MEASURE_CERT required")
-                    .into(),
-                dir: std::path::PathBuf::new(),
-            },
-            None,
-        )
-    } else {
-        let cidr = format!("{egress}/32");
-        let (env, h) = setup_tcp(16, 128, true, &[&cidr]).await;
-        (env, Some(h))
+    // echo server on the host egress IP (see resolve_echo_env).
+    let Some((env, _handle, egress, echo_port)) = resolve_echo_env("TCP_PIGGYBACK").await else {
+        return;
     };
     let _ = &_handle;
     let (mut tls, ip) = handshake(&env, "alice", "clientPass").await;
