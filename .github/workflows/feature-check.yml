@@ -1,0 +1,48 @@
+name: Feature check (Phase 8-10 WIP)
+
+# Fast compile/test feedback for feature/pap-saslauthd-vxlan without
+# disturbing the main CI matrix. Dispatch-only plus branch pushes.
+# This workflow is a development aid for the feature branch; whether it
+# is promoted into ci.yml at merge time is a separate decision.
+
+on:
+  push:
+    branches: [feature/pap-saslauthd-vxlan]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  check:
+    name: fmt/clippy/unit+pap+saslauthd (feature branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: |
+          rustup show
+          rustup target add x86_64-unknown-linux-musl
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy (default)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: clippy (fault-injection)
+        if: always()
+        run: cargo clippy --locked --all-targets --features fault-injection -- -D warnings
+      - name: clippy+check (insecure-debug-pap)
+        if: always()
+        run: |
+          cargo clippy --locked --all-targets --features insecure-debug-pap -- -D warnings
+          cargo check --locked --all-targets --features insecure-debug-pap
+      - name: unit tests (lib)
+        if: always()
+        run: cargo test --locked --lib -- --test-threads=2
+      - name: PAP + saslauthd mock integration tests
+        if: always()
+        run: cargo test --locked --test pap_auth --test saslauthd_mock
+      - name: musl check (static link surface)
+        if: always()
+        run: cargo check --locked --all-targets --target x86_64-unknown-linux-musl
