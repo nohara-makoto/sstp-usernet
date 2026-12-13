@@ -465,11 +465,28 @@ impl VxlanUplink {
         acl: Arc<Acl>,
         router: Arc<Router>,
     ) -> Result<(Arc<Self>, JoinHandle<()>), String> {
-        let sock = std::net::UdpSocket::bind(cfg.bind)
-            .map_err(|e| format!("vxlan bind {}: {e}", cfg.bind))?;
-        sock.set_nonblocking(true)
+        // SO_REUSEADDR: allows coexisting with a kernel VXLAN device bound
+        // to the same underlay port on the same host (CI real-VTEP rig);
+        // delivery to this specific bind address still applies.
+        let sock2 = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .map_err(|e| format!("vxlan socket create: {e}"))?;
+        sock2
+            .set_reuse_address(true)
+            .map_err(|e| format!("vxlan socket reuse: {e}"))?;
+        sock2
+            .set_nonblocking(true)
             .map_err(|e| format!("vxlan socket nonblocking: {e}"))?;
-        let sock = Arc::new(UdpSocket::from_std(sock).map_err(|e| format!("vxlan socket: {e}"))?);
+        sock2
+            .bind(&cfg.bind.into())
+            .map_err(|e| format!("vxlan bind {}: {e}", cfg.bind))?;
+        let sock = Arc::new(
+            UdpSocket::from_std(std::net::UdpSocket::from(sock2))
+                .map_err(|e| format!("vxlan socket: {e}"))?,
+        );
         let up = Arc::new(Self {
             cfg,
             acl,
