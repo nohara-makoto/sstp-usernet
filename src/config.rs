@@ -50,10 +50,107 @@ fn default_reload_interval() -> u64 {
     30
 }
 
+/// Whole-listener PPP authentication mode (AGENTS.md §15.1). Selected only by
+/// explicit server configuration; never changed by peer input or negotiation.
+/// Absent in old configs means the legacy `mschapv2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub enum AuthMode {
+    #[serde(rename = "mschapv2")]
+    #[default]
+    Mschapv2,
+    #[serde(rename = "pap_argon2id")]
+    PapArgon2id,
+    #[serde(rename = "pap_saslauthd")]
+    PapSaslauthd,
+    #[serde(rename = "pap_debug_plaintext")]
+    PapDebugPlaintext,
+}
+
+impl AuthMode {
+    /// The LCP Authentication-Protocol option value for this mode
+    /// (PAP has no algorithm subfield, MS-CHAPv2 carries algorithm 0x81).
+    pub fn lcp_auth_protocol(self) -> &'static [u8] {
+        match self {
+            AuthMode::Mschapv2 => &[0xC2, 0x23, 0x81],
+            _ => &[0xC0, 0x23],
+        }
+    }
+
+    pub fn is_pap(self) -> bool {
+        !matches!(self, AuthMode::Mschapv2)
+    }
+}
+
+fn default_auth_mode() -> AuthMode {
+    AuthMode::Mschapv2
+}
+fn default_max_parallel_hashes() -> usize {
+    2
+}
+
+/// `[auth.saslauthd]` subsection (only valid with mode = "pap_saslauthd").
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaslauthdConfig {
+    pub socket_path: String,
+    pub service: String,
+    #[serde(default)]
+    pub realm: String,
+    /// UID the saslauthd broker process must run as (checked via peer
+    /// credentials before any credential is sent; see saslauthd module).
+    pub expected_peer_uid: u32,
+    #[serde(default = "default_sasl_timeout")]
+    pub timeout_sec: u64,
+    #[serde(default = "default_sasl_inflight")]
+    pub max_inflight: usize,
+    #[serde(default)]
+    pub admission: SaslAdmission,
+}
+
+fn default_sasl_timeout() -> u64 {
+    5
+}
+fn default_sasl_inflight() -> usize {
+    4
+}
+
+/// Who may attempt saslauthd-backed PAP (AGENTS.md §15.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub enum SaslAdmission {
+    /// Only users present (and enabled) in users.toml are delegated; the
+    /// local file carries no credential material for them.
+    #[serde(rename = "local_allowlist")]
+    #[default]
+    LocalAllowlist,
+    /// Backend success also authorizes users with no local entry (dynamic
+    /// IP allocation); local disabled/fixed-IP/one-session limits still apply.
+    #[serde(rename = "backend_authorized")]
+    BackendAuthorized,
+}
+
+/// Resolved saslauthd settings (absolute socket path).
+#[derive(Debug, Clone)]
+pub struct ResolvedSaslauthd {
+    pub socket_path: PathBuf,
+    pub service: String,
+    pub realm: String,
+    pub expected_peer_uid: u32,
+    pub timeout_sec: u64,
+    pub max_inflight: usize,
+    pub admission: SaslAdmission,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Auth {
+    #[serde(default = "default_auth_mode")]
+    pub mode: AuthMode,
     pub users_file: String,
+    /// Concurrent Argon2id verifications (pap_argon2id only). 1..=4.
+    #[serde(default = "default_max_parallel_hashes")]
+    pub max_parallel_hashes: usize,
+    #[serde(default)]
+    pub saslauthd: Option<SaslauthdConfig>,
     /// Per-user MS-CHAPv2 failures before a temporary lockout. 1..=100.
     #[serde(default = "default_max_attempts")]
     pub max_attempts: u32,
@@ -265,6 +362,11 @@ pub struct ResolvedConfig {
     /// Local TCP/UDP ports reachable via the virtual gateway (network.server_ip).
     pub gateway_tcp_ports: Vec<u16>,
     pub gateway_udp_ports: Vec<u16>,
+    /// Whole-listener authentication mode (AGENTS.md §15.1).
+    pub auth_mode: AuthMode,
+    pub max_parallel_hashes: usize,
+    /// Present only in pap_saslauthd mode.
+    pub saslauthd: Option<ResolvedSaslauthd>,
 }
 
 impl ResolvedConfig {
@@ -307,6 +409,57 @@ impl ResolvedConfig {
         if raw.auth.max_tracked_users < 1 || raw.auth.max_tracked_users > 100000 {
             return Err("auth.max_tracked_users must be 1..=100000".into());
         }
+        if raw.auth.max_parallel_hashes < 1 || raw.auth.max_parallel_hashes > 4 {
+            return Err("auth.max_parallel_hashes must be 1..=4".into());
+        }
+        // Plaintext debug mode exists only in a dedicated debug build with
+        // the insecure-debug-pap feature (AGENTS.md §15.1.3). Every other
+        // build refuses the mode at load time.
+        if raw.auth.mode == AuthMode::PapDebugPlaintext
+            && !cfg!(all(feature = "insecure-debug-pap", debug_assertions))
+        {
+            return Err(
+                "auth.mode pap_debug_plaintext requires a debug build with the \
+                 insecure-debug-pap feature"
+                    .into(),
+            );
+        }
+        let saslauthd = if raw.auth.mode == AuthMode::PapSaslauthd {
+            let s = raw
+                .auth
+                .saslauthd
+                .as_ref()
+                .ok_or("auth.saslauthd section is required for pap_saslauthd mode")?;
+            let socket_path = PathBuf::from(&s.socket_path);
+            if !socket_path.is_absolute() {
+                return Err("auth.saslauthd.socket_path must be an absolute path".into());
+            }
+            if s.service.is_empty() || s.service.len() > 255 || s.service.contains('\0') {
+                return Err("auth.saslauthd.service must be non-empty, <=255 bytes, no NUL".into());
+            }
+            if s.realm.len() > 255 || s.realm.contains('\0') {
+                return Err("auth.saslauthd.realm must be <=255 bytes, no NUL".into());
+            }
+            if s.timeout_sec < 1 || s.timeout_sec > 30 {
+                return Err("auth.saslauthd.timeout_sec must be 1..=30".into());
+            }
+            if s.max_inflight < 1 || s.max_inflight > 16 {
+                return Err("auth.saslauthd.max_inflight must be 1..=16".into());
+            }
+            Some(ResolvedSaslauthd {
+                socket_path,
+                service: s.service.clone(),
+                realm: s.realm.clone(),
+                expected_peer_uid: s.expected_peer_uid,
+                timeout_sec: s.timeout_sec,
+                max_inflight: s.max_inflight,
+                admission: s.admission,
+            })
+        } else if raw.auth.saslauthd.is_some() {
+            return Err("auth.saslauthd section is only valid with mode pap_saslauthd".into());
+        } else {
+            None
+        };
         if raw.tls.reload_interval_sec < 1 || raw.tls.reload_interval_sec > 3600 {
             return Err("tls.reload_interval_sec must be 1..=3600".into());
         }
@@ -418,6 +571,9 @@ impl ResolvedConfig {
             icmp_echo_enabled: false,
             gateway_tcp_ports,
             gateway_udp_ports,
+            auth_mode: raw.auth.mode,
+            max_parallel_hashes: raw.auth.max_parallel_hashes,
+            saslauthd,
         })
     }
 }

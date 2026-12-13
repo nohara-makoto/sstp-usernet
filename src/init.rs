@@ -177,7 +177,10 @@ fn build_config(opts: &InitOptions) -> Config {
             reload_interval_sec: 30,
         },
         auth: crate::config::Auth {
+            mode: crate::config::AuthMode::Mschapv2,
             users_file: "users.toml".into(),
+            max_parallel_hashes: 2,
+            saslauthd: None,
             max_attempts: 5,
             lockout_sec: 300,
             global_max_attempts: 1000,
@@ -214,7 +217,9 @@ fn build_users(opts: &InitOptions) -> Result<UsersFile, String> {
     users.users.insert(
         opts.username.clone(),
         crate::users::User {
-            nt_hash: fragment,
+            nt_hash: Some(fragment),
+            password_hash: None,
+            password_plaintext: None,
             enabled: true,
             ip: None,
         },

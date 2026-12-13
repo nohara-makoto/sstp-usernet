@@ -14,6 +14,9 @@ path = "src/lib.rs"
 # Test-only fault injection hooks (never enabled in release builds). Used by
 # tests/fault_injection.rs to exercise abnormal-termination recovery.
 fault-injection = []
+# PAP plaintext debug mode (AGENTS.md §15.1.3): additionally requires
+# debug_assertions at runtime-config validation. Never for release builds.
+insecure-debug-pap = []
 
 [[bin]]
 name = "sstp-usernet"
@@ -30,6 +33,7 @@ netstack-smoltcp = "0.2.5"
 futures-util = "0.3"
 socket2 = "0.6"
 md4 = "0.10"
+argon2 = { version = "0.5", features = ["password-hash"] }
 sha1 = "0.10"
 sha2 = "0.10"
 hmac = "0.12"

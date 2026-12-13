@@ -115,6 +115,125 @@ pub fn random_nonce() -> [u8; 32] {
     random_bytes::<32>()
 }
 
+/// Validate a PAP password at the credential layer (AGENTS.md §15.1.1):
+/// 1..=255 octets (RFC 1334 length fields are one octet), no NUL. Bytes are
+/// treated opaquely: no trimming, no Unicode normalization, no truncation.
+pub fn validate_pap_password(password: &[u8]) -> Result<(), String> {
+    if password.is_empty() || password.len() > 255 {
+        return Err("pap password must be 1..=255 bytes".into());
+    }
+    if password.contains(&0) {
+        return Err("pap password must not contain NUL".into());
+    }
+    Ok(())
+}
+
+/// Approved Argon2id profile (RFC 9106 memory-constrained): v=19,
+/// m=65536 KiB, t=3, p=4, 16-byte salt, 32-byte output (AGENTS.md §15.1.2).
+pub const ARGON2ID_M_COST: u32 = 65536;
+pub const ARGON2ID_T_COST: u32 = 3;
+pub const ARGON2ID_P_COST: u32 = 4;
+pub const ARGON2ID_SALT_LEN: usize = 16;
+pub const ARGON2ID_OUT_LEN: usize = 32;
+pub const ARGON2ID_PHC_MAX_LEN: usize = 256;
+
+/// A syntactically valid PHC string for the approved profile with dummy
+/// salt/output, used so unknown/disabled users run the same Argon2id work
+/// as a real verification (timing equalization, best effort). The stored
+/// "hash" is all-zero bytes; it can never match a real password-derived tag
+/// except with negligible probability.
+pub const DUMMY_ARGON2ID_PHC: &str = concat!(
+    "$argon2id$v=19$m=65536,t=3,p=4$",
+    "AAAAAAAAAAAAAAAAAAAAAA",
+    "$",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+);
+
+fn argon2_profile() -> Result<argon2::Argon2<'static>, String> {
+    use argon2::Params;
+    let params = Params::new(
+        ARGON2ID_M_COST,
+        ARGON2ID_T_COST,
+        ARGON2ID_P_COST,
+        Some(ARGON2ID_OUT_LEN),
+    )
+    .map_err(|e| format!("argon2 params: {e}"))?;
+    Ok(argon2::Argon2::new(
+        argon2::Algorithm::Argon2id,
+        argon2::Version::V0x13,
+        params,
+    ))
+}
+
+/// Validate an Argon2id PHC string against the sole approved profile
+/// *before* any KDF work: length cap, algorithm, version, costs, and
+/// salt/output sizes. Anything else is rejected (no silent downgrade to a
+/// cheaper profile chosen by the stored string).
+pub fn validate_argon2id_phc(phc: &str) -> Result<(), String> {
+    use argon2::password_hash::PasswordHash;
+    use std::str::FromStr;
+    if phc.is_empty() || phc.len() > ARGON2ID_PHC_MAX_LEN {
+        return Err("password_hash length out of range (max 256)".into());
+    }
+    let hash =
+        PasswordHash::from_str(phc).map_err(|_| "password_hash is not a valid PHC string")?;
+    if hash.algorithm.id() != "argon2id" {
+        return Err("password_hash algorithm must be argon2id".into());
+    }
+    if hash.version != Some(argon2::password_hash::Version::V0x13) {
+        return Err("password_hash version must be 19 (0x13)".into());
+    }
+    if hash.params.to_string()
+        != format!("m={ARGON2ID_M_COST},t={ARGON2ID_T_COST},p={ARGON2ID_P_COST}")
+    {
+        return Err("password_hash costs must be the approved profile m=65536,t=3,p=4".into());
+    }
+    let salt_ok = hash
+        .salt
+        .as_ref()
+        .map(|s| s.as_str().len() == 22)
+        .unwrap_or(false);
+    if !salt_ok {
+        return Err("password_hash salt must be 16 bytes".into());
+    }
+    let out_ok = hash
+        .hash
+        .as_ref()
+        .map(|h| h.as_bytes().len() == ARGON2ID_OUT_LEN)
+        .unwrap_or(false);
+    if !out_ok {
+        return Err("password_hash output must be 32 bytes".into());
+    }
+    Ok(())
+}
+
+/// Hash a password into the approved Argon2id PHC profile with a fresh
+/// CSPRNG salt. The caller zeroises its password buffer.
+pub fn hash_password_argon2id(password: &[u8]) -> Result<String, String> {
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
+    let hash = argon2_profile()?
+        .hash_password(password, &salt)
+        .map_err(|e| format!("argon2 hash failed: {e}"))?;
+    Ok(hash.to_string())
+}
+
+/// Verify a password against a stored PHC string (approved profile only;
+/// malformed or off-profile strings fail closed without KDF work).
+pub fn verify_password_argon2id(password: &[u8], phc: &str) -> bool {
+    use argon2::password_hash::{PasswordHash, PasswordVerifier};
+    use std::str::FromStr;
+    if validate_argon2id_phc(phc).is_err() {
+        return false;
+    }
+    let Ok(hash) = PasswordHash::from_str(phc) else {
+        return false;
+    };
+    argon2_profile()
+        .map(|a| a.verify_password(password, &hash).is_ok())
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,5 +295,39 @@ mod tests {
         let s = format_nt_hash(&h);
         assert_eq!(parse_nt_hash(&s).unwrap(), h);
         assert!(parse_nt_hash("xyz").is_err());
+    }
+
+    #[test]
+    fn pap_password_rules() {
+        assert!(validate_pap_password(b"clientPass").is_ok());
+        assert!(validate_pap_password(b"").is_err());
+        assert!(validate_pap_password(b"a\0b").is_err());
+        assert!(validate_pap_password(&[b'x'; 255]).is_ok());
+        assert!(validate_pap_password(&[b'x'; 256]).is_err());
+        // Surrounding whitespace is significant (no trimming).
+        assert!(validate_pap_password(b" pass ").is_ok());
+    }
+
+    #[test]
+    fn argon2id_dummy_phc_shape() {
+        // The timing-equalization dummy must pass the same profile gate.
+        assert!(validate_argon2id_phc(DUMMY_ARGON2ID_PHC).is_ok());
+        assert!(!verify_password_argon2id(b"whatever", DUMMY_ARGON2ID_PHC));
+    }
+
+    #[test]
+    fn argon2id_roundtrip_and_profile_rejects() {
+        let phc = hash_password_argon2id(b"clientPass").unwrap();
+        assert!(phc.len() <= ARGON2ID_PHC_MAX_LEN);
+        assert!(validate_argon2id_phc(&phc).is_ok());
+        assert!(verify_password_argon2id(b"clientPass", &phc));
+        assert!(!verify_password_argon2id(b"wrongPass", &phc));
+        // Off-profile / malformed strings are rejected before KDF work.
+        assert!(validate_argon2id_phc(
+            "$argon2id$v=19$m=1024,t=3,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        )
+        .is_err());
+        assert!(validate_argon2id_phc("not-a-phc").is_err());
+        assert!(validate_argon2id_phc(&"x".repeat(300)).is_err());
     }
 }

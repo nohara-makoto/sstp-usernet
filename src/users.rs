@@ -6,24 +6,43 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{parse_nt_hash, validate_username};
-use crate::config::ResolvedConfig;
+use crate::auth::{parse_nt_hash, validate_argon2id_phc, validate_username};
+use crate::config::{AuthMode, ResolvedConfig};
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct User {
-    pub nt_hash: String,
+    /// MS-CHAPv2 only (16-byte NT hash, 32 hex digits).
+    #[serde(default)]
+    pub nt_hash: Option<String>,
+    /// pap_argon2id only (Argon2id PHC string, approved profile only).
+    #[serde(default)]
+    pub password_hash: Option<String>,
+    /// pap_debug_plaintext only (debug builds; see config gating).
+    #[serde(default)]
+    pub password_plaintext: Option<String>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     #[serde(default)]
     pub ip: Option<String>,
 }
 
-/// Debug that never exposes the NT hash (password-equivalent material).
+fn present(b: &Option<String>) -> &'static str {
+    if b.is_some() {
+        "present"
+    } else {
+        "absent"
+    }
+}
+
+/// Debug that never exposes credential material (password-equivalent or
+/// plaintext secrets). Only presence is shown.
 impl std::fmt::Debug for User {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("User")
-            .field("nt_hash", &"<redacted>")
+            .field("nt_hash", &present(&self.nt_hash))
+            .field("password_hash", &present(&self.password_hash))
+            .field("password_plaintext", &present(&self.password_plaintext))
             .field("enabled", &self.enabled)
             .field("ip", &self.ip)
             .finish()
@@ -48,12 +67,15 @@ impl UsersFile {
         toml::from_str(&text).map_err(|_| format!("invalid users {}: parse error", path.display()))
     }
 
-    /// Validate names, hashes, and fixed-IP consistency against the config.
+    /// Validate names, credentials (per the configured auth mode), and
+    /// fixed-IP consistency against the config (AGENTS.md §15.1).
     pub fn validate(&self, cfg: &ResolvedConfig) -> Result<(), String> {
+        // backend_authorized saslauthd may legitimately have no local users.
         let mut used_ips: BTreeMap<Ipv4Addr, String> = BTreeMap::new();
         for (name, user) in &self.users {
             validate_username(name).map_err(|e| format!("user '{name}': {e}"))?;
-            parse_nt_hash(&user.nt_hash).map_err(|e| format!("user '{name}': {e}"))?;
+            validate_credential_fields(user, cfg.auth_mode)
+                .map_err(|e| format!("user '{name}': {e}"))?;
             if let Some(ip) = &user.ip {
                 let addr: Ipv4Addr = ip
                     .parse()
@@ -94,6 +116,55 @@ impl UsersFile {
             }
         }
         Ok(())
+    }
+}
+
+/// Mode-specific credential-field rules: exactly the fields the configured
+/// mode needs, nothing else (no mixing, no implicit conversion).
+fn validate_credential_fields(user: &User, mode: AuthMode) -> Result<(), String> {
+    let has_nt = user.nt_hash.is_some();
+    let has_phc = user.password_hash.is_some();
+    let has_plain = user.password_plaintext.is_some();
+    match mode {
+        AuthMode::Mschapv2 => {
+            if has_phc || has_plain {
+                return Err("password_hash/password_plaintext not allowed in mschapv2 mode".into());
+            }
+            let nt = user
+                .nt_hash
+                .as_deref()
+                .ok_or("nt_hash is required in mschapv2 mode")?;
+            parse_nt_hash(nt)?;
+            Ok(())
+        }
+        AuthMode::PapArgon2id => {
+            if has_nt || has_plain {
+                return Err("nt_hash/password_plaintext not allowed in pap_argon2id mode".into());
+            }
+            let phc = user
+                .password_hash
+                .as_deref()
+                .ok_or("password_hash is required in pap_argon2id mode")?;
+            validate_argon2id_phc(phc)
+        }
+        AuthMode::PapSaslauthd => {
+            if has_nt || has_phc || has_plain {
+                return Err(
+                    "credential fields are not stored locally in pap_saslauthd mode".into(),
+                );
+            }
+            Ok(())
+        }
+        AuthMode::PapDebugPlaintext => {
+            if has_nt || has_phc {
+                return Err("nt_hash/password_hash not allowed in pap_debug_plaintext mode".into());
+            }
+            let pw = user
+                .password_plaintext
+                .as_deref()
+                .ok_or("password_plaintext is required in pap_debug_plaintext mode")?;
+            crate::auth::validate_pap_password(pw.as_bytes())
+        }
     }
 }
 
@@ -264,6 +335,9 @@ nt_hash = "44ebba8d5312b8d611474411f56989ae"
         );
         let dbg = format!("{:?}", u);
         assert!(!dbg.contains("44ebba8d"));
-        assert!(dbg.contains("redacted"));
+        assert!(
+            dbg.contains("present"),
+            "debug should show presence only: {dbg}"
+        );
     }
 }
