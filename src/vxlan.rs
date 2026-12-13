@@ -259,6 +259,8 @@ impl VxlanUplink {
     ) -> Result<(Arc<Self>, JoinHandle<()>), String> {
         let sock = std::net::UdpSocket::bind(cfg.bind)
             .map_err(|e| format!("vxlan bind {}: {e}", cfg.bind))?;
+        sock.set_nonblocking(true)
+            .map_err(|e| format!("vxlan socket nonblocking: {e}"))?;
         let sock = Arc::new(UdpSocket::from_std(sock).map_err(|e| format!("vxlan socket: {e}"))?);
         let up = Arc::new(Self {
             cfg,
