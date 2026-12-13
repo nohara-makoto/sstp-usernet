@@ -11,6 +11,8 @@
 pub const PROTO_LCP: u16 = 0xC021;
 pub const PROTO_IPCP: u16 = 0x8021;
 pub const PROTO_CHAP: u16 = 0xC223;
+/// PPP Password Authentication Protocol (RFC 1334).
+pub const PROTO_PAP: u16 = 0xC023;
 pub const PROTO_IPV4: u16 = 0x0021;
 
 /// PPP protocols we do not implement in v0.1 (AGENTS.md §5.3). A frame with one
@@ -377,6 +379,90 @@ pub fn build_chap_failure(
     out
 }
 
+// ---------------------------------------------------------------- PAP
+
+/// PAP codes (RFC 1334 §2).
+pub const PAP_AUTH_REQUEST: u8 = 1;
+pub const PAP_AUTH_ACK: u8 = 2;
+pub const PAP_AUTH_NAK: u8 = 3;
+
+/// A PAP Authenticate-Request. Username/password are raw octets (no
+/// encoding is assumed at this layer).
+#[derive(Debug)]
+pub struct PapRequest {
+    pub id: u8,
+    pub username: Vec<u8>,
+    pub password: Vec<u8>,
+}
+
+/// A parsed PAP packet.
+#[derive(Debug)]
+pub enum PapMessage {
+    Request(PapRequest),
+    Ack { id: u8 },
+    Nak { id: u8 },
+}
+
+/// Parse a PAP packet (RFC 1334 §2). The declared 16-bit Length bounds the
+/// packet; PPP padding beyond it is ignored. Within the declared length
+/// the Peer-ID/Passwd fields must consume the packet exactly.
+pub fn parse_pap(payload: &[u8]) -> Result<PapMessage, String> {
+    if payload.len() < 4 {
+        return Err("PAP shorter than 4-byte header".into());
+    }
+    let code = payload[0];
+    let id = payload[1];
+    let len = u16::from_be_bytes([payload[2], payload[3]]) as usize;
+    if len < 4 || len > payload.len() {
+        return Err("PAP length out of range".into());
+    }
+    match code {
+        PAP_AUTH_REQUEST => {
+            if len < 6 {
+                return Err("PAP request too short for length fields".into());
+            }
+            let id_len = payload[4] as usize;
+            let pw_len_at = 5 + id_len;
+            if pw_len_at >= len {
+                return Err("PAP request missing password length".into());
+            }
+            let pw_len = payload[pw_len_at] as usize;
+            if pw_len_at + 1 + pw_len != len {
+                return Err("PAP request field lengths do not fill packet".into());
+            }
+            Ok(PapMessage::Request(PapRequest {
+                id,
+                username: payload[5..5 + id_len].to_vec(),
+                password: payload[pw_len_at + 1..len].to_vec(),
+            }))
+        }
+        PAP_AUTH_ACK => Ok(PapMessage::Ack { id }),
+        PAP_AUTH_NAK => Ok(PapMessage::Nak { id }),
+        _ => Err(format!("unknown PAP code {code}")),
+    }
+}
+
+/// Build a PAP Authenticate-Request (used by test clients).
+pub fn build_pap_request(id: u8, username: &[u8], password: &[u8]) -> Vec<u8> {
+    let len = (4 + 1 + username.len() + 1 + password.len()) as u16;
+    let mut out = vec![PAP_AUTH_REQUEST, id, 0, 0, username.len() as u8];
+    out[2..4].copy_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(username);
+    out.push(password.len() as u8);
+    out.extend_from_slice(password);
+    out
+}
+
+/// Build a PAP Authenticate-Ack packet.
+pub fn build_pap_ack(id: u8) -> Vec<u8> {
+    vec![PAP_AUTH_ACK, id, 0, 4]
+}
+
+/// Build a PAP Authenticate-Nak packet.
+pub fn build_pap_nak(id: u8) -> Vec<u8> {
+    vec![PAP_AUTH_NAK, id, 0, 4]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,6 +666,46 @@ mod tests {
         let pkt = build_chap_success(1, &auth, "");
         let msg = std::str::from_utf8(&pkt[4..]).unwrap();
         assert_eq!(msg.trim(), format_authenticator_response(&auth).trim());
+    }
+
+    #[test]
+    fn pap_request_roundtrip() {
+        let pkt = build_pap_request(7, b"alice", b"clientPass");
+        match parse_pap(&pkt).unwrap() {
+            PapMessage::Request(r) => {
+                assert_eq!(r.id, 7);
+                assert_eq!(r.username, b"alice");
+                assert_eq!(r.password, b"clientPass");
+            }
+            _ => panic!("expected PAP request"),
+        }
+        // PPP padding beyond the declared length is ignored.
+        let mut padded = pkt.clone();
+        padded.extend_from_slice(&[0, 0, 0]);
+        assert!(parse_pap(&padded).is_ok());
+        // Ack/Nak roundtrip.
+        assert!(matches!(
+            parse_pap(&build_pap_ack(3)),
+            Ok(PapMessage::Ack { id: 3 })
+        ));
+        assert!(matches!(
+            parse_pap(&build_pap_nak(4)),
+            Ok(PapMessage::Nak { id: 4 })
+        ));
+    }
+
+    #[test]
+    fn pap_rejects_malformed() {
+        assert!(parse_pap(&[]).is_err());
+        assert!(parse_pap(&[1, 7, 0, 3]).is_err()); // len < 4
+        assert!(parse_pap(&[1, 7, 0, 99, b'a']).is_err()); // len > payload
+                                                           // Declared password length overruns the packet (len=8 but pw_len=200).
+        assert!(parse_pap(&[1, 7, 0, 8, 1, b'a', 200, b'x']).is_err());
+        // Field lengths do not exactly fill the declared length.
+        assert!(parse_pap(&[1, 7, 0, 9, 1, b'a', 1, b'x', b'y']).is_err());
+        // Truncated field lengths.
+        assert!(parse_pap(&[1, 7, 0, 5, b'a']).is_err());
+        assert!(parse_pap(&[9, 7, 0, 4]).is_err()); // unknown code
     }
 
     fn unhex(s: &str) -> Vec<u8> {

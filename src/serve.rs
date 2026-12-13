@@ -151,6 +151,8 @@ async fn supervisor(
     router: Arc<crate::router::Router>,
     unauth: Arc<Semaphore>,
     limiter: Arc<crate::auth_limit::AuthLimiter>,
+    hash_sem: Arc<Semaphore>,
+    sasl_client: Option<Arc<crate::saslauthd::SaslauthdClient>>,
 ) {
     tracing::info!(listen = %cfg.listen, max_clients = cfg.raw.server.max_clients, "sstp-usernet listening");
     loop {
@@ -199,10 +201,12 @@ async fn supervisor(
                     let users = users.clone();
                     let router = router.clone();
                     let limiter = limiter.clone();
+                    let hash_sem = hash_sem.clone();
+                    let sasl_client = sasl_client.clone();
                     let abort = set.spawn(async move {
                         handle_connection(
                             tcp, store, cfg, permit, unauth_permit, reg, alloc, users, router,
-                            closing, notify, limiter,
+                            closing, notify, limiter, hash_sem, sasl_client,
                         )
                         .await;
                         id
@@ -405,6 +409,14 @@ pub async fn run_on_managed(
     );
     let users = Arc::new(UsersFile::load(&cfg.users_file)?);
     users.validate(&cfg)?;
+    // Server-wide Argon2id parallelism budget and optional saslauthd client
+    // (AGENTS.md §15.1.2/§15.2). Permits are held until the KDF/IPC work
+    // actually finishes, even if the calling session goes away.
+    let hash_sem = Arc::new(Semaphore::new(cfg.max_parallel_hashes.max(1)));
+    let sasl_client = cfg
+        .saslauthd
+        .clone()
+        .map(|s| Arc::new(crate::saslauthd::SaslauthdClient::new(s)));
     let reg = crate::session::SessionRegistry::new();
     let alloc = Arc::new(crate::session::IpAllocator::new(&cfg, &users)?);
     let router = crate::router::Router::new_with_gateway(
@@ -445,6 +457,8 @@ pub async fn run_on_managed(
         router,
         unauth,
         limiter,
+        hash_sem,
+        sasl_client,
     ));
     Ok(ServerHandle {
         supervisor: Some(supervisor),
@@ -518,6 +532,8 @@ async fn handle_connection(
     closing: Arc<AtomicBool>,
     notify: Arc<Notify>,
     limiter: Arc<crate::auth_limit::AuthLimiter>,
+    hash_sem: Arc<Semaphore>,
+    sasl_client: Option<Arc<crate::saslauthd::SaslauthdClient>>,
 ) {
     let peer = tcp.peer_addr().ok();
     tracing::info!(peer = ?peer, "connection accepted");
@@ -540,6 +556,8 @@ async fn handle_connection(
             closing,
             notify,
             limiter,
+            hash_sem,
+            sasl_client,
         ),
     )
     .await
@@ -603,6 +621,8 @@ async fn connection(
     closing: Arc<AtomicBool>,
     notify: Arc<Notify>,
     limiter: Arc<crate::auth_limit::AuthLimiter>,
+    hash_sem: Arc<Semaphore>,
+    sasl_client: Option<Arc<crate::saslauthd::SaslauthdClient>>,
 ) -> Result<EstablishedSession, String> {
     let mut state = State::ReadingHttp;
 
@@ -677,7 +697,19 @@ async fn connection(
     // ---- PPP LCP / MS-CHAPv2 / Crypto Binding / IPCP (R03-05) ----
     state = State::Ppp;
     let (gate, reservation, mru) = ppp_negotiate(
-        &mut tls, &mut buf, deadline, users, cfg, &gen, &nonce, &reg, &alloc, closing, &limiter,
+        &mut tls,
+        &mut buf,
+        deadline,
+        users,
+        cfg,
+        &gen,
+        &nonce,
+        &reg,
+        &alloc,
+        closing,
+        &limiter,
+        &hash_sem,
+        sasl_client.as_ref(),
     )
     .await?;
     // Authenticated + Crypto Binding + IPCP complete: release the
@@ -1453,6 +1485,8 @@ async fn ppp_negotiate(
     alloc: &crate::session::IpAllocator,
     closing: Arc<AtomicBool>,
     limiter: &Arc<crate::auth_limit::AuthLimiter>,
+    hash_sem: &Arc<Semaphore>,
+    sasl_client: Option<&Arc<crate::saslauthd::SaslauthdClient>>,
 ) -> Result<
     (
         crate::session::SessionGate,
@@ -1474,7 +1508,16 @@ async fn ppp_negotiate(
     // PPP Restart timer / Max-Configure (RFC 1661 §4.6), bounded by config.
     let restart = Duration::from_secs(cfg.raw.limits.lcp_restart_interval_sec.max(1));
     let max_configure = cfg.raw.limits.max_configure_retries.max(1);
-    let lcp = lcp_negotiate(tls, buf, deadline, local_recv_mru, restart, max_configure).await?;
+    let lcp = lcp_negotiate(
+        tls,
+        buf,
+        deadline,
+        local_recv_mru,
+        restart,
+        max_configure,
+        cfg.auth_mode.lcp_auth_protocol(),
+    )
+    .await?;
     tracing::info!("ppp lcp opened");
     let mru = MruSet {
         local_recv_mru: lcp.local_recv_mru,
@@ -1483,100 +1526,126 @@ async fn ppp_negotiate(
         peer_magic: lcp.peer_magic,
     };
 
-    // ---- MS-CHAPv2 ----
-    let server_challenge = crate::auth::random_bytes::<16>();
-    let mut chap = vec![p::CHAP_CHALLENGE, 2, 0, 0, server_challenge.len() as u8];
-    chap.extend_from_slice(&server_challenge);
-    let clen = chap.len() as u16;
-    chap[2..4].copy_from_slice(&clen.to_be_bytes());
-    // CHAP is a PPP frame with protocol 0xC223.
-    let chap_frame = {
-        let mut f = p::PROTO_CHAP.to_be_bytes().to_vec();
-        f.extend_from_slice(&chap);
-        f
-    };
-    write_data(tls, &chap_frame).await?;
+    // Authentication: exactly one mode, selected by server configuration
+    // only (AGENTS.md §15.1). No fallback between modes.
+    let (username, hlak, fixed_ip) = match cfg.auth_mode {
+        crate::config::AuthMode::Mschapv2 => {
+            // ---- MS-CHAPv2 ----
+            let server_challenge = crate::auth::random_bytes::<16>();
+            let mut chap = vec![p::CHAP_CHALLENGE, 2, 0, 0, server_challenge.len() as u8];
+            chap.extend_from_slice(&server_challenge);
+            let clen = chap.len() as u16;
+            chap[2..4].copy_from_slice(&clen.to_be_bytes());
+            // CHAP is a PPP frame with protocol 0xC223.
+            let chap_frame = {
+                let mut f = p::PROTO_CHAP.to_be_bytes().to_vec();
+                f.extend_from_slice(&chap);
+                f
+            };
+            write_data(tls, &chap_frame).await?;
 
-    let resp = read_proto(tls, buf, deadline, p::PROTO_CHAP).await?;
-    let (_proto, payload) = p::split(&resp)?;
-    let cr = match p::parse_chap(payload)? {
-        p::Chap::ChallengeResponse(c) => c,
-        _ => return Err("expected CHAP response".into()),
-    };
-    if cr.code != p::CHAP_RESPONSE || cr.value.len() != 49 {
-        return Err("bad CHAP response".into());
-    }
-    if cr.id != 2 {
-        return Err("CHAP identifier mismatch".into());
-    }
-    let username =
-        String::from_utf8(cr.name.clone()).map_err(|_| "invalid username encoding".to_string())?;
-    // Reserve an attempt slot (per-user + global). If locked out or the limits
-    // are reached, send a CHAP Failure (E=691, no retry) and fail closed. This
-    // is independent of the source IP (works behind an SNI proxy).
-    let guard = match limiter.try_begin(&username) {
-        Some(g) => g,
-        None => {
-            let fail = p::build_chap_failure(cr.id, 691, false, &server_challenge, "");
-            let mut ff = p::PROTO_CHAP.to_be_bytes().to_vec();
-            ff.extend_from_slice(&fail);
-            write_data(tls, &ff).await?;
-            return Err("authentication locked".into());
+            let resp = read_proto(tls, buf, deadline, p::PROTO_CHAP).await?;
+            let (_proto, payload) = p::split(&resp)?;
+            let cr = match p::parse_chap(payload)? {
+                p::Chap::ChallengeResponse(c) => c,
+                _ => return Err("expected CHAP response".into()),
+            };
+            if cr.code != p::CHAP_RESPONSE || cr.value.len() != 49 {
+                return Err("bad CHAP response".into());
+            }
+            if cr.id != 2 {
+                return Err("CHAP identifier mismatch".into());
+            }
+            let username = String::from_utf8(cr.name.clone())
+                .map_err(|_| "invalid username encoding".to_string())?;
+            // Reserve an attempt slot (per-user + global). If locked out or the limits
+            // are reached, send a CHAP Failure (E=691, no retry) and fail closed. This
+            // is independent of the source IP (works behind an SNI proxy).
+            let guard = match limiter.try_begin(&username) {
+                Some(g) => g,
+                None => {
+                    let fail = p::build_chap_failure(cr.id, 691, false, &server_challenge, "");
+                    let mut ff = p::PROTO_CHAP.to_be_bytes().to_vec();
+                    ff.extend_from_slice(&fail);
+                    write_data(tls, &ff).await?;
+                    return Err("authentication locked".into());
+                }
+            };
+            // Verify the user. Unknown/disabled users run the SAME MD4/DES work with a
+            // dummy hash so the response time does not reveal whether the user exists
+            // (timing side-channel suppression, best effort).
+            let known = matches!(users.users.get(&username), Some(u) if u.enabled);
+            let nt_hash = users
+                .users
+                .get(&username)
+                .filter(|u| u.enabled)
+                .and_then(|u| crate::auth::parse_nt_hash(&u.nt_hash).ok())
+                .unwrap_or([0u8; 16]);
+            let peer_challenge: [u8; 16] = cr.value[0..16].try_into().unwrap();
+            let mut nt_response = [0u8; 24];
+            nt_response.copy_from_slice(&cr.value[24..48]);
+            let challenge =
+                crate::mschapv2::challenge_hash(&peer_challenge, &server_challenge, &username);
+            // ALWAYS run the crypto (no short-circuit) so unknown/disabled users take
+            // the same time as a wrong password.
+            let crypto_ok = crate::mschapv2::verify_nt_response(&nt_hash, &challenge, &nt_response);
+            let verified = known && crypto_ok;
+            if !verified {
+                guard.failure();
+                // Uniform MS-CHAPv2 Failure (E=691, retry allowed) for wrong password or
+                // unknown user; do not reveal which.
+                let fail = p::build_chap_failure(cr.id, 691, true, &server_challenge, "");
+                let mut ff = p::PROTO_CHAP.to_be_bytes().to_vec();
+                ff.extend_from_slice(&fail);
+                write_data(tls, &ff).await?;
+                return Err("authentication failed".into());
+            }
+            guard.success();
+            tracing::info!(user = %username, "ppp authentication complete (ms-chapv2)");
+            let user = users
+                .users
+                .get(&username)
+                .ok_or_else(|| "unknown user".to_string())?;
+            let nt_hash = crate::auth::parse_nt_hash(&user.nt_hash)?;
+            let peer_challenge: [u8; 16] = cr.value[0..16].try_into().unwrap();
+            let mut nt_response = [0u8; 24];
+            nt_response.copy_from_slice(&cr.value[24..48]);
+            let auth = crate::mschapv2::generate_authenticator_response_from_hash(
+                &nt_hash,
+                &nt_response,
+                &peer_challenge,
+                &server_challenge,
+                &username,
+            );
+            let success = p::build_chap_success(cr.id, &auth, "");
+            let mut success_frame = p::PROTO_CHAP.to_be_bytes().to_vec();
+            success_frame.extend_from_slice(&success);
+            write_data(tls, &success_frame).await?;
+
+            let pwhashhash = crate::auth::nt_password_hash_hash(&nt_hash);
+            let master = crate::mppe::master_key(&pwhashhash, &nt_response);
+            let hlak = crate::mppe::server_hlak(&master)?;
+            let fixed_ip = user
+                .ip
+                .as_ref()
+                .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
+            (username, hlak, fixed_ip)
+        }
+        pap_mode => {
+            pap_authenticate(
+                tls,
+                buf,
+                deadline,
+                users,
+                cfg,
+                limiter,
+                hash_sem,
+                sasl_client,
+                pap_mode,
+            )
+            .await?
         }
     };
-    // Verify the user. Unknown/disabled users run the SAME MD4/DES work with a
-    // dummy hash so the response time does not reveal whether the user exists
-    // (timing side-channel suppression, best effort).
-    let known = matches!(users.users.get(&username), Some(u) if u.enabled);
-    let nt_hash = users
-        .users
-        .get(&username)
-        .filter(|u| u.enabled)
-        .and_then(|u| crate::auth::parse_nt_hash(&u.nt_hash).ok())
-        .unwrap_or([0u8; 16]);
-    let peer_challenge: [u8; 16] = cr.value[0..16].try_into().unwrap();
-    let mut nt_response = [0u8; 24];
-    nt_response.copy_from_slice(&cr.value[24..48]);
-    let challenge = crate::mschapv2::challenge_hash(&peer_challenge, &server_challenge, &username);
-    // ALWAYS run the crypto (no short-circuit) so unknown/disabled users take
-    // the same time as a wrong password.
-    let crypto_ok = crate::mschapv2::verify_nt_response(&nt_hash, &challenge, &nt_response);
-    let verified = known && crypto_ok;
-    if !verified {
-        guard.failure();
-        // Uniform MS-CHAPv2 Failure (E=691, retry allowed) for wrong password or
-        // unknown user; do not reveal which.
-        let fail = p::build_chap_failure(cr.id, 691, true, &server_challenge, "");
-        let mut ff = p::PROTO_CHAP.to_be_bytes().to_vec();
-        ff.extend_from_slice(&fail);
-        write_data(tls, &ff).await?;
-        return Err("authentication failed".into());
-    }
-    guard.success();
-    tracing::info!(user = %username, "ppp authentication complete (ms-chapv2)");
-    let user = users
-        .users
-        .get(&username)
-        .ok_or_else(|| "unknown user".to_string())?;
-    let nt_hash = crate::auth::parse_nt_hash(&user.nt_hash)?;
-    let peer_challenge: [u8; 16] = cr.value[0..16].try_into().unwrap();
-    let mut nt_response = [0u8; 24];
-    nt_response.copy_from_slice(&cr.value[24..48]);
-    let auth = crate::mschapv2::generate_authenticator_response_from_hash(
-        &nt_hash,
-        &nt_response,
-        &peer_challenge,
-        &server_challenge,
-        &username,
-    );
-    let success = p::build_chap_success(cr.id, &auth, "");
-    let mut success_frame = p::PROTO_CHAP.to_be_bytes().to_vec();
-    success_frame.extend_from_slice(&success);
-    write_data(tls, &success_frame).await?;
-
-    let pwhashhash = crate::auth::nt_password_hash_hash(&nt_hash);
-    let master = crate::mppe::master_key(&pwhashhash, &nt_response);
-    let hlak = crate::mppe::server_hlak(&master)?;
 
     // ---- Call Connected (Crypto Binding) ----
     let (cc, cc_raw) = read_control(tls, buf, deadline).await?;
@@ -1624,10 +1693,7 @@ async fn ppp_negotiate(
     tracing::info!("crypto binding verified");
 
     // ---- reserve IP (RAII) ----
-    let fixed = user
-        .ip
-        .as_ref()
-        .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
+    let fixed = fixed_ip;
     let reservation = reg.reserve(&username, fixed, alloc)?;
     let assigned = reservation.ip;
 
@@ -1687,12 +1753,213 @@ struct LcpNegotiated {
     local_recv_mru: usize,
 }
 
+/// PAP authentication loop (AGENTS.md §15.1.1, RFC 1334). On success the
+/// HLAK is 32 zero octets per MS-SSTP (PAP produces no PPP authentication
+/// key); Crypto Binding verification downstream is unchanged. Retransmits
+/// of the same exchange (same Identifier + same credentials) reuse the
+/// first result via a session-scoped HMAC of the credentials, so password
+/// bytes are never retained for resend and backends (incl. OTP-consuming
+/// saslauthd deployments) are never invoked twice for one exchange.
+#[allow(clippy::too_many_arguments)]
+async fn pap_authenticate(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    buf: &mut Vec<u8>,
+    deadline: Instant,
+    users: &UsersFile,
+    cfg: &ResolvedConfig,
+    limiter: &Arc<crate::auth_limit::AuthLimiter>,
+    hash_sem: &Arc<Semaphore>,
+    sasl_client: Option<&Arc<crate::saslauthd::SaslauthdClient>>,
+    mode: crate::config::AuthMode,
+) -> Result<(String, [u8; 32], Option<std::net::Ipv4Addr>), String> {
+    use crate::ppp as p;
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    use subtle::ConstantTimeEq;
+    use zeroize::Zeroize;
+
+    type HmacSha256 = Hmac<Sha256>;
+    let key = crate::auth::random_bytes::<32>();
+    // (identifier, username, credential HMAC, result)
+    let mut reuse: Option<(u8, String, [u8; 32], bool)> = None;
+
+    let send_pap = |tls: &mut tokio_rustls::server::TlsStream<TcpStream>, packet: Vec<u8>| async move {
+        let mut frame = p::PROTO_PAP.to_be_bytes().to_vec();
+        frame.extend_from_slice(&packet);
+        write_data(tls, &frame).await
+    };
+
+    loop {
+        let resp = read_proto(tls, buf, deadline, p::PROTO_PAP).await?;
+        let (_proto, payload) = p::split(&resp)?;
+        let mut req = match p::parse_pap(payload)? {
+            p::PapMessage::Request(r) => r,
+            _ => return Err("expected PAP Authenticate-Request".into()),
+        };
+        let username = match String::from_utf8(req.username.clone()) {
+            Ok(u) => u,
+            Err(_) => {
+                send_pap(tls, p::build_pap_nak(req.id)).await?;
+                req.password.zeroize();
+                continue;
+            }
+        };
+        // Limiter reservation precedes any backend/KDF/IPC work.
+        let guard = match limiter.try_begin(&username) {
+            Some(g) => g,
+            None => {
+                send_pap(tls, p::build_pap_nak(req.id)).await?;
+                req.password.zeroize();
+                return Err("authentication locked".into());
+            }
+        };
+        // Short-lived credential MAC for retransmit identification.
+        let mac: [u8; 32] = {
+            let mut m = HmacSha256::new_from_slice(&key).expect("hmac accepts any key");
+            m.update(username.as_bytes());
+            m.update(&[0]);
+            m.update(&req.password);
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&m.finalize().into_bytes());
+            out
+        };
+        if let Some((rid, ruser, rmac, rok)) = &reuse {
+            if *rid == req.id {
+                if *ruser == username && bool::from(rmac.ct_eq(&mac)) {
+                    let ok = *rok;
+                    req.password.zeroize();
+                    if ok {
+                        send_pap(tls, p::build_pap_ack(req.id)).await?;
+                        let fixed = pap_fixed_ip(users, &username);
+                        return Ok((username, [0u8; 32], fixed));
+                    }
+                    send_pap(tls, p::build_pap_nak(req.id)).await?;
+                    continue;
+                }
+                send_pap(tls, p::build_pap_nak(req.id)).await?;
+                req.password.zeroize();
+                return Err("pap identifier reused with different credentials".into());
+            }
+        }
+        if crate::auth::validate_pap_password(&req.password).is_err() {
+            guard.failure();
+            reuse = Some((req.id, username.clone(), mac, false));
+            send_pap(tls, p::build_pap_nak(req.id)).await?;
+            req.password.zeroize();
+            continue;
+        }
+        let local_user = users.users.get(&username).filter(|u| u.enabled);
+        let ok: bool = match mode {
+            crate::config::AuthMode::PapArgon2id => {
+                let known = local_user.is_some();
+                let phc = local_user
+                    .and_then(|u| u.password_hash.clone())
+                    .unwrap_or_else(|| crate::auth::DUMMY_ARGON2ID_PHC.to_string());
+                // Bounded parallelism, no queue: reject when saturated.
+                let permit = match hash_sem.clone().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        send_pap(tls, p::build_pap_nak(req.id)).await?;
+                        req.password.zeroize();
+                        continue;
+                    }
+                };
+                let mut pw = std::mem::take(&mut req.password);
+                let task = tokio::task::spawn_blocking(move || {
+                    // Permit is held until the KDF actually finishes, even
+                    // if the session task has already gone away.
+                    let _permit = permit;
+                    let r = crate::auth::verify_password_argon2id(&pw, &phc);
+                    pw.zeroize();
+                    r
+                });
+                match tokio::time::timeout_at(deadline, task).await {
+                    Ok(Ok(r)) => known && r,
+                    _ => {
+                        send_pap(tls, p::build_pap_nak(req.id)).await?;
+                        return Err("pap verification timeout".into());
+                    }
+                }
+            }
+            crate::config::AuthMode::PapDebugPlaintext => {
+                // Reachable only in a gated debug build (config load enforces
+                // feature + debug_assertions); still fail closed otherwise.
+                if !cfg!(all(feature = "insecure-debug-pap", debug_assertions)) {
+                    false
+                } else {
+                    match local_user.and_then(|u| u.password_plaintext.as_ref()) {
+                        Some(stored) => {
+                            stored.len() == req.password.len()
+                                && bool::from(stored.as_bytes().ct_eq(req.password.as_slice()))
+                        }
+                        None => false,
+                    }
+                }
+            }
+            crate::config::AuthMode::PapSaslauthd => {
+                let admission = cfg
+                    .saslauthd
+                    .as_ref()
+                    .map(|s| s.admission)
+                    .unwrap_or(crate::config::SaslAdmission::LocalAllowlist);
+                let allowed = match admission {
+                    crate::config::SaslAdmission::LocalAllowlist => local_user.is_some(),
+                    crate::config::SaslAdmission::BackendAuthorized => true,
+                };
+                if !allowed {
+                    false
+                } else {
+                    match sasl_client {
+                        Some(client) => {
+                            match tokio::time::timeout_at(
+                                deadline,
+                                client.authenticate(&username, &req.password),
+                            )
+                            .await
+                            {
+                                Ok(Ok(r)) => r,
+                                Ok(Err(_)) => false,
+                                Err(_) => {
+                                    send_pap(tls, p::build_pap_nak(req.id)).await?;
+                                    req.password.zeroize();
+                                    return Err("pap authentication timeout".into());
+                                }
+                            }
+                        }
+                        None => false,
+                    }
+                }
+            }
+            crate::config::AuthMode::Mschapv2 => false,
+        };
+        reuse = Some((req.id, username.clone(), mac, ok));
+        req.password.zeroize();
+        if ok {
+            guard.success();
+            tracing::info!(user = %username, "ppp authentication complete (pap)");
+            send_pap(tls, p::build_pap_ack(req.id)).await?;
+            let fixed = pap_fixed_ip(users, &username);
+            return Ok((username, [0u8; 32], fixed));
+        }
+        guard.failure();
+        send_pap(tls, p::build_pap_nak(req.id)).await?;
+    }
+}
+
+fn pap_fixed_ip(users: &UsersFile, username: &str) -> Option<std::net::Ipv4Addr> {
+    users
+        .users
+        .get(username)
+        .and_then(|u| u.ip.as_ref())
+        .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
+}
+
 /// Our initial LCP Configure-Request option pairs for the given Magic-Number.
-fn lcp_opt_pairs(mru: usize, magic: u32) -> Vec<(u8, Vec<u8>)> {
+fn lcp_opt_pairs(mru: usize, magic: u32, auth_protocol: &[u8]) -> Vec<(u8, Vec<u8>)> {
     use crate::ppp as p;
     vec![
         (p::LCP_OPT_MRU, (mru as u16).to_be_bytes().to_vec()),
-        (p::LCP_OPT_AUTH_PROTOCOL, vec![0xC2, 0x23, 0x81]),
+        (p::LCP_OPT_AUTH_PROTOCOL, auth_protocol.to_vec()),
         (p::LCP_OPT_MAGIC_NUMBER, magic.to_be_bytes().to_vec()),
     ]
 }
@@ -1752,6 +2019,7 @@ async fn lcp_negotiate(
     local_recv_mru: usize,
     restart_interval: Duration,
     max_configure: u8,
+    auth_protocol: &[u8],
 ) -> Result<LcpNegotiated, String> {
     use crate::ppp as p;
 
@@ -1764,7 +2032,7 @@ async fn lcp_negotiate(
     };
     let mut our_id = 1u8;
     // Currently proposed options (persistent; mutated on Nak/Reject).
-    let mut our_opts = lcp_opt_pairs(local_recv_mru, our_magic);
+    let mut our_opts = lcp_opt_pairs(local_recv_mru, our_magic, auth_protocol);
     lcp_send_config_req(tls, our_id, &p::build_options(&our_opts)?).await?;
 
     let mut server_confirmed = false; // our proposed options Ack'd
@@ -1876,8 +2144,8 @@ async fn lcp_negotiate(
                             }
                         }
                         p::LCP_OPT_AUTH_PROTOCOL => {
-                            if v.as_slice() != [0xC2, 0x23, 0x81] {
-                                nak.push((p::LCP_OPT_AUTH_PROTOCOL, vec![0xC2, 0x23, 0x81]));
+                            if v.as_slice() != auth_protocol {
+                                nak.push((p::LCP_OPT_AUTH_PROTOCOL, auth_protocol.to_vec()));
                             }
                         }
                         p::LCP_OPT_MAGIC_NUMBER => {
@@ -1975,7 +2243,7 @@ async fn lcp_negotiate(
                     continue;
                 }
                 // Reject of our Authentication-Protocol is fatal: we cannot
-                // authenticate the peer without MS-CHAPv2.
+                // authenticate the peer without the configured protocol.
                 if c == p::LcpCode::ConfigureReject as u8
                     && ropts.iter().any(|(t, _)| *t == p::LCP_OPT_AUTH_PROTOCOL)
                 {
@@ -2009,7 +2277,7 @@ async fn lcp_negotiate(
                     }
                 } else {
                     // Nak: adopt offered values, but never an invalid MRU or a
-                    // non-MS-CHAPv2 Authentication-Protocol.
+                    // non-configured Authentication-Protocol.
                     for (t, v) in &ropts {
                         if !our_opts.iter().any(|(ot, _)| ot == t) {
                             continue; // only for options we sent
@@ -2024,7 +2292,7 @@ async fn lcp_negotiate(
                                 }
                             }
                             p::LCP_OPT_AUTH_PROTOCOL => {
-                                if v.as_slice() == [0xC2, 0x23, 0x81] {
+                                if v.as_slice() == auth_protocol {
                                     opt_set(&mut our_opts, *t, v.clone());
                                 } else {
                                     return Err("LCP Nak offered unsupported auth protocol".into());
