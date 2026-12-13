@@ -740,16 +740,19 @@ impl VxlanUplink {
             return;
         }
         if total_len > inner_mtu(self.cfg.underlay_mtu) {
+            tracing::debug!(total_len, "vxlan drop: inner mtu");
             return;
         }
         // Ethernet padding beyond the IP total length is tolerated only
         // when it is all zero (minimum-frame padding from real hardware);
         // anything else is a malformed datagram, not slack to relax into.
         if total_len < payload.len() && payload[total_len..].iter().any(|b| *b != 0) {
+            tracing::debug!("vxlan drop: nonzero padding");
             return;
         }
         let payload = &payload[..total_len];
         if ip.more_frags() || ip.frag_offset() != 0 {
+            tracing::debug!("vxlan drop: fragment");
             return; // no reassembly (Phase 10b)
         }
         let src = ip.src_addr();
@@ -759,6 +762,7 @@ impl VxlanUplink {
             return; // VPN-subnet spoof from the underlay: drop
         }
         if !self.cfg.routes.iter().any(|r| in_cidr(src, *r)) {
+            tracing::debug!(src = %src, routes = ?self.cfg.routes, "vxlan drop: src not in routes");
             return; // ingress source must lie in a configured external route
         }
         if !self.acl.is_external_allowed(src) {
@@ -864,10 +868,10 @@ impl VxlanUplink {
                 // UDP (or ICMP request matching an existing flow).
                 let has_flow = flows.contains_key(&outbound_key);
                 tracing::debug!(?outbound_key, has_flow, "vxlan udp admission");
-                    && flows
-                        .get(&outbound_key)
-                        .map(|e| e.sid == dst_sid && e.expires > now)
-                        .unwrap_or(false);
+                &&flows
+                    .get(&outbound_key)
+                    .map(|e| e.sid == dst_sid && e.expires > now)
+                    .unwrap_or(false);
                 if !has_flow {
                     if !self.ingress_allowed(&outbound_key, src, dst)
                         || !self.acl.is_external_allowed(src)
@@ -889,6 +893,7 @@ impl VxlanUplink {
         // session-bound delivery (sid re-validated at delivery time, P2a).
         let hop = ip.hop_limit();
         if hop <= 1 {
+            tracing::debug!("vxlan drop: ttl");
             return;
         }
         let mut out = payload.to_vec();
@@ -901,6 +906,9 @@ impl VxlanUplink {
         let delivered = self.router.deliver_to_session(dst_sid, dst, &out);
         if let Err(e) = &delivered {
             tracing::debug!(sid = dst_sid, error = %e, "vxlan drop: deliver failed");
+        }
+        if delivered.is_ok() {
+            tracing::debug!(sid = dst_sid, "vxlan delivered to session");
         }
         if delivered.is_ok() && remove_flow {
             let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
