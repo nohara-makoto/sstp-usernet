@@ -197,7 +197,7 @@ pub fn validate_argon2id_phc(phc: &str) -> Result<(), String> {
         return Err("password_hash length out of range (max 256)".into());
     }
     let hash = PasswordHash::new(phc).map_err(|_| "password_hash is not a valid PHC string")?;
-    if hash.algorithm.id() != "argon2id" {
+    if phc.split('$').nth(1) != Some("argon2id") {
         return Err("password_hash algorithm must be argon2id".into());
     }
     // Version segment checked textually (password-hash 0.5 does not export
@@ -218,7 +218,7 @@ pub fn validate_argon2id_phc(phc: &str) -> Result<(), String> {
             .map(|decoded| {
                 let mut buf = [0u8; 64];
                 decoded
-                    .b64_decode(&mut buf)
+                    .decode_b64(&mut buf)
                     .map(|b| b.len() == ARGON2ID_SALT_LEN)
                     .unwrap_or(false)
             })

@@ -187,7 +187,7 @@ fn in_cidr(ip: Ipv4Addr, cidr: (Ipv4Addr, u8)) -> bool {
 /// Parse transport ports for flow keys. For ICMP Echo the identifier and
 /// sequence are packed into the port fields (id -> remote_port side is the
 /// peer, seq -> local_port) so an echo reply matches its request key.
-fn flow_parts(ipv4: &[u8]) -> Result<(u8, Ipv4Addr, u16, Ipv4Addr, u16), String> {
+fn flow_parts(ipv4: &[u8], inbound: bool) -> Result<(u8, Ipv4Addr, u16, Ipv4Addr, u16), String> {
     let ip = Ipv4Packet::new_checked(ipv4).map_err(|_| "bad inner ipv4".to_string())?;
     let src = ip.src_addr();
     let dst = ip.dst_addr();
@@ -205,9 +205,16 @@ fn flow_parts(ipv4: &[u8]) -> Result<(u8, Ipv4Addr, u16, Ipv4Addr, u16), String>
         IpProtocol::Icmp => {
             let ic = netstack_smoltcp::smoltcp::wire::Icmpv4Packet::new_checked(ip.payload())
                 .map_err(|_| "bad inner icmp".to_string())?;
-            if ic.msg_type() != netstack_smoltcp::smoltcp::wire::Icmpv4Message::EchoRequest
-                || ic.msg_code() != 0
-            {
+            let ok_type = if inbound {
+                matches!(
+                    ic.msg_type(),
+                    netstack_smoltcp::smoltcp::wire::Icmpv4Message::EchoRequest
+                        | netstack_smoltcp::smoltcp::wire::Icmpv4Message::EchoReply
+                )
+            } else {
+                ic.msg_type() == netstack_smoltcp::smoltcp::wire::Icmpv4Message::EchoRequest
+            };
+            if !ok_type || ic.msg_code() != 0 {
                 return Err("vxlan carries TCP/UDP/ICMP-Echo only".into());
             }
             Ok((1, dst, ic.echo_ident(), src, ic.echo_seq_no()))
@@ -222,7 +229,7 @@ fn flow_parts(ipv4: &[u8]) -> Result<(u8, Ipv4Addr, u16, Ipv4Addr, u16), String>
 /// VPN side's perspective, which for a reply is exactly this packet's
 /// (src, sport) as remote and (dst, dport) as local.
 fn ingress_outbound_key(ipv4: &[u8]) -> Result<FlowKey, String> {
-    let (proto, dst, dport, src, sport) = flow_parts(ipv4)?;
+    let (proto, dst, dport, src, sport) = flow_parts(ipv4, true)?;
     Ok(FlowKey {
         proto,
         remote: src,
@@ -310,7 +317,7 @@ impl VxlanUplink {
     /// the destination; this re-checks the route membership so a packet
     /// can never fall back to another path from here.
     pub async fn send_from_vpn(&self, sid: u64, ipv4: &[u8]) -> Result<(), String> {
-        let (proto, remote, remote_port, local, local_port) = flow_parts(ipv4)?;
+        let (proto, remote, remote_port, local, local_port) = flow_parts(ipv4, false)?;
         if !self.cfg.routes.iter().any(|r| in_cidr(remote, *r)) {
             return Err("vxlan destination not in routes".into());
         }
@@ -341,7 +348,7 @@ impl VxlanUplink {
 
     fn ingress_allowed(&self, parsed: &ParsedPacket, src: Ipv4Addr, dst: Ipv4Addr) -> bool {
         let (proto, rport, _dport) = match parsed.ethertype {
-            ETHERTYPE_IPV4 => match flow_parts(&parsed.payload) {
+            ETHERTYPE_IPV4 => match flow_parts(&parsed.payload, true) {
                 Ok((p, _, rp, _, _)) => (p, rp, 0u16),
                 Err(_) => return false,
             },
@@ -423,7 +430,7 @@ impl VxlanUplink {
         if ip.total_len() as usize != parsed.payload.len() {
             return;
         }
-        if ip.more_fragments() || ip.fragment_offset() != 0 {
+        if ip.more_frags() || ip.frag_offset() != 0 {
             return; // no reassembly (Phase 10b)
         }
         let src = ip.src_addr();
