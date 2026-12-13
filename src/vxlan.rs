@@ -535,7 +535,7 @@ impl VxlanUplink {
             return Err("vxlan inner packet exceeds underlay mtu".into());
         }
         // Flow bookkeeping with TCP state tracking.
-        let remove_after = {
+        let (_applied_tcp, remove_after) = {
             let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
             let now = tokio::time::Instant::now();
             flows.retain(|_, v| v.expires > now);
@@ -752,7 +752,7 @@ impl VxlanUplink {
             let now = tokio::time::Instant::now();
             let existing = flows.get(&outbound_key).and_then(|e| {
                 if e.expires > now && e.sid == dst_sid {
-                    Some(e.tcp)
+                    e.tcp
                 } else {
                     None
                 }

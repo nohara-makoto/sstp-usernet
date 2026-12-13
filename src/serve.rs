@@ -1951,7 +1951,6 @@ async fn pap_authenticate(
 ) -> Result<(String, [u8; 32], Option<std::net::Ipv4Addr>, PapReuseState), String> {
     use crate::ppp as p;
     use subtle::ConstantTimeEq;
-    use zeroize::Zeroize;
 
     let key = zeroize::Zeroizing::new(crate::auth::random_bytes::<32>());
     // (credential MAC, result) of the most recent verified exchange.
@@ -2148,8 +2147,7 @@ enum PapPostAuth {
 fn pap_post_auth_decision(frame: &[u8], state: &PapReuseState) -> Result<PapPostAuth, String> {
     use crate::ppp as p;
     use subtle::ConstantTimeEq;
-    use zeroize::Zeroize;
-    let mut frame_buf = zeroize::Zeroizing::new(frame.to_vec());
+    let frame_buf = zeroize::Zeroizing::new(frame.to_vec());
     let (proto, payload) = p::split(&frame_buf)?;
     if proto != p::PROTO_PAP {
         return Ok(PapPostAuth::NotPap);
