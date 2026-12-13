@@ -18,7 +18,10 @@ from pathlib import Path
 
 TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2})")
 SAMPLE_RE = re.compile(r"sample rss_kb=(\d+) threads=(\d+) fds=(\d+)")
-SUMMARY_RE = re.compile(r"SUMMARY cycles=(\d+) tls_ok=(\d+) tls_fail=(\d+) duration_sec=(\d+)")
+SUMMARY_RE = re.compile(
+    r"SUMMARY cycles=(\d+) tls_ok=(\d+) tls_fail=(\d+) duration_sec=(\d+)(?: infra_fail=(\d+))?"
+)
+DISK_RE = re.compile(r"disk_avail_kb=(\d+)")
 
 
 def parse_ts(line):
@@ -55,7 +58,7 @@ def main():
             tls_fail_lines += 1
         ms = SUMMARY_RE.search(line)
         if ms:
-            summary = tuple(int(x) for x in ms.groups())
+            summary = tuple(int(x) if x else 0 for x in ms.groups())
 
     churn = d / "churn.log"
     churn_text = churn.read_text(errors="replace") if churn.is_file() else ""
@@ -82,7 +85,7 @@ def main():
     out.append(f"- last_evidence: {last_ts.isoformat() if last_ts else 'unknown'}")
     out.append(f"- elapsed_sec_observed: {int(elapsed)}")
     if summary:
-        out.append(f"- cycles={summary[0]} tls_ok={summary[1]} tls_fail={summary[2]} duration_sec={summary[3]}")
+        out.append(f"- cycles={summary[0]} tls_ok={summary[1]} tls_fail={summary[2]} duration_sec={summary[3]} infra_fail={summary[4] if len(summary) > 4 else 0}")
     else:
         out.append(f"- cycles: (in progress) tls_fail_lines={tls_fail_lines}")
     if rss:

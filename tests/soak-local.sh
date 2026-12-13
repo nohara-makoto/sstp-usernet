@@ -35,6 +35,14 @@ if [ ! -x "$BIN" ]; then
     exit 1
 fi
 log "soak start duration=${DURATION}s results=$RESULTS binary=$BIN sha256=$(sha256sum "$BIN" | awk '{print $1}')"
+# Preflight: refuse to start on a nearly-full evidence filesystem
+# (a full tmpfs aborted the previous 12h run via evidence-write ENOSPC).
+DISK_AVAIL_KB="$(df --output=avail -k "$RESULTS" | tail -1 | tr -d ' ')"
+log "disk_avail_kb_at_start=$DISK_AVAIL_KB"
+if [ "$DISK_AVAIL_KB" -lt 1048576 ]; then
+    log "FAIL-DISK-SPACE at start: only ${DISK_AVAIL_KB} KiB available on $RESULTS filesystem"
+    exit 1
+fi
 
 # --- throwaway config (dummy users only) ------------------------------------
 CFG="$RESULTS/config"
@@ -75,8 +83,15 @@ trap cleanup EXIT INT TERM
 
 sample() {
     if [ -r "/proc/$SVPID/status" ]; then
+        local avail
+        avail="$(df --output=avail -k "$RESULTS" 2>/dev/null | tail -1 | tr -d ' ')"
         log "sample rss_kb=$(awk '/VmRSS/{print $2}' "/proc/$SVPID/status") \
-threads=$(awk '/Threads/{print $2}' "/proc/$SVPID/status") fds=$(ls "/proc/$SVPID/fd" 2>/dev/null | wc -l)"
+threads=$(awk '/Threads/{print $2}' "/proc/$SVPID/status") fds=$(ls "/proc/$SVPID/fd" 2>/dev/null | wc -l) disk_avail_kb=$avail"
+        if [ -n "$avail" ] && [ "$avail" -lt 524288 ]; then
+            INFRA_FAIL=1
+            log "FAIL-DISK-SPACE during run: only ${avail} KiB available (infrastructure abort, not a product failure)"
+            return 1
+        fi
     else
         log "FAIL server pid $SVPID gone"
         return 1
@@ -91,7 +106,7 @@ tls_probe() {
 
 export PATH="$HOME/.cargo/bin:$PATH"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
-cycles=0 tls_ok=0 tls_fail=0
+cycles=0 tls_ok=0 tls_fail=0 INFRA_FAIL=0
 sample || exit 1
 while [ "$SECONDS" -lt "$DEADLINE" ]; do
     cycles=$((cycles + 1))
@@ -107,5 +122,5 @@ while [ "$SECONDS" -lt "$DEADLINE" ]; do
     sleep 5
 done
 
-log "SUMMARY cycles=$cycles tls_ok=$tls_ok tls_fail=$tls_fail duration_sec=$DURATION"
-[ "$tls_fail" -eq 0 ]
+log "SUMMARY cycles=$cycles tls_ok=$tls_ok tls_fail=$tls_fail duration_sec=$DURATION infra_fail=$INFRA_FAIL"
+[ "$tls_fail" -eq 0 ] && [ "$INFRA_FAIL" -eq 0 ]
