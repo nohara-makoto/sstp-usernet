@@ -136,6 +136,7 @@ jobs:
           sudo ip netns exec peer ip link set vx0 address 02:00:00:00:00:09
           sudo ip netns exec peer ip link set vx0 up
           sudo ip netns exec peer ip link set vx0 master br0
+          sudo ip netns exec peer ip link set br0 address 02:00:00:00:00:02
           GW_MAC=$(sudo ip netns exec peer ip link show br0 | awk '/link\/ether/{print $2}')
           echo "bridge mac=$GW_MAC"
           echo "SSTP_VXLAN_REAL_GW_MAC=$GW_MAC" >> "$GITHUB_ENV"
