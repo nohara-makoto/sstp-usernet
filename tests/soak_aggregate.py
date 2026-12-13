@@ -101,8 +101,6 @@ def main():
     out.append("```")
     text = "\n".join(out) + "\n"
     print(text)
-    if args.out:
-        Path(args.out).write_text(text)
     if args.archive:
         dest = Path(args.archive)
         dest.mkdir(parents=True, exist_ok=True)
@@ -112,6 +110,9 @@ def main():
                 shutil.copy2(src, dest / name)
         (dest / "summary.md").write_text(text)
         print(f"archived to {dest}", file=sys.stderr)
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(text)
     return 0
 
 

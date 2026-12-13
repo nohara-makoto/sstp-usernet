@@ -14,7 +14,9 @@
 - 資源直接計測（アイドル）: serve単独で RSS 6,244 kB / threads 7 / FD 10（当該ホスト6コア構成。SIGINTで正常終了 exit=0）。スループット詳細計測・24h長時間運転は CI `soak.yml`（Self-hosted）および後続作業で実施する。
 - **Phase 7a-3c 続き（2026-12-13）**: ハーネス並行競合を修正（5ファイルへ一意ディレクトリ）し、既定並行の全回帰 host/musl 各325 PASS・clippy両構成クリーン・OCI run-all全フェーズPASS・musl SHA `fc0980af…` を再確認。スループット実測（外部TCP 0.027 MiB/s＝スクリプト方式律速、gateway内TCP 約0.83 MiB/s、外部UDP 973 datagrams/s・1.11 MiB/sで損失なし）。同時接続資源計測: 8セッションで RSS +279kB/件・FD +1/件、切断後はFDベースラインへ完全回収・IP再利用確認。TLS T31はコンテナ相当（Phase G `tls-reload-test.sh` 7/7 PASS、実K8sはBLOCKED）。24h Soakは `tests/soak-local.sh`（systemd-runで MemoryMax512M/CPUQuota25%/Nice19、150秒スモークPASS）を準備済み、24h実績は未取得。
 - **TCP性能検証の確定（2026-12-13）**: 旧0.027 MiB/sは製品値として扱わない。piggyback方式は限定測定、真のバルク性能は未検証、製品ボトルネック不存在とは断定しない。TCP_NODELAYは別バイナリA/Bで効果なしを実証し製品既定動作は変更せず（パッチはrevert済み、`src/`無変更）。独立クライアント(iperf3)性能試験は手順を `docs/PERFORMANCE_TEST.md` に整備し本ホストではBLOCKED。Soakは実行中で中間集計はRSS安定・FD不変・TLS失敗0（`tests/soak_aggregate.py` で完了後最終集計・証跡保存）。
-- **次工程: 24h Soak完了後の最終集計、独立クライアント環境でのiperf3実測（管理者準備環境）、Phase 5/6残（Windows実機BLOCKED）。** 以下は 2026-12-04〜05 の旧Handoff（履歴として保持）。
+- **Soak最終記録（2026-12-13）**: 24h Soakは約12時間01分で中止（証跡先tmpfs満杯によるドライバ終了、製品異常なし）。**24h PASSとは判定しない。** 証跡は `/home/makoto/soak-archive/20261213023905/` へ保全済み（RSS安定・FD不変・TLS失敗0）。再実施は修正済み `tests/soak-local.sh`（ディスク保存）を使用する。
+- **master統合前レビュー完了（最終HEAD回帰全PASS）**: 差分は製品lint4行＋試験/文書のみ、秘密・生成物混入なし、NODELAY残存なし、AGENDA/AGENTS不変。統合可否は条件付き可（`test.sh` の扱いと「24h証跡なし」を承認者が判断）とし、**統合操作は未実施（承認待ち）**。
+- **次工程: 管理者承認後のmaster統合、（必要なら）24h Soak再実施、独立クライアント環境でのiperf3実測、Phase 5/6残（Windows実機BLOCKED）。** 以下は 2026-12-04〜05 の旧Handoff（履歴として保持）。
 
 ---
 # 【移行Handoff 2026-12-12】開発ホスト移行による緊急中断・10.4

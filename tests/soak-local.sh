@@ -20,7 +20,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 BIN="${SSTP_BIN:-$REPO/target/x86_64-unknown-linux-musl/release/sstp-usernet}"
 TS="$(date +%Y%m%d%H%M%S)"
-RESULTS="${SOAK_RESULTS_DIR:-/tmp/opencode/sstp-soak/$TS}"
+# Default to disk-backed storage (NOT /tmp tmpfs): a full tmpfs once
+# aborted a 24h run at 12h when evidence writes failed (2026-12-13).
+RESULTS="${SOAK_RESULTS_DIR:-$HOME/sstp-soak-results/$TS}"
 mkdir -p "$RESULTS"
 EVIDENCE="$RESULTS/evidence.log"
 PORT="${SOAK_PORT:-18444}"

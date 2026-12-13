@@ -442,6 +442,82 @@ SHA-256 `fc0980af…` / commit `68c840c`、unit `sstp-soak-local`）。
 保存する手順とした。最終値（実稼働時間・成功失敗サイクル・
 RSS/FD/スレッドの最終推移・異常終了の有無）はSoak完了時に確定記録する。
 
+### Soak最終記録（中止）— 24時間PASSとはしない
+
+Soakは24時間未満で終了した。**PASSとは判定しない。**
+
+- 開始: 2026-12-13T02:39:05+09:00（unit `sstp-soak-local`、serve PID 82247）
+- 終了: 2026-12-13T14:40:46+09:00。**実稼働 43,301秒（約12時間01分）で中止**
+- 原因: 並行して実施した最終回帰の別ターゲットビルドが `/tmp`（tmpfs 3.9GiB）を
+  満杯にし、証跡書き込み（`tee -a evidence.log`）が ENOSPC で失敗したため
+  ドライバがループを抜け、trapがサーバーunitを正常停止した。
+  **製品の異常終了ではない**（serveログにWARN/ERRORなし、停止はtrap経由）。
+  試験基盤（証跡保存先の選定）の欠陥であり、再発防止として
+  `tests/soak-local.sh` の既定保存先をディスク側
+  （`$HOME/sstp-soak-results`）へ変更した。
+- 集計（`tests/soak_aggregate.py`、証跡は `/home/makoto/soak-archive/20261213023905/` へ保全）:
+  - サンプル 1,445件、最終行は書き込み途中で切断（不完全行として扱う）
+  - TLS probe失敗 0行（最終サイクルは途中で打ち切られたため完走サイクル数は
+    churn側 `MEASURE_READY` の **1,442回**、生成セッション **5,768** 回で代用する）
+  - RSS: 開始 6,168 kB → 最大・最終 7,496 kB（以後横ばい、リーク傾向なし）
+  - FD: 全期間 **10**（開始・最小・最大・最終とも不変）
+  - スレッド: {2}（CPUQuota 25%下）
+  - WARN/ERROR: 0件
+- リソース回収: unit は inactive、serve PID 消滅、ポート開放を確認済み。
+- 対象の対応は維持: commit `68c840c` ↔ バイナリSHA-256 `fc0980af…`
+  （後続の文書・ハーネス変更とは区別する）。
+- **24時間の実績は存在しない。** 再実施する場合は修正済み
+  `tests/soak-local.sh`（ディスク保存）を使用し、完了後に
+  `python3 tests/soak_aggregate.py <dir> --archive <永続dir>` で確定する。
+  CI版は `.github/workflows/soak.yml`（Self-hosted）。
+
+### master統合前レビューと最終回帰（2026-12-13、最終HEAD `b6b3c56` 時点）
+
+差分 `master...HEAD` は33ファイル（追加21・変更12）。
+
+- 製品コード（`src/`）: `usernet.rs` のlint修正4行のみ
+  （不要キャスト除去、`is_multiple_of` 置換、`too_many_arguments` 許可2件）。
+  TCP_NODELAY実験パッチの残存なし（`src/` 内 `set_nodelay` 0件を確認）。
+- 試験ハーネス: `tests/oci/` 一式、並行競合修正（5ファイル）、
+  clippy修正、計測3種、soak関連。共通化済みの生成・実行規約に従う。
+- 生成物: バイナリファイルの混入なし（全てテキスト）。
+  未追跡の `deploy/stage/`（旧バイナリ）はコミットされていない。
+- 秘密情報: PRIVATE KEY・トークン類の混入なし。`clientPass` 等は
+  従来の公開ダミー試験値のみ。
+- ホスト固有値: コードへのIP/UID直書きなし（container UID 65532は
+  製品Dockerfile準拠）。証跡デフォルトの `/tmp/opencode` は
+  環境変数で上書き可能（既存リグの規約）。soak保存先は上記の通り是正済み。
+- `AGENDA.md` / `AGENTS.md` / `Cargo.toml` / `Cargo.lock`: 無変更。
+- 残存する要判断事項: `test.sh`（旧環境移行時のプロンプトメモ、秘密なし）が
+  リポジトリ直下に残っている。コードからは参照されないため、
+  master統合前に削除することを推奨する（判断は承認者）。
+- 証跡と対象commitの対応: Soak対象は `68c840c`/`fc0980af…` のまま保全。
+  最終回帰は `b6b3c56`（`src/` はSoak対象と同一内容）に対して実施。
+
+最終回帰結果（別ターゲットディレクトリ・低優先度で実施しSoak証跡と競合回避）:
+
+| 項目 | 結果 |
+|---|---|
+| fmt / clippy（default・fault-injection） | PASS |
+| host `cargo test`（`--test-threads=2`） | **325 passed / 0 failed**（35スイート） |
+| musl `cargo test`（同上） | **325 passed / 0 failed** |
+| fault-injection | **9 passed** |
+| OCI `run-all.sh` | 全フェーズPASS（A15/B7/C13/D15/E7/F16） |
+| OCI Phase G（tls-reload）/ H（throughput） | 7/7・2/2 PASS |
+
+統合可否: **条件付きで可**と判断する。条件は (1) `test.sh` の扱いを承認者が
+決めること、(2) 24時間Soakの証跡が無い点を統合の前提に含めないこと
+（再実施は修正済みスクリプトで可能）。製品変更はlintのみで回帰は全緑であり、
+統合操作自体は管理者の承認を待つ（本ブランチでの作業はここまでとし、
+masterへの統合は行っていない）。
+
+### 未検証事項（維持）
+
+- Windows標準SSTPクライアント実機試験
+- 独立クライアントによるiperf3性能評価（手順は整備済み・本ホストBLOCKED）
+- Kubernetes実クラスタ試験（コンテナ相当はPASS）
+- pasta/slirp4netns固有の転送性能比較
+
 ### pasta / slirp4netns 経路について
 
 pastaゲストからホストLAN IP（192.168.110.200）への直接接続は届かない
