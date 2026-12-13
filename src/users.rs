@@ -325,6 +325,44 @@ ip = "10.100.0.0"
         assert!(u.validate(&cfg()).is_err());
     }
 
+    fn cfg_mode(mode: crate::config::AuthMode) -> ResolvedConfig {
+        // Reuse the mschapv2 fixture config, then switch the mode field:
+        // validate() reads cfg.auth_mode, which is exactly what production
+        // loading sets from [auth].mode.
+        let mut c = cfg();
+        c.auth_mode = mode;
+        c
+    }
+
+    #[test]
+    fn credential_fields_follow_mode() {
+        use crate::config::AuthMode;
+        // mschapv2 (default fixture): nt_hash required, PHC forbidden.
+        let nt = users("[users.alice]\nnt_hash = \"44ebba8d5312b8d611474411f56989ae\"\n");
+        assert!(nt.validate(&cfg_mode(AuthMode::Mschapv2)).is_ok());
+        assert!(nt.validate(&cfg_mode(AuthMode::PapArgon2id)).is_err());
+        let phc = users(
+            "[users.alice]\npassword_hash = \"$argon2id$v=19$m=65536,t=3,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n",
+        );
+        assert!(phc.validate(&cfg_mode(AuthMode::PapArgon2id)).is_ok());
+        assert!(phc.validate(&cfg_mode(AuthMode::Mschapv2)).is_err());
+        // Off-profile PHC (cheap costs) rejected at validation time.
+        let cheap = users(
+            "[users.alice]\npassword_hash = \"$argon2id$v=19$m=1024,t=3,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n",
+        );
+        assert!(cheap.validate(&cfg_mode(AuthMode::PapArgon2id)).is_err());
+        // saslauthd local metadata: no credential fields at all.
+        let meta = users("[users.alice]\nenabled = true\n");
+        assert!(meta.validate(&cfg_mode(AuthMode::PapSaslauthd)).is_ok());
+        assert!(meta.validate(&cfg_mode(AuthMode::Mschapv2)).is_err());
+        // Mixed fields always rejected.
+        let mixed = users(
+            "[users.alice]\nnt_hash = \"44ebba8d5312b8d611474411f56989ae\"\npassword_hash = \"$argon2id$v=19$m=65536,t=3,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n",
+        );
+        assert!(mixed.validate(&cfg_mode(AuthMode::Mschapv2)).is_err());
+        assert!(mixed.validate(&cfg_mode(AuthMode::PapArgon2id)).is_err());
+    }
+
     #[test]
     fn debug_redacts_nt_hash() {
         let u = users(

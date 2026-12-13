@@ -1027,6 +1027,102 @@ max_tcp_per_client = 128
     }
 
     #[test]
+    fn auth_mode_defaults_and_validation() {
+        // Absent mode = legacy mschapv2 (full backward compatibility).
+        let p = write_tmp("authdef", GOOD);
+        let cfg = ResolvedConfig::load(&p).unwrap();
+        assert_eq!(cfg.auth_mode, AuthMode::Mschapv2);
+        assert_eq!(cfg.max_parallel_hashes, 2);
+
+        let pap = GOOD.replace(
+            "users_file = \"users.toml\"",
+            "users_file = \"users.toml\"\nmode = \"pap_argon2id\"\nmax_parallel_hashes = 2",
+        );
+        let cfg = ResolvedConfig::load(&write_tmp("authpap", &pap)).unwrap();
+        assert_eq!(cfg.auth_mode, AuthMode::PapArgon2id);
+
+        // Unknown mode value.
+        let bad = GOOD.replace(
+            "users_file = \"users.toml\"",
+            "users_file = \"users.toml\"\nmode = \"pap\"",
+        );
+        assert!(ResolvedConfig::load(&write_tmp("authbad", &bad)).is_err());
+
+        // Out-of-range parallel hashes rejected before any KDF work.
+        let bad2 = GOOD.replace(
+            "users_file = \"users.toml\"",
+            "users_file = \"users.toml\"\nmode = \"pap_argon2id\"\nmax_parallel_hashes = 9",
+        );
+        assert!(ResolvedConfig::load(&write_tmp("authpar", &bad2)).is_err());
+
+        // Debug plaintext mode is refused in normal builds (feature +
+        // debug_assertions gate; this test binary has debug_assertions but
+        // not the feature, so it must fail closed).
+        let dbg = GOOD.replace(
+            "users_file = \"users.toml\"",
+            "users_file = \"users.toml\"\nmode = \"pap_debug_plaintext\"",
+        );
+        assert!(ResolvedConfig::load(&write_tmp("authdbg", &dbg)).is_err());
+
+        // saslauthd section only with its mode, and vice versa.
+        let sasl_no_sec = GOOD.replace(
+            "users_file = \"users.toml\"",
+            "users_file = \"users.toml\"\nmode = \"pap_saslauthd\"",
+        );
+        assert!(ResolvedConfig::load(&write_tmp("authsasl0", &sasl_no_sec)).is_err());
+        let sasl_wrong_mode = format!(
+            "{}\n[auth.saslauthd]\nsocket_path = \"/run/saslauthd/mux\"\nservice = \"sstp\"\nexpected_peer_uid = 1234\n",
+            GOOD
+        );
+        assert!(ResolvedConfig::load(&write_tmp("authsasl1", &sasl_wrong_mode)).is_err());
+        let sasl_ok = GOOD.replace(
+            "users_file = \"users.toml\"",
+            "users_file = \"users.toml\"\nmode = \"pap_saslauthd\"",
+        );
+        let sasl_ok = format!(
+            "{sasl_ok}\n[auth.saslauthd]\nsocket_path = \"/run/saslauthd/mux\"\nservice = \"sstp\"\nrealm = \"\"\nexpected_peer_uid = 1234\ntimeout_sec = 5\nmax_inflight = 4\n"
+        );
+        let cfg = ResolvedConfig::load(&write_tmp("authsasl2", &sasl_ok)).unwrap();
+        assert_eq!(cfg.auth_mode, AuthMode::PapSaslauthd);
+        assert!(cfg.saslauthd.is_some());
+        // Relative socket path rejected.
+        let sasl_rel = sasl_ok.replace("/run/saslauthd/mux", "relative/mux");
+        assert!(ResolvedConfig::load(&write_tmp("authsasl3", &sasl_rel)).is_err());
+    }
+
+    #[test]
+    fn vxlan_config_validation() {
+        let vx = format!(
+            "{}\n[network.vxlan]\nenabled = true\nbind = \"0.0.0.0:4789\"\npeer = \"192.0.2.20:4789\"\nvni = 100\nlink_cidr = \"172.31.255.0/30\"\nlocal_ip = \"172.31.255.1\"\nlocal_mac = \"02:00:00:00:00:01\"\ngateway_ip = \"172.31.255.2\"\ngateway_mac = \"02:00:00:00:00:02\"\nroutes = [\"10.20.0.0/16\"]\nunderlay_mtu = 1500\n",
+            GOOD
+        );
+        let cfg = ResolvedConfig::load(&write_tmp("vxok", &vx)).unwrap();
+        let r = cfg.vxlan.as_ref().expect("vxlan resolved");
+        assert_eq!(r.vni, 100);
+        assert_eq!(r.routes.len(), 1);
+
+        // Disabled section resolves to None (no socket).
+        let off = vx.replace("enabled = true", "enabled = false");
+        assert!(ResolvedConfig::load(&write_tmp("vxoff", &off))
+            .unwrap()
+            .vxlan
+            .is_none());
+
+        // Route overlapping the VPN subnet rejected.
+        let bad_route = vx.replace("10.20.0.0/16", "10.100.0.0/24");
+        assert!(ResolvedConfig::load(&write_tmp("vxroute", &bad_route)).is_err());
+        // Default route rejected.
+        let bad_def = vx.replace("10.20.0.0/16", "0.0.0.0/0");
+        assert!(ResolvedConfig::load(&write_tmp("vxdef", &bad_def)).is_err());
+        // Privileged bind port rejected.
+        let bad_port = vx.replace("0.0.0.0:4789", "0.0.0.0:443");
+        assert!(ResolvedConfig::load(&write_tmp("vxport", &bad_port)).is_err());
+        // Identical MACs rejected.
+        let bad_mac = vx.replace("02:00:00:00:00:02", "02:00:00:00:00:01");
+        assert!(ResolvedConfig::load(&write_tmp("vxmac", &bad_mac)).is_err());
+    }
+
+    #[test]
     fn server_ip_network_or_broadcast_rejected() {
         let net = GOOD.replace("server_ip = \"10.100.0.1\"", "server_ip = \"10.100.0.0\"");
         assert!(ResolvedConfig::load(&write_tmp("net", &net)).is_err());
