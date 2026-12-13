@@ -44,8 +44,14 @@ async fn setup_real_vxlan() -> (common::Env, sstp_usernet::serve::ServerHandle) 
     // the kernel VXLAN device listens on 127.0.0.1:4789 (see CI job).
     // Underlay endpoints live in separate netns (kernel VTEP in the peer
     // netns, product bind in the host netns) -- see the CI rig step.
+    // gateway_mac is the bridge MAC (the LAN endpoint identity), passed in
+    // by the rig so Ethernet addressing matches the kernel bridge.
+    let gw_mac =
+        std::env::var("SSTP_VXLAN_REAL_GW_MAC").unwrap_or_else(|_| "02:00:00:00:00:02".into());
     cfg_text.push_str(
-        "\n[network.vxlan]\nenabled = true\nbind = \"10.99.0.1:4789\"\npeer = \"10.99.0.2:4789\"\nvni = 100\nlink_cidr = \"172.31.255.0/30\"\nlocal_ip = \"172.31.255.1\"\nlocal_mac = \"02:00:00:00:00:01\"\ngateway_ip = \"172.31.255.2\"\ngateway_mac = \"02:00:00:00:00:02\"\nroutes = [\"10.20.0.0/16\"]\nunderlay_mtu = 1500\n",
+        &format!(
+            "\n[network.vxlan]\nenabled = true\nbind = \"10.99.0.1:4789\"\npeer = \"10.99.0.2:4789\"\nvni = 100\nlink_cidr = \"172.31.255.0/30\"\nlocal_ip = \"172.31.255.1\"\nlocal_mac = \"02:00:00:00:00:01\"\ngateway_ip = \"172.31.255.2\"\ngateway_mac = \"{gw_mac}\"\nroutes = [\"10.20.0.0/16\"]\nunderlay_mtu = 1500\n"
+        ),
     );
     std::fs::write(&info.config_path, cfg_text).unwrap();
     let cfg = ResolvedConfig::load(&info.config_path).unwrap();
