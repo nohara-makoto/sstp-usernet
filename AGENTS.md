@@ -1,8 +1,8 @@
 # sstp-usernet — 開発指示書（AGENTS.md）
 
 - 作成日：2026-12-01
-- 改訂日：2026-12-01（v0.1仕様 第5版：TLS証明書・秘密鍵の自動ホットリロードを必須化（第4版の全機能を維持））
-- 状態：初期開発仕様（未実装・未検証）
+- 改訂日：2026-12-13（既存v0.1第5版を維持し、設計承認済みのPAP・Argon2id・saslauthd・ユーザーモードVXLANの次期実装仕様を第15章に追加）
+- 状態：既存基準 Phase 7a-3c 統合済み（受け入れ未完了）；次期追加仕様 Phase 8–10 設計承認済み・実装/検証待ち
 - 対象：人間の開発者および自律型コーディングエージェント
 - プロジェクト名：`sstp-usernet`（仮称）
 
@@ -10,7 +10,7 @@
 
 本プロジェクトは、**Linux上で普通のネットワークアプリケーションとして動く、SSTP専用の完全ユーザーモードVPNサーバー**を作る。
 
-目標は多機能なVPN製品ではない。Windows標準VPNクライアントから接続でき、複数のVPN端末が仮想IPv4アドレスで相互通信でき、外部宛て通信はQEMUのSLIRPのようにサーバープロセスが通常のTCP/UDPソケットを新しく生成して中継する。外部機器との基本的な疎通確認のため、利用可能な環境では非特権Ping SocketによるICMP Echo（ping）中継も行う。それだけを、安全かつ簡潔に実現する。
+目標は多機能なVPN製品ではない。Windows標準VPNクライアントから接続でき、複数のVPN端末が仮想IPv4アドレスで相互通信でき、外部宛て通信はQEMUのSLIRPのようにサーバープロセスが通常のTCP/UDPソケットを新しく生成して中継する。外部機器との基本的な疎通確認のため、利用可能な環境では非特権Ping SocketによるICMP Echo（ping）中継も行う。これらを安全かつ簡潔に実現する。正式に承認された次期機能としてPAP/Argon2id、saslauthdへの認証委譲、ユーザーモードVXLANを第15章に追加する。
 
 実行バイナリはRustで開発し、muslで完全静的リンクする。Linuxネイティブ、Docker、rootless Podman、Kubernetesの非特権コンテナで同一の実行方式を使う。証明書、秘密鍵、設定、認証情報は外部ファイルとする。VPNユーザー登録用のNTハッシュ生成も同じバイナリに内蔵し、OpenSSLコマンド等を別途要求しない。Windows標準VPNにはユーザー名と元のパスワードを入力し、NTハッシュはサーバー側だけで管理する。初回は同じバイナリの`init`を実行し、必須の1ユーザー分のユーザー名・パスワード以外は既定値で進める対話式の初期設定で、起動に必要な設定と認証ファイル一式を生成する。TLS証明書は既存の信頼済み証明書を利用するか、動作確認用の証明書を内蔵機能で生成できる。証明書と秘密鍵は外部の更新機構が書き換えたら自動で再読み込みし、既存VPN接続を維持したまま新規TLS接続に反映する。ACME等による取得・更新そのものは外部ツールに任せる。
 
@@ -18,16 +18,16 @@
 
 依存ライブラリの標準機能を積極的に使うこと。musl静的リンクで動作する限り、upstreamを無改変で利用してよい。独自のTLS、暗号プリミティブ、TCP/IPスタックは作らない。機能を増やさず、必要な統合コードだけを書く。
 
-この文書では「必須」はv0.1の完成条件、「候補」はPoCで確認する選択肢、「対象外」は勝手に追加してはならない機能を指す。外部ICMP Echoは**実装と試験が必須、実行時の利用可否は環境依存のオプション**とする。Ping Socketが使えないことを理由にTCP/UDPの基本動作を損なわない。
+この文書の第0〜14章は既存v0.1基準とその受け入れ条件を保持する。第15章は2026-12-13に承認された次期開発の規範的追加仕様であり、実装・試験の開始を許可する。第15章で明示的に追加・変更した条件だけが既存の記述に優先する。旧MS-CHAPv2設定、CLI、動作、試験を回帰させない。各章の旧設定例・NTハッシュ・Windows手順はMS-CHAPv2互換モードに引き続き適用する。「必須」は対応する工程の完成条件、「候補」はPoCで確認する選択肢、「対象外」は勝手に追加してはならない機能を指す。外部ICMP Echoは**実装と試験が必須、実行時の利用可否は環境依存のオプション**とする。Ping Socketが使えないことを理由にTCP/UDPの基本動作を損なわない。
 
 ## 1. 変更してはならない設計原則
 
 | 原則 | 要求 |
 | --- | --- |
 | 非特権動作 | 非root、Linux Capabilityなしで、非特権TCPポートから動作すること。 |
-| ユーザーモード完結 | VPNの通信処理をプロセス内で完結させる。外部通信は通常のTCP/UDPソケット、および利用可能な場合の非特権ICMPデータグラムソケット（Ping Socket）のみ。 |
+| ユーザーモード完結 | VPNの通信処理をプロセス内で完結させる。外部通信は通常のTCP/UDPソケット（VXLANを含む）、および利用可能な場合の非特権ICMPデータグラムソケット（Ping Socket）のみ。外部認証に限り通常のUNIXドメインストリームソケットを許可する。 |
 | 特殊なカーネル機能に非依存 | TUN/TAP、`/dev/ppp`、pppd、raw/packet socket、kTLS、eBPF、特殊なカーネルモジュール、IP Forwarding、ルーティング・ファイアウォール設定変更を使用しない。 |
-| 単一実行ファイル | musl完全静的リンク。実行時に共有ライブラリ、シェル、補助コマンド、外部デーモンを要求しない。 |
+| 単一実行ファイル | musl完全静的リンク。基本機能およびローカル認証は実行時に共有ライブラリ、シェル、補助コマンド、外部デーモンを要求しない。saslauthdは明示選択時のみ外部依存として許可する。 |
 | 既存ライブラリ優先 | upstreamの通常のAPIを利用する。独自フォーク、ソース改変、ライブラリの再実装は原則禁止。 |
 | 安全なRust | 自作コードでは`unsafe`を禁止。不正入力によるpanic、無制限なメモリ確保、タスクの放置を避ける。 |
 | 暗号構成の維持 | rustlsと公式暗号バックエンドの安全な標準構成を使う。軽量化を理由に暗号機能や検証を削らない。 |
@@ -60,13 +60,13 @@
 
 外部接続はIPv4上の一般的なTCP（HTTPS、SSH、RDP等）、UDP（DNS、QUIC等）、および疎通確認用のICMP Echo Request/Replyに絞る。アプリケーションプロトコルの解釈、TLS復号、HTTPプロキシ化は不要。ICMP全体の透過的なNATを実装する必要はない。
 
-### 2.2 v0.1で意図的に実装しないもの
+### 2.2 基本仕様および次期仕様でも対象外とするもの
 
-- IPv6、IPv6CP、L2ブリッジ、Ethernet、ARP、DHCP、VLAN、ブロードキャスト／マルチキャスト中継。
+- IPv6、IPv6CP、汎用L2ブリッジ、DHCP、VLAN、ブロードキャスト／マルチキャスト中継。第15章のVXLAN接続に必要なEthernet/ARPに限り例外として正式対応する。
 - PPTP、L2TP、OpenVPN、WireGuard等の別VPNプロトコル。
-- EAP、PAP、CHAP-MD5、MS-CHAPv1、認証なし接続、RADIUS、LDAP、PAM、AD連携、パスワード変更プロトコル。
+- EAP、CHAP-MD5、MS-CHAPv1、認証なし接続、RADIUS・LDAP・PAM・AD・OTPの本体への直接実装、パスワード変更プロトコル。PAP、Argon2id、saslauthdへの委譲は第15章の正式対象。
 - PPP圧縮、MPPEによるデータ暗号化、Multilink、シリアルHDLCフレーミング。MS-CHAPv2由来のMPPE鍵導出はCrypto Binding用に必要なため除外しない。
-- 外部からVPN端末への新規着信・ポートフォワーディング、外部向け任意のIPプロトコル、ICMP Echo以外の外部ICMPの透過中継、外部宛てpingの完全互換性、tracerouteの互換性保証。仮想ルーター自身が必要に応じて返すICMPエラーは別扱いとする。
+- NAT経由の外部からVPN端末への新規着信・ポートフォワーディング、外部向け任意のIPプロトコル（VXLANでも初期対象はIPv4 TCP/UDP/ICMP Echoに限定）、ICMP Echo以外の外部ICMPの透過中継、外部宛てpingの完全互換性、tracerouteの互換性保証。仮想ルーター自身が必要に応じて返すICMPエラーは別扱いとする。
 - Web管理画面、SQL、プラグイン、独自クライアント、クラスタリング、ACME等による自動証明書取得・発行・更新作業そのもの（外部更新済みファイルの再読み込みは必須）、常設CAサービス、TLS終端プロキシ、内蔵SNIプロキシ。初期設定時の動作確認用証明書生成は対象外に含めない。
 
 未対応機能に関するネゴシエーションは、規格に従って拒否・応答する。未対応機能を黙って受諾したり、安全性を下げるフォールバックを行ってはならない。
@@ -165,7 +165,7 @@ QEMU/libslirpと同じ種類のソケット中継を目指すが、libslirpそ�
 - 証明書と秘密鍵はSSTPサーバー自身が読み込み、TLSを終端する。SNIプロキシはTCPを透過転送するだけ。
 - 証明書はクライアントが信頼するCAで発行し、接続先FQDNに一致させる。本番では既存の公開CAまたは組織内CAの証明書を推奨する。7.6の`init`が生成する専用テストCA・サーバー証明書は動作確認用であり、Windowsへの信頼登録と名前の一致が必要。証明書検証や失効確認を無効化する運用を前提にしない。
 - TLS 1.2/1.3とupstreamの安全な標準暗号スイートを使用。SSTPの旧式暗号との互換性はPPP認証・Crypto Bindingの範囲に閉じ込める。
-- 証明書と秘密鍵の自動再読み込みはv0.1の必須機能（5.1.1）。`config.toml`、`users.toml`、待ち受け・ACL等の変更は従来どおり再起動で反映する。Unixソケット、PROXY protocolは後続候補。プロキシ経由で見える送信元はプロキシのIPとなることを記載する。
+- 証明書と秘密鍵の自動再読み込みはv0.1の必須機能（5.1.1）。`config.toml`、`users.toml`、待ち受け・ACL等の変更は従来どおり再起動で反映する。SSTPの待ち受け用Unixソケット、PROXY protocolは後続候補。saslauthd向けUNIXソケットは第15章の正式対象。プロキシ経由で見える送信元はプロキシのIPとなることを記載する。
 
 #### 5.1.1 TLS証明書・秘密鍵の自動ホットリロード（必須）
 
@@ -225,7 +225,8 @@ Microsoft [MS-SSTP]の仕様を正とする。通常のHTTPリクエスト本文
 | PPPプロトコル | ID | 内容 |
 | --- | --- | --- |
 | LCP | `0xC021` | 双方向のリンク設定、Configure Request/Ack/Nak/Reject、Terminate、Echo、規格上必要なReject処理。 |
-| CHAP（MS-CHAPv2） | `0xC223` | LCPの認証アルゴリズム`0x81`。 |
+| CHAP（MS-CHAPv2） | `0xC223` | LCPの認証アルゴリズム`0x81`。既存互換モード。 |
+| PAP | `0xC023` | 第15章で正式対応。サーバー設定による明示選択のみ。 |
 | IPCP | `0x8021` | サーバー・端末のIPv4アドレスとDNSアドレスの交渉。 |
 | IPv4 | `0x0021` | 生IPv4パケット。 |
 | CCP | `0x80FD` | 圧縮・MPPEは使用しない。規格に沿って未対応を通知。 |
@@ -233,9 +234,9 @@ Microsoft [MS-SSTP]の仕様を正とする。通常のHTTPリクエスト本文
 
 PPPのLCPとIPCPは片方向の設定だけで完了と判断しない。Identifier照合、再送・タイマー、正当なNak/Reject、重複、再交渉に対応する。PFC/ACFC等はSSTPのフレーミング要件とRFCに従い、不要なオプションは正しく拒否する。未交渉の圧縮形式を勝手に受け入れない。Windowsの実際の要求を確認して最小の互換性を確保する。
 
-### 5.4 MS-CHAPv2とCrypto Binding
+### 5.4 MS-CHAPv2互換モードとCrypto Binding
 
-認証はVPN専用アカウントのMS-CHAPv2に限定する。RFC 2759のChallenge/ResponseとSuccess/Failure、相互認証用のAuthenticator Responseを正しく実装する。RFC 3079およびMS-SSTPに従って必要な送受信鍵とHLAKを導出する。MPPEでデータを暗号化する機能自体は不要。
+MS-CHAPv2互換モードではVPN専用アカウントを用いる。PAP選択時の規定は第15章を参照する。RFC 2759のChallenge/ResponseとSuccess/Failure、相互認証用のAuthenticator Responseを正しく実装する。RFC 3079およびMS-SSTPに従って必要な送受信鍵とHLAKを導出する。MPPEでデータを暗号化する機能自体は不要。
 
 - 認証ファイルには16バイトのNT Password Hashを16進32文字で保持する。NTハッシュは`MD4(UTF-16LE(password))`。既存の暗号ライブラリを用いる。
 - 平文パスワードの常設保存は不要。NTハッシュはパスワード相当の機密であり、漏えい時は認証突破につながる。Argon2/bcryptのハッシュだけではこの認証方式を実現できない。
@@ -289,7 +290,7 @@ network_ready = authenticated
 4. 仮想サブネット内の未割当IP、自身の仮想IP、予約アドレスは外部NATへ漏らさない。必要に応じて到達不能やEcho応答を返す。
 5. 外部宛ての許可されたTCP/UDPは、送信元セッションに属するユーザーモードネットワークへ渡す。
 6. 外部宛ての許可されたIPv4 ICMP Echo Requestは、外部pingが有効な場合だけ専用のEcho中継へ渡す（6.4節）。それ以外の外部ICMPは中継しない。
-7. 外部からの応答は該当セッションにのみ戻す。外部からの新規着信は受け付けない。
+7. NAT経由の外部からの応答は該当セッションにのみ戻す。NAT経由の外部新規着信は受け付けない。VXLAN経由の選択的なIPv4ルーティングと新規着信の規則は第15章に従う。
 
 内部L3通信はIPv4ユニキャストを扱う。v0.1で保証するのは一般的なTCP・UDP・ICMP Echo。外部向けICMPはEcho Request/Replyに限定し、非特権Ping Socketが利用可能な場合だけ中継する。内部端末間のpingおよび仮想ルーター自身宛てのpingは外部Ping Socketを利用しない。IPv4フラグメントは初期実装では内部・外部とも明示的に破棄し、ACLを迂回させない。通常のMTUで支障が出ないことを検証し、再構成の自前実装は行わない。TTL満了、MTU超過、DF付きパケット等の必要なICMPエラー処理は規格に従う。未対応の通信はREADMEに明記する。
 
@@ -376,7 +377,7 @@ cat /proc/sys/net/ipv4/ping_group_range
 
 v0.1は起動時設定と、7.3・7.4・7.6の最小限の管理CLIだけでよい。`init`は新規構成の生成専用とし、既存構成を更新するウィザードは作らない。ユーザー管理用データベース、対話型管理シェル、管理API、証明書・秘密鍵以外の設定ホットリロードは不要。TLSファイルの自動再読み込みだけは必須とする（5.1.1）。未知の設定キー、矛盾、範囲外の値、重複IP、読み込めない証明書・認証ファイルは明確なエラーを出して起動を中止する。
 
-### 7.1 config.toml（提案する最小スキーマ）
+### 7.1 config.toml（既存互換モードの最小スキーマ；追加キーは第15章）
 
 ```toml
 [server]
@@ -433,7 +434,7 @@ handshake_timeout_sec = 30
 
 外部通信では、ループバック、リンクローカル（クラウドメタデータ等を含む）、未指定、ブロードキャスト、マルチキャスト、仮想サブネットをデフォルトで禁止し、v0.1ではこれらの特殊宛先への中継を認めない。プライベートLANやCGNAT等の非グローバルアドレスもデフォルトで禁止し、LANが必要なら明示的に許可する。OSのルーティング、公開IPへのhairpin、コンテナ内のサービス等による到達可能性には注意し、必要に応じて管理用IPを拒否する。これはホストの完全なサンドボックスではない。外部ICMP EchoにもTCP/UDPと同じ宛先ポリシーを適用し、pingだけを例外的に許可しない。
 
-### 7.2 users.toml（提案）
+### 7.2 users.toml（MS-CHAPv2互換モード；PAP/外部認証は第15章）
 
 ```toml
 [users.alice]
@@ -472,7 +473,7 @@ enabled = true
 
 設定ファイル内の相対パスは設定ファイル所在ディレクトリから解決する。旧設計案の`--config PATH`単独起動、`--check-config PATH`はこの文書内で使用しない。まだ実装前のため、互換エイリアスは不要。
 
-### 7.4 ユーザー登録用NTハッシュ生成（必須）
+### 7.4 ユーザー登録用NTハッシュ生成（既存互換モードで必須、Argon2idは第15章）
 
 目的は、サーバー本体以外の実行プログラムを必要とせず、管理者がユーザーを追加・更新できること。パスワード管理サービスや自動ファイル編集機能は作らない。
 
@@ -526,7 +527,7 @@ docker run --rm -it --cap-drop=ALL \
 
 コンテナのENTRYPOINTが`/sstp-usernet`であることが前提。既定のサーバー起動CMDはこのサブコマンドで置き換えられる。認証ファイルのマウントも不要。
 
-### 7.5 Windows標準VPNクライアントの設定・接続手順
+### 7.5 Windows標準VPNクライアントの設定・接続手順（MS-CHAPv2互換モード）
 
 ユーザーに専用クライアント、ハッシュ生成ツール、証明書検証無効化を要求しない。`init`の動作確認用証明書を使用する場合のみ、7.6の信頼登録手順を先に行う。Windowsは元のパスワードからMS-CHAPv2の応答を生成する。サーバーは保存されたNTハッシュを使って検証する。平文パスワードやNTハッシュ自体をPPPで送信しない。
 
@@ -542,7 +543,7 @@ Windows 11のGUIでは「設定 → ネットワークとインターネット �
 | ユーザー名 | `alice` |
 | パスワード | 7.4の`hash-password`または7.6の`init`で入力した元のVPN専用パスワード |
 
-認証方式はMS-CHAPv2だけにする。GUIだけで明示できない場合はPowerShellでプロファイルを構成する。Windowsログオン資格情報の自動使用は行わない。資格情報の保存は任意とし、試験では既定で保存しない。
+MS-CHAPv2互換モードのプロファイルでは認証方式をMS-CHAPv2だけにする。PAPは第15章の別プロファイルで明示選択する。GUIだけで明示できない場合はPowerShellでプロファイルを構成する。Windowsログオン資格情報の自動使用は行わない。資格情報の保存は任意とし、試験では既定で保存しない。
 
 ```powershell
 Add-VpnConnection `
@@ -562,7 +563,7 @@ MPPEを実装しないため、`Required`での相互運用性は実機で確認
 Set-VpnConnection -Name "My SSTP VPN" -EncryptionLevel Optional
 ```
 
-この変更はWindowsのVPNプロファイル設定であり、外側のTLS暗号化、CAによる証明書検証、FQDNの一致、Crypto Bindingを弱めてはならない。`Optional`で正常に接続できると仮定せず、Windowsのバージョン、実際の設定、交渉結果を記録する。問題を解決するためにPAP等へ切り替えたり、証明書チェックを無効にしたり、未検証の接続を成功と宣言してはならない。
+この変更はWindowsのVPNプロファイル設定であり、外側のTLS暗号化、CAによる証明書検証、FQDNの一致、Crypto Bindingを弱めてはならない。`Optional`で正常に接続できると仮定せず、Windowsのバージョン、実際の設定、交渉結果を記録する。MS-CHAPv2互換モードの試験を成功させるためにPAP等へ暗黙に切り替えたり、証明書チェックを無効にしたり、未検証の接続を成功と宣言してはならない。
 
 全トラフィックをVPNに通す場合はWindowsのルーティング設定を確認する。VPN内部ネットワークだけを使う場合は、スプリットトンネルと内部IPv4プレフィックスのルートを明示する。例：
 
@@ -573,7 +574,7 @@ Add-VpnConnectionRoute -ConnectionName "My SSTP VPN" -DestinationPrefix "10.100.
 
 VPN内部の端末間通信はWindows側のファイアウォール設定も影響する。テスト対象の通信だけを許可し、ファイアウォール全体を無効にしない。外部NAT通信の試験では、試験対象の宛先に対するWindowsの経路がVPNを向いていることを確認する。SNIプロキシ経由でも同じFQDNと認証情報を使用する。
 
-### 7.6 対話式の初期設定（init、必須）
+### 7.6 対話式の初期設定（init、既存互換モードで必須；PAP対応は第15章）
 
 #### 目的とUI
 
@@ -743,6 +744,10 @@ sstp-usernet/
 | 5 | 結合 | 独立したSSTPクライアントから接続し、IP割当・内部TCP/UDP/ping・外部TCP/UDP・DNS通信を確認する。外部pingは許可環境で成功、非許可環境で安全に無効化できることを確認する。 |
 | 6 | Windows互換性・SNI | Windows標準クライアント2台（VM可）で、内蔵CLIで登録したユーザーの元のパスワードを使い、直接443およびSNI経由の接続、相互通信、外部通信、内部・外部ping、再接続を実測する。誤ったパスワードの拒否とMPPE非使用時の設定も確認する。外部pingの制限と実応答を確認する。 |
 | 7 | 配布と堅牢化 | 非特権muslバイナリ、scratchコンテナ、fuzzing、資源制限、依存監査、READMEを検証する。 |
+| 8 | PAP・Argon2idローカル認証 | 第15章 Phase 8。既存CHAP回帰を維持する。 |
+| 9 | saslauthdへの認証委譲 | 第15章 Phase 9。実saslauthd・異常系・非特権OCIを検証する。 |
+| 10 | ユーザーモードVXLAN | 第15章 Phase 10。独立PoCからルーター統合、非特権・対向VTEP相互運用へ。 |
+| 11 | 次期総合受け入れ | 第15章 Phase 11。実機・実環境の未検証を区別し、master統合と正式リリースは別途承認。 |
 
 Phase 0〜1でライブラリ採用の可否を確認することが特に重要。SSTP全体を作ってからユーザーモードTCP/IPの問題に気付く構成は避ける。テスト用の独立クライアントやハーネスは開発時だけの依存でよい。サーバー本体にはTUNやpppdを入れない。
 
@@ -1009,7 +1014,165 @@ overflow-checks = true
 - バイナリサイズ、メモリ、性能、対応カーネル最低バージョンは未測定。
 - 初期値（IPv4範囲、MRU、接続数、タイムアウト、同一ユーザー1接続等）は簡潔な初期実装のための設計案。安全性と要求を維持して実測に基づき調整する。
 - TLS自動再読み込みの実装・相互運用性は未検証。既定30秒のポーリング、TLS世代分離、Secretディレクトリマウントは本改訂の設計判断であり、T27〜T31で検証する。
-- Unixソケット、PROXY protocol、証明書・秘密鍵以外の設定再読み込み、通信グループ別ACLは初期完成条件に含めない。必要性が明確になってから検討する。
+- SSTP待ち受け用Unixソケット、PROXY protocol、証明書・秘密鍵以外の設定再読み込み、通信グループ別ACLは初期完成条件に含めない。saslauthd向けUNIXソケットは第15章で正式対応する。必要性が明確になってから検討する。
+
+## 15. 正式追加仕様（2026-12-13 設計承認）：PAP / Argon2id / saslauthd / ユーザーモードVXLAN
+
+### 15.0 適用範囲・開発基準
+
+本章は将来候補ではなく、プロジェクト責任者が承認した実装・試験指示である。既存のv0.1品質基準（製品コード a4d4548、master 27817e0）を維持した別ブランチで開発する。実装完了、実機受け入れ、master統合、正式リリースは別の判定とする。旧masterの24h Soak、Windows実機、独立iperf3、Kubernetes実クラスタ、pasta/slirp4netns性能の未判定・未検証は引き継ぐ。新機能の試験は旧Soakを代替しない。
+
+承認範囲は以下の4つの認証モードと明示的に設定されたIPv4 VXLANルーティング。外部認証デーモンは選択時のみ必要。NTハッシュからArgon2idへの変換、認証失敗後のフォールバック、認証なし、EAP、独自REST認証、libsasl2/PAM直接リンク、OTP実装、外部認証サービスの自動起動、動的VTEP探索、EVPN/BGP、汎用L2ブリッジ、IPv6、TUN/TAP、カーネルVXLAN、特権ヘルパーは対象外。直接TLS終端は本体のみ。SNI TCPパススルーと証明書世代分離を維持する。
+
+### 15.1 認証方式・設定・後方互換性（Phase 8/9）
+
+サーバー設定 [auth].mode で接続全体のLCP認証方式とバックエンドを明示選択する。ユーザーの入力値やLCP Nak/Rejectによって方式を変更しない。同一リスナーで複数方式を自動選択しない。既存設定に mode がない場合は従来の mschapv2。PAPを選ぶ場合の標準・推奨は pap_argon2id。既存の引数なしCLI・設定を破壊しない。新規initの既定方式をPAPへ変更する判断はWindows実機での相互運用確認後に別途行う。
+
+| mode | PPP | 認証情報 | 位置づけ |
+| --- | --- | --- | --- |
+| mschapv2 | MS-CHAPv2 (0xC223, alg 0x81) | nt_hash（既存16バイトNTハッシュ） | 既存設定の互換 |
+| pap_argon2id | PAP (0xC023) | password_hash（Argon2id PHC） | PAP選択時の標準 |
+| pap_saslauthd | PAP | 外部saslauthd。ローカルファイルには資格情報を保持しない | 企業認証委譲 |
+| pap_debug_plaintext | PAP | ダミー試験専用の password_plaintext | 通常ビルド・本番配布で禁止 |
+
+各モードに必要なフィールドのみを許可し、混在・欠落・未知キー・矛盾を起動前に拒否。users.toml の enabled、固定IP、動的プール、重複IP、同一ユーザー1接続、ユーザー名/全体の認証制限とIP所有権を維持する。古いNTハッシュファイルを自動変換・上書きしない。同一ユーザーの複数認証用ハッシュをデフォルトで併記しない。認証モードの変更は管理者による明示的な設定と再起動。パスワード変更・新規ユーザー追加は従来どおり再起動で反映。秘密を含む型に無制限のDebug/Displayを付けない。
+
+#### 15.1.1 PAPとSSTP Crypto Binding
+
+RFC 1334 §2 とRFC 1661に従いLCP Authentication-ProtocolとしてPAPを交渉し、Authenticate-Request/Ack/Nak、Identifier、16-bit Length、Peer-ID-Length/Passwd-Length（各1 octet、最大255 octets）、宣言長外のPPP padding、重複/再送/切断/再交渉/タイムアウトを検証する。LCP未確立、未交渉のPAP、異常順序、認証拒否は成功扱いしない。PAPはサーバー自身が終端する有効なTLS内に限定。パスワードはバイト列として扱い、初期CLIとの共通入力はUTF-8の1〜255バイト（NUL拒否、空白保持、正規化/切詰め/非可逆変換禁止）。PAP非ASCIIのWindows相互運用性は別途実測し、未検証なら明記。MS-CHAPv2の既存入力制限は変更しない。
+
+PAPの認証成功後に限り、PPP認証鍵を生成しない方式としてMS-SSTP規定のHLAK 32オクテットの0x00を使う。これは認証省略ではない。SHA-256優先、既存のSHA-1互換処理、Nonce、接続が実際に使用したTLS証明書ハッシュ、Compound MACを同じ検証経路で検証する。MS-CHAPv2の鍵導出失敗時にゼロHLAKへフォールバックしない。PAPのゼロHLAKは秘密鍵による認証結合と同等ではなく、資格情報の通信保護は正しいTLSと信頼境界に依存する。
+
+既存の network_ready = authenticated && crypto_binding_verified && lcp_opened && ipcp_opened && unique_ip_reserved && !closing を変更しない。非同期認証はセッションID/世代に紐付け、切断・期限切れ・LCP再交渉後の遅延成功では認証を復活させない。重複要求中の並行検証は禁止。RFCの再送（Identifier変更を含む）では同一交換の同一資格情報に限り結果を再利用し、外部認証やOTP消費を二重に行わない。必要な照合にはセッションごとのランダム鍵を持つ既存HMACの短命な照合値を利用し、平文を再送用に保持しない。異なる要求は拒否/新しい正規の認証交換として処理し、既存結果で成功させない。認証終了・再交渉・切断で照合状態を破棄する。ログ、エラー、PPP応答に秘密を含めない。
+
+#### 15.1.2 Argon2id
+
+RustCrypto argon2 と password-hash の未改変APIを優先し、Cargo.lockを更新・固定する。初期生成・許可するPHCプロファイルはRFC 9106のメモリ制約環境向け（Argon2id v=19, m=65536 KiB, t=3, p=4, 暗号学的乱数による16バイトソルト、32バイトタグ）。PHC長を256バイト以下とし、アルゴリズム・版・コスト・ソルト/タグ長を検証前に確認。上記以外のコストプロファイルは実測・承認を経て追加する。秘密ファイル権限は従来どおり0600以下。NTハッシュから直接移行せずパスワード再入力/再設定する。bcrypt/yescryptの本体への直接実装は対象外（既存PAM等へ委譲）。
+
+~~~toml
+[auth]
+mode = "pap_argon2id"
+users_file = "users.toml"
+max_parallel_hashes = 2
+~~~
+
+~~~toml
+# users.toml（説明用。不完全なPHC値はcheck-configで拒否）
+[users.alice]
+password_hash = "$argon2id$v=19$m=65536,t=3,p=4$..."
+enabled = true
+~~~
+
+max_parallel_hashes は1〜4、既定2。KDF作業領域の概算は既定128 MiB（総RSSではない）。認証処理の実測、メモリ上限・CPU負荷・許可数を記録する。KDFはasyncランタイムのワーカースレッド上で直接計算せず、有限の専用/ブロッキングワーカーで処理し、開始前のセマフォで制限する。容量超過は待ち行列を無制限に増やさず拒否。タイムアウト/切断で呼び出し元が終了しても、実際の計算が終了するまでpermitを保持する。既存認証頻度制限をKDF/IPC開始前に適用する。未知ユーザーの応答/時間差は同一の有限予算内のダミーハッシュ等で緩和し、アカウントの存在をエラーで露呈しない。秘密比較と所有バッファーのzeroizeを維持。ライブラリのメモリ消去機能を確認し、全コピー消去を保証しない。
+
+CLIは既存 hash-password --user NAME と init の挙動を保持し、両者に --auth-mode pap_argon2id / --auth-mode mschapv2 を追加する。PAP明示時は新規ソルトのPHC形式を安全に生成、TTY非表示二度入力、既存ファイル非上書き、秘密の引数/環境変数/パイプ入力禁止を維持する。hash-password は管理者要求によるPHCのstdout出力のみを許容し、initはファイルに直接書く。外部認証/デバッグ用のパスワード生成は行わない。check-configは純粋なローカル検証でソケットを開かない。
+
+#### 15.1.3 平文デバッグモード
+
+デバッグ限定の Cargo feature insecure-debug-pap（defaultなし）かつ debug_assertions が有効な専用ビルド、かつ明示 mode=pap_debug_plaintext の全条件を満たす場合のみ受理する。通常/本番release、標準OCI、リリースCI成果物では絶対に利用できないことを試験する。隔離されたloopback試験環境、公開・実在しないダミー資格情報のみ。パスワードをログに出す機能は設けない。設定は0600以下、比較は定時間、秘密は消去、TLSとCrypto Bindingの検証は省略しない。通常CLIは平文資格情報を生成しない。実験用の証跡を本番用設定やリポジトリへ混入させない。
+
+### 15.2 Cyrus SASL saslauthd認証委譲（Phase 9）
+
+認証先はCyrus固有の saslauthd UNIX domain SOCK_STREAM mux。FIFO、汎用SASLセッション、TCP、HTTP、独自REST、libsasl2/PAM直リンクではない。Tokioの既存UnixStream APIで実装する薄いクライアントのみを本体に追加。接続・write_all・read_exact・応答全体の期限、サイズ、同時要求を有限にする。Cyrus SASLの採用バージョンの saslauthd-main.c / ipc_unix.c / クライアント実装でワイヤ形式を確認する。4フィールド（login, password, service, realm）の順に各u16 big-endian長＋値を送り、u16 big-endian長付き応答を受ける。各入力は255バイト以下、NUL禁止（realmは空を許す）、応答は1024バイト以下とし、採用upstreamの終端NULの扱いを実通信で確認する。成功は厳密なOKトークンと仕様に合う任意メッセージのみ。NO、不明トークン（OKAY等）、長さ不正、途中EOF、過大値、タイムアウトは失敗。応答詳細・資格情報はログやPPP応答に転載しない。1接続1要求、無条件再試行・成功キャッシュ・認証フォールバック禁止。
+
+~~~toml
+[auth]
+mode = "pap_saslauthd"
+users_file = "users.toml"
+
+[auth.saslauthd]
+socket_path = "/run/saslauthd/mux"
+service = "sstp"
+realm = ""
+# 例示。実際のbrokerのUID（sstp-usernetから見えるUID）を明示する。
+expected_peer_uid = 1234
+timeout_sec = 5
+max_inflight = 4
+admission = "local_allowlist"
+~~~
+
+socket_path は明示的な絶対パス、service は管理者設定の非空固定値、realm は固定値。クライアントによるservice/realmの上書き不可。接続後に安全なUnixStream peer credentials APIで想定UIDを確認してからパスワードを送る。ソケットと親ディレクトリは信頼できる管理者/認証サービスのみが置換可能にし、接続権限を必要最小限にする。UNIXソケット自体の暗号化を主張しない。socket未存在・権限/peer UID不一致・broker停止は該当認証の失敗とし、復旧後は新規認証で再接続できること。check-configは構文検査のみで外部認証の健全性を保証しない。timeout_sec は1〜30、max_inflight は1〜16（既定4）、既存の全体/ユーザー制限も適用する。
+
+VPN接続許可の責任は本体に残す。既定 local_allowlist は users.toml の有効なユーザーのみ委譲し、資格情報のフィールドは持たない。明示的に backend_authorized を設定する場合は、専用service/realmの外部側VPN利用許可ポリシー（例えばADグループ制限）の成功を接続許可の一条件とし、ローカル未登録者の動的IP割当を許す。ローカルの無効ユーザー・固定IP予約・重複接続制限は常に有効。backend_authorized の場合に限り空のローカルメタデータファイルを許す。未知ユーザーの上限・レート制限を維持する。初期の外部IDは小文字ASCIIの既存ユーザー名文字種/長さに限定し、同一realm内で一意な正準IDを外部側で保証する。大文字、ドメイン別名、UPN、曖昧な正規化は拒否し、AD側設定を含む運用制限を文書化する。任意のAD別名や動的ACL属性取得は未対応。正準IDの保証ができない構成では backend_authorized を利用しない。
+
+外部認証サービス、LDAP/LDAPS/検証済みStartTLS、PAM/RADIUS、OTP、ユーザー管理は外部運用者の責任。PIN+OTP等は一つのパスワード文字列として改変なく委譲し、分割・発行・検証はしない。OTP構成では外部側も認証キャッシュ（saslauthd -c 等）を無効化し、再試行の重複を禁止する。対話型Access-ChallengeやMFAの汎用対応を主張しない。Linuxネイティブ・rootless OCIの共有ディレクトリ、Kubernetesの共有emptyDir/Sidecarで実ソケット接続を試験。sstp-usernetはread-only rootfs/nonroot/cap-drop ALLのまま。Sidecar全体の権限はバックエンドごとに別評価する。
+
+### 15.3 ユーザーモードVXLAN（Phase 10）
+
+RFC 7348の単一固定VTEP/固定VNI（初期1インスタンス、VNI 1〜16777215）によるIPv4ユニキャストL3ルーティング。SSTPクライアントはPPPのL3端末のまま。既存NAT/内部ルーターを維持し、明示された外部CIDRのみにVXLANを用いる。カーネル設定、TUN/TAP、Raw/Packet socket、追加Capability、L2ブリッジ、動的MAC学習、マルチキャスト、VLAN、IPv6は不可。対向側では既存Linux VXLANや物理スイッチを利用してよい。初期は固定ゲートウェイMACを明示し、ARPは対向ゲートウェイからの自アドレス問い合わせへの応答など必要最小限に限定する。Proxy ARP・任意LAN端末の隣接学習は追加承認まで対象外。外部から仮想VPNプールへの戻りルートを対向側で設定する。
+
+設定例（アドレス・MACは説明用。既存設定に [network.vxlan] がなければ無効、falseでもソケットを作成しない）：
+
+~~~toml
+[network.vxlan]
+enabled = true
+bind = "0.0.0.0:4789"
+peer = "192.0.2.20:4789"
+vni = 100
+link_cidr = "172.31.255.0/30"
+local_ip = "172.31.255.1"
+local_mac = "02:00:00:00:00:01"
+gateway_ip = "172.31.255.2"
+gateway_mac = "02:00:00:00:00:02"
+routes = ["10.20.0.0/16"]
+underlay_mtu = 1500
+# 明示許可の外部新規着信ルールは別途列挙。既定は空。
+ingress_allow = []
+~~~
+
+設定の検証：IPv4アンダーレイ、単一対向IPと宛先UDPポート、非特権bindポート、合法なVNI、同一リンク内の異なるホストIP、ユニキャストMACと重複排除、明示されたIPv4ルート、VPNプール・overlay link・禁止宛先との競合を検査。初期は0.0.0.0/0と重複/包含ルートを拒否する。既存egress deny優先、許可CIDR、external_access、特殊アドレス禁止はVXLANにも適用し、外部LANは既存allow_cidrsへの明示追加を必要とする。VXLAN用制御ARPのみ専用link上の例外（VPN端末からlink制御面へ到達させない）。VPN内部・ルーター自宛てを外部に漏らさず、VXLAN明示ルートに一致した通信は対向障害・ACL拒否・MTU超過時にNATへフォールバックしない。
+
+通常UdpSocketのみで8バイトVXLANヘッダー+Ethernet+IPv4を送受信。Iフラグ必須、24bit VNI一致、予約ビットは送信ゼロ・受信無視（RFC 7348）、長さ・内側EtherType・MAC・IPv4長/チェックサム・TTL・フラグメント/MTU・送信元と宛先を検査する。受信バッファは上限超過/切詰めを検出して破棄できるよう確保する。送信元は設定された対向VTEPのIPに限定し、RFC上の可変UDP送信元ポートを4789固定とは仮定しない。宛先ポートはpeer設定。対向IP/VNI/MACのチェックは暗号学的認証ではない。信頼/保護されたアンダーレイと外部ACL/NetworkPolicyが必須。インターネットへの無保護公開を想定しない。
+
+IPv4ルーターとして内側IPのTTL減算とチェックサム更新、出力先別のMTU制御を行う。IPv4アンダーレイでの内側IPv4の上限は underlay_mtu - 50（外側IPv4 20、UDP 8、VXLAN 8、内側Ethernet 14、外側EthernetはIP MTUに含めない）とPPP実効MRUの小さい方。アンダーレイ追加オーバーヘッドは管理者が実効MTUに反映する。IPv4フラグメント再構成は行わず、DF付き超過・TTL満了は既存の規格に沿うICMPエラーとレート制限で処理する。ソケットエラーで全体を停止せず、NAT・内部通信へ影響させない。
+
+#### 15.3.1 双方向ルーティングとACL
+
+送信元詐称・セッション認証/Binding/IPCP/IP所有権を確認した後にルートと宛先ACLを適用。VPN→VXLANは初期TCP/UDP/ICMP Echoのみ、元IPを保存しNATしない。VXLAN→VPNは固定対向・ゲートウェイMAC・VNI、許可された外部送信元CIDR、既存deny規則、現在の有効なセッションと割当IPを検証する。未割当・予約・仮想プールを送信元とする詐称・ループ・未認証宛ては破棄。初期はVPNへ終端するIPv4ユニキャストのみ、VXLANからNAT/別VTEPへのトランジットは不可。
+
+外部新規着信は既定拒否。許可したVPN発の通信に対応する戻りフローのみを、セッションID/世代を含む有限の逆方向フローテーブルで許可する。TCPは開始SYNと対応する応答/終了状態を確認（一般的なstateful firewall全体の実装を目指さない）、UDPは逆5-tupleと期限、ICMP Echoは要求/応答識別子・sequence等を照合する。セッション/全体の上限・タイムアウト・切断時除去・過負荷拒否を必須。明示的 ingress_allow は source_cidr, destination_cidr（VPNプール内）, protocol (tcp/udp/icmp_echo), TCP/UDP destination_ports の必要な範囲に限定し、初期は空、deny優先。許可ルールにない新規フローは拒否する。新規着信許可はVXLANにのみ適用しNATのポートフォワーディングを追加しない。IP再利用時には旧セッション状態を消去し、旧フローのみを根拠に新セッションへ転送しない。VXLAN/IPにセッション世代は載らないため同一tupleの遅延/偽造パケットの完全識別・暗号学的リプレイ防止は保証しない。必要なら有限のIP再利用猶予を検討し、限界を記録する。
+
+### 15.4 実装順序・段階的受け入れ
+
+作業順序は Phase 8a PAPパーサー/LCP/状態機械/ゼロHLAKとテスト、8b Argon2id/CLI/設定/資源制限、8c デバッグ隔離・統合・CHAP回帰、9a saslauthd IPCモックと実upstream通信、9b 許可ポリシー/異常系/OCI、10a 独立VXLAN codec・UDP・ARP PoC、10b L3/ACL/フロー/MTU統合、10c Linux対向VTEPと非特権OCI。PoCを製品実装や実機PASSと混同しない。Phase 11はWindows実機、独立クライアント、Kubernetes実クラスタ、物理機器、追加機能を有効にした長時間試験。既存Soakの成功を新機能の証跡に流用しない。各段階で小さなコミット、テスト、残件・BLOCKEDの証跡、push、再開点を残す。既存の公開API/テストクライアントを優先利用する。
+
+| 試験ID | 必須の受け入れ条件（既存T01〜T31とPhase A〜Hは維持） |
+| --- | --- |
+| T32 | PAP RFCフレーム、長さ/Identifier/再送/順序違反、NUL・過大値、未知方式拒否、LCP交渉。認証失敗後の方式変更なし。 |
+| T33 | PAP成功時のみゼロHLAK、正しいCompound MAC、誤MAC/Nonce/cert/世代の拒否、認証前IPv4・早期Call Connected拒否。既存CHAP/HLAK/TLS世代テスト回帰。 |
+| T34 | Argon2id既知ベクトル、同一パスワード別ソルト、誤パスワード、未知/無効ユーザー、PHC不正・過大コストの計算前拒否、モード混在拒否、旧設定の完全互換。 |
+| T35 | CLI/PTTY二度入力・既定互換・PHC生成と実認証・既存上書き防止・秘密ファイル権限・check-configネットワーク非使用。 |
+| T36 | 認証並列・CPU/メモリ/キュー上限、切断/タイムアウト後も計算終了までpermit保持、遅延成功拒否、OTP重複要求で再検証しない。 |
+| T37 | 通常ビルド/release/標準OCIの平文設定拒否、専用debugビルドのloopbackダミーのみ成功、秘密非出力、認証/Bindingは必須。 |
+| T38 | saslauthd wire実装、4フィールドのbig-endian長、部分read/write、終端処理、正/誤応答、OKAY/途中EOF/過大/timeout/peer UID不一致・権限拒否・broker再起動。 |
+| T39 | 実saslauthdとの独立相互運用、ローカル許可/拒否、明示backend_authorizedの有効・無効・重複・固定IP、実OCI共有ソケットでcap-drop ALL。AD/PAM/RADIUS/OTP個別backendは試験済みのものだけ対応を主張。 |
+| T40 | VXLAN 既知フレーム、I/VNI/長さ/予約bit/不正EtherType・MAC・IPv4、固定peer、可変source port、受信切詰めの検出、最小ARP、無効時socketなし。 |
+| T41 | 実VPNクライアント↔外部IPv4 TCP/UDP/pingを独立Linux対向VTEPで検証。元IP保持、明示戻りルート、NATと内部通信の共存、明示ルート障害時のNATフォールバックなし。 |
+| T42 | VXLAN 双方向ACL、拒否CIDR、外部アクセス無効、詐称/未割当/旧セッション/フロー上限/タイムアウト、外部新規着信既定拒否と明示許可、TTL/MTU/フラグメント、cleanup。 |
+| T43 | musl static-pie（PT_INTERP/DT_NEEDEDなし）、scratch非root/read-only/cap-drop ALLのPAP/saslauthd/VXLAN通信。特権やホスト設定変更を本体に追加しない。対向機材だけの準備は明示する。 |
+| T44 | Windows標準SSTP実機におけるPAP/CHAPの独立プロファイル、信頼済みTLS、SNI、正/誤資格情報、Crypto Binding、IPCP、NAT/内部/VXLAN通信、再接続。PAPのEncryptionLevel等は実測し、認証方式や証明書検証を緩めない。 |
+| T45 | 追加機能有効時のSoak・障害注入、CPU/RSS/FD/スレッド/フロー/証跡の上限と回収。既存試験の再実施、依存ライセンス/脆弱性/SBOM、README/設定例、実クラスタ/物理VTEP/独立性能の結果と未検証を記録。 |
+
+各テストを可能な限り自動化。実saslauthd・独立Linux VTEP・Windows・物理機器・実クラスタを使用できない場合はBLOCKED/未検証と記録し、モック・同一実装のテストで代替PASSにしない。実機手順を提供する。各実装段階で fmt、clippy --locked --all-targets -D warnings（default/fault-injection/該当試験feature）、host/musl回帰、OCI、異常系、静的リンクを順次実施。新規依存の追加はArgon2idに必要な範囲のみを承認し、既存ライブラリの無断更新はしない。他の依存が必須なら理由を報告し承認を得る。既存試験を削除・緩和しない。
+
+### 15.5 期限付き開発とSoakの保全
+
+2026-12-15までのMuse Ember 1.1無償枠を活用して可能な限り実装・試験する。正確な終了時刻は未確認のため、早期に動く小さな成果を積み上げる。期限は安全性・検証・承認の緩和を意味しない。追加仕様の実装は feature/pap-saslauthd-vxlan で開始する。masterは旧基準のSoak/受け入れ記録以外変更しない。master統合・リリース・本番配備は別途承認。force push、既存バイナリ上書き、既存サービス停止、sudo/rootful・ホストネットワーク/sysctl/FW変更禁止。
+
+Soak run2の対象バイナリ・ユニット・証跡・既存worktreeを変更しない。別ホスト/隔離開発環境を優先し、専用worktree・CARGO_TARGET_DIR・TMPDIR・試験ポート・コンテナ/ネットワーク名・証跡ディレクトリを分離する。同一Soakホストしか使えない間はソース・仕様・テストの編集までとし、ビルド/負荷試験はSoak完遂・集計後に開始する（別ホストなら並行実行可）。/tmp tmpfsへの大規模ビルド禁止。ディスク/メモリ/CPU余裕を事前確認、試験中も監視。中断は証跡保存、確定commit/バイナリSHA-256、試験コマンド、PASS/FAIL/BLOCKED、次に実行するコマンド、未検証を記録する。
+
+承認済み範囲の実装・試験・小さな修正・コミット・pushは各段階で自律的に進めてよい。実機や権限が不足している試験は保留し、他の独立工程を進める。仕様変更が必要な場合だけ責任者へ報告。最後に全差分と試験証跡をレビューに提出する。途中でも既存masterを変更せず、完成した段階ごとに安全な再開点を確保する。
+
+### 15.6 一次資料
+
+- RFC 1334: https://www.rfc-editor.org/rfc/rfc1334 （PAP §2）
+- RFC 1661: https://www.rfc-editor.org/rfc/rfc1661
+- MS-SSTP SHA-256 HLAK: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-sstp/75cb037c-caf5-4364-9897-a8638c1f74ac
+- MS-SSTP SHA-1 HLAK: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-sstp/a3d10ecf-7b3d-4dd2-bf0a-32e3e2f49864
+- RFC 9106: https://www.rfc-editor.org/rfc/rfc9106 （Argon2id）
+- RustCrypto: https://github.com/RustCrypto/password-hashes
+- Cyrus SASL: https://github.com/cyrusimap/cyrus-sasl/tree/master/saslauthd （採用版の実装・プロトコルと実通信を正とする）
+- RFC 7348: https://www.rfc-editor.org/rfc/rfc7348 （VXLAN、セキュリティ）
 
 ---
 
