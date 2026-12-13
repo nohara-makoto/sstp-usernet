@@ -148,6 +148,7 @@ jobs:
           sudo ip netns exec peer python3 -B "$GITHUB_WORKSPACE/tests/oci/echo_server.py" > /tmp/echo-server.log 2>&1 &
           sleep 1
           sudo ip netns exec peer ss -lunpt 2>/dev/null | grep 9999 || cat /tmp/echo-server.log
+          python3 "$GITHUB_WORKSPACE/tests/oci/vxlan_probe.py" || true
       - name: Real kernel VXLAN test
         run: |
           SSTP_VXLAN_REAL=1 cargo test --locked --test vxlan_real -- --nocapture
