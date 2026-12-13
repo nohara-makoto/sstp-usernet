@@ -119,22 +119,29 @@ jobs:
         run: |
           rustup show
           rustup target add x86_64-unknown-linux-musl
-      - name: Kernel VXLAN rig (bridge + vxlan device, loopback underlay)
+      - name: Kernel VXLAN rig (peer netns: bridge + vxlan + echo server)
         run: |
           set -e
           sudo modprobe vxlan || true
-          sudo ip link add br0 type bridge
-          sudo ip link set br0 up
-          sudo ip link add vx0 type vxlan id 100 local 127.0.0.1 remote 172.31.255.1 dstport 4789 dev lo
-          sudo ip link set vx0 address 02:00:00:00:00:02
-          sudo ip link set vx0 up
-          sudo ip link set vx0 master br0
-          sudo ip addr add 172.31.255.2/30 dev br0
-          sudo ip addr add 172.31.255.1/32 dev br0
-          sudo ip addr add 10.20.0.5/32 dev br0
+          sudo ip netns add peer
+          sudo ip link add veth0 type veth peer name veth1 netns peer
+          sudo ip addr add 10.99.0.1/30 dev veth0
+          sudo ip link set veth0 up
+          sudo ip netns exec peer ip link set lo up
+          sudo ip netns exec peer ip addr add 10.99.0.2/30 dev veth1
+          sudo ip netns exec peer ip link set veth1 up
+          sudo ip netns exec peer ip link add br0 type bridge
+          sudo ip netns exec peer ip link set br0 up
+          sudo ip netns exec peer ip link add vx0 type vxlan id 100 local 10.99.0.2 remote 10.99.0.1 dstport 4789 dev veth1
+          sudo ip netns exec peer ip link set vx0 address 02:00:00:00:00:02
+          sudo ip netns exec peer ip link set vx0 up
+          sudo ip netns exec peer ip link set vx0 master br0
+          sudo ip netns exec peer ip addr add 172.31.255.2/30 dev br0
+          sudo ip netns exec peer ip addr add 10.20.0.5/32 dev br0
           sudo sysctl -w net.ipv4.conf.all.rp_filter=0 || true
-          ip -d link show vx0 | head -5
-          ip addr show br0 | grep inet
+          sudo ip netns exec peer python3 -B "$GITHUB_WORKSPACE/tests/oci/echo_server.py" > /tmp/echo-server.log 2>&1 &
+          sleep 1
+          sudo ip netns exec peer ss -lunpt 2>/dev/null | grep 9999 || cat /tmp/echo-server.log
       - name: Real kernel VXLAN test
         run: |
           SSTP_VXLAN_REAL=1 cargo test --locked --test vxlan_real -- --nocapture
