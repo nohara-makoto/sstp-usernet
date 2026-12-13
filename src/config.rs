@@ -1217,6 +1217,9 @@ max_tcp_per_client = 128
         assert_eq!(r.vni, 100);
         assert_eq!(r.routes.len(), 1);
 
+        // Enabled VXLAN with external_access=false is refused at load.
+        let no_ext = vx.replace("external_access = true", "external_access = false");
+        assert!(ResolvedConfig::load(&write_tmp("vxnoext", &no_ext)).is_err());
         // Disabled section resolves to None (no socket).
         let off = vx.replace("enabled = true", "enabled = false");
         assert!(ResolvedConfig::load(&write_tmp("vxoff", &off))

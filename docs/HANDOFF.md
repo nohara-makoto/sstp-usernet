@@ -85,14 +85,14 @@ cargo build --locked --release --target x86_64-unknown-linux-musl   # 静的リ�
 | T32 PAPフレーム/交渉 | PASS | ppp単体＋pap_auth統合（CI） |
 | T33 ゼロHLAK/CB | PASS | pap_auth（正しいMACでIPCP到達）＋既存CHAP回帰（メインCI） |
 | T34 Argon2id/PHC | PASS | auth単体（往復・誤パスワード・プロファイル拒否）＋users検証 |
-| T35 CLI/init | PARTIAL | 既存NT経路のPTY試験は維持。PAP/Argon2idのPTY経路は未追加 |
+| T35 CLI/init | PASS | NT経路に加えArgon2idのPTY生成・検証・init生成物・check-configをcli_ptyで試験 |
 | T36 並列制限 | PARTIAL | permit保持は構造で担保。実測タイミング試験は未追加 |
-| T37 平文デバッグ隔離 | PARTIAL | 設定ゲート（feature+debug_assertions+loopback）の単体試験。release拒否の実バイナリ確認は未実施 |
+| T37 平文デバッグ隔離 | PASS | release（feature有無とも拒否）をCIステップで実証。loopback強制は設定＋listener両検証 |
 | T38 saslauthd wire/peer | PASS（モック） | saslauthd_mock（OK/NO/UID不一致で無送信/欠落） |
 | T39 実saslauthd相互運用 | BLOCKED | ランナーイメージにパッケージなし（手順はfeature-checkジョブに記録） |
 | T40 VXLAN codec | PASS | vxlan単体（既知フレーム・拒否系・ARP） |
 | T41 VXLAN実通信 | PASS | モックVTEP統合＋実カーネルVTEP（UDP/TCP、CI real-vxlan） |
-| T42 VXLAN ACL/フロー | PARTIAL | ingress既定拒否・明示許可・deny優先・フロー上限/期限は実装済み。外部新規着信の実通信試験は限定的 |
+| T42 VXLAN ACL/フロー | PARTIAL | ingress既定拒否/明示許可（宛先ポート含む）・deny優先・上限128・不正フレーム群（誤MAC/VNI/フラグメント/TTL/チェックサム/MTU超過）をモックVTEP試験で検証。期限切れ・切断時回収の実通信は限定的 |
 | T43 musl/scratch | PARTIAL | musl check＋メインCIのcontainer TLSジョブ。PAP/VXLANのOCI実通信は未実施 |
 | T44 Windows実機 | BLOCKED | 実機なし |
 | T45 長時間/追加機能Soak | BLOCKED | 旧Soak run2実行中（新機能の証跡には流用しない）。実クラスタ・物理VTEP・独立性能は未検証 |

@@ -54,6 +54,9 @@ jobs:
       - name: debug-plaintext refused in release build (T37)
         if: always()
         run: cargo test --locked --release --features insecure-debug-pap --lib auth_mode_defaults_and_validation
+      - name: debug-plaintext loopback gate in debug build (T37)
+        if: always()
+        run: cargo test --locked --features insecure-debug-pap --lib debug_plaintext_requires_loopback
 
   short-soak:
     name: short soak 240s (not the 24h soak)
