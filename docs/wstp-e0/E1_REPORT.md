@@ -31,6 +31,12 @@ CI run `49348956304`). SSTP product code untouched.
   `--transport ws --mode relay --allow-cidr 127.0.0.0/8`, wstp socks5
   client, `curl --socks5-hostname 127.0.0.1:1080
   http://127.0.0.1:18090/hello.txt` returned `hello-wstp-e1`.
+  Caution discovered during verification: on this host curl initially
+  bypassed the proxy via `no_proxy=127.0.0.1`, giving a false positive;
+  the result above was re-verified with `env -u no_proxy -u NO_PROXY`
+  (curl verbose shows `SOCKS5 request granted`) and the CI step does
+  the same. (A related false start also exposed that the bin's
+  `--mode relay` branch had not been wired; fixed and re-verified.)
 - Full crate tests with `--features engineio-client`: PASS
   (10 tests: rpk_tcp 3, adapter_rpk 3, engineio_rpk 2, socks5_relay 2).
   clippy `-D warnings` clean.

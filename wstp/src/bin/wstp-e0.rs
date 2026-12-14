@@ -52,8 +52,18 @@ async fn serve(args: &[String]) {
     let identity = load_identity(&key_prefix);
     let scfg = server_config(&identity, &peer_spki).expect("server config");
     let acceptor = TlsAcceptor::from(scfg);
+    let mode = arg(args, "--mode").unwrap_or_else(|| "echo".into());
+    let mut policy = wstp_experimental::relay::EgressPolicy::default();
+    if let Some(cidr) = arg(args, "--allow-cidr") {
+        let (net_s, prefix_s) = cidr.split_once('/').expect("--allow-cidr NET/PREFIX");
+        let net: std::net::Ipv4Addr = net_s.parse().expect("cidr network");
+        let prefix: u8 = prefix_s.parse().expect("cidr prefix");
+        policy.allow_cidrs.push((net, prefix));
+    }
     let on_stream = Arc::new(move |stream: wstp_experimental::adapter::PipeStream| {
         let acceptor = acceptor.clone();
+        let policy = policy.clone();
+        let mode = mode.clone();
         tokio::spawn(async move {
             match acceptor.accept(stream).await {
                 Ok(mut tls) => {
@@ -61,6 +71,15 @@ async fn serve(args: &[String]) {
                         "wstp-e0 serve: inner TLS established {:?}",
                         tls.get_ref().1.protocol_version()
                     );
+                    if mode == "relay" {
+                        wstp_experimental::relay::handle_stream(
+                            tls,
+                            policy,
+                            std::time::Duration::from_secs(10),
+                        )
+                        .await;
+                        return;
+                    }
                     let mut buf = [0u8; 8192];
                     loop {
                         match tls.read(&mut buf).await {

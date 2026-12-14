@@ -72,7 +72,7 @@ jobs:
           "$BIN" socks5 --listen 127.0.0.1:1080 --url http://127.0.0.1:18081 --transport ws --key client --peer-spki server.spki.der >socks5.log 2>&1 &
           SK=$!
           sleep 2
-          OUT=$(curl -s --max-time 15 --socks5-hostname 127.0.0.1:1080 http://127.0.0.1:18090/hello.txt)
+          OUT=$(env -u no_proxy -u NO_PROXY curl -s --max-time 15 --socks5-hostname 127.0.0.1:1080 http://127.0.0.1:18090/hello.txt)
           kill $SK $SRV $HTTP 2>/dev/null || true
           echo "tunneled content: $OUT"
           test "$OUT" = "hello-wstp-e1"
