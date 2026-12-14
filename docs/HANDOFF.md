@@ -13,6 +13,7 @@
 > ライフサイクル・PAP再送のMAC照合と各フェーズ処理・秘密RAII化）。
 > ローカルビルドはSoak完了まで引き続き行わない（完了後に同一コマンド群でローカル再確認する）。
 > メインCI dispatch run `49160290613`（HEAD `7bf4767`、コードは `9da71be` と同一）も全7ジョブPASS。
+> 第3回レビュー対応後（HEAD `605db94` のコード）にもメインCI run `49194750950` で全7ジョブPASSを確認済み。
 > 既知の仕様相違: 現行Crypto Binding実装はSHA-256のみ対応でありSHA-1互換処理は存在しない
 > （AGENTS.md §15.1.1の「既存のSHA-1互換処理」との相違として記録する。SHA-256の既存動作を維持し、
 > SHA-1追加の要否は別途判断する）。
@@ -92,9 +93,9 @@ cargo build --locked --release --target x86_64-unknown-linux-musl   # 静的リ�
 | T36 並列制限 | PARTIAL | permit保持は構造で担保。実測タイミング試験は未追加 |
 | T37 平文デバッグ隔離 | PASS | release（feature有無とも拒否）をCIステップで実証。loopback強制は設定＋listener両検証 |
 | T38 saslauthd wire/peer | PASS（モック） | saslauthd_mock（OK/NO/UID不一致で無送信/欠落） |
-| T39 実saslauthd相互運用 | BLOCKED | ランナーイメージにパッケージなし（手順はfeature-checkジョブに記録） |
+| T39 実saslauthd相互運用 | PASS | GitHub-hosted CI（sasl2-bin 2.1.28、PAM、peer UID=rootで検証、停止/再起動含む） |
 | T40 VXLAN codec | PASS | vxlan単体（既知フレーム・拒否系・ARP） |
-| T41 VXLAN実通信 | PASS | モックVTEP統合＋実カーネルVTEP（UDP/TCP、CI real-vxlan） |
+| T41 VXLAN実通信 | PASS | モックVTEP統合＋実カーネルVTEP（UDP/TCP/ICMP Echo/ARP解決をCI real-vxlanで確認） |
 | T42 VXLAN ACL/フロー | PARTIAL | ingress既定拒否/明示許可（宛先ポート含む）・deny優先・上限128・不正フレーム群（誤MAC/VNI/フラグメント/TTL/チェックサム/MTU超過）をモックVTEP試験で検証。期限切れ・切断時回収の実通信は限定的 |
 | T43 musl/scratch | PARTIAL | musl check＋メインCIのcontainer TLSジョブ。PAP/VXLANのOCI実通信は未実施 |
 | T44 Windows実機 | BLOCKED | 実機なし |
