@@ -4,8 +4,11 @@
 > 追記（2026-12-14）: 外部CI feature-check run `49158609615`（HEAD `9da71be`）は
 > fmt・clippy3構成・lib単体・PAP/saslauthdモック統合・VXLAN統合（モックVTEP）・musl check に加え、
 > **実LinuxカーネルVXLAN VTEP相互運用（peer netns上のvxlanデバイス＋ブリッジ、UDP/TCP実通信）もPASS**。
-> 実saslauthd相互運用はランナーイメージ（Ubuntu 26.04）にパッケージが無く**BLOCKED**
-> （ジョブはBLOCKED明示で成功扱い。ワイヤ/peer UIDはモックで検証済み）。
+> 実saslauthd相互運用は `sasl2-bin`（Ubuntu 26.04収録、PAMバックエンド）で**PASS**
+> （正/誤パスワード・未知ユーザー・peer UID不一致・停止時fail-closed・再起動復旧をCIで確認）。
+> 第3回レビューQ2〜Q4対応済み（フロー上限の全経路共通化・ingress宛先ポート修正・TCP状態機械の対称化・
+> ICMP型別キーと期限/sid照合・ARPの実センダ検証・SO_REUSEADDR除去）。
+> 実カーネルVXLAN試験はUDP/TCPに加えICMP Echo・ARP解決（静的neigh無し）までPASS。
 > レビューP1〜P5対応済み（VXLAN受信検証・ACL徹底・セッション厳密配送・TCP状態機械・型別ICMPキー・
 > ライフサイクル・PAP再送のMAC照合と各フェーズ処理・秘密RAII化）。
 > ローカルビルドはSoak完了まで引き続き行わない（完了後に同一コマンド群でローカル再確認する）。
