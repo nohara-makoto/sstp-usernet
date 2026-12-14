@@ -2097,7 +2097,10 @@ async fn pap_authenticate(
                             .await
                             {
                                 Ok(Ok(r)) => r,
-                                Ok(Err(_)) => false,
+                                Ok(Err(e)) => {
+                                    tracing::debug!(error = %e, "pap saslauthd backend error");
+                                    false
+                                }
                                 Err(()) => {
                                     pap_send_frame(tls, p::build_pap_nak(req.id)).await?;
                                     zeroize::Zeroize::zeroize(&mut *req.password);

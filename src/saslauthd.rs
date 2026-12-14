@@ -149,17 +149,17 @@ impl SaslauthdClient {
         let op = async move {
             let mut stream = UnixStream::connect(&socket_path)
                 .await
-                .map_err(|_| "saslauthd connect failed".to_string())?;
+                .map_err(|e| format!("saslauthd connect failed: {e}"))?;
             check_peer_uid(&stream, expected_uid)?;
             stream
                 .write_all(&request)
                 .await
-                .map_err(|_| "saslauthd write failed".to_string())?;
+                .map_err(|e| format!("saslauthd write failed: {e}"))?;
             let mut len_buf = [0u8; 2];
             stream
                 .read_exact(&mut len_buf)
                 .await
-                .map_err(|_| "saslauthd read failed".to_string())?;
+                .map_err(|e| format!("saslauthd read failed: {e}"))?;
             let resp_len = u16::from_be_bytes(len_buf) as usize;
             if resp_len > MAX_RESPONSE_LEN {
                 return Err("saslauthd response too large".into());
@@ -168,7 +168,7 @@ impl SaslauthdClient {
             stream
                 .read_exact(&mut payload)
                 .await
-                .map_err(|_| "saslauthd read failed".to_string())?;
+                .map_err(|e| format!("saslauthd read failed: {e}"))?;
             parse_response(&payload)
         };
         match tokio::time::timeout(timeout, op).await {
