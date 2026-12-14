@@ -25,6 +25,10 @@ jobs:
         run: cargo clippy --locked --all-targets --features engineio-client -- -D warnings
       - name: unit + integration tests (RPK, adapter, Engine.IO ws/polling)
         run: cargo test --locked --features engineio-client
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools
       - name: musl release build + static check
         run: |
           cargo build --locked --release --target x86_64-unknown-linux-musl --features engineio-client --bin wstp-e0
