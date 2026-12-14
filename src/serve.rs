@@ -2097,9 +2097,17 @@ async fn pap_authenticate(
                             .await
                             {
                                 Ok(Ok(r)) => r,
+                                // Transport/unknown-state backend errors are
+                                // fail-closed: Nak and terminate this
+                                // exchange instead of inviting a credential
+                                // resend that could double-spend an OTP (B3).
+                                // Same-credential retransmits still reuse the
+                                // recorded result via the MAC cache above.
                                 Ok(Err(e)) => {
                                     tracing::debug!(error = %e, "pap saslauthd backend error");
-                                    false
+                                    pap_send_frame(tls, p::build_pap_nak(req.id)).await?;
+                                    req.password.zeroize();
+                                    return Err("saslauthd backend error".into());
                                 }
                                 Err(()) => {
                                     pap_send_frame(tls, p::build_pap_nak(req.id)).await?;

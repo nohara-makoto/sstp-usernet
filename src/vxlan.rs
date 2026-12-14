@@ -246,6 +246,7 @@ enum Initiator {
 #[derive(Debug, Clone)]
 struct FlowEntry {
     sid: u64,
+    gen: u64,
     expires: tokio::time::Instant,
     tcp: Option<(TcpState, Initiator)>,
     /// ICMP Echo initiator direction (R1b); None for TCP/UDP entries.
@@ -555,23 +556,26 @@ impl VxlanUplink {
     fn insert_flow_capped(
         flows: &mut HashMap<FlowKey, FlowEntry>,
         key: FlowKey,
-        entry: FlowEntry,
-    ) -> Result<bool, String> {
+        mut entry: FlowEntry,
+    ) -> Result<(bool, u64), String> {
         let now = tokio::time::Instant::now();
         flows.retain(|_, v| v.expires > now);
         if let Some(existing) = flows.get_mut(&key) {
             if existing.sid != entry.sid {
                 return Err("vxlan flow owned by another session".into());
             }
+            entry.gen = existing.gen + 1;
+            let gen = entry.gen;
             *existing = entry;
-            return Ok(false);
+            return Ok((false, gen));
         }
         let per_session = flows.values().filter(|v| v.sid == entry.sid).count();
         if per_session >= MAX_FLOWS_PER_SESSION || flows.len() >= MAX_FLOWS_GLOBAL {
             return Err("vxlan flow table full".into());
         }
+        let gen = entry.gen;
         flows.insert(key, entry);
-        Ok(true)
+        Ok((true, gen))
     }
 
     /// Drop all flows belonging to a disconnected session (IP-reuse safety:
@@ -611,7 +615,7 @@ impl VxlanUplink {
             return Err("vxlan inner packet exceeds underlay mtu".into());
         }
         // Flow bookkeeping with TCP state tracking.
-        let (_applied_tcp, remove_after, created_new) = {
+        let (_applied_tcp, remove_after, created_new, created_gen) = {
             let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
             let now = tokio::time::Instant::now();
             flows.retain(|_, v| v.expires > now);
@@ -649,13 +653,14 @@ impl VxlanUplink {
             };
             if remove_after {
                 // RST: flow is removed after this packet is sent (below).
-                (new_tcp, true, false)
+                (new_tcp, true, false, 0)
             } else {
-                let created = Self::insert_flow_capped(
+                let (created, gen) = Self::insert_flow_capped(
                     &mut flows,
                     key,
                     FlowEntry {
                         sid,
+                        gen: 0,
                         expires: now + Self::flow_ttl(&key, new_tcp),
                         tcp: new_tcp,
                         icmp_ini: if matches!(key, FlowKey::IcmpEcho { .. }) && !is_reply {
@@ -665,7 +670,7 @@ impl VxlanUplink {
                         },
                     },
                 )?;
-                (new_tcp, false, created)
+                (new_tcp, false, created, gen)
             }
         };
         let frame = build_packet(
@@ -686,19 +691,25 @@ impl VxlanUplink {
             }
             Ok(Err(e)) => {
                 if created_new {
-                    self.flows
+                    let mut flows = self
+                        .flows
                         .lock()
-                        .unwrap_or_else(|poison| poison.into_inner())
-                        .remove(&key);
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    if flows.get(&key).map(|e| e.gen) == Some(created_gen) {
+                        flows.remove(&key);
+                    }
                 }
                 return Err(format!("vxlan send: {e}"));
             }
             Err(_) => {
                 if created_new {
-                    self.flows
+                    let mut flows = self
+                        .flows
                         .lock()
-                        .unwrap_or_else(|poison| poison.into_inner())
-                        .remove(&key);
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    if flows.get(&key).map(|e| e.gen) == Some(created_gen) {
+                        flows.remove(&key);
+                    }
                 }
                 return Err("vxlan send timeout".into());
             }
@@ -897,6 +908,7 @@ impl VxlanUplink {
         let outbound_key = key_in.reversed();
         let mut remove_flow = false;
         let mut created_new_flow = false;
+        let mut created_gen: u64 = 0;
         let prev_entry: Option<FlowEntry>;
         {
             let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
@@ -911,9 +923,6 @@ impl VxlanUplink {
                 }
             });
             let is_tcp = matches!(outbound_key, FlowKey::Tcp { .. });
-            let is_icmp_new = matches!(outbound_key, FlowKey::IcmpEcho { .. })
-                && !is_reply
-                && !flows.contains_key(&outbound_key);
             let is_icmp_reply = matches!(outbound_key, FlowKey::IcmpEcho { .. }) && is_reply;
             if is_tcp {
                 match tcp_inbound(existing, syn, ack, fin, rst) {
@@ -934,15 +943,17 @@ impl VxlanUplink {
                                     outbound_key,
                                     FlowEntry {
                                         sid: dst_sid,
+                                        gen: 0,
                                         expires: now + Self::flow_ttl(&outbound_key, Some(state)),
                                         tcp: Some(state),
                                         icmp_ini: None,
                                     },
                                 );
                                 match created {
-                                    Ok(c) => {
+                                    Ok((c, g)) => {
                                         if existing.is_none() && c {
                                             created_new_flow = true;
+                                            created_gen = g;
                                         }
                                     }
                                     Err(_) => return,
@@ -973,24 +984,46 @@ impl VxlanUplink {
                 if !self.acl.is_external_allowed(src) {
                     return;
                 }
-            } else if is_icmp_new {
-                if !self.ingress_allowed(&outbound_key, src, dst)
-                    || !self.acl.is_external_allowed(src)
-                {
+            } else if matches!(outbound_key, FlowKey::IcmpEcho { .. }) && !is_reply {
+                // ICMP Echo Request from the peer: only a peer-initiated
+                // entry (or a fresh ingress-created one) may proceed; a
+                // request colliding with a VPN-initiated tuple is dropped
+                // (R1b direction separation).
+                let peer_ini = flows
+                    .get(&outbound_key)
+                    .map(|e| e.icmp_ini == Some(Initiator::Peer))
+                    .unwrap_or(false);
+                let vpn_ini = flows
+                    .get(&outbound_key)
+                    .map(|e| e.icmp_ini == Some(Initiator::Vpn))
+                    .unwrap_or(false);
+                if vpn_ini {
+                    tracing::debug!("vxlan drop: icmp request collides with vpn-initiated flow");
                     return;
                 }
-                match Self::insert_flow_capped(
-                    &mut flows,
-                    outbound_key,
-                    FlowEntry {
-                        sid: dst_sid,
-                        expires: now + Self::flow_ttl(&outbound_key, None),
-                        tcp: None,
-                        icmp_ini: Some(Initiator::Peer),
-                    },
-                ) {
-                    Ok(c) => created_new_flow = c,
-                    Err(_) => return,
+                if !peer_ini {
+                    if !self.ingress_allowed(&outbound_key, src, dst)
+                        || !self.acl.is_external_allowed(src)
+                    {
+                        return;
+                    }
+                    match Self::insert_flow_capped(
+                        &mut flows,
+                        outbound_key,
+                        FlowEntry {
+                            sid: dst_sid,
+                            gen: 0,
+                            expires: now + Self::flow_ttl(&outbound_key, None),
+                            tcp: None,
+                            icmp_ini: Some(Initiator::Peer),
+                        },
+                    ) {
+                        Ok((c, g)) => {
+                            created_new_flow = c;
+                            created_gen = g;
+                        }
+                        Err(_) => return,
+                    }
                 }
             } else {
                 // UDP (or ICMP request matching an existing flow).
@@ -1010,12 +1043,16 @@ impl VxlanUplink {
                         outbound_key,
                         FlowEntry {
                             sid: dst_sid,
+                            gen: 0,
                             expires: now + Self::flow_ttl(&outbound_key, None),
                             tcp: None,
                             icmp_ini: None,
                         },
                     ) {
-                        Ok(c) => created_new_flow = c,
+                        Ok((c, g)) => {
+                            created_new_flow = c;
+                            created_gen = g;
+                        }
                         Err(_) => return,
                     }
                 }
@@ -1044,12 +1081,20 @@ impl VxlanUplink {
         }
         if delivered.is_err() && created_new_flow {
             let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
-            flows.remove(&outbound_key);
+            if flows.get(&outbound_key).map(|e| e.gen) == Some(created_gen) {
+                flows.remove(&outbound_key);
+            }
         }
         if delivered.is_err() {
             if let Some(prev) = prev_entry {
                 let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
-                flows.insert(outbound_key, prev);
+                // Restore only if our own update is still the latest
+                // (gen == prev.gen + 1); a newer update by another task
+                // (e.g. outbound refresh) must not be overwritten (B2).
+                let cur_gen = flows.get(&outbound_key).map(|e| e.gen);
+                if cur_gen == Some(prev.gen + 1) {
+                    flows.insert(outbound_key, prev);
+                }
             }
         }
         if delivered.is_ok() && remove_flow {
