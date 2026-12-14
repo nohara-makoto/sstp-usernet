@@ -107,11 +107,12 @@ async fn real_kernel_vxlan_udp_and_tcp() {
         };
         let payload = b"real-icmp";
         let mut pkt = vec![0u8; 20 + 8 + payload.len()];
+        let total_len = pkt.len() as u16;
         {
             let mut ip = Ipv4Packet::new_unchecked(&mut pkt);
             ip.set_version(4);
             ip.set_header_len(20);
-            ip.set_total_len(pkt.len() as u16);
+            ip.set_total_len(total_len);
             ip.set_next_header(IpProtocol::Icmp);
             ip.set_src_addr(ip_a);
             ip.set_dst_addr(lan_ip);
