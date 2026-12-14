@@ -14,7 +14,11 @@
 > saslauthd輸送エラー時のNak＋交換終了でOTP二重消費を防止）＋`8a13587`。
 > B1 `fad4382`: CIのsaslauthd停止/再起動ステップからcontinue-on-errorを除去（厳格化）、
 > OCIにPAP（I）/saslauthd（J）/VXLAN（K）スクリプトをrun-allへ統合。
-> feature-check run `49333585542`（HEAD `8a13587`）・`49337858559`（HEAD `fad4382`）とも全ジョブPASS
+> feature-check run `49333585542`（HEAD `8a13587`）・`49337858559`（HEAD `fad4382`）とも全ジョブPASS。
+> 最終試験（2026-12-15、HEAD `04ccb4b`コード）: musl release SHA-256 `1f5c93e5…`（PT_INTERP/DT_NEEDEDなし）、
+> OCI run-all通し rc=0・全96検査PASS（証跡 `/tmp/opencode/sstp-oci-results/20261215073230`）、
+> メインCI dispatch `49406996177` 実行中。T36遅延成功/再送再利用、T42期限切れ単体、
+> T37実バイナリ拒否、新機能Soakスクリプトを追加。
 > （実saslauthd厳格ステップ・実カーネルVXLAN・240s短Soak込み）。統合OCI run-allの通し実行は本セッションではNOT RUN。
 > 実カーネルVXLAN試験はUDP/TCPに加えICMP Echo・ARP解決（静的neigh無し）までPASS。
 > レビューP1〜P5対応済み（VXLAN受信検証・ACL徹底・セッション厳密配送・TCP状態機械・型別ICMPキー・
@@ -99,23 +103,23 @@ cargo build --locked --release --target x86_64-unknown-linux-musl   # 静的リ�
 | T33 ゼロHLAK/CB | PASS | pap_auth（正しいMACでIPCP到達）＋既存CHAP回帰（メインCI） |
 | T34 Argon2id/PHC | PASS | auth単体（往復・誤パスワード・プロファイル拒否）＋users検証 |
 | T35 CLI/init | PASS | NT経路に加えArgon2idのPTY生成・検証・init生成物・check-configをcli_ptyで試験 |
-| T36 並列制限 | PARTIAL | max_parallel=1での飽和拒否を実測（pap_argon2_busy_rejects_second）。切断後も計算終了までpermit保持は構造担保のみで、遅延成功の実測は未追加 |
-| T37 平文デバッグ隔離 | PASS | release（feature有無とも拒否）をCIステップで実証。loopback強制は設定＋listener両検証 |
+| T36 並列制限 | PASS | max_parallel=1飽和拒否（pap_argon2_busy_rejects_second）に加え、検証中切断後もpermit保持され遅延成功はセッションを復活させないこと（pap_argon2_permit_held_after_disconnect_then_released）、同一資格情報再送が再利用されArgon2idを再実行しないこと（full_pap_auth_to_ipcpの再送タイミング検証）を実測 |
+| T37 平文デバッグ隔離 | PASS | release（feature有無とも拒否）をCIステップで実証。loopback強制は設定＋listener両検証。2026-12-15にmusl release実バイナリ（SHA `1f5c93e5…`、HEAD `04ccb4b`）で `pap_debug_plaintext` 設定のcheck-config/serve両拒否を再確認 |
 | T38 saslauthd wire/peer | PASS（モック） | saslauthd_mock（OK/NO/UID不一致で無送信/欠落） |
 | T39 実saslauthd相互運用 | PASS | GitHub-hosted CI（sasl2-bin 2.1.28、PAM、peer UID=rootで検証、停止/再起動含む） |
 | T40 VXLAN codec | PASS | vxlan単体（既知フレーム・拒否系・ARP） |
 | T41 VXLAN実通信 | PASS | モックVTEP統合＋実カーネルVTEP（UDP/TCP/ICMP Echo/ARP解決をCI real-vxlanで確認） |
-| T42 VXLAN ACL/フロー | PARTIAL | ingress既定拒否/明示許可（宛先ポート含む）・deny優先・上限128・不正フレーム群（誤MAC/VNI/フラグメント/TTL/チェックサム/MTU超過）をモックVTEP試験で検証。期限切れ・切断時回収の実通信は限定的 |
-| T43 musl/scratch | PARTIAL | musl check＋メインCIのcontainer TLSジョブ。OCIスクリプト `pap-test.sh`(I)/`sasl-test.sh`(J)/`vxlan-test.sh`(K) を `run-all.sh` へ統合（`fad4382`）。統合run-all通し実行はNOT RUN（個別スクリプトの前セッション実証は本セッションで再検証せず） |
+| T42 VXLAN ACL/フロー | PARTIAL | ingress既定拒否/明示許可（宛先ポート含む）・deny優先・上限128・不正フレーム群（誤MAC/VNI/フラグメント/TTL/チェックサム/MTU超過）をモックVTEP試験で検証。フロー期限切れのpurge・世代更新・他セッション奪取拒否を単体試験で追加検証（passthrough: expired_flows_purged_and_cap_recovered等）。実通信での期限切れ到達と全体上限4096の直接検証は未実施 |
+| T43 musl/scratch | PASS | musl release SHA-256 `1f5c93e5eccb240810216b52980296ef9f2c9a92a697670ec022be21d4ab9abf`（HEAD `04ccb4b`、PT_INTERP/DT_NEEDEDなし）。OCI run-all通し実行 rc=0（証跡 `/tmp/opencode/sstp-oci-results/20261215073230`、preflight15/build7/smoke13/network15/integration7/icmp16/throughput2/tls-reload7/pap4/sasl6/vxlan4 = 全PASS・fail/blocked 0)。G/H含む |
 | T44 Windows実機 | BLOCKED | 実機なし |
-| T45 長時間/追加機能Soak | PARTIAL | feature-checkの240s短Soak（PAP churn等を含むCIジョブ）が run `49333585542`/`49337858559` でPASS。長時間の追加機能SoakはNOT RUN。旧Soak run2（対象 `a4d4548`）は新機能の証跡に流用しない。実クラスタ・物理VTEP・独立性能は未検証 |
+| T45 長時間/追加機能Soak | PARTIAL | 従来240s短SoakはMS-CHAPv2経路のみ（新機能の証跡にしない）。新機能用 `tests/feature-soak.sh`（PAP/Argon2id・saslauthd mock・VXLAN統合の反復）とCIジョブ `feature-short-soak` を追加しローカル70sで4反復PASS。長時間の追加機能SoakはNOT RUN（CIジョブ初回実行は次pushで確認）。旧Soak run2（対象 `a4d4548`）は新機能の証跡に流用しない。実クラスタ・物理VTEP・独立性能は未検証 |
 
 ## 未解決事項
 
 - Phase 9b: 実saslauthd相互運用（パッケージのある環境が必要）とOCI共有ソケット実証。
 - Phase 10c残: 実Linux VTEPはCIで検証済み。物理スイッチ/実クラスタでの検証は未実施。
 - Phase 11: Windows実機・独立iperf3・K8s実クラスタ・長時間試験（未検証）。
-- T36/T42/T43/T45のPARTIAL項目（遅延成功時のpermit保持の実測、VXLAN期限切れ・切断回収の実通信、統合OCI run-all通し実行、長時間の追加機能Soak）。
+- T42/T45のPARTIAL項目（VXLAN実通信での期限切れ到達・全体上限の直接検証、長時間の追加機能Soak）。
 
 ---
 # 【新環境再開完了 2026-12-12】OCI試験基盤完成・次はPhase 7a-3c

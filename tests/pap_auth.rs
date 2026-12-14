@@ -189,12 +189,33 @@ async fn full_pap_auth_to_ipcp() {
     send_data(&mut tls, &lcp_ack).await;
 
     // PAP: wrong password first (new identifier each attempt).
+    let t_first = std::time::Instant::now();
     send_data(&mut tls, &pap_frame(5, "alice", "wrongPass")).await;
     let (proto, pay) = read_ppp(&mut tls).await;
+    let first_elapsed = t_first.elapsed();
     assert_eq!(proto, p::PROTO_PAP);
     assert!(
         matches!(p::parse_pap(&pay).unwrap(), p::PapMessage::Nak { id: 5 }),
         "wrong PAP password must be Nak'd"
+    );
+    // Retransmission of the identical credential frame (same identifier
+    // and credentials) must reuse the recorded result (HMAC-matched)
+    // instead of re-running the Argon2id backend: the second Nak
+    // returns near-instantly compared with the first KDF evaluation.
+    let t_re = std::time::Instant::now();
+    send_data(&mut tls, &pap_frame(5, "alice", "wrongPass")).await;
+    let (proto, pay) = tokio::time::timeout(Duration::from_secs(10), read_ppp(&mut tls))
+        .await
+        .expect("retransmit response within 10s");
+    let re_elapsed = t_re.elapsed();
+    assert_eq!(proto, p::PROTO_PAP);
+    assert!(
+        matches!(p::parse_pap(&pay).unwrap(), p::PapMessage::Nak { id: 5 }),
+        "retransmitted wrong credential must be Nak'd from reuse state"
+    );
+    assert!(
+        re_elapsed < first_elapsed,
+        "retransmit must not re-run Argon2id (first={first_elapsed:?} retransmit={re_elapsed:?})"
     );
 
     // PAP: correct password.
@@ -602,5 +623,148 @@ async fn pap_argon2_busy_rejects_second() {
         p::parse_pap(&pay).unwrap(),
         p::PapMessage::Nak { id: 5 }
     ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// T36 (delayed success): client A presents the CORRECT password and
+/// disconnects immediately while Argon2id verification is running.
+/// The KDF permit is held by the orphaned blocking task until the
+/// computation finishes, so client B's correct attempt immediately
+/// afterwards is busy-rejected (Nak); B eventually succeeds only via
+/// its own attempt after the permit is released. A's delayed success
+/// must not create or revive a session.
+#[tokio::test]
+async fn pap_argon2_permit_held_after_disconnect_then_released() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let id = N.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("sstp-papdelay-{}-{}", std::process::id(), id));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let info = generate_with_auth(
+        &InitOptions {
+            output_dir: dir.join("config"),
+            listen: "127.0.0.1:0".into(),
+            server_name: "localhost".into(),
+            cert_mode: CertMode::Test,
+            client_to_client: true,
+            external_access: true,
+            allow_cidrs: vec![],
+            icmp_echo: "auto".into(),
+            username: "alice".into(),
+            password: "clientPass".into(),
+        },
+        AuthMode::PapArgon2id,
+    )
+    .unwrap();
+    let cfg_text = std::fs::read_to_string(&info.config_path).unwrap();
+    std::fs::write(
+        &info.config_path,
+        cfg_text.replace("max_parallel_hashes = 2", "max_parallel_hashes = 1"),
+    )
+    .unwrap();
+    let cfg = sstp_usernet::config::ResolvedConfig::load(&info.config_path).unwrap();
+    let store = Arc::new(TlsStore::load(&cfg.cert_file, &cfg.key_file, Some("localhost")).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve::run_on(listener, store, cfg).await;
+    });
+    let ca = std::fs::read(info.test_ca_path.as_ref().unwrap()).unwrap();
+
+    async fn connect_lcp(
+        addr: std::net::SocketAddr,
+        ca: &[u8],
+    ) -> tokio_rustls::client::TlsStream<TcpStream> {
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(ca.to_vec())).unwrap();
+        let ccfg = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut tls = TlsConnector::from(Arc::new(ccfg))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        let head = b"SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1\r\nHost: localhost\r\nContent-Length: 18446744073709551615\r\n\r\n";
+        tls.write_all(head).await.unwrap();
+        tls.flush().await.unwrap();
+        let mut hbuf = Vec::new();
+        loop {
+            if hbuf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+            let mut t = [0u8; 1024];
+            let r = tls.read(&mut t).await.unwrap();
+            hbuf.extend_from_slice(&t[..r]);
+        }
+        let req = build_control(
+            MessageType::CallConnectRequest,
+            &[Attribute {
+                id: sstp_usernet::sstp::ATTR_ENCAPSULATED_PROTOCOL_ID,
+                value: sstp_usernet::sstp::ENCAPSULATED_PROTOCOL_PPP
+                    .to_be_bytes()
+                    .to_vec(),
+            }],
+        )
+        .unwrap();
+        tls.write_all(&req).await.unwrap();
+        tls.flush().await.unwrap();
+        let _ack = read_ctrl(&mut tls).await;
+        let (_p1, lcp1_data) = read_ppp(&mut tls).await;
+        let lcp1 = p::parse_lcp(&lcp1_data).unwrap();
+        let mut lcp_req = p::PROTO_LCP.to_be_bytes().to_vec();
+        lcp_req
+            .extend_from_slice(&p::build_lcp(p::LcpCode::ConfigureRequest as u8, 9, &[]).unwrap());
+        send_data(&mut tls, &lcp_req).await;
+        let (_p2, lcp_ack_data) = read_ppp(&mut tls).await;
+        let lcp_ack = p::parse_lcp(&lcp_ack_data).unwrap();
+        assert_eq!(lcp_ack.code, p::LcpCode::ConfigureAck as u8);
+        let mut lcp_ackb = p::PROTO_LCP.to_be_bytes().to_vec();
+        lcp_ackb.extend_from_slice(
+            &p::build_lcp(p::LcpCode::ConfigureAck as u8, lcp1.id, &lcp1.data).unwrap(),
+        );
+        send_data(&mut tls, &lcp_ackb).await;
+        tls
+    }
+
+    // Client A: correct password, then disconnect mid-verification.
+    let mut a = connect_lcp(addr, &ca).await;
+    send_data(&mut a, &pap_frame(5, "alice", "clientPass")).await;
+    drop(a); // disconnect while KDF is running
+
+    // Client B attempts immediately: must observe busy rejection at
+    // least once (orphaned KDF still holds the only permit), then
+    // succeed via its own attempt once the permit is released.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut saw_busy = false;
+    let mut succeeded = false;
+    while std::time::Instant::now() < deadline {
+        let mut b = connect_lcp(addr, &ca).await;
+        send_data(&mut b, &pap_frame(5, "alice", "clientPass")).await;
+        let read_res = tokio::time::timeout(Duration::from_secs(15), read_ppp(&mut b)).await;
+        match read_res {
+            Ok((proto, pay)) if proto == p::PROTO_PAP => match p::parse_pap(&pay).unwrap() {
+                p::PapMessage::Ack { .. } => {
+                    succeeded = true;
+                    break;
+                }
+                p::PapMessage::Nak { .. } => {
+                    saw_busy = true;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(
+        saw_busy,
+        "permit must remain held after A disconnects (B busy-rejected at least once)"
+    );
+    assert!(
+        succeeded,
+        "B must eventually succeed via its own attempt after permit release"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

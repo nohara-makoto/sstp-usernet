@@ -1231,4 +1231,85 @@ mod tests {
         assert_eq!(parsed.target_ip, [172, 31, 255, 2]);
         assert!(parse_arp(&reply[..10]).is_err());
     }
+    fn udp_key(local_port: u16) -> FlowKey {
+        FlowKey::Udp {
+            remote: Ipv4Addr::new(10, 20, 0, 5),
+            remote_port: 9999,
+            local: Ipv4Addr::new(10, 100, 0, 10),
+            local_port,
+        }
+    }
+
+    fn entry(sid: u64, expires: tokio::time::Instant) -> FlowEntry {
+        FlowEntry {
+            sid,
+            gen: 0,
+            expires,
+            tcp: None,
+            icmp_ini: None,
+        }
+    }
+
+    #[test]
+    fn expired_flows_purged_and_cap_recovered() {
+        let now = tokio::time::Instant::now();
+        let mut flows: HashMap<FlowKey, FlowEntry> = HashMap::new();
+        // Fill the per-session cap with expired entries.
+        for i in 0..MAX_FLOWS_PER_SESSION as u16 {
+            flows.insert(udp_key(48000 + i), entry(7, now - Duration::from_secs(1)));
+        }
+        assert_eq!(flows.len(), MAX_FLOWS_PER_SESSION);
+        // A fresh insert must succeed: expired entries are purged first.
+        let (created, _gen) = VxlanUplink::insert_flow_capped(
+            &mut flows,
+            udp_key(59999),
+            entry(7, now + Duration::from_secs(60)),
+        )
+        .expect("insert after expiry purge must succeed");
+        assert!(created);
+        assert_eq!(flows.len(), 1, "only the fresh entry remains");
+    }
+
+    #[test]
+    fn expired_entry_does_not_block_same_key_refresh() {
+        let now = tokio::time::Instant::now();
+        let mut flows: HashMap<FlowKey, FlowEntry> = HashMap::new();
+        flows.insert(udp_key(48000), entry(7, now - Duration::from_secs(1)));
+        // Same key after expiry: treated as a brand-new flow.
+        let (created, gen) = VxlanUplink::insert_flow_capped(
+            &mut flows,
+            udp_key(48000),
+            entry(7, now + Duration::from_secs(60)),
+        )
+        .unwrap();
+        assert!(created);
+        assert_eq!(gen, 0);
+    }
+
+    #[test]
+    fn flow_gen_bumps_on_refresh_and_sid_conflict_rejected() {
+        let now = tokio::time::Instant::now();
+        let mut flows: HashMap<FlowKey, FlowEntry> = HashMap::new();
+        let (_c, g1) = VxlanUplink::insert_flow_capped(
+            &mut flows,
+            udp_key(48000),
+            entry(7, now + Duration::from_secs(60)),
+        )
+        .unwrap();
+        let (created, g2) = VxlanUplink::insert_flow_capped(
+            &mut flows,
+            udp_key(48000),
+            entry(7, now + Duration::from_secs(60)),
+        )
+        .unwrap();
+        assert!(!created);
+        assert_eq!(g2, g1 + 1, "refresh bumps generation (rollback guard)");
+        // Another session (e.g. after IP reuse) must not take over the flow.
+        assert!(VxlanUplink::insert_flow_capped(
+            &mut flows,
+            udp_key(48000),
+            entry(8, now + Duration::from_secs(60)),
+        )
+        .is_err());
+    }
 }

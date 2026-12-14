@@ -93,6 +93,28 @@ jobs:
           fi
           grep -q 'SUMMARY' "$SOAK_RESULTS_DIR/evidence.log"
 
+  feature-short-soak:
+    name: feature-enabled short soak 240s (PAP/Argon2id, saslauthd mock, VXLAN)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: |
+          rustup show
+          rustup target add x86_64-unknown-linux-musl
+      - name: Feature soak run (240s)
+        env:
+          SOAK_RESULTS_DIR: ${{ runner.temp }}/feature-soak
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          set -e
+          mkdir -p "$SOAK_RESULTS_DIR"
+          bash tests/feature-soak.sh 240
+          grep -q 'SUMMARY.*failures=0' "$SOAK_RESULTS_DIR/feature-soak.log"
+          grep -q 'iterations=[1-9]' "$SOAK_RESULTS_DIR/feature-soak.log"
+
+
   real-saslauthd:
     name: real saslauthd interop
     runs-on: ubuntu-latest
