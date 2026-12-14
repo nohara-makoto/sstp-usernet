@@ -91,7 +91,7 @@ cargo build --locked --release --target x86_64-unknown-linux-musl   # 静的リ�
 | T33 ゼロHLAK/CB | PASS | pap_auth（正しいMACでIPCP到達）＋既存CHAP回帰（メインCI） |
 | T34 Argon2id/PHC | PASS | auth単体（往復・誤パスワード・プロファイル拒否）＋users検証 |
 | T35 CLI/init | PASS | NT経路に加えArgon2idのPTY生成・検証・init生成物・check-configをcli_ptyで試験 |
-| T36 並列制限 | PARTIAL | permit保持は構造で担保。実測タイミング試験は未追加 |
+| T36 並列制限 | PARTIAL | max_parallel=1での飽和拒否を実測（pap_argon2_busy_rejects_second）。切断後も計算終了までpermit保持は構造担保のみで、遅延成功の実測は未追加 |
 | T37 平文デバッグ隔離 | PASS | release（feature有無とも拒否）をCIステップで実証。loopback強制は設定＋listener両検証 |
 | T38 saslauthd wire/peer | PASS（モック） | saslauthd_mock（OK/NO/UID不一致で無送信/欠落） |
 | T39 実saslauthd相互運用 | PASS | GitHub-hosted CI（sasl2-bin 2.1.28、PAM、peer UID=rootで検証、停止/再起動含む） |
