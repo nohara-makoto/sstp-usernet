@@ -897,7 +897,7 @@ impl VxlanUplink {
         let outbound_key = key_in.reversed();
         let mut remove_flow = false;
         let mut created_new_flow = false;
-        let mut prev_entry: Option<FlowEntry>;
+        let prev_entry: Option<FlowEntry>;
         {
             let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
             let now = tokio::time::Instant::now();
