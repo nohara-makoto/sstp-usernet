@@ -8,6 +8,7 @@
 > （正/誤パスワード・未知ユーザー・peer UID不一致・停止時fail-closed・再起動復旧をCIで確認）。
 > 第3回レビューQ2〜Q4対応済み（フロー上限の全経路共通化・ingress宛先ポート修正・TCP状態機械の対称化・
 > ICMP型別キーと期限/sid照合・ARPの実センダ検証・SO_REUSEADDR除去）。
+> 第4回レビュー対応後（HEAD `c88ff42`）のメインCI run `49285189851` も全7ジョブPASS。
 > 実カーネルVXLAN試験はUDP/TCPに加えICMP Echo・ARP解決（静的neigh無し）までPASS。
 > レビューP1〜P5対応済み（VXLAN受信検証・ACL徹底・セッション厳密配送・TCP状態機械・型別ICMPキー・
 > ライフサイクル・PAP再送のMAC照合と各フェーズ処理・秘密RAII化）。
