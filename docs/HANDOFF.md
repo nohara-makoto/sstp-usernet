@@ -9,6 +9,13 @@
 > 第3回レビューQ2〜Q4対応済み（フロー上限の全経路共通化・ingress宛先ポート修正・TCP状態機械の対称化・
 > ICMP型別キーと期限/sid照合・ARPの実センダ検証・SO_REUSEADDR除去）。
 > 第4回レビュー対応後（HEAD `c88ff42`）のメインCI run `49285189851` も全7ジョブPASS。
+> 最終整理（2026-12-15）: B2/B3修正 `4d0f50c`（VXLANフロー世代ガードによるロールバック安全化・
+> ICMP Echo起点方向の全経路分離・TTL満了時のフロー未登録/未更新・ARP送信元検証、
+> saslauthd輸送エラー時のNak＋交換終了でOTP二重消費を防止）＋`8a13587`。
+> B1 `fad4382`: CIのsaslauthd停止/再起動ステップからcontinue-on-errorを除去（厳格化）、
+> OCIにPAP（I）/saslauthd（J）/VXLAN（K）スクリプトをrun-allへ統合。
+> feature-check run `49333585542`（HEAD `8a13587`）・`49337858559`（HEAD `fad4382`）とも全ジョブPASS
+> （実saslauthd厳格ステップ・実カーネルVXLAN・240s短Soak込み）。統合OCI run-allの通し実行は本セッションではNOT RUN。
 > 実カーネルVXLAN試験はUDP/TCPに加えICMP Echo・ARP解決（静的neigh無し）までPASS。
 > レビューP1〜P5対応済み（VXLAN受信検証・ACL徹底・セッション厳密配送・TCP状態機械・型別ICMPキー・
 > ライフサイクル・PAP再送のMAC照合と各フェーズ処理・秘密RAII化）。
@@ -99,16 +106,16 @@ cargo build --locked --release --target x86_64-unknown-linux-musl   # 静的リ�
 | T40 VXLAN codec | PASS | vxlan単体（既知フレーム・拒否系・ARP） |
 | T41 VXLAN実通信 | PASS | モックVTEP統合＋実カーネルVTEP（UDP/TCP/ICMP Echo/ARP解決をCI real-vxlanで確認） |
 | T42 VXLAN ACL/フロー | PARTIAL | ingress既定拒否/明示許可（宛先ポート含む）・deny優先・上限128・不正フレーム群（誤MAC/VNI/フラグメント/TTL/チェックサム/MTU超過）をモックVTEP試験で検証。期限切れ・切断時回収の実通信は限定的 |
-| T43 musl/scratch | PARTIAL | musl check＋メインCIのcontainer TLSジョブ。PAP/VXLANのOCI実通信は未実施 |
+| T43 musl/scratch | PARTIAL | musl check＋メインCIのcontainer TLSジョブ。OCIスクリプト `pap-test.sh`(I)/`sasl-test.sh`(J)/`vxlan-test.sh`(K) を `run-all.sh` へ統合（`fad4382`）。統合run-all通し実行はNOT RUN（個別スクリプトの前セッション実証は本セッションで再検証せず） |
 | T44 Windows実機 | BLOCKED | 実機なし |
-| T45 長時間/追加機能Soak | BLOCKED | 旧Soak run2実行中（新機能の証跡には流用しない）。実クラスタ・物理VTEP・独立性能は未検証 |
+| T45 長時間/追加機能Soak | PARTIAL | feature-checkの240s短Soak（PAP churn等を含むCIジョブ）が run `49333585542`/`49337858559` でPASS。長時間の追加機能SoakはNOT RUN。旧Soak run2（対象 `a4d4548`）は新機能の証跡に流用しない。実クラスタ・物理VTEP・独立性能は未検証 |
 
 ## 未解決事項
 
 - Phase 9b: 実saslauthd相互運用（パッケージのある環境が必要）とOCI共有ソケット実証。
 - Phase 10c残: 実Linux VTEPはCIで検証済み。物理スイッチ/実クラスタでの検証は未実施。
 - Phase 11: Windows実機・独立iperf3・K8s実クラスタ・長時間試験（未検証）。
-- T35/T36/T37/T42/T43のPARTIAL項目（PTYのPAP経路、並列上限の実測、release拒否の実バイナリ確認、ingress実通信、OCIでのPAP/VXLAN実通信）。
+- T36/T42/T43/T45のPARTIAL項目（遅延成功時のpermit保持の実測、VXLAN期限切れ・切断回収の実通信、統合OCI run-all通し実行、長時間の追加機能Soak）。
 
 ---
 # 【新環境再開完了 2026-12-12】OCI試験基盤完成・次はPhase 7a-3c
