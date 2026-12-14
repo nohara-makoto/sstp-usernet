@@ -17,7 +17,9 @@
 > feature-check run `49333585542`（HEAD `8a13587`）・`49337858559`（HEAD `fad4382`）とも全ジョブPASS。
 > 最終試験（2026-12-15、HEAD `04ccb4b`コード）: musl release SHA-256 `1f5c93e5…`（PT_INTERP/DT_NEEDEDなし）、
 > OCI run-all通し rc=0・全96検査PASS（証跡 `/tmp/opencode/sstp-oci-results/20261215073230`）、
-> メインCI dispatch `49406996177` 実行中。T36遅延成功/再送再利用、T42期限切れ単体、
+> メインCI dispatch run `49406996177`（HEAD `04ccb4b`コード）全7ジョブPASS（host/musl全回帰含む）。
+> feature-check run `49413386225`（HEAD `83bf59d`、T36/T42/Soak追加後）も全ジョブPASS
+> （新設 `feature-short-soak` 含む）。T36遅延成功/再送再利用、T42期限切れ単体、
 > T37実バイナリ拒否、新機能Soakスクリプトを追加。
 > （実saslauthd厳格ステップ・実カーネルVXLAN・240s短Soak込み）。統合OCI run-allの通し実行は本セッションではNOT RUN。
 > 実カーネルVXLAN試験はUDP/TCPに加えICMP Echo・ARP解決（静的neigh無し）までPASS。
@@ -112,7 +114,7 @@ cargo build --locked --release --target x86_64-unknown-linux-musl   # 静的リ�
 | T42 VXLAN ACL/フロー | PARTIAL | ingress既定拒否/明示許可（宛先ポート含む）・deny優先・上限128・不正フレーム群（誤MAC/VNI/フラグメント/TTL/チェックサム/MTU超過）をモックVTEP試験で検証。フロー期限切れのpurge・世代更新・他セッション奪取拒否を単体試験で追加検証（passthrough: expired_flows_purged_and_cap_recovered等）。実通信での期限切れ到達と全体上限4096の直接検証は未実施 |
 | T43 musl/scratch | PASS | musl release SHA-256 `1f5c93e5eccb240810216b52980296ef9f2c9a92a697670ec022be21d4ab9abf`（HEAD `04ccb4b`、PT_INTERP/DT_NEEDEDなし）。OCI run-all通し実行 rc=0（証跡 `/tmp/opencode/sstp-oci-results/20261215073230`、preflight15/build7/smoke13/network15/integration7/icmp16/throughput2/tls-reload7/pap4/sasl6/vxlan4 = 全PASS・fail/blocked 0)。G/H含む |
 | T44 Windows実機 | BLOCKED | 実機なし |
-| T45 長時間/追加機能Soak | PARTIAL | 従来240s短SoakはMS-CHAPv2経路のみ（新機能の証跡にしない）。新機能用 `tests/feature-soak.sh`（PAP/Argon2id・saslauthd mock・VXLAN統合の反復）とCIジョブ `feature-short-soak` を追加しローカル70sで4反復PASS。長時間の追加機能SoakはNOT RUN（CIジョブ初回実行は次pushで確認）。旧Soak run2（対象 `a4d4548`）は新機能の証跡に流用しない。実クラスタ・物理VTEP・独立性能は未検証 |
+| T45 長時間/追加機能Soak | PARTIAL | 従来240s短SoakはMS-CHAPv2経路のみ（新機能の証跡にしない）。新機能用 `tests/feature-soak.sh`（PAP/Argon2id・saslauthd mock・VXLAN統合の反復）とCIジョブ `feature-short-soak` を追加しローカル70sで4反復PASS、CI run `49413386225` で初回PASS（240s）。長時間の追加機能SoakはNOT RUN。旧Soak run2（対象 `a4d4548`）は新機能の証跡に流用しない。実クラスタ・物理VTEP・独立性能は未検証 |
 
 ## 未解決事項
 
