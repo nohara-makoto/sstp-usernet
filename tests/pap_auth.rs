@@ -467,3 +467,140 @@ async fn pap_external_env() {
     }
     println!("PAP_EXTERNAL PASS");
 }
+
+/// T36: with max_parallel_hashes=1, a second PAP attempt arriving while
+/// the first Argon2id verification is still running is rejected (Nak)
+/// immediately instead of queueing unboundedly, and the permit is held
+/// until the first computation actually finishes.
+#[tokio::test]
+async fn pap_argon2_busy_rejects_second() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let id = N.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("sstp-papbusy-{}-{}", std::process::id(), id));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let info = generate_with_auth(
+        &InitOptions {
+            output_dir: dir.join("config"),
+            listen: "127.0.0.1:0".into(),
+            server_name: "localhost".into(),
+            cert_mode: CertMode::Test,
+            client_to_client: true,
+            external_access: true,
+            allow_cidrs: vec![],
+            icmp_echo: "auto".into(),
+            username: "alice".into(),
+            password: "clientPass".into(),
+        },
+        AuthMode::PapArgon2id,
+    )
+    .unwrap();
+    // Clamp KDF parallelism to 1 for this test.
+    let cfg_text = std::fs::read_to_string(&info.config_path).unwrap();
+    assert!(cfg_text.contains("max_parallel_hashes = 2"));
+    std::fs::write(
+        &info.config_path,
+        cfg_text.replace("max_parallel_hashes = 2", "max_parallel_hashes = 1"),
+    )
+    .unwrap();
+    let cfg = sstp_usernet::config::ResolvedConfig::load(&info.config_path).unwrap();
+    assert_eq!(cfg.max_parallel_hashes, 1);
+    let store = Arc::new(TlsStore::load(&cfg.cert_file, &cfg.key_file, Some("localhost")).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve::run_on(listener, store, cfg).await;
+    });
+    let ca = std::fs::read(info.test_ca_path.as_ref().unwrap()).unwrap();
+
+    async fn connect_lcp(
+        addr: std::net::SocketAddr,
+        ca: &[u8],
+    ) -> tokio_rustls::client::TlsStream<TcpStream> {
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(ca.to_vec())).unwrap();
+        let ccfg = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut tls = TlsConnector::from(Arc::new(ccfg))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        let head = b"SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1\r\nHost: localhost\r\nContent-Length: 18446744073709551615\r\n\r\n";
+        tls.write_all(head).await.unwrap();
+        tls.flush().await.unwrap();
+        let mut hbuf = Vec::new();
+        loop {
+            if hbuf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+            let mut t = [0u8; 1024];
+            let r = tls.read(&mut t).await.unwrap();
+            hbuf.extend_from_slice(&t[..r]);
+        }
+        let req = build_control(
+            MessageType::CallConnectRequest,
+            &[Attribute {
+                id: sstp_usernet::sstp::ATTR_ENCAPSULATED_PROTOCOL_ID,
+                value: sstp_usernet::sstp::ENCAPSULATED_PROTOCOL_PPP
+                    .to_be_bytes()
+                    .to_vec(),
+            }],
+        )
+        .unwrap();
+        tls.write_all(&req).await.unwrap();
+        tls.flush().await.unwrap();
+        let _ack = read_ctrl(&mut tls).await;
+        let (_p1, lcp1_data) = read_ppp(&mut tls).await;
+        let lcp1 = p::parse_lcp(&lcp1_data).unwrap();
+        let mut lcp_req = p::PROTO_LCP.to_be_bytes().to_vec();
+        lcp_req
+            .extend_from_slice(&p::build_lcp(p::LcpCode::ConfigureRequest as u8, 9, &[]).unwrap());
+        send_data(&mut tls, &lcp_req).await;
+        let (_p2, lcp_ack_data) = read_ppp(&mut tls).await;
+        let lcp_ack = p::parse_lcp(&lcp_ack_data).unwrap();
+        assert_eq!(lcp_ack.code, p::LcpCode::ConfigureAck as u8);
+        let mut lcp_ackb = p::PROTO_LCP.to_be_bytes().to_vec();
+        lcp_ackb.extend_from_slice(
+            &p::build_lcp(p::LcpCode::ConfigureAck as u8, lcp1.id, &lcp1.data).unwrap(),
+        );
+        send_data(&mut tls, &lcp_ackb).await;
+        tls
+    }
+
+    // Client A starts a (slow, debug-build) Argon2id verification.
+    let mut a = connect_lcp(addr, &ca).await;
+    send_data(&mut a, &pap_frame(5, "alice", "wrongPass")).await;
+    // Client B connects and attempts correct auth while A is verifying.
+    let mut b = connect_lcp(addr, &ca).await;
+    let b_start = std::time::Instant::now();
+    send_data(&mut b, &pap_frame(5, "alice", "clientPass")).await;
+    // B must be rejected promptly (busy), before A's result arrives.
+    let (proto, pay) =
+        tokio::time::timeout(Duration::from_secs(10), async { read_ppp(&mut b).await })
+            .await
+            .expect("B response within 10s");
+    let b_elapsed = b_start.elapsed();
+    assert_eq!(proto, p::PROTO_PAP);
+    assert!(
+        matches!(p::parse_pap(&pay).unwrap(), p::PapMessage::Nak { id: 5 }),
+        "B must be busy-rejected with Nak"
+    );
+    // A is still verifying (has not answered yet within a short probe).
+    let mut t = [0u8; 16];
+    let a_pending = tokio::time::timeout(Duration::from_millis(150), a.read(&mut t)).await;
+    assert!(
+        a_pending.is_err() || matches!(a_pending, Ok(Ok(0))),
+        "A must still be in KDF when B was rejected (elapsed {b_elapsed:?})"
+    );
+    // A completes with Nak (wrong password).
+    let (proto, pay) = read_ppp(&mut a).await;
+    assert_eq!(proto, p::PROTO_PAP);
+    assert!(matches!(
+        p::parse_pap(&pay).unwrap(),
+        p::PapMessage::Nak { id: 5 }
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
