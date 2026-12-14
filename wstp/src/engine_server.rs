@@ -1,6 +1,7 @@
 //! Engine.IO v4 server side (upstream engineioxide, unmodified) bridged to
 //! the ordered byte-stream adapter of `adapter.rs`.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -24,6 +25,8 @@ pub struct WstpHandler {
     on_stream: StreamHandler,
     queue_capacity: usize,
     max_message: usize,
+    max_sessions: usize,
+    active_sessions: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for WstpHandler {
@@ -38,6 +41,8 @@ impl WstpHandler {
             on_stream,
             queue_capacity: DEFAULT_QUEUE_CAPACITY,
             max_message: DEFAULT_MAX_MESSAGE,
+            max_sessions: 64,
+            active_sessions: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -46,12 +51,29 @@ impl WstpHandler {
         self.max_message = max_message;
         self
     }
+
+    /// Cap simultaneous Engine.IO sessions (applied at on_connect, the
+    /// earliest server-side point). Excess sessions are closed at once.
+    pub fn with_max_sessions(mut self, max_sessions: usize) -> Self {
+        self.max_sessions = max_sessions.max(1);
+        self
+    }
+
+    pub fn active_sessions(&self) -> usize {
+        self.active_sessions.load(Ordering::SeqCst)
+    }
 }
 
 impl EngineIoHandler for WstpHandler {
     type Data = SessionData;
 
     fn on_connect(self: Arc<Self>, socket: Arc<Socket<SessionData>>) {
+        let active = self.active_sessions.fetch_add(1, Ordering::SeqCst) + 1;
+        if active > self.max_sessions {
+            self.active_sessions.fetch_sub(1, Ordering::SeqCst);
+            socket.close(DisconnectReason::TransportError);
+            return;
+        }
         let (in_tx, in_rx) = mpsc::channel::<Bytes>(self.queue_capacity);
         let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(self.queue_capacity);
         *socket
@@ -85,6 +107,7 @@ impl EngineIoHandler for WstpHandler {
     }
 
     fn on_disconnect(&self, socket: Arc<Socket<SessionData>>, _reason: DisconnectReason) {
+        self.active_sessions.fetch_sub(1, Ordering::SeqCst);
         if let Some(tx) = socket
             .data
             .inbound

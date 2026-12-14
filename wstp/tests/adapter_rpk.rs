@@ -70,3 +70,26 @@ async fn rpk_over_adapter_echo() {
     let sv = server_task.await.unwrap();
     assert!(cv.contains("TLSv1_3") && sv.contains("TLSv1_3"));
 }
+
+#[tokio::test]
+async fn adapter_empty_message_is_not_eof() {
+    use tokio::io::AsyncWriteExt as _;
+    let (mut a, mut b) = PipeStream::pair(64, 1024);
+    // Empty write produces an empty message; reader must skip it and
+    // deliver following bytes instead of reporting EOF.
+    a.write_all(b"").await.unwrap();
+    a.write_all(b"data").await.unwrap();
+    a.flush().await.unwrap();
+    let mut buf = [0u8; 4];
+    b.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"data");
+    // After peer shutdown, reader sees EOF only after draining.
+    b.write_all(b"xy").await.unwrap();
+    b.shutdown().await.unwrap();
+    let mut two = [0u8; 2];
+    a.read_exact(&mut two).await.unwrap();
+    assert_eq!(&two, b"xy");
+    let mut one = [0u8; 1];
+    let n = a.read(&mut one).await.unwrap();
+    assert_eq!(n, 0, "EOF only after shutdown and drain");
+}

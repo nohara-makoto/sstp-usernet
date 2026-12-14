@@ -7,6 +7,7 @@
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -30,6 +31,8 @@ where
     }
 }
 
+pub const DEFAULT_MAX_FLOWS: usize = 256;
+
 pub async fn run_socks5<S, F>(
     listen: SocketAddr,
     factory: ArcOk<F>,
@@ -39,11 +42,42 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     F: SessionFactory<S>,
 {
+    run_socks5_limited(listen, factory, handshake_timeout, DEFAULT_MAX_FLOWS).await
+}
+
+/// Loopback-only SOCKS5 server with a global in-flight flow cap.
+/// Non-loopback listen addresses are rejected before bind.
+pub async fn run_socks5_limited<S, F>(
+    listen: SocketAddr,
+    factory: ArcOk<F>,
+    handshake_timeout: Duration,
+    max_flows: usize,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: SessionFactory<S>,
+{
+    if !listen.ip().is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "socks5 listener must be loopback",
+        ));
+    }
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(max_flows.max(1)));
     let listener = TcpListener::bind(listen).await?;
     loop {
         let (stream, _) = listener.accept().await?;
+        let permit = match semaphore.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                // Flow cap reached: refuse immediately (fail-closed).
+                drop(stream);
+                continue;
+            }
+        };
         let factory = factory.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = handle_socks5_conn(stream, factory, handshake_timeout).await;
         });
     }
@@ -63,7 +97,7 @@ where
 {
     // Greeting: VER=5, NMETHODS, METHODS...
     let mut head = [0u8; 2];
-    app.read_exact(&mut head).await?;
+    read_exact_timeout(&mut app, &mut head, handshake_timeout).await?;
     if head[0] != 5 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "not socks5"));
     }
@@ -72,7 +106,7 @@ where
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad nmethods"));
     }
     let mut methods = vec![0u8; nmethods];
-    app.read_exact(&mut methods).await?;
+    read_exact_timeout(&mut app, &mut methods, handshake_timeout).await?;
     if !methods.contains(&0x00) {
         app.write_all(&[5, 0xFF]).await?;
         return Ok(());
@@ -81,7 +115,7 @@ where
 
     // Request: VER CMD RSV ATYP ...
     let mut req = [0u8; 4];
-    app.read_exact(&mut req).await?;
+    read_exact_timeout(&mut app, &mut req, handshake_timeout).await?;
     if req[0] != 5 || req[2] != 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "bad request"));
     }
@@ -94,15 +128,15 @@ where
         0x01 => {
             // IPv4
             let mut b = [0u8; 4];
-            app.read_exact(&mut b).await?;
+            read_exact_timeout(&mut app, &mut b, handshake_timeout).await?;
             std::net::Ipv4Addr::from(b).to_string()
         }
         0x03 => {
             // Domain name
             let mut lb = [0u8; 1];
-            app.read_exact(&mut lb).await?;
+            read_exact_timeout(&mut app, &mut lb, handshake_timeout).await?;
             let mut b = vec![0u8; lb[0] as usize];
-            app.read_exact(&mut b).await?;
+            read_exact_timeout(&mut app, &mut b, handshake_timeout).await?;
             String::from_utf8(b)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "domain utf8"))?
         }
@@ -112,7 +146,7 @@ where
         }
     };
     let mut pb = [0u8; 2];
-    app.read_exact(&mut pb).await?;
+    read_exact_timeout(&mut app, &mut pb, handshake_timeout).await?;
     let port = u16::from_be_bytes(pb);
 
     // Fresh inner-TLS session for this flow.
@@ -149,4 +183,18 @@ where
 async fn reply(app: &mut TcpStream, code: u8) -> io::Result<()> {
     // VER REP RSV ATYP BND.ADDR BND.PORT (0.0.0.0:0)
     app.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await
+}
+
+async fn read_exact_timeout(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    timeout: Duration,
+) -> io::Result<()> {
+    match tokio::time::timeout(timeout, stream.read_exact(buf)).await {
+        Ok(r) => r.map(|_| ()),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "socks5 handshake read timeout",
+        )),
+    }
 }

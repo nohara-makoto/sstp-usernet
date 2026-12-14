@@ -14,6 +14,10 @@ path = "src/lib.rs"
 # Real Engine.IO client transport (rust_engineio). Off by default so the
 # RPK/adapter core stays free of native-tls/openssl-sys dependencies.
 engineio-client = ["dep:socketio-next", "dep:url"]
+# Evaluation-only: upstream rust_engineio client for the documented
+# WebSocket binary-frame reproduction test (tests/rust_engineio_repro.rs).
+# Not used by the product paths; pulls native-tls/OpenSSL.
+rust-engineio-repro = ["dep:rust_engineio", "dep:url"]
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
@@ -27,6 +31,7 @@ engineioxide = "0.18"
 axum = "0.8"
 tower = "0.5"
 socketio-next = { version = "0.2", optional = true, default-features = false, features = ["rustls"] }
+rust_engineio = { version = "0.6", optional = true, features = ["async"] }
 url = { version = "2", optional = true }
 tracing = "0.1"
 

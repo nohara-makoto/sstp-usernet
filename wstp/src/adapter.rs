@@ -6,11 +6,21 @@
 //! - message boundaries are not preserved on read (coalescing allowed),
 //!   and write chunks become messages (splitting allowed) - TLS record
 //!   boundaries are never tied to message boundaries;
+//! - an **empty message is skipped, never treated as EOF** (a zero-byte
+//!   `poll_read` result would be misread as EOF by callers);
 //! - the channel is bounded: `poll_write` applies backpressure by
 //!   returning `Pending` when full, never silently dropping bytes;
-//! - a write larger than `max_message` is a hard error (fail-closed);
-//! - channel close = EOF on read / BrokenPipe on write. Transport errors
-//!   surface as io errors, never as a successful empty stream.
+//! - a write larger than `max_message` is a hard error (fail-closed),
+//!   checked before the message enters the queue;
+//! - `poll_flush` completes any pending reserved write before reporting
+//!   success; `poll_shutdown` drops the sender so the peer observes EOF
+//!   after all queued messages (this is what lets tokio-rustls deliver
+//!   close_notify through the adapter);
+//! - channel close = EOF on read / BrokenPipe on write. Abrupt transport
+//!   loss surfaces as channel close too; distinguishing transport-error
+//!   from clean EOF is the pump layer's job (it closes the channel only
+//!   on transport end, and TLS close_notify verification remains
+//!   rustls's responsibility above this adapter).
 
 use std::collections::VecDeque;
 use std::io;
@@ -34,8 +44,9 @@ type PermitFuture = std::pin::Pin<
 
 pub struct PipeStream {
     rx: mpsc::Receiver<Bytes>,
-    tx: std::sync::Arc<mpsc::Sender<Bytes>>,
+    tx: Option<std::sync::Arc<mpsc::Sender<Bytes>>>,
     pending_permit: Option<PermitFuture>,
+    pending_write: Option<Bytes>,
     pending_read: VecDeque<u8>,
     max_message: usize,
     write_closed: bool,
@@ -45,8 +56,9 @@ impl PipeStream {
     pub fn new(rx: mpsc::Receiver<Bytes>, tx: mpsc::Sender<Bytes>, max_message: usize) -> Self {
         Self {
             rx,
-            tx: std::sync::Arc::new(tx),
+            tx: Some(std::sync::Arc::new(tx)),
             pending_permit: None,
+            pending_write: None,
             pending_read: VecDeque::new(),
             max_message,
             write_closed: false,
@@ -63,8 +75,30 @@ impl PipeStream {
         )
     }
 
-    pub fn sender(&self) -> std::sync::Arc<mpsc::Sender<Bytes>> {
+    pub fn sender(&self) -> Option<std::sync::Arc<mpsc::Sender<Bytes>>> {
         self.tx.clone()
+    }
+
+    fn poll_complete_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(mut fut) = self.pending_permit.take() else {
+            return Poll::Ready(Ok(()));
+        };
+        match fut.as_mut().poll(cx) {
+            Poll::Ready(Ok(permit)) => {
+                if let Some(data) = self.pending_write.take() {
+                    permit.send(data);
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "message channel closed",
+            ))),
+            Poll::Pending => {
+                self.pending_permit = Some(fut);
+                Poll::Pending
+            }
+        }
     }
 }
 
@@ -74,32 +108,39 @@ impl AsyncRead for PipeStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if !self.pending_read.is_empty() {
-            let n = self.pending_read.len().min(buf.remaining());
-            if n == 0 {
+        loop {
+            if !self.pending_read.is_empty() {
+                let n = self.pending_read.len().min(buf.remaining());
+                if n == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+                let chunk: Vec<u8> = self.pending_read.drain(..n).collect();
+                buf.put_slice(&chunk);
                 return Poll::Ready(Ok(()));
             }
-            let chunk: Vec<u8> = self.pending_read.drain(..n).collect();
-            buf.put_slice(&chunk);
-            return Poll::Ready(Ok(()));
-        }
-        match self.rx.poll_recv(cx) {
-            Poll::Ready(Some(msg)) => {
-                if msg.len() > self.max_message {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "message exceeds max_message",
-                    )));
+            match self.rx.poll_recv(cx) {
+                Poll::Ready(Some(msg)) => {
+                    if msg.is_empty() {
+                        // Empty messages carry no bytes; they must NOT be
+                        // surfaced as a zero-byte read (EOF). Skip them.
+                        continue;
+                    }
+                    if msg.len() > self.max_message {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "message exceeds max_message",
+                        )));
+                    }
+                    let n = msg.len().min(buf.remaining());
+                    buf.put_slice(&msg[..n]);
+                    if n < msg.len() {
+                        self.pending_read.extend(&msg[n..]);
+                    }
+                    return Poll::Ready(Ok(()));
                 }
-                let n = msg.len().min(buf.remaining());
-                buf.put_slice(&msg[..n]);
-                if n < msg.len() {
-                    self.pending_read.extend(&msg[n..]);
-                }
-                Poll::Ready(Ok(()))
+                Poll::Ready(None) => return Poll::Ready(Ok(())), // EOF
+                Poll::Pending => return Poll::Pending,
             }
-            Poll::Ready(None) => Poll::Ready(Ok(())), // EOF
-            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -122,12 +163,21 @@ impl AsyncWrite for PipeStream {
                 "write exceeds max_message",
             )));
         }
-        // Fast path, then bounded reserve with proper waker registration.
-        if self.pending_permit.is_none() {
-            match self.tx.try_send(Bytes::copy_from_slice(buf)) {
+        let tx = match self.tx.as_ref() {
+            Some(tx) => tx.clone(),
+            None => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "message channel closed",
+                )));
+            }
+        };
+        if self.pending_permit.is_none() && self.pending_write.is_none() {
+            match tx.try_send(Bytes::copy_from_slice(buf)) {
                 Ok(()) => return Poll::Ready(Ok(buf.len())),
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    self.pending_permit = Some(Box::pin((*self.tx).clone().reserve_owned()));
+                    self.pending_write = Some(Bytes::copy_from_slice(buf));
+                    self.pending_permit = Some(Box::pin((*tx).clone().reserve_owned()));
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     return Poll::Ready(Err(io::Error::new(
@@ -137,29 +187,31 @@ impl AsyncWrite for PipeStream {
                 }
             }
         }
-        let mut fut = self.pending_permit.take().expect("permit future present");
-        match fut.as_mut().poll(cx) {
-            Poll::Ready(Ok(permit)) => {
-                permit.send(Bytes::copy_from_slice(buf));
-                Poll::Ready(Ok(buf.len()))
-            }
-            Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "message channel closed",
-            ))),
-            Poll::Pending => {
-                self.pending_permit = Some(fut);
-                Poll::Pending
-            }
+        match self.poll_complete_pending(cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(buf.len())),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.write_closed && self.tx.is_none() && self.pending_permit.is_none() {
+            return Poll::Ready(Ok(()));
+        }
+        self.poll_complete_pending(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.write_closed = true;
-        Poll::Ready(Ok(()))
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // Complete any pending write first, then drop the sender so the
+        // peer drains queued messages and observes EOF.
+        match self.poll_complete_pending(cx) {
+            Poll::Ready(Ok(())) => {
+                self.write_closed = true;
+                self.tx = None;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 }

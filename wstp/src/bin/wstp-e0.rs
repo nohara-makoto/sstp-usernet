@@ -16,7 +16,23 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 fn load_identity(prefix: &str) -> IdentityKey {
     let pkcs8 = std::fs::read(format!("{prefix}.pkcs8.der")).expect("read pkcs8");
     let spki = std::fs::read(format!("{prefix}.spki.der")).expect("read spki");
-    identity_from_der(pkcs8, spki)
+    let identity = identity_from_der(pkcs8, spki);
+    wstp_experimental::keys::verify_pair(&identity).expect("key pair correspondence");
+    identity
+}
+
+fn write_new(path: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(path)
+        .map_err(|e| format!("create {path}: {e}"))?;
+    f.write_all(bytes)
+        .map_err(|e| format!("write {path}: {e}"))?;
+    Ok(())
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -27,8 +43,16 @@ async fn main() {
         "genkey" => {
             let out = arg(&args, "--out").expect("--out PREFIX");
             let id = generate_identity().expect("genkey");
-            std::fs::write(format!("{out}.pkcs8.der"), &id.pkcs8_der).unwrap();
-            std::fs::write(format!("{out}.spki.der"), &id.spki_der).unwrap();
+            wstp_experimental::keys::verify_pair(&id).expect("generated pair correspondence");
+            // Never overwrite: create_new + restrictive modes from creation.
+            if let Err(e) = write_new(&format!("{out}.pkcs8.der"), &id.pkcs8_der, 0o600) {
+                eprintln!("genkey: {e}");
+                std::process::exit(1);
+            }
+            if let Err(e) = write_new(&format!("{out}.spki.der"), &id.spki_der, 0o644) {
+                eprintln!("genkey: {e} (private key file was created; remove both and retry)");
+                std::process::exit(1);
+            }
             println!(
                 "wrote {out}.pkcs8.der {out}.spki.der spki_len={}",
                 id.spki_der.len()
@@ -53,11 +77,28 @@ async fn serve(args: &[String]) {
     let scfg = server_config(&identity, &peer_spki).expect("server config");
     let acceptor = TlsAcceptor::from(scfg);
     let mode = arg(args, "--mode").unwrap_or_else(|| "echo".into());
+    if mode != "echo" && mode != "relay" && mode != "raw" {
+        eprintln!("serve: unknown --mode {mode:?} (expected echo|relay|raw)");
+        std::process::exit(2);
+    }
     let mut policy = wstp_experimental::relay::EgressPolicy::default();
     if let Some(cidr) = arg(args, "--allow-cidr") {
         let (net_s, prefix_s) = cidr.split_once('/').expect("--allow-cidr NET/PREFIX");
         let net: std::net::Ipv4Addr = net_s.parse().expect("cidr network");
         let prefix: u8 = prefix_s.parse().expect("cidr prefix");
+        if prefix > 32 {
+            eprintln!("serve: --allow-cidr prefix must be <= 32");
+            std::process::exit(2);
+        }
+        let mask: u32 = if prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - prefix)
+        };
+        if u32::from(net) & !mask != 0 {
+            eprintln!("serve: --allow-cidr {cidr} is not a network address (host bits set)");
+            std::process::exit(2);
+        }
         policy.allow_cidrs.push((net, prefix));
     }
     let on_stream = Arc::new(move |stream: wstp_experimental::adapter::PipeStream| {
@@ -65,6 +106,23 @@ async fn serve(args: &[String]) {
         let policy = policy.clone();
         let mode = mode.clone();
         tokio::spawn(async move {
+            if mode == "raw" {
+                // No inner TLS: raw Engine.IO binary echo (interop tests).
+                let mut stream = stream;
+                let mut buf = [0u8; 8192];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                            let _ = stream.flush().await;
+                        }
+                    }
+                }
+                return;
+            }
             match acceptor.accept(stream).await {
                 Ok(mut tls) => {
                     eprintln!(
@@ -103,10 +161,14 @@ async fn serve(args: &[String]) {
     let transports = match transport.as_str() {
         "ws" | "websocket" => vec![engineioxide::TransportType::Websocket],
         "polling" => vec![engineioxide::TransportType::Polling],
-        _ => vec![
+        "both" => vec![
             engineioxide::TransportType::Polling,
             engineioxide::TransportType::Websocket,
         ],
+        other => {
+            eprintln!("serve: unknown --transport {other:?} (expected ws|polling|both)");
+            std::process::exit(2);
+        }
     };
     let app = wstp_experimental::engine_server::router(handler, transports, 128);
     let listener = tokio::net::TcpListener::bind(&listen).await.expect("bind");
@@ -119,10 +181,13 @@ async fn connect(args: &[String]) {
     use wstp_experimental::engine_client::{connect_default, ClientTransport};
     let url = arg(args, "--url").expect("--url");
     let transport_s = arg(args, "--transport").unwrap_or_else(|| "ws".into());
-    let transport = if transport_s == "polling" {
-        ClientTransport::Polling
-    } else {
-        ClientTransport::WebSocket
+    let transport = match transport_s.as_str() {
+        "polling" => ClientTransport::Polling,
+        "ws" | "websocket" => ClientTransport::WebSocket,
+        other => {
+            eprintln!("connect/socks5: unknown --transport {other:?} (expected ws|polling)");
+            std::process::exit(2);
+        }
     };
     let key_prefix = arg(args, "--key").expect("--key");
     let peer_spki = std::fs::read(arg(args, "--peer-spki").expect("--peer-spki")).unwrap();
@@ -178,10 +243,13 @@ async fn socks5_cmd(args: &[String]) {
     );
     let url = arg(args, "--url").expect("--url");
     let transport_s = arg(args, "--transport").unwrap_or_else(|| "ws".into());
-    let transport = if transport_s == "polling" {
-        ClientTransport::Polling
-    } else {
-        ClientTransport::WebSocket
+    let transport = match transport_s.as_str() {
+        "polling" => ClientTransport::Polling,
+        "ws" | "websocket" => ClientTransport::WebSocket,
+        other => {
+            eprintln!("connect/socks5: unknown --transport {other:?} (expected ws|polling)");
+            std::process::exit(2);
+        }
     };
     let key_prefix = arg(args, "--key").expect("--key");
     let peer_spki = std::fs::read(arg(args, "--peer-spki").expect("--peer-spki")).unwrap();

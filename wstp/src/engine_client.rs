@@ -53,11 +53,17 @@ pub async fn connect(
         while let Some(item) = pump_client.next().await {
             match item {
                 Ok(pkt) => {
-                    if (pkt.packet_id == PacketId::MessageBinary
-                        || pkt.packet_id == PacketId::Message)
-                        && in_tx.send(pkt.data).await.is_err()
+                    if pkt.packet_id == PacketId::MessageBinary
+                        || pkt.packet_id == PacketId::Message
                     {
-                        return;
+                        // Size-checked before queueing; oversized input
+                        // terminates the inbound pump (fail-closed EOF).
+                        if pkt.data.len() > max_message {
+                            return;
+                        }
+                        if in_tx.send(pkt.data).await.is_err() {
+                            return;
+                        }
                     }
                 }
                 Err(_) => return,
