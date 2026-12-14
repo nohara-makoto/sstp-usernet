@@ -128,7 +128,9 @@ jobs:
           sudo chmod 755 /var/run/saslauthd
           sudo chmod 666 /var/run/saslauthd/mux
           sudo ls -l /var/run/saslauthd/mux
-          echo "SASLAUTHD_UID=$(id -u saslauthd)" >> "$GITHUB_ENV"
+          id saslauthd || echo "no saslauthd os user (daemon likely runs as root)"
+          ps aux | grep '[s]aslauthd' | head -5 || true
+          echo "SASLAUTHD_UID=$(id -u saslauthd 2>/dev/null || echo 0)" >> "$GITHUB_ENV"
           ps aux | grep '[s]aslauthd' | head -3 || true
       - name: Real saslauthd roundtrip
         if: steps.saslsetup.outputs.available == 'true'
