@@ -51,7 +51,12 @@ Adopted combination (all unmodified upstream):
    Host E2E with the musl binary: ws PASS, polling PASS (5,000 B echo,
    `Some(TLSv1_3)` both sides); wrong client pin → server
    `UnknownIssuer`, client read fails `AlertReceived(UnknownCA)`.
-5. **Non-privileged OCI**: `FROM scratch` image (image id prefix
+5. **GitHub Actions CI**: run `49348956304` (HEAD `defe250`) — fmt, clippy
+   (`-D warnings`), all 8 tests, musl release build + no-DT_NEEDED check,
+   and musl-binary E2E (ws PASS, polling PASS, wrong-pin rejected) all PASS.
+   First CI attempt `49348500821` failed only on missing `musl-tools` in the
+   runner (ring cross-build); fixed by installing musl-tools, no code change.
+6. **Non-privileged OCI**: `FROM scratch` image (image id prefix
    `768fb1397a19...`), `--cap-drop=ALL --security-opt=no-new-privileges
    --read-only`, USER 65532: server in container + musl client on host:
    ws PASS and polling PASS.
