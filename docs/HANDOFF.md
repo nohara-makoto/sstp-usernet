@@ -114,7 +114,7 @@ cargo build --locked --release --target x86_64-unknown-linux-musl   # 静的リ�
 | T42 VXLAN ACL/フロー | PARTIAL | ingress既定拒否/明示許可（宛先ポート含む）・deny優先・上限128・不正フレーム群（誤MAC/VNI/フラグメント/TTL/チェックサム/MTU超過）をモックVTEP試験で検証。フロー期限切れのpurge・世代更新・他セッション奪取拒否を単体試験で追加検証（passthrough: expired_flows_purged_and_cap_recovered等）。実通信での期限切れ到達と全体上限4096の直接検証は未実施 |
 | T43 musl/scratch | PASS | musl release SHA-256 `1f5c93e5eccb240810216b52980296ef9f2c9a92a697670ec022be21d4ab9abf`（HEAD `04ccb4b`、PT_INTERP/DT_NEEDEDなし）。OCI run-all通し実行 rc=0（証跡 `/tmp/opencode/sstp-oci-results/20261215073230`、preflight15/build7/smoke13/network15/integration7/icmp16/throughput2/tls-reload7/pap4/sasl6/vxlan4 = 全PASS・fail/blocked 0)。G/H含む |
 | T44 Windows実機 | BLOCKED | 実機なし |
-| T45 長時間/追加機能Soak | PARTIAL | 従来240s短SoakはMS-CHAPv2経路のみ（新機能の証跡にしない）。新機能用 `tests/feature-soak.sh`（PAP/Argon2id・saslauthd mock・VXLAN統合の反復）とCIジョブ `feature-short-soak` を追加しローカル70sで4反復PASS、CI run `49413386225` で初回PASS（240s）。長時間の追加機能SoakはNOT RUN。旧Soak run2（対象 `a4d4548`）は新機能の証跡に流用しない。実クラスタ・物理VTEP・独立性能は未検証 |
+| T45 長時間/追加機能Soak | PARTIAL | 従来240s短SoakはMS-CHAPv2経路のみ（新機能の証跡にしない）。新機能用 `tests/feature-soak.sh`（PAP/Argon2id・saslauthd mock・VXLAN統合の反復）とCIジョブ `feature-short-soak` を追加しローカル70sで4反復PASS、CI run `49413386225` で初回PASS（240s）。長時間Soak試行1（3600s設定、2466sで129反復中128成功後に `pap_argon2_busy_rejects_second` がテスト側5秒読取タイムアウト超過で失敗。製品コードの失敗ではなく負荷下の試験タイミング問題として記録し `fe56fe0` で30秒へ緩和＋Soak直列化）。修正後900s検証Soakは34反復・失敗0でPASS（910s）。3600s再試行は実施中/未完了。旧Soak run2（対象 `a4d4548`）は新機能の証跡に流用しない。実クラスタ・物理VTEP・独立性能は未検証 |
 
 ## 未解決事項
 
