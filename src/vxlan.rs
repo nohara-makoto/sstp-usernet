@@ -229,6 +229,10 @@ impl FlowKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TcpState {
     SynSent,
+    /// VPN-initiated: SYN-ACK received, final ACK still outstanding.
+    SynReceived,
+    /// Peer-initiated: SYN-ACK sent, final ACK still outstanding.
+    SynAckSent,
     Established,
     Closing,
 }
@@ -244,6 +248,8 @@ struct FlowEntry {
     sid: u64,
     expires: tokio::time::Instant,
     tcp: Option<(TcpState, Initiator)>,
+    /// ICMP Echo initiator direction (R1b); None for TCP/UDP entries.
+    icmp_ini: Option<Initiator>,
 }
 
 /// Minimal TCP flow state machine (P2b): not a general firewall, but a
@@ -278,9 +284,27 @@ fn tcp_outbound(
             if rst {
                 Ok(None)
             } else if syn && ack {
-                Ok(Some((TcpState::Established, Initiator::Peer)))
+                Ok(Some((TcpState::SynAckSent, Initiator::Peer)))
             } else {
                 Err("tcp outbound not answering peer SYN with SYN-ACK".into())
+            }
+        }
+        Some((TcpState::SynAckSent, Initiator::Peer)) => {
+            if rst {
+                Ok(None)
+            } else if ack && !syn {
+                Ok(Some((TcpState::Established, Initiator::Peer)))
+            } else {
+                Err("tcp outbound before peer final ACK".into())
+            }
+        }
+        Some((TcpState::SynReceived, Initiator::Vpn)) => {
+            if rst {
+                Ok(None)
+            } else if ack {
+                Ok(Some((TcpState::Established, Initiator::Vpn)))
+            } else {
+                Err("tcp outbound before final ACK".into())
             }
         }
         Some((TcpState::Established, ini)) => {
@@ -321,9 +345,29 @@ fn tcp_inbound(
             if rst {
                 Ok(None)
             } else if syn && ack {
-                Ok(Some((TcpState::Established, Initiator::Vpn)))
+                Ok(Some((TcpState::SynReceived, Initiator::Vpn)))
             } else {
                 Err("tcp inbound before SYN-ACK".into())
+            }
+        }
+        Some((TcpState::SynReceived, Initiator::Vpn)) => {
+            if rst {
+                Ok(None)
+            } else if ack && !syn {
+                Ok(Some((TcpState::Established, Initiator::Vpn)))
+            } else if syn && ack {
+                Ok(Some((TcpState::SynReceived, Initiator::Vpn))) // SYN-ACK retransmit
+            } else {
+                Err("tcp inbound before final ACK".into())
+            }
+        }
+        Some((TcpState::SynAckSent, Initiator::Peer)) => {
+            if rst {
+                Ok(None)
+            } else if ack && !syn {
+                Ok(Some((TcpState::Established, Initiator::Peer)))
+            } else {
+                Err("tcp inbound before final ACK".into())
             }
         }
         Some((TcpState::SynSent, Initiator::Peer)) => {
@@ -513,6 +557,9 @@ impl VxlanUplink {
         let now = tokio::time::Instant::now();
         flows.retain(|_, v| v.expires > now);
         if let Some(existing) = flows.get_mut(&key) {
+            if existing.sid != entry.sid {
+                return Err("vxlan flow owned by another session".into());
+            }
             *existing = entry;
             return Ok(false);
         }
@@ -578,7 +625,7 @@ impl VxlanUplink {
                 // (sid + expiry); never mint a new one (Q3c).
                 let has = flows
                     .get(&key)
-                    .map(|e| e.sid == sid && e.expires > now)
+                    .map(|e| e.sid == sid && e.expires > now && e.icmp_ini == Some(Initiator::Peer))
                     .unwrap_or(false);
                 if has {
                     (None, false)
@@ -586,6 +633,15 @@ impl VxlanUplink {
                     return Err("icmp echo reply without flow".into());
                 }
             } else {
+                // A fresh outbound Echo Request must not collide with a
+                // peer-initiated entry for the same tuple (R1b).
+                if matches!(key, FlowKey::IcmpEcho { .. }) && !is_reply {
+                    if let Some(e) = flows.get(&key) {
+                        if e.icmp_ini == Some(Initiator::Peer) {
+                            return Err("icmp echo direction collision".into());
+                        }
+                    }
+                }
                 (None, false)
             };
             if remove_after {
@@ -599,6 +655,11 @@ impl VxlanUplink {
                         sid,
                         expires: now + Self::flow_ttl(&key, new_tcp),
                         tcp: new_tcp,
+                        icmp_ini: if matches!(key, FlowKey::IcmpEcho { .. }) && !is_reply {
+                            Some(Initiator::Vpn)
+                        } else {
+                            None
+                        },
                     },
                 )?;
                 (new_tcp, false, created)
@@ -729,7 +790,8 @@ impl VxlanUplink {
                 // gateway MAC plus a route-member sender IP (Q4).
                 let sender_ip = Ipv4Addr::from(req.sender_ip);
                 let from_gateway = req.sender_mac == self.cfg.gateway_mac
-                    && self.cfg.routes.iter().any(|r| in_cidr(sender_ip, *r));
+                    && (sender_ip == self.cfg.gateway_ip
+                        || self.cfg.routes.iter().any(|r| in_cidr(sender_ip, *r)));
                 // Any target MAC is accepted: a normal ARP Request has an
                 // unresolved (often zero) target MAC. Sender identity and
                 // target IP remain strict (Q4).
@@ -786,6 +848,11 @@ impl VxlanUplink {
             return;
         }
         let payload = &payload[..total_len];
+        // TTL expiry is rejected before any flow state is touched (R1c).
+        if ip.hop_limit() <= 1 {
+            tracing::debug!("vxlan drop: ttl");
+            return;
+        }
         if ip.more_frags() || ip.frag_offset() != 0 {
             tracing::debug!("vxlan drop: fragment");
             return; // no reassembly (Phase 10b)
@@ -827,9 +894,12 @@ impl VxlanUplink {
         let outbound_key = key_in.reversed();
         let mut remove_flow = false;
         let mut created_new_flow = false;
+        let mut prev_entry: Option<FlowEntry> = None;
         {
             let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
             let now = tokio::time::Instant::now();
+            flows.retain(|_, v| v.expires > now);
+            prev_entry = flows.get(&outbound_key).cloned();
             let existing = flows.get(&outbound_key).and_then(|e| {
                 if e.expires > now && e.sid == dst_sid {
                     e.tcp
@@ -838,8 +908,9 @@ impl VxlanUplink {
                 }
             });
             let is_tcp = matches!(outbound_key, FlowKey::Tcp { .. });
-            let is_icmp_new =
-                matches!(outbound_key, FlowKey::IcmpEcho { .. }) && !is_reply && existing.is_none();
+            let is_icmp_new = matches!(outbound_key, FlowKey::IcmpEcho { .. })
+                && !is_reply
+                && !flows.contains_key(&outbound_key);
             let is_icmp_reply = matches!(outbound_key, FlowKey::IcmpEcho { .. }) && is_reply;
             if is_tcp {
                 match tcp_inbound(existing, syn, ack, fin, rst) {
@@ -862,6 +933,7 @@ impl VxlanUplink {
                                         sid: dst_sid,
                                         expires: now + Self::flow_ttl(&outbound_key, Some(state)),
                                         tcp: Some(state),
+                                        icmp_ini: None,
                                     },
                                 );
                                 match created {
@@ -884,10 +956,13 @@ impl VxlanUplink {
                     }
                 }
             } else if is_icmp_reply {
-                // Echo Reply: only against an existing VPN-initiated flow.
+                // Echo Reply: only against an existing VPN-initiated flow
+                // (initiator recorded at creation; R1b).
                 let has_flow = flows
                     .get(&outbound_key)
-                    .map(|e| e.sid == dst_sid && e.expires > now)
+                    .map(|e| {
+                        e.sid == dst_sid && e.expires > now && e.icmp_ini == Some(Initiator::Vpn)
+                    })
                     .unwrap_or(false);
                 if !has_flow {
                     return;
@@ -908,6 +983,7 @@ impl VxlanUplink {
                         sid: dst_sid,
                         expires: now + Self::flow_ttl(&outbound_key, None),
                         tcp: None,
+                        icmp_ini: Some(Initiator::Peer),
                     },
                 ) {
                     Ok(c) => created_new_flow = c,
@@ -933,6 +1009,7 @@ impl VxlanUplink {
                             sid: dst_sid,
                             expires: now + Self::flow_ttl(&outbound_key, None),
                             tcp: None,
+                            icmp_ini: None,
                         },
                     ) {
                         Ok(c) => created_new_flow = c,
@@ -965,6 +1042,12 @@ impl VxlanUplink {
         if delivered.is_err() && created_new_flow {
             let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
             flows.remove(&outbound_key);
+        }
+        if delivered.is_err() {
+            if let Some(prev) = prev_entry {
+                let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+                flows.insert(outbound_key, prev);
+            }
         }
         if delivered.is_ok() && remove_flow {
             let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
@@ -1038,16 +1121,19 @@ mod tests {
     fn tcp_state_transitions() {
         use super::Initiator::*;
         use super::TcpState::*;
-        // VPN-initiated: SYN -> (inbound SYN-ACK) Established -> FIN -> Closing.
+        // VPN-initiated: SYN -> (inbound SYN-ACK) SynReceived -> (outbound
+        // final ACK) Established -> FIN -> Closing.
         let s = tcp_outbound(None, true, false, false, false).unwrap();
         assert_eq!(s, Some((SynSent, Vpn)));
         assert!(tcp_outbound(None, false, true, false, false).is_err()); // ACK w/o SYN
         assert!(tcp_outbound(None, false, false, false, false).is_err());
+        let s = tcp_inbound(s, true, true, false, false).unwrap();
+        assert_eq!(s, Some((SynReceived, Vpn)));
+        assert!(tcp_inbound(s, false, true, false, false).is_err()); // data before final ACK
         assert_eq!(
-            tcp_inbound(s, true, true, false, false).unwrap(),
+            tcp_outbound(s, false, true, false, false).unwrap(),
             Some((Established, Vpn))
         );
-        assert!(tcp_inbound(s, false, true, false, false).is_err()); // data before SYN-ACK
         assert_eq!(
             tcp_outbound(Some((Established, Vpn)), false, true, true, false).unwrap(),
             Some((Closing, Vpn))
@@ -1062,8 +1148,11 @@ mod tests {
         assert!(tcp_inbound(None, true, true, false, false).is_err()); // SYN-ACK unsolicited
                                                                        // A bare ACK does not answer a peer SYN; only SYN-ACK progresses.
         assert!(tcp_outbound(p, false, true, false, false).is_err());
+        let p = tcp_outbound(p, true, true, false, false).unwrap();
+        assert_eq!(p, Some((SynAckSent, Peer)));
+        // Peer's final ACK (possibly with data) completes the handshake.
         assert_eq!(
-            tcp_outbound(p, true, true, false, false).unwrap(),
+            tcp_inbound(p, false, true, false, false).unwrap(),
             Some((Established, Peer))
         );
         assert!(tcp_outbound(None, true, true, false, false).is_err());
