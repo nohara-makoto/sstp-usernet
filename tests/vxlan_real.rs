@@ -100,6 +100,52 @@ async fn real_kernel_vxlan_udp_and_tcp() {
     let u = netstack_smoltcp::smoltcp::wire::UdpPacket::new_checked(rip.payload()).unwrap();
     assert_eq!(u.payload(), b"real-udp-ping");
 
+    // ICMP Echo via the kernel VTEP (kernel stack answers for 10.20.0.5).
+    {
+        use netstack_smoltcp::smoltcp::wire::{
+            Icmpv4Message, Icmpv4Packet, IpProtocol, Ipv4Packet,
+        };
+        let payload = b"real-icmp";
+        let mut pkt = vec![0u8; 20 + 8 + payload.len()];
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut pkt);
+            ip.set_version(4);
+            ip.set_header_len(20);
+            ip.set_total_len(pkt.len() as u16);
+            ip.set_next_header(IpProtocol::Icmp);
+            ip.set_src_addr(ip_a);
+            ip.set_dst_addr(lan_ip);
+            ip.set_hop_limit(64);
+            ip.clear_flags();
+            ip.set_dont_frag(true);
+        }
+        {
+            let mut ic = Icmpv4Packet::new_unchecked(&mut pkt[20..]);
+            ic.set_msg_type(Icmpv4Message::EchoRequest);
+            ic.set_msg_code(0);
+            ic.set_checksum(0);
+            ic.set_echo_ident(0x1234);
+            ic.set_echo_seq_no(7);
+            ic.data_mut().copy_from_slice(payload);
+            ic.fill_checksum();
+        }
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut pkt);
+            ip.fill_checksum();
+        }
+        send_data(&mut tls, &ppp(0x0021, &pkt)).await;
+        let (_p, r) = try_read_ppp(&mut tls, 8)
+            .await
+            .expect("ICMP Echo Reply via kernel VXLAN");
+        let rip = Ipv4Packet::new_checked(&r).unwrap();
+        let ic = Icmpv4Packet::new_checked(rip.payload()).unwrap();
+        assert_eq!(ic.msg_type(), Icmpv4Message::EchoReply);
+        assert_eq!(ic.echo_ident(), 0x1234);
+        assert_eq!(ic.echo_seq_no(), 7);
+        assert_eq!(ic.data(), payload);
+        assert_eq!(rip.src_addr(), lan_ip);
+    }
+
     // TCP: route a SYN through the tunnel using the common scripted
     // external-TCP helper against the LAN echo address.
     let isn =
