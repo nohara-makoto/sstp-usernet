@@ -358,7 +358,7 @@ async fn measure_tcp_bulk_piggyback() {
                         let pl = h.payload().len();
                         batch_recv += pl;
                         recv += pl;
-                        server_seq = h.seq_number().0 as u32 + pl as u32;
+                        server_seq = (h.seq_number().0 as u32).wrapping_add(pl as u32);
                     }
                 }
             }
