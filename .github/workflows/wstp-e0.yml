@@ -1,0 +1,56 @@
+name: WSTP E0 (experimental)
+on:
+  push:
+    branches: [experimental/wstp]
+    paths: ['wstp/**', '.github/workflows/wstp-e0.yml', 'docs/wstp-e0/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  wstp-e0:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: wstp
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --locked --all-targets --features engineio-client -- -D warnings
+      - name: unit + integration tests (RPK, adapter, Engine.IO ws/polling)
+        run: cargo test --locked --features engineio-client
+      - name: musl release build + static check
+        run: |
+          cargo build --locked --release --target x86_64-unknown-linux-musl --features engineio-client --bin wstp-e0
+          BIN=target/x86_64-unknown-linux-musl/release/wstp-e0
+          file "$BIN"
+          if readelf -d "$BIN" | grep -q NEEDED; then echo "DT_NEEDED present"; exit 1; fi
+          sha256sum "$BIN"
+      - name: musl binary E2E (ws + polling + wrong pin)
+        run: |
+          BIN=$PWD/target/x86_64-unknown-linux-musl/release/wstp-e0
+          TMP=$(mktemp -d); cd "$TMP"
+          "$BIN" genkey --out server >/dev/null
+          "$BIN" genkey --out client >/dev/null
+          for T in ws polling; do
+            "$BIN" serve --listen 127.0.0.1:18081 --transport $T --key server --peer-spki client.spki.der >serve-$T.log 2>&1 &
+            SRV=$!
+            sleep 1
+            timeout 20 "$BIN" connect --url http://127.0.0.1:18081 --transport $T --key client --peer-spki server.spki.der
+            kill $SRV 2>/dev/null || true
+            wait $SRV 2>/dev/null || true
+          done
+          "$BIN" serve --listen 127.0.0.1:18082 --transport ws --key server --peer-spki server.spki.der >serve-neg.log 2>&1 &
+          SRV=$!
+          sleep 1
+          if timeout 20 "$BIN" connect --url http://127.0.0.1:18082 --transport ws --key client --peer-spki server.spki.der; then
+            echo "ERROR: wrong client pin unexpectedly succeeded"; exit 1
+          fi
+          kill $SRV 2>/dev/null || true
+          grep -q UnknownIssuer serve-neg.log && echo "negative pin rejection confirmed"

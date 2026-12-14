@@ -1,0 +1,15 @@
+#![forbid(unsafe_code)]
+//! WSTP experimental E0: inner TLS 1.3 Raw Public Key (RFC 7250) mutual
+//! authentication over an ordered byte-stream adapter, evaluated over
+//! Engine.IO v4 (WebSocket and HTTP long polling) transports.
+//!
+//! This crate is independent of the SSTP product: it does not share its
+//! configuration, authentication, or crypto-binding paths.
+
+pub mod adapter;
+pub mod engine_server;
+pub mod keys;
+pub mod rpk;
+
+#[cfg(feature = "engineio-client")]
+pub mod engine_client;

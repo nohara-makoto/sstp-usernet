@@ -1,0 +1,146 @@
+#![forbid(unsafe_code)]
+//! WSTP E0 PoC binary: genkey / serve / connect.
+//! Inner TLS 1.3 RPK over Engine.IO v4 (WebSocket or Polling).
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+use wstp_experimental::keys::{generate_identity, identity_from_der, IdentityKey};
+use wstp_experimental::rpk::{client_config, server_config, server_name};
+
+fn arg(args: &[String], name: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+}
+
+fn load_identity(prefix: &str) -> IdentityKey {
+    let pkcs8 = std::fs::read(format!("{prefix}.pkcs8.der")).expect("read pkcs8");
+    let spki = std::fs::read(format!("{prefix}.spki.der")).expect("read spki");
+    identity_from_der(pkcs8, spki)
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("");
+    match cmd {
+        "genkey" => {
+            let out = arg(&args, "--out").expect("--out PREFIX");
+            let id = generate_identity().expect("genkey");
+            std::fs::write(format!("{out}.pkcs8.der"), &id.pkcs8_der).unwrap();
+            std::fs::write(format!("{out}.spki.der"), &id.spki_der).unwrap();
+            println!(
+                "wrote {out}.pkcs8.der {out}.spki.der spki_len={}",
+                id.spki_der.len()
+            );
+        }
+        "serve" => serve(&args).await,
+        "connect" => connect(&args).await,
+        _ => {
+            eprintln!("usage: wstp-e0 genkey --out PREFIX | serve --listen ADDR --transport ws|polling|both --key PREFIX --peer-spki FILE | connect --url URL --transport ws|polling --key PREFIX --peer-spki FILE");
+            std::process::exit(2);
+        }
+    }
+}
+
+async fn serve(args: &[String]) {
+    let listen = arg(args, "--listen").expect("--listen");
+    let transport = arg(args, "--transport").unwrap_or_else(|| "both".into());
+    let key_prefix = arg(args, "--key").expect("--key");
+    let peer_spki = std::fs::read(arg(args, "--peer-spki").expect("--peer-spki")).unwrap();
+    let identity = load_identity(&key_prefix);
+    let scfg = server_config(&identity, &peer_spki).expect("server config");
+    let acceptor = TlsAcceptor::from(scfg);
+    let on_stream = Arc::new(move |stream: wstp_experimental::adapter::PipeStream| {
+        let acceptor = acceptor.clone();
+        tokio::spawn(async move {
+            match acceptor.accept(stream).await {
+                Ok(mut tls) => {
+                    eprintln!(
+                        "wstp-e0 serve: inner TLS established {:?}",
+                        tls.get_ref().1.protocol_version()
+                    );
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match tls.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if tls.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                                let _ = tls.flush().await;
+                            }
+                        }
+                    }
+                }
+                Err(e) => eprintln!("wstp-e0 serve: inner TLS rejected: {e}"),
+            }
+        });
+    }) as wstp_experimental::engine_server::StreamHandler;
+    let handler = Arc::new(wstp_experimental::engine_server::WstpHandler::new(
+        on_stream,
+    ));
+    let transports = match transport.as_str() {
+        "ws" | "websocket" => vec![engineioxide::TransportType::Websocket],
+        "polling" => vec![engineioxide::TransportType::Polling],
+        _ => vec![
+            engineioxide::TransportType::Polling,
+            engineioxide::TransportType::Websocket,
+        ],
+    };
+    let app = wstp_experimental::engine_server::router(handler, transports, 128);
+    let listener = tokio::net::TcpListener::bind(&listen).await.expect("bind");
+    eprintln!("wstp-e0 serve: listening on {listen} transport={transport}");
+    axum::serve(listener, app).await.expect("serve");
+}
+
+#[cfg(feature = "engineio-client")]
+async fn connect(args: &[String]) {
+    use wstp_experimental::engine_client::{connect_default, ClientTransport};
+    let url = arg(args, "--url").expect("--url");
+    let transport_s = arg(args, "--transport").unwrap_or_else(|| "ws".into());
+    let transport = if transport_s == "polling" {
+        ClientTransport::Polling
+    } else {
+        ClientTransport::WebSocket
+    };
+    let key_prefix = arg(args, "--key").expect("--key");
+    let peer_spki = std::fs::read(arg(args, "--peer-spki").expect("--peer-spki")).unwrap();
+    let identity = load_identity(&key_prefix);
+    let ccfg = client_config(&identity, &peer_spki).expect("client config");
+    let out_file: Option<PathBuf> = arg(args, "--out-file").map(PathBuf::from);
+    let (_client, stream) = connect_default(&url, transport)
+        .await
+        .expect("engine.io connect");
+    let connector = TlsConnector::from(ccfg);
+    let mut tls = connector
+        .connect(server_name(), stream)
+        .await
+        .expect("inner TLS connect");
+    eprintln!(
+        "wstp-e0 connect: inner TLS established {:?}",
+        tls.get_ref().1.protocol_version()
+    );
+    let payload: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+    tls.write_all(&payload).await.expect("write");
+    tls.flush().await.expect("flush");
+    let mut got = vec![0u8; payload.len()];
+    if let Err(e) = tls.read_exact(&mut got).await {
+        eprintln!("wstp-e0 connect: echo read failed (peer rejected?): {e}");
+        std::process::exit(1);
+    }
+    assert_eq!(got, payload, "echo mismatch");
+    if let Some(p) = out_file {
+        std::fs::write(p, &got).unwrap();
+    }
+    println!(
+        "WSTP_E0_CONNECT_OK transport={transport_s} bytes={}",
+        got.len()
+    );
+}
+
+#[cfg(not(feature = "engineio-client"))]
+async fn connect(_args: &[String]) {
+    eprintln!("connect requires --features engineio-client");
+    std::process::exit(2);
+}
