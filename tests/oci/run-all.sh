@@ -15,7 +15,7 @@ echo "INFO: git_commit=$(git -C "$HERE/../.." rev-parse HEAD 2>/dev/null || echo
 
 OVERALL_FAIL=0
 OVERALL_BLOCKED=0
-for phase in preflight build-image smoke-test network-test integration-test icmp-test; do
+for phase in preflight build-image smoke-test network-test integration-test icmp-test throughput-test tls-reload-test pap-test sasl-test vxlan-test; do
     echo "===== $phase ====="
     set +e
     timeout 3600 bash "$HERE/$phase.sh" >"$RESULTS/$phase.log" 2>&1

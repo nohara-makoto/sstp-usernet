@@ -25,6 +25,9 @@ bash tests/oci/integration-test.sh   # Phase E: SSTP through the container
 bash tests/oci/icmp-test.sh          # Phase F: pasta/slirp x allow/deny x modes
 bash tests/oci/tls-reload-test.sh    # Phase G: external PEM replace -> reload (T31 equiv.)
 bash tests/oci/throughput-test.sh    # Phase H: release piggyback TCP throughput via container
+bash tests/oci/pap-test.sh           # Phase I: PAP/Argon2id E2E in scratch container
+bash tests/oci/sasl-test.sh          # Phase J: real saslauthd sidecar E2E (shared mux socket)
+bash tests/oci/vxlan-test.sh         # Phase K: VXLAN to kernel VTEP peer container
 ```
 
 Environment knobs: `SSTP_BIN` (binary path), `SSTP_BUILD=1` (rebuild the
@@ -80,6 +83,9 @@ run in this environment — never a silent pass). Exit codes: `0` all pass,
 | `icmp-test.sh` | Phase F matrix (OCI-ICMP-01..04 x auto/enabled/disabled) |
 | `tls-reload-test.sh` | Phase G: T31 container-equivalent external PEM replacement + hot reload |
 | `throughput-test.sh` | Phase H: TCP throughput via container (echo co-located in named network) |
+| `pap-test.sh` | Phase I: PAP/Argon2id auth + IPCP + internal ping + external UDP in scratch container |
+| `sasl-test.sh` | Phase J: real saslauthd sidecar E2E (local_allowlist fixed-IP + backend_authorized dynamic) |
+| `vxlan-test.sh` | Phase K: VXLAN to kernel VTEP peer container (UDP/TCP/ICMP) |
 | `run-all.sh` | sequential driver, per-phase logs + overall exit code |
 
 See `docs/oci-test-environment.md` (environment/topology) and

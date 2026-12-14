@@ -140,7 +140,6 @@ jobs:
             cargo test --locked --test saslauthd_real -- --nocapture
       - name: Daemon down fails closed
         if: steps.saslsetup.outputs.available == 'true' 
-        continue-on-error: true
         run: |
           sudo pkill saslauthd || true
           sleep 1
@@ -148,7 +147,6 @@ jobs:
             cargo test --locked --test saslauthd_real -- --nocapture
       - name: Restart and roundtrip again
         if: steps.saslsetup.outputs.available == 'true' 
-        continue-on-error: true
         run: |
           sudo saslauthd -a pam
           sleep 2
