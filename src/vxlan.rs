@@ -323,6 +323,8 @@ fn tcp_outbound(
                 Ok(Some((TcpState::Closing, ini)))
             }
         }
+        // Unreachable combinations (state/initiator mismatch by construction).
+        Some(_) => Err("tcp state/initiator mismatch".into()),
     }
 }
 
@@ -395,6 +397,7 @@ fn tcp_inbound(
                 Ok(Some((TcpState::Closing, ini)))
             }
         }
+        Some(_) => Err("tcp state/initiator mismatch".into()),
     }
 }
 
@@ -894,7 +897,7 @@ impl VxlanUplink {
         let outbound_key = key_in.reversed();
         let mut remove_flow = false;
         let mut created_new_flow = false;
-        let mut prev_entry: Option<FlowEntry> = None;
+        let mut prev_entry: Option<FlowEntry>;
         {
             let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
             let now = tokio::time::Instant::now();
