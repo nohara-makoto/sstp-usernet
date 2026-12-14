@@ -105,7 +105,7 @@ impl ServerCertVerifier for PinnedServerVerifier {
 
 #[derive(Debug)]
 struct PinnedClientVerifier {
-    spki: Vec<u8>,
+    spkis: Vec<Vec<u8>>,
     provider: Arc<CryptoProvider>,
 }
 
@@ -116,7 +116,12 @@ impl ClientCertVerifier for PinnedClientVerifier {
         intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<rustls::server::danger::ClientCertVerified, Error> {
-        if end_entity.as_ref() == self.spki.as_slice() && intermediates.is_empty() {
+        if self
+            .spkis
+            .iter()
+            .any(|k| k.as_slice() == end_entity.as_ref())
+            && intermediates.is_empty()
+        {
             Ok(rustls::server::danger::ClientCertVerified::assertion())
         } else {
             Err(unknown_issuer())
@@ -179,9 +184,18 @@ pub fn server_config(
     identity: &IdentityKey,
     pinned_client_spki: &[u8],
 ) -> Result<Arc<ServerConfig>, String> {
+    server_config_multi(identity, &[pinned_client_spki.to_vec()])
+}
+
+/// Like `server_config`, but any of the given client SPKIs is accepted
+/// (E2 multi-key users; per-user authorization happens above TLS).
+pub fn server_config_multi(
+    identity: &IdentityKey,
+    pinned_client_spkis: &[Vec<u8>],
+) -> Result<Arc<ServerConfig>, String> {
     let prov = provider();
     let verifier: Arc<dyn ClientCertVerifier> = Arc::new(PinnedClientVerifier {
-        spki: pinned_client_spki.to_vec(),
+        spkis: pinned_client_spkis.to_vec(),
         provider: prov.clone(),
     });
     let mut config = ServerConfig::builder_with_provider(prov.clone())

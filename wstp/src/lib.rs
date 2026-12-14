@@ -12,6 +12,7 @@ pub mod keys;
 pub mod relay;
 pub mod rpk;
 pub mod socks5;
+pub mod users;
 
 #[cfg(feature = "engineio-client")]
 pub mod engine_client;
