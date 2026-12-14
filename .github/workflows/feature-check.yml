@@ -111,8 +111,8 @@ jobs:
           sudo add-apt-repository -y universe || true
           sudo sed -i 's/^Components:.*/& universe/' /etc/apt/sources.list.d/ubuntu.sources || true
           sudo apt-get update
-          apt-cache policy saslauthd || true
-          if ! sudo apt-get install -y saslauthd; then
+          apt-cache policy sasl2-bin || true
+          if ! sudo apt-get install -y sasl2-bin; then
             echo "BLOCKED(optional): saslauthd package unavailable on this runner image" >> "$GITHUB_STEP_SUMMARY"
             echo "available=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -120,7 +120,8 @@ jobs:
           echo "available=true" >> "$GITHUB_OUTPUT"
           sudo useradd -m sasltest || true
           echo 'sasltest:TestPass123' | sudo chpasswd
-          printf 'auth required pam_unix.so\naccount required pam_unix.so\n' | sudo tee /etc/pam.d/saslauthd
+          printf 'auth required pam_unix.so\naccount required pam_unix.so\n' | sudo tee /etc/pam.d/sstp
+          command -v saslauthd testsaslauthd || ls /usr/sbin/saslauthd* /usr/bin/testsaslauthd* 2>/dev/null || true
           printf 'mech: pam\n' | sudo tee /etc/saslauthd.conf
           sudo saslauthd -a pam
           sleep 2
