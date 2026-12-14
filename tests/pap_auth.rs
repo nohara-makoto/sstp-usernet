@@ -5,6 +5,8 @@
 //! A wrong-password attempt is Naked first, then the correct credentials
 //! succeed on a new Identifier (no mode fallback anywhere).
 
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -245,4 +247,223 @@ async fn full_pap_auth_to_ipcp() {
     let r = tokio::time::timeout(Duration::from_millis(300), tls.read(&mut t)).await;
     assert!(r.is_err(), "server closed an established PAP session");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// External-server PAP E2E (T43): env-gated like oci_client. When
+/// SSTP_PAP_ADDR is unset this prints BLOCKED(optional) and passes.
+/// Drives TLS -> SSTP -> LCP(PAP) -> PAP -> zero-HLAK Crypto Binding ->
+/// IPCP against a separately running server (e.g. the scratch OCI rig),
+/// then checks internal ping and (if configured) external UDP echo.
+#[tokio::test]
+async fn pap_external_env() {
+    let Ok(addr_raw) = std::env::var("SSTP_PAP_ADDR") else {
+        println!("BLOCKED(optional): SSTP_PAP_ADDR unset");
+        return;
+    };
+    let addr: std::net::SocketAddr = addr_raw.parse().expect("SSTP_PAP_ADDR host:port");
+    let ca_path = std::env::var("SSTP_PAP_CA").expect("SSTP_PAP_CA required");
+    let cert_path = std::env::var("SSTP_PAP_CERT").expect("SSTP_PAP_CERT required");
+    let user = std::env::var("SSTP_PAP_USER").unwrap_or_else(|_| "alice".into());
+    let pass = std::env::var("SSTP_PAP_PASS").unwrap_or_else(|_| "clientPass".into());
+
+    let ca = std::fs::read(&ca_path).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from(ca)).unwrap();
+    let ccfg = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut tls = TlsConnector::from(Arc::new(ccfg))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let leaf =
+        <rustls::pki_types::CertificateDer as rustls::pki_types::pem::PemObject>::pem_file_iter(
+            &cert_path,
+        )
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .as_ref()
+        .to_vec();
+
+    let head = b"SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1\r\nHost: localhost\r\nContent-Length: 18446744073709551615\r\n\r\n";
+    tls.write_all(head).await.unwrap();
+    tls.flush().await.unwrap();
+    let mut hbuf = Vec::new();
+    loop {
+        if hbuf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        let mut t = [0u8; 1024];
+        let r = tls.read(&mut t).await.unwrap();
+        hbuf.extend_from_slice(&t[..r]);
+    }
+    assert!(String::from_utf8_lossy(&hbuf).starts_with("HTTP/1.1 200"));
+    let req = build_control(
+        MessageType::CallConnectRequest,
+        &[Attribute {
+            id: sstp_usernet::sstp::ATTR_ENCAPSULATED_PROTOCOL_ID,
+            value: sstp_usernet::sstp::ENCAPSULATED_PROTOCOL_PPP
+                .to_be_bytes()
+                .to_vec(),
+        }],
+    )
+    .unwrap();
+    tls.write_all(&req).await.unwrap();
+    tls.flush().await.unwrap();
+    let ack = read_ctrl(&mut tls).await;
+    let nonce: [u8; 32] = ack.attributes[0].value[4..36].try_into().unwrap();
+
+    // LCP (server must offer PAP).
+    let (_p1, lcp1_data) = read_ppp(&mut tls).await;
+    let lcp1 = p::parse_lcp(&lcp1_data).unwrap();
+    assert!(
+        lcp1.data.windows(2).any(|w| w == [0xC0, 0x23]),
+        "PAP offered"
+    );
+    let mut lcp_req = p::PROTO_LCP.to_be_bytes().to_vec();
+    lcp_req.extend_from_slice(&p::build_lcp(p::LcpCode::ConfigureRequest as u8, 9, &[]).unwrap());
+    send_data(&mut tls, &lcp_req).await;
+    let (_p2, lcp_ack_data) = read_ppp(&mut tls).await;
+    let lcp_ack = p::parse_lcp(&lcp_ack_data).unwrap();
+    assert_eq!(lcp_ack.code, p::LcpCode::ConfigureAck as u8);
+    let mut lcp_ackb = p::PROTO_LCP.to_be_bytes().to_vec();
+    lcp_ackb.extend_from_slice(
+        &p::build_lcp(p::LcpCode::ConfigureAck as u8, lcp1.id, &lcp1.data).unwrap(),
+    );
+    send_data(&mut tls, &lcp_ackb).await;
+
+    // PAP wrong then correct (new identifiers).
+    send_data(&mut tls, &pap_frame(5, &user, "wrongPass")).await;
+    let (proto, pay) = read_ppp(&mut tls).await;
+    assert_eq!(proto, p::PROTO_PAP);
+    assert!(matches!(
+        p::parse_pap(&pay).unwrap(),
+        p::PapMessage::Nak { id: 5 }
+    ));
+    send_data(&mut tls, &pap_frame(6, &user, &pass)).await;
+    let (proto, pay) = read_ppp(&mut tls).await;
+    assert_eq!(proto, p::PROTO_PAP);
+    assert!(matches!(
+        p::parse_pap(&pay).unwrap(),
+        p::PapMessage::Ack { id: 6 }
+    ));
+
+    // Crypto Binding with zero HLAK.
+    let hlak = [0u8; 32];
+    let cert_hash = sstp_usernet::tls::sha256(&leaf);
+    let mut cbval = Vec::new();
+    cbval.extend_from_slice(&2u32.to_be_bytes());
+    cbval.extend_from_slice(&nonce);
+    cbval.extend_from_slice(&cert_hash);
+    cbval.extend_from_slice(&[0u8; 32]);
+    let attrs = vec![Attribute {
+        id: sstp_usernet::sstp::ATTR_CRYPTO_BINDING,
+        value: cbval,
+    }];
+    let mut cc = build_control(MessageType::CallConnected, &attrs).unwrap();
+    let cmk = cmk_sha256(&hlak);
+    let mac = compound_mac_sha256(&cmk, &cc);
+    cc[80..112].copy_from_slice(&mac);
+    tls.write_all(&cc).await.unwrap();
+    tls.flush().await.unwrap();
+
+    // IPCP.
+    let (ip1, ip1d) = read_ppp(&mut tls).await;
+    assert_eq!(ip1, p::PROTO_IPCP);
+    let ipcp1 = p::parse_ipcp_configure(&ip1d).unwrap();
+    let mut ip_ack = p::PROTO_IPCP.to_be_bytes().to_vec();
+    ip_ack.extend_from_slice(&p::build_ipcp_ack(ipcp1.id, &ipcp1.options).unwrap());
+    send_data(&mut tls, &ip_ack).await;
+    // Our IP address option: extract from server's IPCP Nak/Ack flow by
+    // requesting 0.0.0.0 and adopting the Nak'd address (RFC 1332).
+    let our = vec![(p::IPCP_OPT_IP_ADDRESS, vec![0, 0, 0, 0])];
+    let mut ip_req = p::PROTO_IPCP.to_be_bytes().to_vec();
+    ip_req.extend_from_slice(&p::build_ipcp_request(7, &our).unwrap());
+    send_data(&mut tls, &ip_req).await;
+    let mut assigned = std::net::Ipv4Addr::new(10, 100, 0, 100);
+    for _ in 0..8 {
+        let (ip2, ip2d) = read_ppp(&mut tls).await;
+        assert_eq!(ip2, p::PROTO_IPCP);
+        let c = p::parse_ipcp_configure(&ip2d).unwrap();
+        if c.code == p::IPCP_ACK {
+            for (t, v) in &c.options {
+                if *t == p::IPCP_OPT_IP_ADDRESS && v.len() == 4 {
+                    assigned = std::net::Ipv4Addr::new(v[0], v[1], v[2], v[3]);
+                }
+            }
+            break;
+        }
+        // Nak: adopt offered address and re-request.
+        let mut nak_ip = assigned;
+        for (t, v) in &c.options {
+            if *t == p::IPCP_OPT_IP_ADDRESS && v.len() == 4 {
+                nak_ip = std::net::Ipv4Addr::new(v[0], v[1], v[2], v[3]);
+            }
+        }
+        let our2 = vec![(p::IPCP_OPT_IP_ADDRESS, nak_ip.octets().to_vec())];
+        let mut req2 = p::PROTO_IPCP.to_be_bytes().to_vec();
+        req2.extend_from_slice(&p::build_ipcp_request(8, &our2).unwrap());
+        send_data(&mut tls, &req2).await;
+        assigned = nak_ip;
+    }
+    println!("PAP_EXTERNAL assigned={assigned}");
+
+    // Internal ping to the virtual router (10.100.0.1).
+    {
+        use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet};
+        let mut pkt = vec![0u8; 20 + 8 + 8];
+        let total_len = pkt.len() as u16;
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut pkt);
+            ip.set_version(4);
+            ip.set_header_len(20);
+            ip.set_total_len(total_len);
+            ip.set_next_header(IpProtocol::Icmp);
+            ip.set_src_addr(assigned);
+            ip.set_dst_addr(std::net::Ipv4Addr::new(10, 100, 0, 1));
+            ip.set_hop_limit(64);
+            ip.clear_flags();
+            ip.set_dont_frag(true);
+        }
+        {
+            use netstack_smoltcp::smoltcp::wire::Icmpv4Packet;
+            let mut ic = Icmpv4Packet::new_unchecked(&mut pkt[20..]);
+            ic.set_msg_type(netstack_smoltcp::smoltcp::wire::Icmpv4Message::EchoRequest);
+            ic.set_msg_code(0);
+            ic.set_checksum(0);
+            ic.set_echo_ident(0x4242);
+            ic.set_echo_seq_no(3);
+            ic.data_mut().copy_from_slice(b"pap-ping");
+            ic.fill_checksum();
+        }
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut pkt);
+            ip.fill_checksum();
+        }
+        send_data(&mut tls, &common::ppp(0x0021, &pkt)).await;
+        let (_p, r) = read_ppp(&mut tls).await;
+        let rip = netstack_smoltcp::smoltcp::wire::Ipv4Packet::new_checked(&r).unwrap();
+        assert_eq!(rip.src_addr(), std::net::Ipv4Addr::new(10, 100, 0, 1));
+    }
+
+    // Optional external UDP echo through the product NAT.
+    if let Ok(ext) = std::env::var("SSTP_PAP_EXT_IP") {
+        let ext_ip: std::net::Ipv4Addr = ext.parse().expect("ext ip");
+        let ext_port: u16 = std::env::var("SSTP_PAP_EXT_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(9999);
+        let pkt = common::ipv4_udp_ext_sport(assigned, ext_ip, 47201, ext_port, 64, b"pap-ext-udp");
+        send_data(&mut tls, &common::ppp(0x0021, &pkt)).await;
+        let (_p, r) = common::try_read_ppp(&mut tls, 5)
+            .await
+            .expect("external UDP reply via PAP session");
+        let rip = netstack_smoltcp::smoltcp::wire::Ipv4Packet::new_checked(&r).unwrap();
+        let u = netstack_smoltcp::smoltcp::wire::UdpPacket::new_checked(rip.payload()).unwrap();
+        assert_eq!(u.payload(), b"pap-ext-udp");
+    }
+    println!("PAP_EXTERNAL PASS");
 }
