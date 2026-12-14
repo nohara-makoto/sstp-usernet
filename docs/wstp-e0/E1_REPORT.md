@@ -40,6 +40,8 @@ CI run `49348956304`). SSTP product code untouched.
 - Full crate tests with `--features engineio-client`: PASS
   (10 tests: rpk_tcp 3, adapter_rpk 3, engineio_rpk 2, socks5_relay 2).
   clippy `-D warnings` clean.
+- GitHub Actions run `49351958054` (HEAD `0f8c79b`): fmt/clippy/tests,
+  musl build, E0 E2E and the E1 SOCKS5 curl E2E all PASS.
 
 ## Known E1 limitations (not hidden)
 
