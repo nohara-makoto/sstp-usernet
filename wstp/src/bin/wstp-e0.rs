@@ -36,8 +36,9 @@ async fn main() {
         }
         "serve" => serve(&args).await,
         "connect" => connect(&args).await,
+        "socks5" => socks5_cmd(&args).await,
         _ => {
-            eprintln!("usage: wstp-e0 genkey --out PREFIX | serve --listen ADDR --transport ws|polling|both --key PREFIX --peer-spki FILE | connect --url URL --transport ws|polling --key PREFIX --peer-spki FILE");
+            eprintln!("usage: wstp-e0 genkey --out PREFIX | serve --listen ADDR --transport ws|polling|both [--mode echo|relay] [--allow-cidr NET/PREFIX] --key PREFIX --peer-spki FILE | connect --url URL --transport ws|polling --key PREFIX --peer-spki FILE | socks5 --listen 127.0.0.1:1080 --url URL --transport ws|polling --key PREFIX --peer-spki FILE");
             std::process::exit(2);
         }
     }
@@ -142,5 +143,57 @@ async fn connect(args: &[String]) {
 #[cfg(not(feature = "engineio-client"))]
 async fn connect(_args: &[String]) {
     eprintln!("connect requires --features engineio-client");
+    std::process::exit(2);
+}
+
+#[cfg(feature = "engineio-client")]
+async fn socks5_cmd(args: &[String]) {
+    use wstp_experimental::engine_client::{connect_default, ClientTransport};
+    let listen: std::net::SocketAddr = arg(args, "--listen")
+        .expect("--listen")
+        .parse()
+        .expect("listen addr");
+    assert!(
+        listen.ip().is_loopback(),
+        "socks5 listener must be loopback-only"
+    );
+    let url = arg(args, "--url").expect("--url");
+    let transport_s = arg(args, "--transport").unwrap_or_else(|| "ws".into());
+    let transport = if transport_s == "polling" {
+        ClientTransport::Polling
+    } else {
+        ClientTransport::WebSocket
+    };
+    let key_prefix = arg(args, "--key").expect("--key");
+    let peer_spki = std::fs::read(arg(args, "--peer-spki").expect("--peer-spki")).unwrap();
+    let identity = load_identity(&key_prefix);
+    let ccfg = client_config(&identity, &peer_spki).expect("client config");
+    let connector = TlsConnector::from(ccfg);
+    let factory = move || {
+        let url = url.clone();
+        let connector = connector.clone();
+        async move {
+            let (_c, stream) = connect_default(&url, transport)
+                .await
+                .map_err(std::io::Error::other)?;
+            connector
+                .connect(server_name(), stream)
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))
+        }
+    };
+    eprintln!("wstp-e0 socks5: listening on {listen} (loopback only)");
+    let _ = wstp_experimental::socks5::run_socks5(
+        listen,
+        Arc::new(factory),
+        std::time::Duration::from_secs(15),
+    )
+    .await;
+    std::process::exit(1);
+}
+
+#[cfg(not(feature = "engineio-client"))]
+async fn socks5_cmd(_args: &[String]) {
+    eprintln!("socks5 requires --features engineio-client");
     std::process::exit(2);
 }

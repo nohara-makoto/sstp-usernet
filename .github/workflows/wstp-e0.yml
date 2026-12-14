@@ -58,3 +58,21 @@ jobs:
           fi
           kill $SRV 2>/dev/null || true
           grep -q UnknownIssuer serve-neg.log && echo "negative pin rejection confirmed"
+      - name: E1 SOCKS5 relay E2E (ws transport, curl through tunnel)
+        run: |
+          BIN=$PWD/target/x86_64-unknown-linux-musl/release/wstp-e0
+          TMP=$(mktemp -d); cd "$TMP"
+          "$BIN" genkey --out server >/dev/null
+          "$BIN" genkey --out client >/dev/null
+          echo "hello-wstp-e1" > hello.txt
+          python3 -m http.server 18090 --bind 127.0.0.1 >http.log 2>&1 &
+          HTTP=$!
+          "$BIN" serve --listen 127.0.0.1:18081 --transport ws --mode relay --allow-cidr 127.0.0.0/8 --key server --peer-spki client.spki.der >serve-relay.log 2>&1 &
+          SRV=$!
+          "$BIN" socks5 --listen 127.0.0.1:1080 --url http://127.0.0.1:18081 --transport ws --key client --peer-spki server.spki.der >socks5.log 2>&1 &
+          SK=$!
+          sleep 2
+          OUT=$(curl -s --max-time 15 --socks5-hostname 127.0.0.1:1080 http://127.0.0.1:18090/hello.txt)
+          kill $SK $SRV $HTTP 2>/dev/null || true
+          echo "tunneled content: $OUT"
+          test "$OUT" = "hello-wstp-e1"

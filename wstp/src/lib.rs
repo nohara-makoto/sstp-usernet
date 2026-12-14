@@ -9,7 +9,9 @@
 pub mod adapter;
 pub mod engine_server;
 pub mod keys;
+pub mod relay;
 pub mod rpk;
+pub mod socks5;
 
 #[cfg(feature = "engineio-client")]
 pub mod engine_client;
