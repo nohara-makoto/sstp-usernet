@@ -22,7 +22,7 @@ while :; do
   ELAPSED=$((NOW - START))
   [ "$ELAPSED" -ge "$SECONDS_TOTAL" ] && break
   ITER=$((ITER + 1))
-  if ! timeout 600 cargo test --locked --test pap_auth --test saslauthd_mock --test vxlan_integration >> "$LOG" 2>&1; then
+  if ! timeout 600 cargo test --locked --test pap_auth --test saslauthd_mock --test vxlan_integration -- --test-threads=2 >> "$LOG" 2>&1; then
     FAIL=$((FAIL + 1))
     echo "ITER $ITER FAILED" >> "$LOG"
     break

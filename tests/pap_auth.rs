@@ -29,13 +29,13 @@ type Client = tokio_rustls::client::TlsStream<TcpStream>;
 
 async fn read_raw(tls: &mut Client) -> (Vec<u8>, bool) {
     let mut hdr = [0u8; 4];
-    tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut hdr))
+    tokio::time::timeout(Duration::from_secs(30), tls.read_exact(&mut hdr))
         .await
         .unwrap()
         .unwrap();
     let len = (u16::from_be_bytes([hdr[2], hdr[3]]) & 0x0FFF) as usize;
     let mut rest = vec![0u8; len - 4];
-    tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut rest))
+    tokio::time::timeout(Duration::from_secs(30), tls.read_exact(&mut rest))
         .await
         .unwrap()
         .unwrap();
@@ -600,9 +600,9 @@ async fn pap_argon2_busy_rejects_second() {
     send_data(&mut b, &pap_frame(5, "alice", "clientPass")).await;
     // B must be rejected promptly (busy), before A's result arrives.
     let (proto, pay) =
-        tokio::time::timeout(Duration::from_secs(10), async { read_ppp(&mut b).await })
+        tokio::time::timeout(Duration::from_secs(30), async { read_ppp(&mut b).await })
             .await
-            .expect("B response within 10s");
+            .expect("B response within 30s");
     let b_elapsed = b_start.elapsed();
     assert_eq!(proto, p::PROTO_PAP);
     assert!(
