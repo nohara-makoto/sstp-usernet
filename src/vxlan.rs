@@ -1132,7 +1132,8 @@ mod tests {
         assert!(tcp_outbound(None, false, false, false, false).is_err());
         let s = tcp_inbound(s, true, true, false, false).unwrap();
         assert_eq!(s, Some((SynReceived, Vpn)));
-        assert!(tcp_inbound(s, false, true, false, false).is_err()); // data before final ACK
+        // Segment without ACK before the final ACK completes: rejected.
+        assert!(tcp_inbound(s, false, false, false, false).is_err());
         assert_eq!(
             tcp_outbound(s, false, true, false, false).unwrap(),
             Some((Established, Vpn))
