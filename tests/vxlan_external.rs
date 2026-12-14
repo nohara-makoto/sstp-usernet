@@ -19,7 +19,9 @@ async fn vxlan_external_env() {
     let addr: std::net::SocketAddr = addr_raw.parse().expect("SSTP_VXLAN_EXT_ADDR host:port");
     let env = common::Env {
         addr,
-        ca: std::env::var("SSTP_VXLAN_EXT_CA").expect("SSTP_VXLAN_EXT_CA required").into(),
+        ca: std::env::var("SSTP_VXLAN_EXT_CA")
+            .expect("SSTP_VXLAN_EXT_CA required")
+            .into(),
         cert: std::env::var("SSTP_VXLAN_EXT_CERT")
             .expect("SSTP_VXLAN_EXT_CERT required")
             .into(),
@@ -45,7 +47,9 @@ async fn vxlan_external_env() {
 
     // ICMP Echo via VXLAN (kernel/echo endpoint answers for lan_ip).
     {
-        use netstack_smoltcp::smoltcp::wire::{Icmpv4Message, Icmpv4Packet, IpProtocol, Ipv4Packet};
+        use netstack_smoltcp::smoltcp::wire::{
+            Icmpv4Message, Icmpv4Packet, IpProtocol, Ipv4Packet,
+        };
         let payload = b"vxlan-oci-icmp";
         let mut pkt = vec![0u8; 20 + 8 + payload.len()];
         let total_len = pkt.len() as u16;
@@ -87,8 +91,9 @@ async fn vxlan_external_env() {
     }
 
     // TCP echo through VXLAN.
-    let isn = common::open_external_tcp_sport(&mut tls, ip_a, lan_ip, 9999, 47203, b"vxlan-oci-tcp")
-        .await;
+    let isn =
+        common::open_external_tcp_sport(&mut tls, ip_a, lan_ip, 9999, 47203, b"vxlan-oci-tcp")
+            .await;
     let _ = isn;
     let mut got = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
