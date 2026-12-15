@@ -65,9 +65,13 @@ async fn connect(
     let ca_der = std::fs::read(ca).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(ca_der)).unwrap();
-    let cfg = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let cfg = ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+    .expect("compatible TLS versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(cfg));
     let tcp = TcpStream::connect(addr).await.unwrap();
     connector

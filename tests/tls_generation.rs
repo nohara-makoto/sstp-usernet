@@ -52,9 +52,13 @@ fn gen_cert_window(name: &str, nb: (i32, u8, u8), na: (i32, u8, u8)) -> (Vec<u8>
 async fn connect_root(addr: SocketAddr, root: &[u8]) -> (Client, [u8; 32]) {
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(root.to_vec())).unwrap();
-    let ccfg = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let ccfg = ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+    .expect("compatible TLS versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let tcp = TcpStream::connect(addr).await.unwrap();
     let mut tls = TlsConnector::from(Arc::new(ccfg))
         .connect(ServerName::try_from("localhost").unwrap(), tcp)

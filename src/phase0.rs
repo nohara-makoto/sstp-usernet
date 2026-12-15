@@ -262,9 +262,13 @@ async fn rustls_handshake(cert_der: &[u8], key_pem: &str) -> bool {
     if roots.add(cert).is_err() {
         return false;
     }
-    let client_config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client_config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+    .expect("compatible TLS versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
 
     let (client_io, server_io) = tokio::io::duplex(8192);
     let acceptor = TlsAcceptor::from(Arc::new(server_config));

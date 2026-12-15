@@ -502,9 +502,13 @@ async fn tls_test_mode_chain_and_handshake() {
     // Trusting the generated CA: handshake succeeds.
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(ca_der.clone())).unwrap();
-    let ccfg = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let ccfg = ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+    .expect("compatible TLS versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
     let r = TlsConnector::from(std::sync::Arc::new(ccfg))
         .connect(ServerName::try_from("localhost").unwrap(), tcp)
@@ -516,9 +520,13 @@ async fn tls_test_mode_chain_and_handshake() {
     );
 
     // Untrusted (empty root store): handshake fails.
-    let empty = ClientConfig::builder()
-        .with_root_certificates(RootCertStore::empty())
-        .with_no_client_auth();
+    let empty = ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+    .expect("compatible TLS versions")
+    .with_root_certificates(RootCertStore::empty())
+    .with_no_client_auth();
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
     let r2 = TlsConnector::from(std::sync::Arc::new(empty))
         .connect(ServerName::try_from("localhost").unwrap(), tcp)
@@ -528,9 +536,13 @@ async fn tls_test_mode_chain_and_handshake() {
     // Name mismatch: SAN is localhost, connect as wrong.example -> fail.
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(ca_der)).unwrap();
-    let ccfg = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let ccfg = ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+    .expect("compatible TLS versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
     let r3 = TlsConnector::from(std::sync::Arc::new(ccfg))
         .connect(ServerName::try_from("wrong.example").unwrap(), tcp)

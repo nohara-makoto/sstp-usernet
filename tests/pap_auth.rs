@@ -115,9 +115,13 @@ async fn full_pap_auth_to_ipcp() {
     let ca = std::fs::read(info.test_ca_path.as_ref().unwrap()).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(ca)).unwrap();
-    let ccfg = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let ccfg = ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+    .expect("compatible TLS versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let tcp = TcpStream::connect(addr).await.unwrap();
     let mut tls = TlsConnector::from(Arc::new(ccfg))
         .connect(ServerName::try_from("localhost").unwrap(), tcp)
@@ -290,9 +294,13 @@ async fn pap_external_env() {
     let ca = std::fs::read(&ca_path).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(ca)).unwrap();
-    let ccfg = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let ccfg = ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+    .expect("compatible TLS versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let tcp = TcpStream::connect(addr).await.unwrap();
     let mut tls = TlsConnector::from(Arc::new(ccfg))
         .connect(ServerName::try_from("localhost").unwrap(), tcp)
@@ -541,9 +549,13 @@ async fn pap_argon2_busy_rejects_second() {
     ) -> tokio_rustls::client::TlsStream<TcpStream> {
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from(ca.to_vec())).unwrap();
-        let ccfg = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let ccfg = ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .expect("compatible TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         let tcp = TcpStream::connect(addr).await.unwrap();
         let mut tls = TlsConnector::from(Arc::new(ccfg))
             .connect(ServerName::try_from("localhost").unwrap(), tcp)
@@ -678,9 +690,13 @@ async fn pap_argon2_permit_held_after_disconnect_then_released() {
     ) -> tokio_rustls::client::TlsStream<TcpStream> {
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from(ca.to_vec())).unwrap();
-        let ccfg = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let ccfg = ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .expect("compatible TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         let tcp = TcpStream::connect(addr).await.unwrap();
         let mut tls = TlsConnector::from(Arc::new(ccfg))
             .connect(ServerName::try_from("localhost").unwrap(), tcp)

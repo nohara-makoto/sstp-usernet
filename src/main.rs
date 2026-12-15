@@ -17,6 +17,12 @@ use zeroize::Zeroize;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() -> ExitCode {
+    // Pin the process-default CryptoProvider to aws-lc-rs: the WSTP
+    // dependency graph also enables rustls's `ring` feature, which
+    // would otherwise make the process-default provider ambiguous.
+    let _ = rustls::crypto::CryptoProvider::install_default(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    );
     // Initialise logging (single backend: tracing). Secrets/payloads are never
     // logged; this only controls verbosity.
     let _ = tracing_subscriber::fmt()

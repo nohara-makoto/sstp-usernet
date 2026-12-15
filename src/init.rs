@@ -177,6 +177,7 @@ fn fingerprint(data: &[u8]) -> [u8; 32] {
 fn build_config(opts: &InitOptions, mode: AuthMode) -> Config {
     Config {
         server: crate::config::Server {
+            enabled: true,
             listen: opts.listen.clone(),
             max_clients: 16,
             max_unauthenticated: 32,
@@ -218,6 +219,7 @@ fn build_config(opts: &InitOptions, mode: AuthMode) -> Config {
             deny_cidrs: Vec::new(),
         },
         limits: crate::config::Limits::default(),
+        wstp: None,
     }
 }
 
@@ -633,9 +635,13 @@ mod tests {
         roots
             .add(CertificateDer::from(ca_der))
             .expect("test CA is a valid anchor");
-        let client_cfg = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let client_cfg = ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .expect("compatible TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
 
         let store =
             crate::tls::TlsStore::load(&info.cert_path, &info.key_path, Some("localhost")).unwrap();
