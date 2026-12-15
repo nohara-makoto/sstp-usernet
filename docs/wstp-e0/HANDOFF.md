@@ -88,4 +88,4 @@ OPENSSL_DIR=<libssl-dev prefix> cargo test --features rust-engineio-repro --test
 - TLS ticket observation on the wire — NOT RUN (config-level verification only).
 - E5 UDP — NOT RUN (deferred by instruction).
 - Upstream issue/PR for rust_engineio WS binary splitting — prepared as repro test + analysis, posting awaits approval.
-- SSTP: Windows real client (T44 BLOCKED), physical VTEP, real Kubernetes, independent iperf3 — BLOCKED (no equipment), see SSTP HANDOFF.
+- SSTP: Windows real client (T44 BLOCKED), physical VTEP — BLOCKED (no equipment). Real Kubernetes is excluded from required completion conditions (2026-12-15 policy); Docker/rootless-Podman OCI on rd.aristowork.com is the criterion (access provisioning pending), K8s-specific behaviour NOT RUN. Independent iperf3 via sstpc on that host is planned. See SSTP HANDOFF.
