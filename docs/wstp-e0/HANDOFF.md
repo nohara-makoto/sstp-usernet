@@ -48,6 +48,9 @@ T44 BLOCKED). WSTP-specific:
 
 - WSTP WS relay: 64 MiB in ~0.41 s (≈156 MiB/s); Polling: ~0.69 s (≈93 MiB/s)
   (curl through SOCKS5, python http.server source — system-level numbers, not guarantees).
+- Outer-TLS routes (musl release, same rig): WSS ~0.49–0.65 s (≈100–130 MiB/s);
+  HTTPS polling ~1.34–1.43 s (≈45 MiB/s). Debug-build numbers were ~3–4x slower.
+- musl SHA-256 at current code: `e5f470815496abf3920a2c19e85607697eac0df55d6013c4888a06dc432d0c0f`.
 - Single-process soak (`tests/wstp-soak.sh`): 180 s validation 4972 cycles ok,
   FD constant at 7 after the transport-close fix (was leaking 1 FD/session).
   **3600 s soak PASS** (musl binary): 50459 cycles ok, 5045 denied attempts,
