@@ -54,3 +54,7 @@ lto = true
 codegen-units = 1
 strip = true
 overflow-checks = true
+
+[dev-dependencies]
+tun2socks = "0.1"
+tun = "0.8"

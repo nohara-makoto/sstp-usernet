@@ -240,7 +240,30 @@ claimed for unimplemented changes.
 5. Bounded per-session batching study (no deps) — only if 1–4 show channel/syscall dominance.
 6. BESS-compatible local port design review (documentation only until separately approved).
 
-## 7. NEEDS VERIFICATION / BLOCKED / NOT RUN
+## 7. Linux client TUN PoC (E8, research branch)
+
+Implemented as an isolated example (`examples/tun_poc.rs`, dev-only
+dependencies `tun` + `tun2socks` on this research branch only):
+creates a TUN device (client-side CAP_NET_ADMIN only), pumps IP
+packets into HevSocks5Tunnel (via the upstream `tun2socks` Rust
+bindings, unmodified) pointing at our wstp SOCKS5 front; the server
+side is the unchanged unprivileged relay. Reproduction:
+`tests/tun-poc.sh` (result: **TUN_POC_OK** — plain `curl` to the
+target IP routed via the TUN device returned the target body;
+container counters showed tun traffic).
+
+Scope honesty: PoC used a glibc build of the example (musl build of
+the C-backed tun2socks stack NOT verified); TCP proven, UDP-over-TUN
+NOT RUN (hev `udp: 'udp'` mode configured but untested); route
+installation is done by the operator script for exactly one target
+/32 (poison-route avoidance is operator responsibility); no
+DNS/ICMP/IPv6 claims. Product integration would need: musl-static
+verification of the C stack, device-setup privilege separation
+(pre-created device handed to unprivileged process), route/DNS
+safety review, and fuzzing. Status: **PoC PASS (TCP), NOT a product
+feature**.
+
+## 8. NEEDS VERIFICATION / BLOCKED / NOT RUN
 
 - Independent-client (iperf3) throughput — BLOCKED (no sstpc/pppd/iperf3 rig on this host).
 - Router-isolated and batching measurements — NOT RUN.
