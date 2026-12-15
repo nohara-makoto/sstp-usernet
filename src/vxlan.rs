@@ -664,6 +664,7 @@ impl FlowTable {
         self.per_session.remove(&sid);
     }
 
+    #[allow(dead_code)]
     fn count(&self, sid: u64) -> usize {
         self.per_session.get(&sid).copied().unwrap_or(0)
     }
@@ -1547,11 +1548,7 @@ mod perf_bench {
             let t0 = Instant::now();
             for r in 0..reps {
                 let k = udp_key(50000 + r);
-                let _ = old_insert(
-                    &mut flows,
-                    k.clone(),
-                    entry(7, now + Duration::from_secs(60)),
-                );
+                let _ = old_insert(&mut flows, k, entry(7, now + Duration::from_secs(60)));
                 flows.remove(&k);
             }
             let old_insert_ns = t0.elapsed().as_nanos() as f64 / reps as f64;
@@ -1579,7 +1576,7 @@ mod perf_bench {
             for r in 0..reps {
                 let k = udp_key(50000 + r);
                 gen += 1;
-                let _ = table.insert(k.clone(), entry(7, now + Duration::from_secs(60)), gen);
+                let _ = table.insert(k, entry(7, now + Duration::from_secs(60)), gen);
                 table.remove_key(&k);
             }
             let new_insert_ns = t0.elapsed().as_nanos() as f64 / reps as f64;
