@@ -182,3 +182,14 @@ pub fn check_proxy_required(url_str: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Apply an explicit Engine.IO path to a base URL (scheme/host/port
+/// preserved). The path is validated with the same rules the server
+/// uses; anything else is an error (never silently rewritten).
+pub fn apply_path(url_str: &str, path: &str) -> Result<String, String> {
+    let canonical = crate::engine_server::validate_engine_path(path)?;
+    let mut url = url::Url::parse(url_str).map_err(|e| format!("url: {e}"))?;
+    url.set_path(&canonical);
+    url.set_query(None);
+    Ok(url.to_string())
+}

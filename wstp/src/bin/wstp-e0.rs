@@ -31,6 +31,19 @@ async fn engine_connect(
     .await
 }
 
+fn apply_cli_path(url: String, args: &[String]) -> String {
+    match arg(args, "--path") {
+        Some(p) => match wstp_experimental::engine_client::apply_path(&url, &p) {
+            Ok(u) => u,
+            Err(e) => {
+                eprintln!("--path: {e}");
+                std::process::exit(2);
+            }
+        },
+        None => url,
+    }
+}
+
 fn outer_ca_arg(args: &[String]) -> Option<Vec<u8>> {
     arg(args, "--outer-ca").map(|p| std::fs::read(&p).expect("--outer-ca file readable"))
 }
@@ -520,7 +533,16 @@ async fn serve(args: &[String]) {
             std::process::exit(2);
         }
     };
-    let app = wstp_experimental::engine_server::router(handler, transports, 128);
+    let app = match arg(args, "--path") {
+        Some(p) => {
+            if let Err(e) = wstp_experimental::engine_server::validate_engine_path(&p) {
+                eprintln!("serve: --path: {e}");
+                std::process::exit(2);
+            }
+            wstp_experimental::engine_server::router_with_path(handler, transports, 128, Some(&p))
+        }
+        None => wstp_experimental::engine_server::router(handler, transports, 128),
+    };
     let outer_cert = arg(args, "--outer-tls-cert");
     let outer_key = arg(args, "--outer-tls-key");
     if outer_cert.is_some() != outer_key.is_some() {
@@ -556,6 +578,7 @@ async fn connect(args: &[String]) {
             std::process::exit(1);
         }
     }
+    let url = apply_cli_path(url, args);
     let transport_s = arg(args, "--transport").unwrap_or_else(|| "ws".into());
     let transport = match transport_s.as_str() {
         "polling" => ClientTransport::Polling,
@@ -624,6 +647,7 @@ async fn socks5_cmd(args: &[String]) {
             std::process::exit(1);
         }
     }
+    let url = apply_cli_path(url, args);
     let transport_s = arg(args, "--transport").unwrap_or_else(|| "ws".into());
     let transport = match transport_s.as_str() {
         "polling" => ClientTransport::Polling,
@@ -687,6 +711,7 @@ async fn http_connect_cmd(args: &[String]) {
             std::process::exit(1);
         }
     }
+    let url = apply_cli_path(url, args);
     let transport_s = arg(args, "--transport").unwrap_or_else(|| "ws".into());
     let transport = match transport_s.as_str() {
         "polling" => ClientTransport::Polling,
@@ -820,7 +845,8 @@ fn admin_pubkey_bytes(args: &[String]) -> Result<Vec<u8>, String> {
         return Ok(b);
     }
     if let Some(f) = arg(args, "--pubkey-file") {
-        let b = std::fs::read(&f).map_err(|e| format!("read pubkey file: {e}"))?;
+        let raw = std::fs::read(&f).map_err(|e| format!("read pubkey file: {e}"))?;
+        let b = decode_pubkey_bytes(&raw)?;
         wstp_experimental::users::validate_spki_format(&b)?;
         return Ok(b);
     }
@@ -965,4 +991,63 @@ fn admin_cmd(args: &[String], op: AdminOp) {
             std::process::exit(1);
         }
     }
+}
+
+/// Decode a public key given as SPKI DER or PEM ("BEGIN PUBLIC KEY").
+/// PEM is the distribution format from `pubkey`; DER/HEX remain
+/// accepted for existing registrations. No private key material is
+/// ever accepted here (PEM PRIVATE KEY blocks are rejected).
+fn decode_pubkey_bytes(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let text = String::from_utf8_lossy(raw);
+    if text.contains("BEGIN PUBLIC KEY") {
+        let b64: String = text
+            .lines()
+            .filter(|l| !l.contains("-----"))
+            .collect::<Vec<_>>()
+            .join("")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        b64_decode(&b64).ok_or_else(|| "invalid PEM base64".to_string())
+    } else if text.contains("PRIVATE KEY") {
+        Err("private key material must never be registered or uploaded".into())
+    } else {
+        Ok(raw.to_vec())
+    }
+}
+
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    let mut i = 0;
+    while i < bytes.len() {
+        let chunk = &bytes[i..(i + 4).min(bytes.len())];
+        if chunk.len() < 2 {
+            return None;
+        }
+        let mut vals = [0u32; 4];
+        for (j, &c) in chunk.iter().enumerate() {
+            vals[j] = if c == b'=' { 0 } else { val(c)? };
+        }
+        let n = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 && chunk[2] != b'=' {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 && chunk[3] != b'=' {
+            out.push(n as u8);
+        }
+        i += 4;
+    }
+    Some(out)
 }

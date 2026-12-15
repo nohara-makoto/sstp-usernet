@@ -207,6 +207,39 @@ impl EngineIoHandler for WstpHandler {
     }
 }
 
+/// Validate an operator-supplied Engine.IO HTTP path. Returns the
+/// canonical form (trailing slash stripped). Rejects relative paths,
+/// queries/fragments, backslashes, whitespace/control characters,
+/// empty segments and dot segments — paths are routing configuration,
+/// never a place to smuggle authority changes.
+pub fn validate_engine_path(path: &str) -> Result<String, String> {
+    if path.is_empty() || !path.starts_with('/') {
+        return Err(format!("engine path must start with '/': {path:?}"));
+    }
+    if path.len() < 2 {
+        return Err("engine path must not be '/'".into());
+    }
+    if path.contains(['?', '#', '\\']) || path.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!(
+            "engine path contains forbidden characters: {path:?}"
+        ));
+    }
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("engine path must not be '/'".into());
+    }
+    for seg in trimmed.strip_prefix('/').unwrap_or(trimmed).split('/') {
+        if seg.is_empty() {
+            return Err(format!("engine path contains empty segment: {path:?}"));
+        }
+        if seg == "." || seg == ".." {
+            return Err(format!("engine path contains dot segment: {path:?}"));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Build an axum router serving Engine.IO at `path` (default /engine.io)
 /// with explicit transport selection.
 pub fn router(
@@ -214,9 +247,24 @@ pub fn router(
     transports: Vec<engineioxide::TransportType>,
     max_buffer_size: usize,
 ) -> axum::Router {
+    router_with_path(handler, transports, max_buffer_size, None)
+}
+
+/// Like `router`, with an explicit Engine.IO HTTP path (validated).
+/// `None` keeps the upstream default `/engine.io`.
+pub fn router_with_path(
+    handler: Arc<WstpHandler>,
+    transports: Vec<engineioxide::TransportType>,
+    max_buffer_size: usize,
+    req_path: Option<&str>,
+) -> axum::Router {
     let mut cfg = engineioxide::config::EngineIoConfig::builder()
         .max_buffer_size(max_buffer_size)
         .max_payload(1024 * 1024);
+    if let Some(p) = req_path {
+        let canonical = validate_engine_path(p).expect("validated engine path");
+        cfg = cfg.req_path(canonical);
+    }
     cfg = cfg.transports_array(transports);
     let layer = engineioxide::layer::EngineIoLayer::from_config(handler, cfg.build());
     axum::Router::new()
