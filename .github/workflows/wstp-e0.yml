@@ -59,6 +59,8 @@ jobs:
           fi
           kill $SRV 2>/dev/null || true
           grep -q UnknownIssuer serve-neg.log && echo "negative pin rejection confirmed"
+      - name: E2 users E2E (grants, session limit, broken reload, grant-removal termination)
+        run: bash tests/users-e2e.sh
       - name: E1 SOCKS5 relay E2E (ws transport, curl through tunnel)
         run: |
           BIN=$PWD/target/x86_64-unknown-linux-musl/release/wstp-e0

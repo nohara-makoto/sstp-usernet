@@ -105,6 +105,29 @@ struct UsersRuntime {
     next_sid: Arc<std::sync::atomic::AtomicU64>,
 }
 
+/// RAII session registration: release + registry removal happen on
+/// drop, including panic/abort paths after registration.
+struct SessionGuard {
+    tracker: Arc<std::sync::Mutex<wstp_experimental::users::SessionTracker>>,
+    registry:
+        Arc<std::sync::Mutex<std::collections::HashMap<u64, tokio::sync::watch::Sender<bool>>>>,
+    user: String,
+    sid: u64,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.tracker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .release(&self.user, self.sid);
+        self.registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.sid);
+    }
+}
+
 async fn handle_users_stream(
     mut tls: tokio_rustls::server::TlsStream<wstp_experimental::adapter::PipeStream>,
     rt: UsersRuntime,
@@ -145,6 +168,12 @@ async fn handle_users_stream(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .insert(sid, term_tx);
+    let _guard = SessionGuard {
+        tracker: rt.tracker.clone(),
+        registry: rt.registry.clone(),
+        user: username.clone(),
+        sid,
+    };
 
     // CONNECT request (bounded), then re-authorize against the LATEST
     // generation before any relay starts.
@@ -204,14 +233,7 @@ async fn handle_users_stream(
     }
     .await;
     let _ = relay_result;
-    rt.tracker
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .release(&username, sid);
-    rt.registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .remove(&sid);
+    // _guard drops here: tracker release + registry removal (RAII).
 }
 
 async fn serve(args: &[String]) {
@@ -344,7 +366,13 @@ async fn serve(args: &[String]) {
                             .unwrap_or_else(|p| p.into_inner())
                             .all_sessions();
                         for (sid, spki) in sessions {
-                            if current.authenticate(&spki).is_none() {
+                            // Termination policy on reload: sessions whose
+                            // key no longer authenticates OR whose user lost
+                            // the socks5-e1 grant are terminated. Egress ACL
+                            // changes apply at connect time only; already
+                            // established upstream connections are not
+                            // re-evaluated against the new ACL.
+                            if !current.authorize(&spki, "socks5-e1") {
                                 if let Some(tx) = rt
                                     .registry
                                     .lock()

@@ -218,8 +218,15 @@ where
     let fwd = futures_util::FutureExt::boxed(copy_idle(&mut ar, &mut bw, idle));
     let bwd = futures_util::FutureExt::boxed(copy_idle(&mut br, &mut aw, idle));
     // Run both directions; each is independently bounded by `idle`.
-    let _ = futures_util::future::join(fwd, bwd).await;
-    Ok(())
+    // Errors are propagated (not discarded): clean EOF in both
+    // directions is Ok; reset/timeout in either direction is Err,
+    // after both directions have settled.
+    let (rf, rb) = futures_util::future::join(fwd, bwd).await;
+    match (rf, rb) {
+        (Err(e), _) => Err(e),
+        (_, Err(e)) => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Handle one inner-TLS stream: read CONNECT (with timeout), enforce

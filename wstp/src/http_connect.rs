@@ -62,6 +62,9 @@ where
     // Read request header block (bounded, timed).
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
+    // Overall header deadline (slow-loris resistant), in addition to
+    // the per-read timeout implied by it.
+    let deadline = tokio::time::Instant::now() + handshake_timeout;
     let header_end = loop {
         if let Some(pos) = find_subsequence(&buf, b"\r\n\r\n") {
             break pos + 4;
@@ -70,7 +73,7 @@ where
             respond(&mut app, 431, "Request Header Fields Too Large").await?;
             return Ok(());
         }
-        let n = match tokio::time::timeout(handshake_timeout, app.read(&mut chunk)).await {
+        let n = match tokio::time::timeout_at(deadline, app.read(&mut chunk)).await {
             Ok(r) => r?,
             Err(_) => return Ok(()),
         };

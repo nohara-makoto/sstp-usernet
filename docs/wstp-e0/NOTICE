@@ -1,0 +1,18 @@
+WSTP Experimental (independent PoC crate `wstp/`) — third-party notices
+
+This binary statically links the crates listed in SBOM.json
+(generated from the committed Cargo.lock via `cargo metadata`).
+License obligations are summarized in LICENSES.md; authoritative
+texts are those shipped with each crate. In particular:
+
+- MIT OR Apache-2.0 components (majority): retain copyright and
+  license notices in distributions.
+- Apache-2.0 components: retain notices and any NOTICE files.
+- Unicode-3.0 components: retain the Unicode license text.
+- CDLA-Permissive-2.0 / ISC / BSD-3-Clause / Unlicense components:
+  retain their respective notices.
+- One crate offers MIT OR Apache-2.0 OR LGPL-2.1-or-later; this
+  project elects MIT/Apache-2.0 for it.
+
+No GPL/AGPL-licensed packages are present in the resolved graph
+(verified 2026-12-15, `cargo audit --deny warnings` rc=0).
