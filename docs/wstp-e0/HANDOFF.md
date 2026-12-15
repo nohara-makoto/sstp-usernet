@@ -7,7 +7,7 @@ Branch: `experimental/wstp` (base master `64b7a0d`). Independent crate
 
 | Item | Value |
 |---|---|
-| WSTP branch HEAD | `5911f2f` (+ this HANDOFF commit) |
+| WSTP branch HEAD | `8995474` (+ this HANDOFF commit) |
 | SSTP feature HEAD | `4436a16` (frozen; see SSTP HANDOFF) |
 | master | `64b7a0d` |
 | WSTP CI (latest full PASS) | run `49455766280` at `5911f2f` (E0+E1+E2+E3 steps incl. users-e2e, musl, PT_INTERP check, fuzz-smoke) |
@@ -22,7 +22,7 @@ Branch: `experimental/wstp` (base master `64b7a0d`). Independent crate
 | E2 ユーザー管理 | PASS (independent crate) | users.toml, multi-user/key, revoke/disable/degrant termination, hot reload, per-user limits (`E2_REPORT.md`) |
 | E3 HTTP CONNECT・プロキシ | PARTIAL | Local HTTP CONNECT front PASS; env-proxy (CONNECT/absolute-form/auth) PASS; **explicit proxy URL API: BLOCKED upstream** (raw engineio builder has no public proxy setter); reverse-proxy (Caddy) interop NOT RUN (`E3_REPORT.md`) |
 | E4 Long Polling統合 | PARTIAL | Polling relay PASS (E0/E1/E2E); proxy-buffering/retry edge cases NOT RUN |
-| E5 UDP中継 | NOT RUN | Deferred until E0–E4 quality gates |
+| E5 UDP中継 | PASS (PoC) | SOCKS5 UDP ASSOCIATE framed over inner TLS, per-flow ACL sockets, bounded queues, control-close cleanup (`tests/udp_relay.rs`); HOL note in E5 spec §13 applies; formal completion is separate |
 | E6 性能・堅牢化 | PARTIAL | wstp-soak.sh 180s: 4972 cycles ok, FD stable at 7 after leak fix, RSS 18.4→19.6 MB. Fuzzing/perf comparison NOT RUN |
 
 ## Test IDs
