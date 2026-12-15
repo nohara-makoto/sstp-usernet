@@ -14,20 +14,22 @@ master has been performed.
 | SSTP feature (frozen) | `ace9889` (product code `8595eb1`) |
 | experimental/wstp | `6a8585b` |
 | research/usernet-perf | `29b8715` |
-| Integrated musl binary SHA-256 | `d968eabf6a1b0c56e6caf6a5483e6e9c5e9d5d4d9634af663a7338edfcf1fa89` (13 MiB, static-pie, PT_INTERP/DT_NEEDED absent verified locally + CI) |
+| Integrated musl binary SHA-256 | `af7083ba4ea9f85643683cf49bd2f4a66963a8bad228845156bb72a63c42618c` (serde 1.0.230 lock; static-pie, PT_INTERP/DT_NEEDED absent verified locally + CI) |
 | WSTP standalone musl SHA-256 | `e5f470815496abf3920a2c19e85607697eac0df55d6013c4888a06dc432d0c0f` |
 
 ## CI at integration HEAD (code-identical commits noted)
 
-- Main CI run `49501854499` (at `e60b598`): ALL 7 PASS (host+musl full
+- Main CI run `49523556968` (at `18af983`): ALL 7 PASS (host+musl full
   regression incl. 30-min idle test, fault-injection, clippy x2,
-  scratch container). NOTE: an earlier dispatch at `f9d6bcc`
-  (`49496770425`) FAILED only because the `engineioxide` optional
-  dependency declaration had not been committed yet at dispatch time;
-  fixed by committing Cargo.toml/lock. Do not cite the failed run as
-  a code verdict.
-- Feature-check run `49501859543` (at `e60b598`): ALL PASS (real
+  scratch container). Earlier dispatches: `49501854499` PASS at
+  `e60b598` (pre-authz-fix code); `49496770425` FAILED only because
+  the `engineioxide` dependency declaration had not been committed
+  yet at dispatch time — not a code verdict, superseded by the two
+  PASS runs above.
+- Feature-check run `49523562974` (at `18af983`): ALL PASS (real
   saslauthd, real kernel VTEP, both short soaks).
+- `cargo audit --deny warnings` rc=0 at `18af983` (serde yanked
+  1.0.229 -> 1.0.230 lock bump; no advisories).
 - Windows client run `49497576864` (at `e60b598`): PASS (native
   build, tests, keymgmt smoke, loopback serve+socks fetch, artifact).
 
@@ -75,9 +77,16 @@ integration branch still needs separate review.
 - Windows: GUI/Wintun/service — NOT RUN (out of scope this round); WSS/Polling/UDP on Windows exercised only via shared code + loopback WS fetch in CI.
 - Linux TUN: PoC PASS for TCP (glibc, container, `research/usernet-perf` examples/tun_poc.rs); musl build of the C stack and UDP-over-TUN NOT RUN. Not in the integrated binary.
 - SSTP: Windows real client, physical VTEP, independent iperf3 — BLOCKED (no equipment).
-- Integrated-binary long soak: RUNNING (started 2026-12-15 evening,
-  musl SHA `5ff1adf3…`, SSTP PAP + WSTP combined cycles; result to be
-  recorded on completion — do not transfer pre-integration claims).
+- Integrated-binary long soak: attempt 1 was INVALIDATED at 2382s by an
+  operator-side Cargo.lock change (serde yanked bump) disturbing the
+  harness's `cargo test --locked` cycles (server itself clean:
+  1497 SSTP + 14980 WSTP cycles ok before abort). Attempt 2 on the
+  final binary (SHA `af7083ba…`, HEAD `18af983` code): **PASS** —
+  wstp_ok=23030, sstp_ok=2303, fail=0, real elapsed 3601s,
+  RSS 11344–12280 kB, FD=11 constant, threads 7–8, exit rc=0,
+  both ports released. Evidence:
+  `/home/makoto/sstp-evidence-archive/20261215-final-8595eb1/integrated-soak-attempt2/`.
+  Do not transfer pre-integration soak claims to this binary.
 
 ## Resume commands
 
