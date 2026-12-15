@@ -80,8 +80,13 @@ generation (`applied_gen` / `remove_if_gen`). Regression test:
 `flow_gen_unique_and_sid_conflict_rejected` (stale gen cannot remove
 a recreated flow). Counter consistency is asserted in unit tests
 (`purge_session_clears_counter`, cap-recovery test).
-Full lib tests (182) and vxlan_integration (4) pass on this branch;
-real-VTEP CI dispatch is the remaining check before any adoption.
+Full local suite on this branch: 363 tests passed excluding
+`idle_30min_tcp_still_works` (the pre-existing 30-minute idle test,
+not re-run here; it passes in main CI on the frozen code).
+CI dispatch run `49471400776` (feature-check on this branch):
+ALL PASS including real-kernel-VTEP interop, real saslauthd, and
+both short soaks. The earlier dispatch `49466632838` failed only on
+clippy warnings in the new code (fixed; see git history).
 
 ### 1.2 Per-packet allocations/copies (INVENTORIED, not yet benchmarked)
 
