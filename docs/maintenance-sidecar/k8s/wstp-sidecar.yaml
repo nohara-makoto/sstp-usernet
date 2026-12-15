@@ -1,0 +1,122 @@
+# WSTP Maintenance Sidecar — example (NOT a production manifest as-is).
+# Build the wstp-e0 image first (FROM scratch, static musl binary);
+# replace image names, hosts and paths with your environment's values.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: example-app
+spec:
+  replicas: 1  # Engine.IO polling sessions are pod-local: see README (session affinity / single replica).
+  selector:
+    matchLabels:
+      app: example-app
+  template:
+    metadata:
+      labels:
+        app: example-app
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        # --- existing web application (example placeholder) ---
+        - name: web
+          image: nginx:1.27-alpine
+          ports:
+            - containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          # The web app and the sidecar share this Pod's network namespace:
+          # loopback on 8080 (web) and 18081 (wstp) reach each other.
+          # NetworkPolicy cannot separate same-Pod containers.
+        # --- WSTP sidecar ---
+        - name: wstp
+          image: localhost/wstp-experimental:latest  # build from wstp/ (musl static, FROM scratch)
+          args:
+            - serve
+            - --listen
+            - 0.0.0.0:18081
+            - --transport
+            - both
+            - --path
+            - /maint/eio
+            - --users
+            - /config/users.toml
+            - --users-reload-sec
+            - "10"
+            - --key
+            - /keys/server
+          ports:
+            - containerPort: 18081
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: wstp-users
+              mountPath: /config
+              readOnly: true
+            - name: wstp-keys
+              mountPath: /keys
+              readOnly: true
+      volumes:
+        - name: wstp-users
+          configMap:
+            name: wstp-users  # public keys only (no private material)
+        - name: wstp-keys
+          secret:
+            secretName: wstp-keys  # server.pkcs8.der (0600) + server.spki.der
+            defaultMode: 0400
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: example-app
+spec:
+  selector:
+    app: example-app
+  ports:
+    - name: web
+      port: 80
+      targetPort: 8080
+    - name: wstp
+      port: 18081
+      targetPort: 18081
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: example-app
+  annotations:
+    # Example only (adjust to your ingress controller):
+    # websocket upgrade + long polling timeouts must exceed Engine.IO ping interval.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: example.example.com
+      http:
+        paths:
+          - path: /maint/eio
+            pathType: Prefix
+            backend:
+              service:
+                name: example-app
+                port:
+                  name: wstp
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: example-app
+                port:
+                  name: web
