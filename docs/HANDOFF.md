@@ -18,6 +18,12 @@
 > 最終試験（2026-12-15、HEAD `04ccb4b`コード）: musl release SHA-256 `1f5c93e5…`（PT_INTERP/DT_NEEDEDなし）、
 > OCI run-all通し rc=0・全96検査PASS（証跡 `/tmp/opencode/sstp-oci-results/20261215073230`）、
 > メインCI dispatch run `49406996177`（HEAD `04ccb4b`コード）全7ジョブPASS（host/musl全回帰含む）。
+> 【開発凍結・最終確認 2026-12-15】基準HEAD `8595eb1` に対する最終メインCI dispatch run
+> `49443102415` も全7ジョブPASS。musl release SHA-256 `1f5c93e5…abf`（8595eb1でも同一・製品コード不変）。
+> 生ログ保全先: `/home/makoto/sstp-evidence-archive/20261215-final-8595eb1/`（MANIFEST.txt参照）。
+> 単一製品プロセスSoak（`tests/product-soak.sh`、PAP/Argon2id・同一serveプロセスへの外部クライアント反復・
+> RSS/FD/threadsを毎サイクル記録）は120s検証で157サイクルPASS（RSS 8504kB安定・FD10）。3600s本試験は実施中。
+> なお3600s反復耐久試験（`feature-soak.sh`）はcargo-test反復であり単一プロセス連続稼働とは区別する。
 > feature-check run `49413386225`（HEAD `83bf59d`、T36/T42/Soak追加後）も全ジョブPASS
 > （新設 `feature-short-soak` 含む）。T36遅延成功/再送再利用、T42期限切れ単体、
 > T37実バイナリ拒否、新機能Soakスクリプトを追加。
