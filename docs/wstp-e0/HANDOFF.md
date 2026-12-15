@@ -48,9 +48,11 @@ T44 BLOCKED). WSTP-specific:
 
 - WSTP WS relay: 64 MiB in ~0.41 s (≈156 MiB/s); Polling: ~0.69 s (≈93 MiB/s)
   (curl through SOCKS5, python http.server source — system-level numbers, not guarantees).
-- Single-process soak (`tests/wstp-soak.sh` 180 s): 4972 cycles ok, 497 denied,
-  0 retries/failures; server FD constant at 7 after the transport-close fix;
-  RSS 18.4→19.6 MB. Evidence: /home/makoto/sstp-evidence-archive/wstp-fd-fix-0882c7c/.
+- Single-process soak (`tests/wstp-soak.sh`): 180 s validation 4972 cycles ok,
+  FD constant at 7 after the transport-close fix (was leaking 1 FD/session).
+  **3600 s soak PASS** (musl binary): 50459 cycles ok, 5045 denied attempts,
+  0 retries/failures, RSS 7744–8040 kB, FD 7–9, wall 3600 s.
+  Evidence: /home/makoto/sstp-evidence-archive/wstp-soak-3600s-0882c7c/ (and fd-fix dir for the 180 s runs).
 - fuzz-smoke tests pass (adapter random, read_connect random, HTTP CONNECT garbage resilience).
 
 ## Resume commands (exact)
