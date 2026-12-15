@@ -234,6 +234,12 @@ fn build_users(opts: &InitOptions, mode: AuthMode) -> Result<UsersFile, String> 
                 password_plaintext: None,
                 enabled: true,
                 ip: None,
+                disabled: false,
+                keys: Vec::new(),
+                revoked_keys: Vec::new(),
+                grants: Vec::new(),
+                allow_cidrs: Vec::new(),
+                max_sessions: None,
             }
         }
         AuthMode::PapArgon2id => {
@@ -244,6 +250,12 @@ fn build_users(opts: &InitOptions, mode: AuthMode) -> Result<UsersFile, String> 
                 password_plaintext: None,
                 enabled: true,
                 ip: None,
+                disabled: false,
+                keys: Vec::new(),
+                revoked_keys: Vec::new(),
+                grants: Vec::new(),
+                allow_cidrs: Vec::new(),
+                max_sessions: None,
             }
         }
         _ => return Err("init cannot generate credentials for this auth mode".into()),

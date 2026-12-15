@@ -10,7 +10,15 @@ license = "MIT OR Apache-2.0"
 name = "sstp_usernet"
 path = "src/lib.rs"
 
+[workspace]
+members = [".", "wstp"]
+resolver = "2"
+
 [features]
+default = ["wstp"]
+# WSTP Maintenance Sidecar integration (experimental/wstp crate).
+# Disable with --no-default-features for an SSTP-only lightweight build.
+wstp = ["dep:wstp-experimental"]
 # Test-only fault injection hooks (never enabled in release builds). Used by
 # tests/fault_injection.rs to exercise abnormal-termination recovery.
 fault-injection = []
@@ -34,6 +42,7 @@ futures-util = "0.3"
 socket2 = "0.6"
 md4 = "0.10"
 argon2 = { version = "0.5", features = ["password-hash"] }
+wstp-experimental = { path = "wstp", features = ["engineio-client"], optional = true }
 sha1 = "0.10"
 sha2 = "0.10"
 hmac = "0.12"

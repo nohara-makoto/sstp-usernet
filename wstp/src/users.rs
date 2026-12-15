@@ -391,7 +391,9 @@ pub fn load_users_str(text: &str) -> Result<UsersSnapshot, String> {
     let mut editor = UsersEditor::default();
     for (name, u) in file.users {
         let mut rec = UserRecord::new(&name);
-        rec.disabled = u.disabled;
+        // Unified schema: SSTP `enabled=false` and WSTP `disabled=true`
+        // both map to disabled.
+        rec.disabled = u.disabled || !u.enabled;
         rec.max_sessions = u.max_sessions;
         rec.grants = u.grants.into_iter().collect();
         for k in &u.revoked_keys {
@@ -419,6 +421,17 @@ pub struct UsersTomlFile {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UserTomlEntry {
+    /// SSTP credentials (preserved through admin edits; ignored by WSTP auth).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nt_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_plaintext: Option<String>,
+    #[serde(default = "default_enabled_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -433,9 +446,22 @@ pub struct UserTomlEntry {
     pub allow_cidrs: Vec<String>,
 }
 
+fn default_enabled_true() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
 impl Default for UserTomlEntry {
     fn default() -> Self {
         Self {
+            nt_hash: None,
+            password_hash: None,
+            password_plaintext: None,
+            enabled: true,
+            ip: None,
             keys: Vec::new(),
             revoked_keys: Vec::new(),
             grants: Vec::new(),

@@ -171,3 +171,18 @@ fn load_users_toml_valid_and_invalid() {
     let unknown = format!("[users.a]\nkeys=[\"{hex1}\"]\nbogus=1\n");
     assert!(load_users_str(&unknown).is_err());
 }
+
+#[test]
+fn unified_users_toml_with_sstp_fields_loads() {
+    let hex1 = hex::encode(spki(1));
+    let text = format!(
+        "[users.alice]\nnt_hash = \"44ebba8d5312b8d611474411f56989ae\"\nkeys = [\"{hex1}\"]\ngrants = [\"socks5-e1\", \"sstp\"]\n\n[users.bob]\nnt_hash = \"44ebba8d5312b8d611474411f56989ae\"\nenabled = false\nkeys = [\"{}\"]\n",
+        hex::encode(spki(2))
+    );
+    let snap = load_users_str(&text).expect("unified schema must load in WSTP loader");
+    assert!(snap.authenticate(&spki(1)).is_some());
+    assert!(
+        snap.authenticate(&spki(2)).is_none(),
+        "enabled=false (SSTP spelling) must disable WSTP auth"
+    );
+}

@@ -197,7 +197,6 @@ pub async fn handle_users_stream(
     // _guard drops here: tracker release + registry removal (RAII).
 }
 
-
 /// Full users-mode serve loop: Engine.IO (axum or axum-server TLS)
 /// with hot-reload task. Returns only on bind failure or shutdown of
 /// the underlying server.
@@ -278,13 +277,17 @@ pub async fn serve_users(listen: SocketAddr, cfg: UsersServeConfig) -> io::Resul
         let acceptor = acceptor.clone();
         let rt = rt.clone();
         tokio::spawn(async move {
-            match tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(stream)).await {
+            match tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(stream))
+                .await
+            {
                 Ok(Ok(tls)) => {
                     eprintln!(
                         "wstp-e0 serve: inner TLS established {:?}",
                         tls.get_ref().1.protocol_version()
                     );
-                    let sid = rt.next_sid.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let sid = rt
+                        .next_sid
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     handle_users_stream(tls, rt, sid).await;
                 }
                 Ok(Err(e)) => eprintln!("wstp-e0 serve: inner TLS rejected: {e}"),
@@ -330,4 +333,3 @@ pub struct UsersServeConfig {
     pub outer_tls: Option<(PathBuf, PathBuf)>,
     pub engine_max_buffer: usize,
 }
-

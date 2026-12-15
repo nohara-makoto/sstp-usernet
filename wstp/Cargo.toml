@@ -46,8 +46,3 @@ sha2 = "0.10"
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "test-util"] }
 
-[profile.release]
-lto = true
-codegen-units = 1
-strip = true
-overflow-checks = true

@@ -25,6 +25,24 @@ pub struct User {
     pub enabled: bool,
     #[serde(default)]
     pub ip: Option<String>,
+    // --- WSTP fields (shared users.toml; ignored by SSTP auth except
+    // validation). See docs/maintenance-sidecar/README.md.
+    /// WSTP alias for enabled=false (true == disabled). Effective
+    /// enabled = enabled && !disabled.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disabled: bool,
+    /// WSTP Ed25519 SPKI public keys (hex DER).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_keys: Vec<String>,
+    /// Service grants: "sstp", "socks5-e1" (WSTP relay incl. UDP PoC).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_cidrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sessions: Option<usize>,
 }
 
 fn present(b: &Option<String>) -> &'static str {
@@ -44,6 +62,12 @@ impl std::fmt::Debug for User {
             .field("password_hash", &present(&self.password_hash))
             .field("password_plaintext", &present(&self.password_plaintext))
             .field("enabled", &self.enabled)
+            .field("disabled", &self.disabled)
+            .field("keys", &self.keys.len())
+            .field("revoked_keys", &self.revoked_keys.len())
+            .field("grants", &self.grants)
+            .field("allow_cidrs", &self.allow_cidrs)
+            .field("max_sessions", &self.max_sessions)
             .field("ip", &self.ip)
             .finish()
     }
@@ -51,6 +75,10 @@ impl std::fmt::Debug for User {
 
 fn default_enabled() -> bool {
     true
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -69,6 +97,12 @@ impl UsersFile {
 
     /// Validate names, credentials (per the configured auth mode), and
     /// fixed-IP consistency against the config (AGENTS.md §15.1).
+    /// Effective enabled state under the unified schema:
+    /// `enabled && !disabled` (disabled is the WSTP alias).
+    pub fn effective_enabled(user: &User) -> bool {
+        user.enabled && !user.disabled
+    }
+
     pub fn validate(&self, cfg: &ResolvedConfig) -> Result<(), String> {
         // backend_authorized saslauthd may legitimately have no local users.
         let mut used_ips: BTreeMap<Ipv4Addr, String> = BTreeMap::new();
@@ -82,6 +116,7 @@ impl UsersFile {
             }
             validate_credential_fields(user, cfg.auth_mode)
                 .map_err(|e| format!("user '{name}': {e}"))?;
+            validate_wstp_fields(user).map_err(|e| format!("user '{name}': {e}"))?;
             if let Some(ip) = &user.ip {
                 let addr: Ipv4Addr = ip
                     .parse()
@@ -121,6 +156,19 @@ impl UsersFile {
                 used_ips.insert(addr, name.clone());
             }
         }
+        // Global WSTP key uniqueness (a key belongs to one user).
+        let mut seen_keys: BTreeMap<String, String> = BTreeMap::new();
+        for (name, user) in &self.users {
+            for k in &user.keys {
+                if let Some(prev) = seen_keys.insert(k.clone(), name.clone()) {
+                    if prev != *name {
+                        return Err(format!(
+                            "wstp public key registered to both '{prev}' and '{name}'"
+                        ));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -131,6 +179,16 @@ fn validate_credential_fields(user: &User, mode: AuthMode) -> Result<(), String>
     let has_nt = user.nt_hash.is_some();
     let has_phc = user.password_hash.is_some();
     let has_plain = user.password_plaintext.is_some();
+    // Unified users.toml: a user with NO SSTP credential fields and no
+    // "sstp" grant is WSTP-only; mode credential requirements do not
+    // apply (SSTP auth will fail closed for them naturally). A user
+    // claiming the sstp grant must carry a valid credential below.
+    if !has_nt && !has_phc && !has_plain && !user.grants.iter().any(|g| g == "sstp") {
+        if mode == AuthMode::PapSaslauthd {
+            // saslauthd metadata-only users remain valid as before.
+        }
+        return Ok(());
+    }
     match mode {
         AuthMode::Mschapv2 => {
             if has_phc || has_plain {
@@ -172,6 +230,55 @@ fn validate_credential_fields(user: &User, mode: AuthMode) -> Result<(), String>
             crate::auth::validate_pap_password(pw.as_bytes())
         }
     }
+}
+
+const WSTP_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+fn validate_wstp_fields(user: &User) -> Result<(), String> {
+    for grant in &user.grants {
+        if grant != "sstp" && grant != "socks5-e1" {
+            return Err(format!(
+                "unknown grant '{grant}' (allowed: sstp, socks5-e1)"
+            ));
+        }
+    }
+    for key_hex in user.keys.iter().chain(user.revoked_keys.iter()) {
+        let bytes = hex::decode(key_hex.trim())
+            .map_err(|_| "wstp public key is not valid hex".to_string())?;
+        if bytes.len() != 44 || bytes[..12] != WSTP_SPKI_PREFIX {
+            return Err("wstp public key is not an Ed25519 SPKI DER (44 bytes)".into());
+        }
+    }
+    for k in &user.keys {
+        if user.revoked_keys.iter().any(|r| r == k) {
+            return Err("wstp key both enabled and revoked".into());
+        }
+    }
+    for cidr in &user.allow_cidrs {
+        let (net_s, prefix_s) = cidr
+            .split_once('/')
+            .ok_or_else(|| format!("bad CIDR '{cidr}'"))?;
+        let net: Ipv4Addr = net_s
+            .parse()
+            .map_err(|_| format!("bad CIDR address '{cidr}'"))?;
+        let prefix: u8 = prefix_s
+            .parse()
+            .map_err(|_| format!("bad CIDR prefix '{cidr}'"))?;
+        if prefix > 32 {
+            return Err(format!("CIDR prefix > 32: '{cidr}'"));
+        }
+        let mask: u32 = if prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - prefix)
+        };
+        if u32::from(net) & !mask != 0 {
+            return Err(format!("CIDR '{cidr}' is not a network address"));
+        }
+    }
+    Ok(())
 }
 
 fn same_subnet(ip: Ipv4Addr, subnet: Ipv4Addr, prefix: u8) -> bool {
@@ -358,9 +465,16 @@ ip = "10.100.0.0"
         );
         assert!(cheap.validate(&cfg_mode(AuthMode::PapArgon2id)).is_err());
         // saslauthd local metadata: no credential fields at all.
+        // Unified users.toml: a credential-less user without the
+        // "sstp" grant is a WSTP-only account and validates in every
+        // mode (SSTP auth fails closed at runtime; previously this
+        // was an error in mschapv2 mode).
         let meta = users("[users.alice]\nenabled = true\n");
         assert!(meta.validate(&cfg_mode(AuthMode::PapSaslauthd)).is_ok());
-        assert!(meta.validate(&cfg_mode(AuthMode::Mschapv2)).is_err());
+        assert!(meta.validate(&cfg_mode(AuthMode::Mschapv2)).is_ok());
+        // Claiming the sstp grant without a credential is an error.
+        let sstp_only = users("[users.alice]\ngrants = [\"sstp\"]\n");
+        assert!(sstp_only.validate(&cfg_mode(AuthMode::Mschapv2)).is_err());
         // Mixed fields always rejected.
         let mixed = users(
             "[users.alice]\nnt_hash = \"44ebba8d5312b8d611474411f56989ae\"\npassword_hash = \"$argon2id$v=19$m=65536,t=3,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n",
