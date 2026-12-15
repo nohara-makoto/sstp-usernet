@@ -1,5 +1,10 @@
 # WSTP dependency licenses (independent crate `wstp/`)
 
+> NOTE (2026-12-15): the integrated product's authoritative SBOM is now
+> `docs/INTEGRATION_SBOM.json` in the integration branch (283 components,
+> unified lock). Counts below describe the standalone wstp lock at
+> generation time and may differ slightly.
+
 Generated 2026-12-15 from `cargo metadata --features engineio-client`
 (201 resolved packages, all with license metadata; `cargo audit
 --deny warnings` exits 0). This file records license *categories* and
