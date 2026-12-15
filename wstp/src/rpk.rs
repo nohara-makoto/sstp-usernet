@@ -106,6 +106,7 @@ impl ServerCertVerifier for PinnedServerVerifier {
 #[derive(Debug)]
 struct PinnedClientVerifier {
     spkis: Vec<Vec<u8>>,
+    users: Option<Arc<crate::users::UserStore>>,
     provider: Arc<CryptoProvider>,
 }
 
@@ -116,12 +117,18 @@ impl ClientCertVerifier for PinnedClientVerifier {
         intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<rustls::server::danger::ClientCertVerified, Error> {
-        if self
-            .spkis
-            .iter()
-            .any(|k| k.as_slice() == end_entity.as_ref())
-            && intermediates.is_empty()
-        {
+        let accepted = match &self.users {
+            Some(store) => store
+                .snapshot()
+                .enabled_spkis()
+                .iter()
+                .any(|k| k.as_slice() == end_entity.as_ref()),
+            None => self
+                .spkis
+                .iter()
+                .any(|k| k.as_slice() == end_entity.as_ref()),
+        };
+        if accepted && intermediates.is_empty() {
             Ok(rustls::server::danger::ClientCertVerified::assertion())
         } else {
             Err(unknown_issuer())
@@ -196,6 +203,7 @@ pub fn server_config_multi(
     let prov = provider();
     let verifier: Arc<dyn ClientCertVerifier> = Arc::new(PinnedClientVerifier {
         spkis: pinned_client_spkis.to_vec(),
+        users: None,
         provider: prov.clone(),
     });
     let mut config = ServerConfig::builder_with_provider(prov.clone())
@@ -239,4 +247,30 @@ pub fn client_config(
 /// the name only satisfies the rustls API and SNI-less operation.
 pub fn server_name() -> ServerName<'static> {
     ServerName::try_from("localhost").expect("static localhost server name")
+}
+
+/// Server config whose client-key acceptance follows the live
+/// `UserStore` snapshot on every handshake (hot-reloadable users,
+/// revocation effective for new connections immediately).
+pub fn server_config_users(
+    identity: &IdentityKey,
+    store: Arc<crate::users::UserStore>,
+) -> Result<Arc<ServerConfig>, String> {
+    let prov = provider();
+    let verifier: Arc<dyn ClientCertVerifier> = Arc::new(PinnedClientVerifier {
+        spkis: Vec::new(),
+        users: Some(store),
+        provider: prov.clone(),
+    });
+    let mut config = ServerConfig::builder_with_provider(prov.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| format!("protocol versions: {e}"))?
+        .with_client_cert_verifier(verifier)
+        .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(
+            certified_key(identity, &prov)?,
+        )));
+    config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    config.send_tls13_tickets = 0;
+    config.max_early_data_size = 0;
+    Ok(Arc::new(config))
 }

@@ -163,6 +163,19 @@ impl AsyncWrite for PipeStream {
                 "write exceeds max_message",
             )));
         }
+        // Cancellation safety: if a previous poll_write went Pending
+        // with a different buffer, the pending bytes belong to that
+        // earlier write. Presenting a new buffer must fail loudly
+        // instead of sending the old bytes and reporting success for
+        // the new buffer.
+        if let Some(pending) = self.pending_write.as_ref() {
+            if pending.as_ref() != buf {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "poll_write buffer changed while a previous write is pending",
+                )));
+            }
+        }
         let tx = match self.tx.as_ref() {
             Some(tx) => tx.clone(),
             None => {

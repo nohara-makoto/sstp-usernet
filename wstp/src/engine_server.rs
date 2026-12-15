@@ -12,10 +12,27 @@ use tokio::sync::mpsc;
 
 use crate::adapter::{PipeStream, DEFAULT_MAX_MESSAGE, DEFAULT_QUEUE_CAPACITY};
 
+/// RAII session permit: dropping it decrements the handler's active
+/// session counter exactly once. Rejected sessions never acquire a
+/// permit; accepted sessions release it from `SessionData` when the
+/// socket disconnects (or when the data is dropped), so the counter
+/// can neither underflow nor leak.
+#[derive(Debug)]
+pub struct SessionPermit {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for SessionPermit {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Per-socket state: sender feeding the adapter's read side.
 #[derive(Debug, Default)]
 pub struct SessionData {
     pub inbound: Mutex<Option<mpsc::Sender<Bytes>>>,
+    pub permit: Mutex<Option<SessionPermit>>,
 }
 
 pub type StreamHandler = Arc<dyn Fn(PipeStream) + Send + Sync>;
@@ -70,10 +87,16 @@ impl EngineIoHandler for WstpHandler {
     fn on_connect(self: Arc<Self>, socket: Arc<Socket<SessionData>>) {
         let active = self.active_sessions.fetch_add(1, Ordering::SeqCst) + 1;
         if active > self.max_sessions {
+            // Rejected: no permit is issued, counter balanced here and
+            // on_disconnect will find no permit to drop (no double
+            // decrement).
             self.active_sessions.fetch_sub(1, Ordering::SeqCst);
             socket.close(DisconnectReason::TransportError);
             return;
         }
+        *socket.data.permit.lock().unwrap_or_else(|p| p.into_inner()) = Some(SessionPermit {
+            counter: self.active_sessions.clone(),
+        });
         let (in_tx, in_rx) = mpsc::channel::<Bytes>(self.queue_capacity);
         let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(self.queue_capacity);
         *socket
@@ -88,13 +111,27 @@ impl EngineIoHandler for WstpHandler {
         // than dropping it (documented E0 limitation, see docs/wstp-e0).
         let sock = socket.clone();
         tokio::spawn(async move {
-            while let Some(msg) = out_rx.recv().await {
-                let data = msg;
+            // Pump is tied to socket lifetime: on disconnect/abnormal
+            // close it exits promptly instead of lingering on a dead
+            // socket, including while retrying a full internal queue.
+            loop {
+                let msg = tokio::select! {
+                    biased;
+                    _ = sock.closed() => return,
+                    m = out_rx.recv() => match m {
+                        Some(m) => m,
+                        None => return,
+                    },
+                };
                 loop {
-                    match sock.emit_binary(data.clone()) {
+                    match sock.emit_binary(msg.clone()) {
                         Ok(()) => break,
                         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                            tokio::select! {
+                                biased;
+                                _ = sock.closed() => return,
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(2)) => {}
+                            }
                         }
                         Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
                     }
@@ -107,7 +144,15 @@ impl EngineIoHandler for WstpHandler {
     }
 
     fn on_disconnect(&self, socket: Arc<Socket<SessionData>>, _reason: DisconnectReason) {
-        self.active_sessions.fetch_sub(1, Ordering::SeqCst);
+        // Permit drop performs the single decrement (RAII). Rejected
+        // sessions have no permit here, so no double decrement.
+        let _permit = socket
+            .data
+            .permit
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        drop(_permit);
         if let Some(tx) = socket
             .data
             .inbound
@@ -125,6 +170,11 @@ impl EngineIoHandler for WstpHandler {
     }
 
     fn on_binary(self: &Arc<Self>, data: Bytes, socket: Arc<Socket<SessionData>>) {
+        if data.len() > self.max_message {
+            // Oversized message rejected before queueing (fail-closed).
+            socket.close(DisconnectReason::PacketParsingError);
+            return;
+        }
         let guard = socket
             .data
             .inbound

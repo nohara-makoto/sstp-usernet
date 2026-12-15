@@ -21,6 +21,9 @@ pub struct UserRecord {
     /// Service grants, e.g. "socks5-e1".
     pub grants: HashSet<String>,
     pub max_sessions: usize,
+    /// Additional egress CIDRs allowed for this user (union with the
+    /// server-global policy; hard-denied ranges still always denied).
+    pub allow_cidrs: Vec<(std::net::Ipv4Addr, u8)>,
 }
 
 impl UserRecord {
@@ -32,6 +35,7 @@ impl UserRecord {
             disabled: false,
             grants: HashSet::new(),
             max_sessions: 4,
+            allow_cidrs: Vec::new(),
         }
     }
 }
@@ -83,25 +87,43 @@ impl UsersSnapshot {
 
     fn validate_and_index(&mut self) -> Result<(), String> {
         self.key_index.clear();
+        // Duplicate SPKI across ANY users (enabled or not) is rejected;
+        // only enabled users' keys enter the authentication index, so
+        // `enabled_spkis()` never contains disabled users' keys.
+        let mut global_seen: HashMap<&[u8], &str> = HashMap::new();
         for user in self.users.values() {
             if user.name.is_empty() || user.name.len() > 64 {
                 return Err(format!("invalid username length: {:?}", user.name));
             }
             let mut seen: HashSet<&[u8]> = HashSet::new();
-            for key in &user.keys {
-                if key.is_empty() {
-                    return Err("empty public key".into());
+            for (net, prefix) in &user.allow_cidrs {
+                if *prefix > 32 {
+                    return Err(format!("invalid CIDR prefix for user {}", user.name));
                 }
+                let mask: u32 = if *prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - *prefix)
+                };
+                if u32::from(*net) & !mask != 0 {
+                    return Err(format!("CIDR {net}/{prefix} is not a network address"));
+                }
+            }
+            for key in &user.keys {
+                validate_spki_format(key)?;
                 if user.revoked_keys.contains(key) {
                     return Err("key both enabled and revoked".into());
                 }
                 if !seen.insert(key.as_slice()) {
                     return Err("duplicate key within user".into());
                 }
-                if let Some(other) = self.key_index.insert(key.clone(), user.name.clone()) {
+                if let Some(other) = global_seen.insert(key.as_slice(), &user.name) {
                     if other != user.name {
                         return Err("same public key registered to multiple users".into());
                     }
+                }
+                if !user.disabled {
+                    self.key_index.insert(key.clone(), user.name.clone());
                 }
             }
         }
@@ -191,6 +213,20 @@ impl UserStore {
         Self::default()
     }
 
+    pub fn from_snapshot(snap: UsersSnapshot) -> Self {
+        Self {
+            current: RwLock::new(Arc::new(snap)),
+        }
+    }
+
+    /// Swap in a validated snapshot (used by hot reload; generation is
+    /// forced monotonic so stale snapshots can never win).
+    pub fn replace(&self, mut snap: UsersSnapshot) {
+        let mut guard = self.current.write().unwrap_or_else(|p| p.into_inner());
+        snap.generation = guard.generation + 1;
+        *guard = Arc::new(snap);
+    }
+
     pub fn snapshot(&self) -> Arc<UsersSnapshot> {
         self.current
             .read()
@@ -228,6 +264,7 @@ impl SessionTracker {
     }
 
     /// Register a session if the user is under their limit.
+    /// Duplicate session_ids (already registered to anyone) are refused.
     pub fn try_acquire(
         &mut self,
         user: &str,
@@ -235,6 +272,9 @@ impl SessionTracker {
         session_id: u64,
         max_sessions: usize,
     ) -> bool {
+        if self.key_of_session.contains_key(&session_id) {
+            return false;
+        }
         let set = self.by_user.entry(user.to_string()).or_default();
         if set.len() >= max_sessions.max(1) {
             return false;
@@ -244,11 +284,30 @@ impl SessionTracker {
         true
     }
 
-    pub fn release(&mut self, user: &str, session_id: u64) {
+    /// Release only if the session belongs to `user`; returns whether
+    /// a session was actually removed (wrong-user/unknown is a no-op).
+    pub fn release(&mut self, user: &str, session_id: u64) -> bool {
+        let owned = self
+            .by_user
+            .get(user)
+            .map(|s| s.contains(&session_id))
+            .unwrap_or(false);
+        if !owned {
+            return false;
+        }
         if let Some(set) = self.by_user.get_mut(user) {
             set.remove(&session_id);
         }
         self.key_of_session.remove(&session_id);
+        true
+    }
+
+    /// All registered (session_id, spki) pairs (for reload sweeps).
+    pub fn all_sessions(&self) -> Vec<(u64, Vec<u8>)> {
+        self.key_of_session
+            .iter()
+            .map(|(id, k)| (*id, k.clone()))
+            .collect()
     }
 
     /// Sessions using a revoked key: caller must terminate these.
@@ -263,4 +322,110 @@ impl SessionTracker {
     pub fn active_for_user(&self, user: &str) -> usize {
         self.by_user.get(user).map(|s| s.len()).unwrap_or(0)
     }
+}
+
+/// Ed25519 SPKI DER format check (the only key type at E2):
+/// 12-byte DER prefix + 32-byte public key = 44 bytes.
+pub fn validate_spki_format(spki: &[u8]) -> Result<(), String> {
+    const PREFIX: [u8; 12] = [
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+    if spki.len() != 44 || spki[..12] != PREFIX {
+        return Err("public key is not an Ed25519 SPKI DER (44 bytes)".into());
+    }
+    Ok(())
+}
+
+/// On-disk users file (WSTP-specific; independent of SSTP users.toml):
+/// ```toml
+/// [users.alice]
+/// keys = ["<hex Ed25519 SPKI DER>"]
+/// revoked_keys = []
+/// disabled = false
+/// grants = ["socks5-e1"]
+/// max_sessions = 4
+/// allow_cidrs = ["10.0.0.0/8"]
+/// ```
+fn default_max_sessions() -> usize {
+    4
+}
+
+fn decode_key_hex(s: &str) -> Result<Vec<u8>, String> {
+    let bytes = hex::decode(s.trim()).map_err(|e| format!("bad hex key: {e}"))?;
+    validate_spki_format(&bytes)?;
+    Ok(bytes)
+}
+
+fn parse_cidr(s: &str) -> Result<(std::net::Ipv4Addr, u8), String> {
+    let (net_s, prefix_s) = s.split_once('/').ok_or_else(|| format!("bad CIDR {s}"))?;
+    let net: std::net::Ipv4Addr = net_s.parse().map_err(|_| format!("bad CIDR address {s}"))?;
+    let prefix: u8 = prefix_s
+        .parse()
+        .map_err(|_| format!("bad CIDR prefix {s}"))?;
+    if prefix > 32 {
+        return Err(format!("CIDR prefix > 32: {s}"));
+    }
+    let mask: u32 = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    if u32::from(net) & !mask != 0 {
+        return Err(format!("CIDR {s} is not a network address"));
+    }
+    Ok((net, prefix))
+}
+
+/// Load and validate a users file into a snapshot (generation 0 here;
+/// `UserStore::replace` mints monotonic generations on reload).
+/// Unknown TOML fields are rejected via deny_unknown_fields on the
+/// top-level struct shape (serde toml surfaces unknown keys as errors
+/// only with deny_unknown_fields; we validate user fields manually).
+pub fn load_users_file(path: &std::path::Path) -> Result<UsersSnapshot, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("read users file: {e}"))?;
+    load_users_str(&text)
+}
+
+pub fn load_users_str(text: &str) -> Result<UsersSnapshot, String> {
+    // Reject unknown top-level tables/keys by deserializing strictly.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StrictFile {
+        users: std::collections::HashMap<String, StrictUser>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StrictUser {
+        #[serde(default)]
+        keys: Vec<String>,
+        #[serde(default)]
+        revoked_keys: Vec<String>,
+        #[serde(default)]
+        grants: Vec<String>,
+        #[serde(default)]
+        disabled: bool,
+        #[serde(default = "default_max_sessions")]
+        max_sessions: usize,
+        #[serde(default)]
+        allow_cidrs: Vec<String>,
+    }
+    let file: StrictFile = toml::from_str(text).map_err(|e| format!("parse users toml: {e}"))?;
+    let mut editor = UsersEditor::default();
+    for (name, u) in file.users {
+        let mut rec = UserRecord::new(&name);
+        rec.disabled = u.disabled;
+        rec.max_sessions = u.max_sessions;
+        rec.grants = u.grants.into_iter().collect();
+        for k in &u.revoked_keys {
+            rec.revoked_keys.insert(decode_key_hex(k)?);
+        }
+        for k in &u.keys {
+            rec.keys.push(decode_key_hex(k)?);
+        }
+        for c in &u.allow_cidrs {
+            rec.allow_cidrs.push(parse_cidr(c)?);
+        }
+        editor.add_user(rec)?;
+    }
+    editor.build(0)
 }

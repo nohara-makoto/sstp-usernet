@@ -68,15 +68,185 @@ async fn main() {
     }
 }
 
+#[derive(Clone)]
+struct UsersRuntime {
+    store: Arc<wstp_experimental::users::UserStore>,
+    tracker: Arc<std::sync::Mutex<wstp_experimental::users::SessionTracker>>,
+    registry:
+        Arc<std::sync::Mutex<std::collections::HashMap<u64, tokio::sync::watch::Sender<bool>>>>,
+    base_policy: wstp_experimental::relay::EgressPolicy,
+    next_sid: Arc<std::sync::atomic::AtomicU64>,
+}
+
+async fn handle_users_stream(
+    mut tls: tokio_rustls::server::TlsStream<wstp_experimental::adapter::PipeStream>,
+    rt: UsersRuntime,
+    sid: u64,
+) {
+    use tokio::io::AsyncWriteExt as _;
+    let spki = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .map(|c| c.as_ref().to_vec());
+    let Some(spki) = spki else {
+        eprintln!("wstp-serve[users]: no client SPKI presented");
+        return;
+    };
+    let (username, max_sessions) = {
+        let snap = rt.store.snapshot();
+        match snap.authenticate(&spki) {
+            Some(u) if snap.authorize(&spki, "socks5-e1") => (u.name.clone(), u.max_sessions),
+            _ => {
+                eprintln!("wstp-serve[users]: authentication/authorization failed");
+                return;
+            }
+        }
+    };
+    if !rt
+        .tracker
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .try_acquire(&username, &spki, sid, max_sessions)
+    {
+        eprintln!("wstp-serve[users]: per-user session limit reached for {username}");
+        return;
+    }
+    let (term_tx, mut term_rx) = tokio::sync::watch::channel(false);
+    rt.registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(sid, term_tx);
+
+    // CONNECT request (bounded), then re-authorize against the LATEST
+    // generation before any relay starts.
+    let connect_req = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wstp_experimental::relay::read_connect(&mut tls, 255),
+    )
+    .await;
+    let relay_result: Result<(), ()> = async {
+        let (addr, port) = connect_req.map_err(|_| ())?.map_err(|_| ())?;
+        let snap2 = rt.store.snapshot();
+        let user2 = match snap2.authenticate(&spki) {
+            Some(u)
+                if u.name == username && snap2.authorize(&spki, "socks5-e1") =>
+            {
+                u.clone()
+            }
+            _ => {
+                let _ = tls.write_all(&[wstp_experimental::relay::STATUS_DENIED]).await;
+                return Err(());
+            }
+        };
+        let mut eff_policy = rt.base_policy.clone();
+        eff_policy.allow_cidrs.extend(user2.allow_cidrs.iter().copied());
+        match wstp_experimental::relay::connect_egress(&addr, port, &eff_policy, std::time::Duration::from_secs(10)).await {
+            Ok(upstream) => {
+                if tls.write_all(&[wstp_experimental::relay::STATUS_OK]).await.is_err() {
+                    return Err(());
+                }
+                let _ = tls.flush().await;
+                let relay_fut = wstp_experimental::relay::relay_bidirectional(
+                    tls,
+                    upstream,
+                    std::time::Duration::from_secs(300),
+                );
+                tokio::pin!(relay_fut);
+                tokio::select! {
+                    biased;
+                    _ = term_rx.changed() => {
+                        eprintln!("wstp-serve[users]: session {sid} terminated by reload/revocation");
+                    }
+                    r = &mut relay_fut => {
+                        let _ = r;
+                    }
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let _ = tls.write_all(&[wstp_experimental::relay::STATUS_DENIED]).await;
+                Err(())
+            }
+            Err(_) => {
+                let _ = tls.write_all(&[wstp_experimental::relay::STATUS_FAILED]).await;
+                Err(())
+            }
+        }
+    }
+    .await;
+    let _ = relay_result;
+    rt.tracker
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .release(&username, sid);
+    rt.registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&sid);
+}
+
 async fn serve(args: &[String]) {
     let listen = arg(args, "--listen").expect("--listen");
     let transport = arg(args, "--transport").unwrap_or_else(|| "both".into());
     let key_prefix = arg(args, "--key").expect("--key");
-    let peer_spki = std::fs::read(arg(args, "--peer-spki").expect("--peer-spki")).unwrap();
     let identity = load_identity(&key_prefix);
-    let scfg = server_config(&identity, &peer_spki).expect("server config");
+    let users_path = arg(args, "--users");
+    let peer_spki_arg = arg(args, "--peer-spki");
+    if users_path.is_some() && peer_spki_arg.is_some() {
+        eprintln!("serve: --users and --peer-spki are mutually exclusive");
+        std::process::exit(2);
+    }
+    let reload_sec: u64 = match arg(args, "--users-reload-sec") {
+        Some(v) => {
+            if users_path.is_none() {
+                eprintln!("serve: --users-reload-sec requires --users");
+                std::process::exit(2);
+            }
+            let n: u64 = v.parse().expect("--users-reload-sec must be a number");
+            if n == 0 {
+                eprintln!("serve: --users-reload-sec must be >= 1");
+                std::process::exit(2);
+            }
+            n
+        }
+        None => 5,
+    };
+    let users_store: Option<Arc<wstp_experimental::users::UserStore>> = match &users_path {
+        Some(path) => {
+            let snap = wstp_experimental::users::load_users_file(std::path::Path::new(path))
+                .unwrap_or_else(|e| {
+                    eprintln!("serve: failed to load --users {path}: {e}");
+                    std::process::exit(1);
+                });
+            eprintln!(
+                "wstp-e0 serve: loaded users file {path} ({} users, generation {})",
+                snap.user_count(),
+                snap.generation
+            );
+            Some(Arc::new(
+                wstp_experimental::users::UserStore::from_snapshot(snap),
+            ))
+        }
+        None => None,
+    };
+    let scfg = match &users_store {
+        Some(store) => wstp_experimental::rpk::server_config_users(&identity, store.clone())
+            .expect("server config (users)"),
+        None => {
+            let peer_spki =
+                std::fs::read(peer_spki_arg.expect("--peer-spki required without --users"))
+                    .unwrap();
+            server_config(&identity, &peer_spki).expect("server config")
+        }
+    };
     let acceptor = TlsAcceptor::from(scfg);
     let mode = arg(args, "--mode").unwrap_or_else(|| "echo".into());
+    if mode == "raw" && !cfg!(feature = "raw-echo") {
+        eprintln!("serve: --mode raw is a test-only mode requiring --features raw-echo");
+        std::process::exit(2);
+    }
     if mode != "echo" && mode != "relay" && mode != "raw" {
         eprintln!("serve: unknown --mode {mode:?} (expected echo|relay|raw)");
         std::process::exit(2);
@@ -101,11 +271,82 @@ async fn serve(args: &[String]) {
         }
         policy.allow_cidrs.push((net, prefix));
     }
+    let users_runtime: Option<UsersRuntime> = users_store.as_ref().map(|store| UsersRuntime {
+        store: store.clone(),
+        tracker: Arc::new(std::sync::Mutex::new(
+            wstp_experimental::users::SessionTracker::new(),
+        )),
+        registry: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        base_policy: policy.clone(),
+        next_sid: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+    });
+    // Hot-reload task: validate new file, swap on success only, then
+    // terminate sessions whose key no longer authenticates.
+    if let (Some(rt), Some(path)) = (users_runtime.clone(), users_path.clone()) {
+        tokio::spawn(async move {
+            let mut last_err = String::new();
+            let mut last_text: Option<String> = None;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(reload_sec)).await;
+                let text = match std::fs::read_to_string(&path) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let msg = format!("read users file: {e}");
+                        if msg != last_err {
+                            eprintln!("wstp-serve[users]: reload of {path} rejected, keeping previous generation: {msg}");
+                            last_err = msg;
+                        }
+                        continue;
+                    }
+                };
+                if last_text.as_deref() == Some(text.as_str()) {
+                    continue; // unchanged: no generation bump, no sweep
+                }
+                match wstp_experimental::users::load_users_str(&text) {
+                    Ok(snap) => {
+                        last_text = Some(text);
+                        rt.store.replace(snap);
+                        let current = rt.store.snapshot();
+                        eprintln!(
+                            "wstp-serve[users]: reloaded {path} generation={}",
+                            current.generation
+                        );
+                        let sessions = rt
+                            .tracker
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .all_sessions();
+                        for (sid, spki) in sessions {
+                            if current.authenticate(&spki).is_none() {
+                                if let Some(tx) = rt
+                                    .registry
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get(&sid)
+                                {
+                                    let _ = tx.send(true);
+                                }
+                            }
+                        }
+                        last_err.clear();
+                    }
+                    Err(e) => {
+                        if e != last_err {
+                            eprintln!("wstp-serve[users]: reload of {path} rejected, keeping previous generation: {e}");
+                            last_err = e;
+                        }
+                    }
+                }
+            }
+        });
+    }
     let on_stream = Arc::new(move |stream: wstp_experimental::adapter::PipeStream| {
         let acceptor = acceptor.clone();
         let policy = policy.clone();
         let mode = mode.clone();
+        let users_runtime = users_runtime.clone();
         tokio::spawn(async move {
+            #[cfg(feature = "raw-echo")]
             if mode == "raw" {
                 // No inner TLS: raw Engine.IO binary echo (interop tests).
                 let mut stream = stream;
@@ -123,17 +364,27 @@ async fn serve(args: &[String]) {
                 }
                 return;
             }
-            match acceptor.accept(stream).await {
-                Ok(mut tls) => {
+            match tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(stream))
+                .await
+            {
+                Ok(Ok(mut tls)) => {
                     eprintln!(
                         "wstp-e0 serve: inner TLS established {:?}",
                         tls.get_ref().1.protocol_version()
                     );
+                    if let Some(rt) = &users_runtime {
+                        let sid = rt
+                            .next_sid
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        handle_users_stream(tls, rt.clone(), sid).await;
+                        return;
+                    }
                     if mode == "relay" {
                         wstp_experimental::relay::handle_stream(
                             tls,
                             policy,
                             std::time::Duration::from_secs(10),
+                            std::time::Duration::from_secs(300),
                         )
                         .await;
                         return;
@@ -151,7 +402,8 @@ async fn serve(args: &[String]) {
                         }
                     }
                 }
-                Err(e) => eprintln!("wstp-e0 serve: inner TLS rejected: {e}"),
+                Ok(Err(e)) => eprintln!("wstp-e0 serve: inner TLS rejected: {e}"),
+                Err(_) => eprintln!("wstp-e0 serve: inner TLS handshake timeout"),
             }
         });
     }) as wstp_experimental::engine_server::StreamHandler;

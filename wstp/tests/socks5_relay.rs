@@ -71,7 +71,8 @@ async fn socks5_connect_echo_and_half_close() {
             let policy = policy.clone();
             tokio::spawn(async move {
                 if let Ok(tls) = acceptor.accept(server_half).await {
-                    handle_stream(tls, policy, Duration::from_secs(5)).await;
+                    handle_stream(tls, policy, Duration::from_secs(5), Duration::from_secs(30))
+                        .await;
                 }
             });
         }
@@ -153,7 +154,13 @@ async fn socks5_denied_target_gets_error_reply() {
             tokio::spawn(async move {
                 if let Ok(tls) = acceptor.accept(server_half).await {
                     // Default policy: loopback/private denied.
-                    handle_stream(tls, EgressPolicy::default(), Duration::from_secs(3)).await;
+                    handle_stream(
+                        tls,
+                        EgressPolicy::default(),
+                        Duration::from_secs(3),
+                        Duration::from_secs(30),
+                    )
+                    .await;
                 }
             });
         }

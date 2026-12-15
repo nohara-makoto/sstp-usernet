@@ -163,20 +163,26 @@ where
     }
     let _ = tls.flush().await;
     let mut st = [0u8; 1];
-    match tls.read_exact(&mut st).await {
-        Ok(_) if st[0] == STATUS_OK => {}
-        Ok(_) => {
-            reply(&mut app, 0x02).await?;
-            return Ok(());
-        }
+    match tokio::time::timeout(handshake_timeout, tls.read_exact(&mut st)).await {
+        Ok(r) => match r {
+            Ok(_) if st[0] == STATUS_OK => {}
+            Ok(_) => {
+                reply(&mut app, 0x02).await?;
+                return Ok(());
+            }
+            Err(_) => {
+                reply(&mut app, 0x01).await?;
+                return Ok(());
+            }
+        },
         Err(_) => {
             reply(&mut app, 0x01).await?;
             return Ok(());
         }
     }
     reply(&mut app, 0x00).await?;
-    // Raw relay with half-close propagation.
-    let _ = tokio::io::copy_bidirectional(&mut app, &mut tls).await;
+    // Raw relay with half-close propagation and idle timeouts.
+    let _ = crate::relay::relay_bidirectional(app, tls, Duration::from_secs(300)).await;
     Ok(())
 }
 

@@ -119,10 +119,21 @@ pub async fn connect_egress(
     policy: &EgressPolicy,
     timeout: Duration,
 ) -> io::Result<TcpStream> {
+    // One total deadline covers DNS resolution plus every candidate
+    // connect attempt (not per-candidate multiplication).
+    let deadline = tokio::time::Instant::now() + timeout;
     let candidates: Vec<SocketAddr> = if let Ok(ip) = addr.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, port)]
     } else {
-        tokio::net::lookup_host((addr, port)).await?.collect()
+        match tokio::time::timeout_at(deadline, tokio::net::lookup_host((addr, port))).await {
+            Ok(r) => r?.collect(),
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "dns resolution timeout",
+                ));
+            }
+        }
     };
     let mut any_allowed = false;
     let mut last_err: Option<io::Error> = None;
@@ -131,7 +142,7 @@ pub async fn connect_egress(
             continue;
         }
         any_allowed = true;
-        match tokio::time::timeout(timeout, TcpStream::connect(cand)).await {
+        match tokio::time::timeout_at(deadline, TcpStream::connect(cand)).await {
             Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(e)) => {
                 last_err = Some(io::Error::new(e.kind(), format!("connect failed: {e}")));
@@ -150,24 +161,84 @@ pub async fn connect_egress(
     Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no address")))
 }
 
-/// Handle one inner-TLS stream: read CONNECT, enforce policy, connect,
-/// relay until either side closes (half-close propagated by
-/// `copy_bidirectional`).
-pub async fn handle_stream<S>(mut tls: S, policy: EgressPolicy, timeout: Duration)
+async fn copy_idle<R, W>(r: &mut R, w: &mut W, idle: Duration) -> io::Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
 {
-    let (addr, port) = match read_connect(&mut tls, 255).await {
-        Ok(v) => v,
-        Err(_) => return,
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = match tokio::time::timeout(idle, r.read(&mut buf)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "relay read idle timeout",
+                ));
+            }
+        };
+        if n == 0 {
+            // EOF: propagate half-close to the peer writer.
+            let _ = tokio::time::timeout(idle, w.flush()).await;
+            let _ = tokio::time::timeout(idle, w.shutdown()).await;
+            return Ok(());
+        }
+        match tokio::time::timeout(idle, w.write_all(&buf[..n])).await {
+            Ok(r) => r?,
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "relay write timeout (stalled peer)",
+                ));
+            }
+        }
+        match tokio::time::timeout(idle, w.flush()).await {
+            Ok(r) => r?,
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "relay flush timeout (stalled peer)",
+                ));
+            }
+        }
+    }
+}
+
+/// Bidirectional relay with per-direction idle/write timeouts and
+/// half-close propagation (EOF in one direction shuts down the
+/// opposite writer while the reverse direction continues).
+pub async fn relay_bidirectional<A, B>(a: A, b: B, idle: Duration) -> io::Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut ar, mut aw) = tokio::io::split(a);
+    let (mut br, mut bw) = tokio::io::split(b);
+    let fwd = futures_util::FutureExt::boxed(copy_idle(&mut ar, &mut bw, idle));
+    let bwd = futures_util::FutureExt::boxed(copy_idle(&mut br, &mut aw, idle));
+    // Run both directions; each is independently bounded by `idle`.
+    let _ = futures_util::future::join(fwd, bwd).await;
+    Ok(())
+}
+
+/// Handle one inner-TLS stream: read CONNECT (with timeout), enforce
+/// policy, connect (total deadline), relay with idle timeouts.
+pub async fn handle_stream<S>(mut tls: S, policy: EgressPolicy, timeout: Duration, idle: Duration)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (addr, port) = match tokio::time::timeout(timeout, read_connect(&mut tls, 255)).await {
+        Ok(Ok(v)) => v,
+        _ => return,
     };
     match connect_egress(&addr, port, &policy, timeout).await {
-        Ok(mut upstream) => {
+        Ok(upstream) => {
             if tls.write_all(&[STATUS_OK]).await.is_err() {
                 return;
             }
             let _ = tls.flush().await;
-            let _ = tokio::io::copy_bidirectional(&mut tls, &mut upstream).await;
+            let _ = relay_bidirectional(tls, upstream, idle).await;
         }
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
             let _ = tls.write_all(&[STATUS_DENIED]).await;
