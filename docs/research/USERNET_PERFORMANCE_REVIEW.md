@@ -228,5 +228,5 @@ claimed for unimplemented changes.
 - Router-isolated and batching measurements — NOT RUN.
 - sendmmsg/recvmmsg via nix or others — NOT EVALUATED (dependency approval needed).
 - BESS/UML/slirp4netns wire compatibility — NEEDS VERIFICATION against pinned revisions S2–S4.
-- T42 real-traffic flow expiry at scale and 4096 global-cap direct test — NOT RUN.
+- T42 real-traffic expiry: PASS on the candidate (`flow_expiry_frees_cap_after_ttl`, ignored long test, 68s: 128 flows fill cap, 129th dropped, same tuple delivered again after the 60s UDP TTL). 4096 global-cap direct test — NOT RUN (unit-level cap logic covered; filling 4096 real flows not attempted).
 - Windows real-client, physical VTEP, real Kubernetes — BLOCKED (no equipment).
