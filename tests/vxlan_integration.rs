@@ -291,3 +291,62 @@ async fn outbound_flow_cap_enforced() {
     assert!(got <= 128, "per-session flow cap 128 must hold, got {got}");
     let _ = std::fs::remove_dir_all(&env.dir);
 }
+
+/// Long test (ignored by default): real-traffic flow expiry under cap
+/// pressure. Fill the per-session cap (128 UDP flows), verify the
+/// 129th distinct flow is dropped, wait past the UDP flow TTL (60s),
+/// then verify the same tuple is delivered again (expired flows no
+/// longer count). Run explicitly:
+///   cargo test --test vxlan_integration flow_expiry_frees_cap -- --ignored --nocapture
+#[tokio::test]
+#[ignore = "long: waits past the 60s UDP flow TTL"]
+async fn flow_expiry_frees_cap_after_ttl() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let lan = Ipv4Addr::new(10, 20, 0, 5);
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer_port = peer.local_addr().unwrap().port();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let peer = Arc::new(peer);
+    {
+        let counter = counter.clone();
+        let peer = peer.clone();
+        tokio::spawn(async move {
+            let mut b = [0u8; 2048];
+            while peer.recv_from(&mut b).await.is_ok() {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    }
+    let (env, _h) = setup_vxlan(peer_port, 47993, "").await;
+    let (mut tls, ip_a) = handshake(&env, "alice", "clientPass").await;
+    // Fill per-session cap with 128 distinct UDP flows.
+    for i in 0..128u32 {
+        let pkt = ipv4_udp_ext_sport(ip_a, lan, 49000 + (i as u16), 9999, 64, b"fill");
+        send_data(&mut tls, &ppp(0x0021, &pkt)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let at_cap = counter.load(Ordering::SeqCst);
+    assert!(at_cap >= 120, "filled flows must reach peer, got {at_cap}");
+    // 129th distinct flow must be dropped at cap.
+    let pkt = ipv4_udp_ext_sport(ip_a, lan, 49999, 9999, 64, b"over-cap");
+    send_data(&mut tls, &ppp(0x0021, &pkt)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let over = counter.load(Ordering::SeqCst);
+    assert_eq!(
+        over, at_cap,
+        "129th flow must be dropped at per-session cap"
+    );
+    // Wait past the 60s UDP flow TTL: expired entries no longer count.
+    tokio::time::sleep(Duration::from_secs(62)).await;
+    let pkt = ipv4_udp_ext_sport(ip_a, lan, 49999, 9999, 64, b"after-expiry");
+    send_data(&mut tls, &ppp(0x0021, &pkt)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let after = counter.load(Ordering::SeqCst);
+    assert_eq!(
+        after,
+        at_cap + 1,
+        "same tuple must be delivered again after expiry"
+    );
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
