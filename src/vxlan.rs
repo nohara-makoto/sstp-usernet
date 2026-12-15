@@ -35,6 +35,23 @@ pub fn build_packet(
     payload: &[u8],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(VXLAN_LEN + ETH_LEN + payload.len());
+    build_packet_into(&mut out, vni, src_mac, dst_mac, ethertype, payload);
+    out
+}
+
+/// Build into a caller-owned buffer (cleared first), reusing its
+/// allocation when capacity suffices. Research variant: avoids one
+/// heap allocation per packet on the VXLAN send path.
+pub fn build_packet_into(
+    out: &mut Vec<u8>,
+    vni: u32,
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    ethertype: u16,
+    payload: &[u8],
+) {
+    out.clear();
+    out.reserve(VXLAN_LEN + ETH_LEN + payload.len());
     out.push(VXLAN_I_FLAG);
     out.extend_from_slice(&[0, 0, 0]);
     out.extend_from_slice(&[(vni >> 16) as u8, (vni >> 8) as u8, vni as u8]);
@@ -43,7 +60,6 @@ pub fn build_packet(
     out.extend_from_slice(&src_mac);
     out.extend_from_slice(&ethertype.to_be_bytes());
     out.extend_from_slice(payload);
-    out
 }
 
 /// A parsed VXLAN/Ethernet frame.
@@ -83,6 +99,43 @@ pub fn parse_packet(frame: &[u8], expected_vni: u32) -> Result<ParsedPacket, Str
         ethertype,
         payload: frame[VXLAN_LEN + ETH_LEN..].to_vec(),
     })
+}
+
+/// Borrowed-payload parse: identical validation, no allocation.
+/// The payload slice borrows from `frame` (recv buffer reuse path).
+pub fn parse_packet_ref(frame: &[u8], expected_vni: u32) -> Result<ParsedPacketRef<'_>, String> {
+    if frame.len() < VXLAN_LEN + ETH_LEN {
+        return Err("vxlan frame too short".into());
+    }
+    if frame[0] & VXLAN_I_FLAG == 0 {
+        return Err("vxlan I-flag not set".into());
+    }
+    let vni = ((frame[4] as u32) << 16) | ((frame[5] as u32) << 8) | frame[6] as u32;
+    if vni != expected_vni {
+        return Err("vxlan vni mismatch".into());
+    }
+    let mut dst_mac = [0u8; 6];
+    let mut src_mac = [0u8; 6];
+    dst_mac.copy_from_slice(&frame[VXLAN_LEN..VXLAN_LEN + 6]);
+    src_mac.copy_from_slice(&frame[VXLAN_LEN + 6..VXLAN_LEN + 12]);
+    let ethertype = u16::from_be_bytes([frame[VXLAN_LEN + 12], frame[VXLAN_LEN + 13]]);
+    if ethertype != ETHERTYPE_IPV4 && ethertype != ETHERTYPE_ARP {
+        return Err("unsupported inner ethertype".into());
+    }
+    Ok(ParsedPacketRef {
+        src_mac,
+        dst_mac,
+        ethertype,
+        payload: &frame[VXLAN_LEN + ETH_LEN..],
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedPacketRef<'a> {
+    pub src_mac: [u8; 6],
+    pub dst_mac: [u8; 6],
+    pub ethertype: u16,
+    pub payload: &'a [u8],
 }
 
 /// Minimal ARP packet fields (IPv4 over Ethernet, RFC 826 layout).
@@ -505,6 +558,7 @@ pub struct VxlanUplink {
     sock: Arc<UdpSocket>,
     flows: Arc<Mutex<FlowTable>>,
     next_gen: std::sync::atomic::AtomicU64,
+    send_scratch: Mutex<Vec<u8>>,
 }
 
 /// Flow table with incrementally maintained per-session counters and
@@ -692,6 +746,7 @@ impl VxlanUplink {
             sock: sock.clone(),
             flows: Arc::new(Mutex::new(FlowTable::default())),
             next_gen: std::sync::atomic::AtomicU64::new(1),
+            send_scratch: Mutex::new(Vec::new()),
         });
         let task = {
             let up = up.clone();
@@ -813,7 +868,12 @@ impl VxlanUplink {
                 (new_tcp, false, created, gen)
             }
         };
-        let frame = build_packet(
+        let mut frame = {
+            let mut g = self.send_scratch.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *g)
+        };
+        build_packet_into(
+            &mut frame,
             self.cfg.vni,
             self.cfg.local_mac,
             self.cfg.gateway_mac,
@@ -825,6 +885,10 @@ impl VxlanUplink {
             self.sock.send_to(&frame, self.cfg.peer),
         )
         .await;
+        {
+            let mut g = self.send_scratch.lock().unwrap_or_else(|e| e.into_inner());
+            *g = frame;
+        }
         match send_result {
             Ok(Ok(n)) => {
                 tracing::debug!(sid, bytes = n, "vxlan frame sent to peer");
@@ -914,7 +978,7 @@ impl VxlanUplink {
             tracing::debug!(from = %from, "vxlan drop: peer ip mismatch");
             return;
         }
-        let parsed = match parse_packet(frame, self.cfg.vni) {
+        let parsed = match parse_packet_ref(frame, self.cfg.vni) {
             Ok(p) => p,
             Err(e) => {
                 tracing::debug!(error = %e, "vxlan drop: parse_packet");
@@ -934,7 +998,7 @@ impl VxlanUplink {
         }
         if parsed.ethertype == ETHERTYPE_ARP {
             tracing::debug!(len = parsed.payload.len(), "vxlan arp candidate");
-            if let Ok(req) = parse_arp(&parsed.payload) {
+            if let Ok(req) = parse_arp(parsed.payload) {
                 // Real kernels ARP from the LAN host's own IP (not the
                 // gateway/next-hop IP), so sender identity is the fixed
                 // gateway MAC plus a route-member sender IP (Q4).
@@ -948,7 +1012,12 @@ impl VxlanUplink {
                 if req.opcode == 1 && from_gateway && req.target_ip == self.cfg.local_ip.octets() {
                     let reply_payload =
                         build_arp_reply(&req, self.cfg.local_mac, self.cfg.local_ip.octets());
-                    let out = build_packet(
+                    let mut out = {
+                        let mut g = self.send_scratch.lock().unwrap_or_else(|e| e.into_inner());
+                        std::mem::take(&mut *g)
+                    };
+                    build_packet_into(
+                        &mut out,
                         self.cfg.vni,
                         self.cfg.local_mac,
                         req.sender_mac,
@@ -960,12 +1029,16 @@ impl VxlanUplink {
                         self.sock.send_to(&out, self.cfg.peer),
                     )
                     .await;
+                    {
+                        let mut g = self.send_scratch.lock().unwrap_or_else(|e| e.into_inner());
+                        *g = out;
+                    }
                 }
             }
             return;
         }
         // IPv4 ingress: full inner validation.
-        let payload = &parsed.payload[..];
+        let payload = parsed.payload;
         let ip = match Ipv4Packet::new_checked(payload) {
             Ok(ip) => ip,
             Err(_) => {
@@ -1588,6 +1661,48 @@ mod perf_bench {
             let new_refresh_ns = t0.elapsed().as_nanos() as f64 / reps as f64;
             println!(
                 "BENCH n={n} old_insert={old_insert_ns:.0}ns old_refresh={old_refresh_ns:.0}ns new_insert={new_insert_ns:.0}ns new_refresh={new_refresh_ns:.0}ns"
+            );
+        }
+    }
+    #[test]
+    #[ignore = "perf bench: run with cargo test --release --lib -- --ignored --nocapture bench_"]
+    fn bench_copy_paths() {
+        for &size in &[64usize, 512, 1400] {
+            let payload = vec![0xABu8; size];
+            let reps = 20000u32;
+            // Allocating build + allocating parse (frozen behaviour).
+            let t0 = Instant::now();
+            let mut sink = 0usize;
+            for _ in 0..reps {
+                let f = build_packet(
+                    100,
+                    [2, 0, 0, 0, 0, 1],
+                    [2, 0, 0, 0, 0, 2],
+                    ETHERTYPE_IPV4,
+                    &payload,
+                );
+                let p = parse_packet(&f, 100).unwrap();
+                sink += p.payload.len();
+            }
+            let alloc_ns = t0.elapsed().as_nanos() as f64 / reps as f64;
+            // Reuse buffer + borrowed parse.
+            let mut buf: Vec<u8> = Vec::new();
+            let t0 = Instant::now();
+            for _ in 0..reps {
+                build_packet_into(
+                    &mut buf,
+                    100,
+                    [2, 0, 0, 0, 0, 1],
+                    [2, 0, 0, 0, 0, 2],
+                    ETHERTYPE_IPV4,
+                    &payload,
+                );
+                let p = parse_packet_ref(&buf, 100).unwrap();
+                sink += p.payload.len();
+            }
+            let reuse_ns = t0.elapsed().as_nanos() as f64 / reps as f64;
+            println!(
+                "BENCHCOPY size={size} alloc_ns={alloc_ns:.0} reuse_ns={reuse_ns:.0} sink={sink}"
             );
         }
     }
