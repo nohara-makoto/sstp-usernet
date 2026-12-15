@@ -103,6 +103,17 @@ impl UsersFile {
         user.enabled && !user.disabled
     }
 
+    /// SSTP service authorization under the unified schema: the user
+    /// must be effectively enabled, and if explicit grants are present
+    /// they must include "sstp". Legacy entries (empty grants) keep
+    /// pre-unification semantics (credential presence governs).
+    /// WSTP-only users (grants=["socks5-e1"], no SSTP credential) are
+    /// therefore rejected by every SSTP auth mode, fail-closed.
+    pub fn sstp_authorized(user: &User) -> bool {
+        Self::effective_enabled(user)
+            && (user.grants.is_empty() || user.grants.iter().any(|g| g == "sstp"))
+    }
+
     pub fn validate(&self, cfg: &ResolvedConfig) -> Result<(), String> {
         // backend_authorized saslauthd may legitimately have no local users.
         let mut used_ips: BTreeMap<Ipv4Addr, String> = BTreeMap::new();
@@ -497,5 +508,78 @@ nt_hash = "44ebba8d5312b8d611474411f56989ae"
             dbg.contains("present"),
             "debug should show presence only: {dbg}"
         );
+    }
+}
+
+#[cfg(test)]
+mod unified_authz_tests {
+    use super::*;
+
+    fn user(enabled: bool, disabled: bool, grants: &[&str], nt: bool) -> User {
+        User {
+            nt_hash: nt.then(|| "44ebba8d5312b8d611474411f56989ae".to_string()),
+            password_hash: None,
+            password_plaintext: None,
+            enabled,
+            ip: None,
+            disabled,
+            keys: Vec::new(),
+            revoked_keys: Vec::new(),
+            grants: grants.iter().map(|s| s.to_string()).collect(),
+            allow_cidrs: Vec::new(),
+            max_sessions: None,
+        }
+    }
+
+    #[test]
+    fn effective_enabled_matrix() {
+        assert!(UsersFile::effective_enabled(&user(true, false, &[], true)));
+        assert!(!UsersFile::effective_enabled(&user(true, true, &[], true)));
+        assert!(!UsersFile::effective_enabled(&user(
+            false,
+            false,
+            &[],
+            true
+        )));
+        assert!(!UsersFile::effective_enabled(&user(false, true, &[], true)));
+    }
+
+    #[test]
+    fn sstp_authorized_matrix() {
+        // Legacy entry (no grants): credential governs.
+        assert!(UsersFile::sstp_authorized(&user(true, false, &[], true)));
+        // Explicit sstp grant.
+        assert!(UsersFile::sstp_authorized(&user(
+            true,
+            false,
+            &["sstp"],
+            true
+        )));
+        // WSTP-only grant: SSTP denied even with a credential present.
+        assert!(!UsersFile::sstp_authorized(&user(
+            true,
+            false,
+            &["socks5-e1"],
+            true
+        )));
+        assert!(!UsersFile::sstp_authorized(&user(
+            true,
+            false,
+            &["socks5-e1"],
+            false
+        )));
+        // Disabled via either spelling.
+        assert!(!UsersFile::sstp_authorized(&user(
+            true,
+            true,
+            &["sstp"],
+            true
+        )));
+        assert!(!UsersFile::sstp_authorized(&user(
+            false,
+            false,
+            &["sstp"],
+            true
+        )));
     }
 }

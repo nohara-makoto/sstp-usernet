@@ -1825,11 +1825,11 @@ async fn ppp_negotiate(
             // Verify the user. Unknown/disabled users run the SAME MD4/DES work with a
             // dummy hash so the response time does not reveal whether the user exists
             // (timing side-channel suppression, best effort).
-            let known = matches!(users.users.get(&username), Some(u) if u.enabled);
+            let known = matches!(users.users.get(&username), Some(u) if crate::users::UsersFile::sstp_authorized(u));
             let nt_hash = users
                 .users
                 .get(&username)
-                .filter(|u| u.enabled)
+                .filter(|u| crate::users::UsersFile::sstp_authorized(u))
                 .and_then(|u| u.nt_hash.as_deref())
                 .and_then(|h| crate::auth::parse_nt_hash(h).ok())
                 .unwrap_or([0u8; 16]);
@@ -2140,7 +2140,7 @@ async fn pap_authenticate(
             continue;
         }
         let local_entry = users.users.get(&username);
-        let local_user = local_entry.filter(|u| u.enabled);
+        let local_user = local_entry.filter(|u| crate::users::UsersFile::sstp_authorized(u));
         let ok: bool = match mode {
             crate::config::AuthMode::PapArgon2id => {
                 let known = local_user.is_some();
