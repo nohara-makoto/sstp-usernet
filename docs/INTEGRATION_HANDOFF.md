@@ -46,10 +46,16 @@ master has been performed.
 
 Common `users.toml`: SSTP credentials and WSTP keys/grants coexist
 per user. `enabled` (SSTP) and `disabled` (WSTP alias) unify as
-`enabled && !disabled`. WSTP-only users need no SSTP credential;
-claiming the `sstp` grant without a mode-valid credential is a
-config error. Admin CLI edits preserve SSTP fields (round-trip
-tested); SSTP loader validates WSTP key formats/duplicates/grants.
+`enabled && !disabled` (`sstp_authorized` in src/users.rs, applied in
+MS-CHAPv2, PAP/Argon2id, PAP/saslauthd and debug-plaintext paths).
+SSTP authorization rule: effectively-enabled AND (explicit `sstp`
+grant OR any SSTP credential present OR no grants at all) — adding a
+WSTP grant to an existing SSTP account must not lock it out
+(regression-tested), while a WSTP-only account (grants without
+`sstp`, no credential) is rejected by every SSTP mode. Claiming the
+`sstp` grant without a mode-valid credential is a config error.
+Admin CLI edits preserve SSTP fields (round-trip tested); SSTP
+loader validates WSTP key formats/duplicates/grants.
 
 ## VXLAN performance candidate (adopted on this branch)
 
@@ -69,7 +75,9 @@ integration branch still needs separate review.
 - Windows: GUI/Wintun/service — NOT RUN (out of scope this round); WSS/Polling/UDP on Windows exercised only via shared code + loopback WS fetch in CI.
 - Linux TUN: PoC PASS for TCP (glibc, container, `research/usernet-perf` examples/tun_poc.rs); musl build of the C stack and UDP-over-TUN NOT RUN. Not in the integrated binary.
 - SSTP: Windows real client, physical VTEP, independent iperf3 — BLOCKED (no equipment).
-- Integrated-binary long soak: NOT RUN (pre-integration binaries have 3600 s evidence; do not transfer the claim).
+- Integrated-binary long soak: RUNNING (started 2026-12-15 evening,
+  musl SHA `5ff1adf3…`, SSTP PAP + WSTP combined cycles; result to be
+  recorded on completion — do not transfer pre-integration claims).
 
 ## Resume commands
 
