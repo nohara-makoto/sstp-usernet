@@ -7,6 +7,7 @@
 //! configuration, authentication, or crypto-binding paths.
 
 pub mod adapter;
+pub mod cli;
 pub mod engine_server;
 pub mod http_connect;
 pub mod keys;

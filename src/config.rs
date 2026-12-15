@@ -19,11 +19,18 @@ pub struct Config {
     pub egress: Egress,
     #[serde(default)]
     pub limits: Limits,
+    /// Optional WSTP Maintenance Sidecar (absent = disabled, the
+    /// default for every pre-existing SSTP config).
+    #[serde(default)]
+    pub wstp: Option<WstpCfg>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Server {
+    /// Set false for a WSTP-only server (no SSTP listener/TLS/PPP).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
     pub listen: String,
     pub max_clients: usize,
     /// Maximum concurrent unauthenticated (pre-auth) connections. 1..=4096.
@@ -33,6 +40,59 @@ pub struct Server {
 
 fn default_max_unauth() -> usize {
     32
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+/// `[wstp]` section: Maintenance Sidecar (experimental/wstp crate).
+/// Absent section or enabled=false => no WSTP listener/tasks at all.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WstpCfg {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Bind address for the Engine.IO listener (default 127.0.0.1:18081).
+    #[serde(default)]
+    pub listen: Option<String>,
+    /// Engine.IO HTTP path (default /engine.io).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// "ws" | "polling" | "both" (default both).
+    #[serde(default)]
+    pub transport: Option<String>,
+    /// Server key pair file prefix: "<prefix>.pkcs8.der" + "<prefix>.spki.der".
+    pub key_prefix: String,
+    /// Users file (default: auth.users_file, the shared users.toml).
+    #[serde(default)]
+    pub users_file: Option<String>,
+    #[serde(default = "default_wstp_reload")]
+    pub reload_sec: u64,
+    #[serde(default = "default_wstp_max_sessions")]
+    pub max_sessions: usize,
+    #[serde(default)]
+    pub allow_cidrs: Vec<String>,
+}
+
+fn default_wstp_reload() -> u64 {
+    5
+}
+fn default_wstp_max_sessions() -> usize {
+    64
+}
+
+/// Resolved [wstp] configuration.
+#[derive(Debug, Clone)]
+pub struct ResolvedWstp {
+    pub listen: SocketAddr,
+    pub path: Option<String>,
+    pub transport: String,
+    pub key_prefix: PathBuf,
+    pub users_file: PathBuf,
+    pub reload_sec: u64,
+    pub max_sessions: usize,
+    pub allow_cidrs: Vec<(Ipv4Addr, u8)>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -443,6 +503,115 @@ pub struct ResolvedConfig {
     pub saslauthd: Option<ResolvedSaslauthd>,
     /// Present only when network.vxlan is enabled (Phase 10).
     pub vxlan: Option<ResolvedVxlan>,
+    /// `[server] enabled` (false = WSTP-only server).
+    pub server_enabled: bool,
+    /// Present only when [wstp] is enabled.
+    pub wstp: Option<ResolvedWstp>,
+}
+
+fn resolve_wstp(raw: &Config, base_dir: &Path) -> Result<Option<ResolvedWstp>, String> {
+    let Some(w) = &raw.wstp else {
+        return Ok(None);
+    };
+    if !w.enabled {
+        return Ok(None);
+    }
+    let listen_str = w.listen.as_deref().unwrap_or("127.0.0.1:18081");
+    let listen: SocketAddr = listen_str
+        .parse()
+        .map_err(|_| format!("wstp.listen invalid address '{listen_str}'"))?;
+    let transport = w.transport.as_deref().unwrap_or("both");
+    match transport {
+        "ws" | "websocket" | "polling" | "both" => {}
+        other => {
+            return Err(format!(
+                "wstp.transport unknown '{other}' (ws|polling|both)"
+            ))
+        }
+    }
+    if let Some(p) = &w.path {
+        validate_wstp_path(p)?;
+    }
+    if w.key_prefix.is_empty() {
+        return Err("wstp.key_prefix is required when wstp is enabled".into());
+    }
+    let key_prefix = resolve_path(base_dir, &w.key_prefix);
+    let users_file = match &w.users_file {
+        Some(f) => resolve_path(base_dir, f),
+        None => resolve_path(base_dir, &raw.auth.users_file),
+    };
+    if w.reload_sec < 1 || w.reload_sec > 3600 {
+        return Err("wstp.reload_sec must be 1..=3600".into());
+    }
+    if w.max_sessions < 1 || w.max_sessions > 4096 {
+        return Err("wstp.max_sessions must be 1..=4096".into());
+    }
+    let mut allow_cidrs = Vec::new();
+    for c in &w.allow_cidrs {
+        allow_cidrs.push(parse_cidr_str(c, "wstp.allow_cidrs")?);
+    }
+    Ok(Some(ResolvedWstp {
+        listen,
+        path: w.path.clone().map(|p| p.trim_end_matches('/').to_string()),
+        transport: transport.to_string(),
+        key_prefix,
+        users_file,
+        reload_sec: w.reload_sec,
+        max_sessions: w.max_sessions,
+        allow_cidrs,
+    }))
+}
+
+fn validate_wstp_path(path: &str) -> Result<(), String> {
+    if path.len() < 2 || !path.starts_with('/') {
+        return Err(format!(
+            "wstp.path must start with '/' and not be '/': {path:?}"
+        ));
+    }
+    if path.contains(['?', '#', '\\']) || path.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("wstp.path contains forbidden characters: {path:?}"));
+    }
+    let trimmed = path.trim_end_matches('/');
+    for seg in trimmed.strip_prefix('/').unwrap_or(trimmed).split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!("wstp.path contains invalid segment: {path:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn parse_cidr_str(s: &str, field: &str) -> Result<(Ipv4Addr, u8), String> {
+    let (net_s, prefix_s) = s
+        .split_once('/')
+        .ok_or_else(|| format!("{field}: bad CIDR '{s}'"))?;
+    let net: Ipv4Addr = net_s
+        .parse()
+        .map_err(|_| format!("{field}: bad CIDR address '{s}'"))?;
+    let prefix: u8 = prefix_s
+        .parse()
+        .map_err(|_| format!("{field}: bad CIDR prefix '{s}'"))?;
+    if prefix > 32 {
+        return Err(format!("{field}: CIDR prefix > 32: '{s}'"));
+    }
+    let mask: u32 = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    if u32::from(net) & !mask != 0 {
+        return Err(format!("{field}: CIDR '{s}' is not a network address"));
+    }
+    Ok((net, prefix))
+}
+
+fn resolve_path(base: &Path, p: &str) -> PathBuf {
+    let path = PathBuf::from(p);
+    if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    }
 }
 
 impl ResolvedConfig {
@@ -658,6 +827,11 @@ impl ResolvedConfig {
 
         let auth_mode = raw.auth.mode;
         let max_parallel_hashes = raw.auth.max_parallel_hashes;
+        let server_enabled = raw.server.enabled;
+        let wstp = resolve_wstp(&raw, &base_dir)?;
+        if !server_enabled && wstp.is_none() {
+            return Err("nothing to serve: [server] enabled=false and [wstp] disabled".into());
+        }
         Ok(Self {
             raw,
             base_dir,
@@ -677,6 +851,8 @@ impl ResolvedConfig {
             max_parallel_hashes,
             saslauthd,
             vxlan,
+            server_enabled,
+            wstp,
         })
     }
 }
