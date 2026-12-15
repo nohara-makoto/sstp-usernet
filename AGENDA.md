@@ -2,7 +2,7 @@
 
 - 状態：基本理念（認証拡張・ユーザーモードVXLANの設計承認済み）
 - 作成日：2026-12-01
-- 改訂日：2026-12-13（PAP・Argon2id・saslauthd・ユーザーモードVXLANを正式な次期実装対象に昇格）
+- 改訂日：2026-12-15（WSTP製品統合・クライアント限定TUN／Windowsネイティブ対応の承認を追記／2026-12-13 PAP・Argon2id・saslauthd・ユーザーモードVXLAN正式昇格を維持）
 - プロジェクト名：`sstp-usernet`（仮称）
 - 対象：開発者、保守担当者、利用者、およびコーディングエージェント
 
@@ -21,6 +21,16 @@ Linuxネイティブ、Docker、rootless Podman、Kubernetesなどの異なる�
 > Minimal, unprivileged, fully userspace SSTP VPN server.
 >
 > Minimize assumptions, not security. Reuse mature components. Keep deployment ordinary.
+
+### 0.1 WSTP追加機能の承認（2026-12-15）
+
+プロジェクト責任者は、既存のSSTPを維持したまま、Webネイティブ保守通信基盤WSTPをsstp-usernetの任意拡張機能として製品統合することを承認した。既存Web環境の管理者承認済み保守用パスにサイドカーとして追加可能な、通常の非特権OCIサーバーを目標とする。
+
+サーバーとクライアントの動作条件は区別する。SSTP／WSTPサーバーの非特権、Linux musl完全静的リンク、特殊デバイス不要という基本原則は変更しない。WSTPクライアントの標準SOCKS5／HTTP CONNECTも非特権で動作させる。
+
+通常の利用者PC向けに限り、Windows x64ネイティブCLIおよびLinuxクライアントの任意TUN（IPパケットからTCP／UDPフローへの変換）を追加開発対象として承認する。TUNの準備に必要な権限はクライアント側の明示的選択に限定する。サーバー側TUN/TAP、クライアント側TAP、汎用L2／L3 VPN化は承認しない。
+
+詳細、対象外、Upstream Firstおよび受け入れ条件は [WSTP追加機能仕様書](docs/EXPERIMENTAL_WSTP_SPEC.md) Draft 0.6以降に従う。本節は従来のSSTP初期仕様を置き換えるものではなく、WSTPに限った承認済みの追加方針である。承認と実装・検証済み状態を区別する。
 
 ## 1. 価値判断の優先順位
 
@@ -63,7 +73,7 @@ VPNのネットワーク処理は、可能な限りプロセス内のデータ�
 | 外部ネットワーク接続（選択式） | 通常のUDPソケットによるユーザーモードVXLAN VTEPと内部L3ルーター |
 | 外部認証委譲（選択式） | UNIXドメインソケットによるCyrus SASL（`saslauthd`）への委譲（10.2節） |
 
-TUN/TAP、カーネルPPP、pppd、Raw Socket、Packet Socket、VPN専用カーネルモジュール、kTLS、eBPF、カーネルNATやIP Forwardingの設定変更を、アプリケーションの動作条件として要求しない。
+TUN/TAP、カーネルPPP、pppd、Raw Socket、Packet Socket、VPN専用カーネルモジュール、kTLS、eBPF、カーネルNATやIP Forwardingの設定変更を、サーバーおよび基本ソケットクライアントの動作条件として要求しない。WSTPの任意LinuxクライアントTUNのみ、0.1節の明示的承認に従う。
 
 ここでいう「カーネル非依存」とは、カーネルそのものを利用しないことではない。VPN専用の機能や特権的なネットワーク操作への依存を排除することである。標準ソケットや通常のシステムコールは利用する。
 
@@ -104,6 +114,8 @@ TUN/TAP、カーネルPPP、pppd、Raw Socket、Packet Socket、VPN専用カー�
 | 汎用プラグイン機構 | 構造と依存関係を単純に維持する |
 
 初期設定時のテスト証明書生成、認証情報生成、設定検査、証明書のホットリロードは、既存の利用モデルを少ない手順で安全に運用するための補助機能であり、多機能化とは区別する。
+
+上表は初期SSTPの対象外を示す。WSTPプロトコル・専用クライアント・クライアント限定TUNについては0.1節に記した責任者の承認範囲のみ例外とする。
 
 ## 5. 既存の運用エコシステムを尊重する
 
@@ -190,6 +202,8 @@ PPP/SSTPはL3接続であり、VXLANを導入しただけでVPN端末が完全�
 VXLAN自体は暗号化・認証を提供しないため、信頼できるネットワークまたは適切に保護された経路と、接続元・VNI・パケットの検証を前提とする。
 
 **2026-12-13設計承認済みの正式な次期実装対象である。** 詳細な実装・試験条件は`AGENTS.md`第15章に従う。実行時の有効化は任意であり、未設定時は従来の動作を維持する。汎用L2スイッチ、EVPN、動的VTEP探索などへ自然に拡張することを前提としない。
+
+先行研究・固定ソースの参照先は [ユーザーモード仮想Ethernet・VXLAN 参考文献](docs/USERNET_L2_REFERENCE.md) を参照する。既存設計との整合性、性能、安全性、依存・ライセンスを評価するための [レビュー依頼書](docs/REVIEW_USERNET_L2_VXLAN.md) も用意する。いずれも将来構想の資料であり、現行仕様の変更や実装着手を承認するものではない。
 
 ### 10.2 認証の拡張：PAP・Argon2id・Cyrus SASLによる外部認証委譲
 
