@@ -251,10 +251,10 @@ where
     if st[0] == crate::relay::STATUS_OK {
         Ok(tls)
     } else {
-        Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("UDP associate failed status={}", st[0]),
-        ))
+        Err(io::Error::other(format!(
+            "UDP associate failed status={}",
+            st[0]
+        )))
     }
 }
 
