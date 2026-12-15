@@ -85,7 +85,7 @@ echo "$OUT_HELLO" | grep -q "hello-oci-wstp" || { echo "FAIL hello fetch: $OUT_H
 echo "PASS hello fetch"
 
 EXPECTED="$(sha256sum bulk.bin | awk '{print $1}')"
-OUT_BULK="$(podman run --rm --network container:wstp-cli -v "$WORK:/work:ro" \
+OUT_BULK="$(podman run --rm --network container:wstp-e0-cli -v "$WORK:/work:ro" \
     docker.io/library/python:3.13-alpine python3 /work/socks_fetch.py "$TIP" 18090 /bulk.bin)"
 echo "$OUT_BULK" | grep -q "$EXPECTED" || { echo "FAIL bulk hash: $OUT_BULK"; exit 1; }
 echo "PASS bulk sha256 match"
