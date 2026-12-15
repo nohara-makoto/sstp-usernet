@@ -68,10 +68,28 @@ pub async fn connect_with_outer_ca(
 
     let (in_tx, in_rx) = mpsc::channel::<Bytes>(queue_capacity);
     let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(queue_capacity);
+    let stream = PipeStream::new(in_rx, out_tx, max_message);
+    // Pumps exit promptly when the PipeStream is dropped (session
+    // end), instead of lingering on a dead client/transport. Without
+    // this, the inbound pump (blocked on the packet stream) and the
+    // underlying Engine.IO transport leak FDs per session.
+    let shutdown = stream.shutdown_notify();
 
     let mut pump_client = client.clone();
+    let shutdown_in = shutdown.clone();
     tokio::spawn(async move {
-        while let Some(item) = pump_client.next().await {
+        loop {
+            let notified = shutdown_in.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            let item = tokio::select! {
+                biased;
+                _ = &mut notified => return,
+                i = pump_client.next() => match i {
+                    Some(i) => i,
+                    None => return,
+                },
+            };
             match item {
                 Ok(pkt) => {
                     if pkt.packet_id == PacketId::MessageBinary
@@ -94,7 +112,18 @@ pub async fn connect_with_outer_ca(
 
     let emit_client = client.clone();
     tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
+        loop {
+            let notified = shutdown.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            let msg = tokio::select! {
+                biased;
+                _ = &mut notified => return,
+                m = out_rx.recv() => match m {
+                    Some(m) => m,
+                    None => return,
+                },
+            };
             let pkt = Packet::new(PacketId::MessageBinary, msg);
             if emit_client.emit(pkt).await.is_err() {
                 return;
@@ -102,7 +131,6 @@ pub async fn connect_with_outer_ca(
         }
     });
 
-    let stream = PipeStream::new(in_rx, out_tx, max_message);
     Ok((client, stream))
 }
 

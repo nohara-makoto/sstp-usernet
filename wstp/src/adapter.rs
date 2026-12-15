@@ -43,6 +43,7 @@ type PermitFuture = std::pin::Pin<
 >;
 
 pub struct PipeStream {
+    shutdown_notify: std::sync::Arc<tokio::sync::Notify>,
     rx: mpsc::Receiver<Bytes>,
     tx: Option<std::sync::Arc<mpsc::Sender<Bytes>>>,
     pending_permit: Option<PermitFuture>,
@@ -55,6 +56,7 @@ pub struct PipeStream {
 impl PipeStream {
     pub fn new(rx: mpsc::Receiver<Bytes>, tx: mpsc::Sender<Bytes>, max_message: usize) -> Self {
         Self {
+            shutdown_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             rx,
             tx: Some(std::sync::Arc::new(tx)),
             pending_permit: None,
@@ -77,6 +79,13 @@ impl PipeStream {
 
     pub fn sender(&self) -> Option<std::sync::Arc<mpsc::Sender<Bytes>>> {
         self.tx.clone()
+    }
+
+    /// Notified when this stream is dropped (session/task end). Pump
+    /// tasks select on this to exit promptly instead of lingering on
+    /// dead transports (FD/task reclamation).
+    pub fn shutdown_notify(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.shutdown_notify.clone()
     }
 
     fn poll_complete_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -226,5 +235,11 @@ impl AsyncWrite for PipeStream {
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Pending => Poll::Pending,
         }
+    }
+}
+
+impl Drop for PipeStream {
+    fn drop(&mut self) {
+        self.shutdown_notify.notify_waiters();
     }
 }

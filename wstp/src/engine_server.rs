@@ -140,6 +140,15 @@ impl EngineIoHandler for WstpHandler {
         });
 
         let stream = PipeStream::new(in_rx, out_tx, self.max_message);
+        // When the stream handler finishes and drops the stream, close
+        // the Engine.IO socket promptly so its FD/task are released
+        // even if the peer lingers.
+        let notify = stream.shutdown_notify();
+        let sock2 = socket.clone();
+        tokio::spawn(async move {
+            notify.notified().await;
+            sock2.close(DisconnectReason::TransportClose);
+        });
         (self.on_stream)(stream);
     }
 
