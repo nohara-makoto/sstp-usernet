@@ -58,15 +58,42 @@ fn load_identity(prefix: &str) -> IdentityKey {
 
 fn write_new(path: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(path)
-        .map_err(|e| format!("create {path}: {e}"))?;
+    let mut oo = std::fs::OpenOptions::new();
+    oo.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        oo.mode(mode);
+    }
+    let mut f = oo.open(path).map_err(|e| format!("create {path}: {e}"))?;
     f.write_all(bytes)
         .map_err(|e| format!("write {path}: {e}"))?;
+    #[cfg(windows)]
+    {
+        // Windows ACL hardening for secret files (0600 semantics):
+        // strip inheritance, grant current user full control via the
+        // inbox icacls tool. Fail closed if it cannot be applied.
+        if mode == 0o600 {
+            harden_windows_file(path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn harden_windows_file(path: &str) -> Result<(), String> {
+    let user = std::env::var("USERNAME").map_err(|_| "USERNAME not set".to_string())?;
+    let st = std::process::Command::new("icacls")
+        .args([path, "/inheritance:r", "/grant:r", &format!("{user}:F")])
+        .output()
+        .map_err(|e| format!("icacls spawn: {e}"))?;
+    if !st.status.success() {
+        return Err(format!(
+            "icacls failed ({}): {}",
+            st.status,
+            String::from_utf8_lossy(&st.stderr).trim()
+        ));
+    }
     Ok(())
 }
 

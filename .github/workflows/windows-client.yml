@@ -1,0 +1,59 @@
+name: WSTP Windows client (experimental)
+on:
+  push:
+    branches: [integration/sstp-wstp, experimental/wstp]
+    paths: ['wstp/**', '.github/workflows/windows-client.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-client:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MSVC toolchain
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build wstp-e0 (release)
+        shell: bash
+        run: |
+          cargo build -p wstp-experimental --release --features engineio-client --bin wstp-e0
+          ls target/release/wstp-e0.exe
+      - name: Unit tests (wstp-experimental)
+        shell: bash
+        run: cargo test -p wstp-experimental --features engineio-client
+      - name: Key management smoke (native build, standard user)
+        shell: bash
+        run: |
+          BIN=./target/release/wstp-e0.exe
+          mkdir -p work && cd work
+          "$OLDPWD/$BIN" genkey --out alice
+          "$OLDPWD/$BIN" genkey --out server
+          "$OLDPWD/$BIN" pubkey --key alice --user alice > pub.txt
+          grep -q "BEGIN PUBLIC KEY" pub.txt
+          grep -q fingerprint-sha256 pub.txt
+          "$OLDPWD/$BIN" admin-add-user --users users.toml --user alice --key alice --grant socks5-e1 --allow-cidr 127.0.0.0/8
+          cat users.toml
+      - name: Loopback serve + socks5 fetch (native build)
+        shell: bash
+        run: |
+          BIN="$PWD/target/release/wstp-e0.exe"
+          cd work
+          echo hello-windows-client > hello.txt
+          python -m http.server 18090 --bind 127.0.0.1 >http.log 2>&1 &
+          HTTP=$!
+          "$BIN" serve --listen 127.0.0.1:18081 --transport ws --mode relay --users users.toml --key server >serve.log 2>&1 &
+          SRV=$!
+          "$BIN" socks5 --listen 127.0.0.1:1080 --url http://127.0.0.1:18081 --transport ws --key alice --peer-spki server.spki.der >socks.log 2>&1 &
+          SK=$!
+          sleep 3
+          env -u no_proxy -u NO_PROXY curl -s --max-time 20 --socks5-hostname 127.0.0.1:1080 http://127.0.0.1:18090/hello.txt | tee out.txt
+          kill $SK $SRV $HTTP 2>/dev/null || true
+          grep -q hello-windows-client out.txt
+      - name: Upload wstp-client.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wstp-client-windows-x64
+          path: target/release/wstp-e0.exe
+          if-no-files-found: error
