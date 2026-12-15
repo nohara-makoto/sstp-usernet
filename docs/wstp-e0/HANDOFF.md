@@ -7,10 +7,10 @@ Branch: `experimental/wstp` (base master `64b7a0d`). Independent crate
 
 | Item | Value |
 |---|---|
-| WSTP branch HEAD | `81911d0` (+ this HANDOFF commit) |
+| WSTP branch HEAD | `5911f2f` (+ this HANDOFF commit) |
 | SSTP feature HEAD | `4436a16` (frozen; see SSTP HANDOFF) |
 | master | `64b7a0d` |
-| WSTP CI (latest full PASS) | run `49447299644` at `f79c088` (E0+E1+E2+E3 steps incl. users-e2e, musl, PT_INTERP check) |
+| WSTP CI (latest full PASS) | run `49455766280` at `5911f2f` (E0+E1+E2+E3 steps incl. users-e2e, musl, PT_INTERP check, fuzz-smoke) |
 | musl binary SHA-256 | `411871ac09c51e20ee22d84ee9694d27c33c3dc300a86c8f8414ea24470d0de6` (8.0 MiB, static-pie, no PT_INTERP/DT_NEEDED at build time; CI re-verifies) |
 
 ## Phase status (E0–E6)
@@ -43,6 +43,15 @@ T44 BLOCKED). WSTP-specific:
 | T50 公式仕様・既存実装相互運用、Polling負荷 | PARTIAL | python-engineio interop PASS (ws+polling binary); Polling load/overhead measurement NOT RUN |
 | T51 外側TLSなしws/httpで内側RPK＋中継 | PASS | E0/E1/E2E over ws:// and http:// polling without outer certs/443 |
 | T52 暗号化境界・平文非露出・検証失敗時拒否 | PASS | TCP tap capture (marker absent both directions); negative tests (wrong pin/signature/TLS1.2/anonymous) |
+
+## Performance snapshot (2026-12-15, loopback, this host)
+
+- WSTP WS relay: 64 MiB in ~0.41 s (≈156 MiB/s); Polling: ~0.69 s (≈93 MiB/s)
+  (curl through SOCKS5, python http.server source — system-level numbers, not guarantees).
+- Single-process soak (`tests/wstp-soak.sh` 180 s): 4972 cycles ok, 497 denied,
+  0 retries/failures; server FD constant at 7 after the transport-close fix;
+  RSS 18.4→19.6 MB. Evidence: /home/makoto/sstp-evidence-archive/wstp-fd-fix-0882c7c/.
+- fuzz-smoke tests pass (adapter random, read_connect random, HTTP CONNECT garbage resilience).
 
 ## Resume commands (exact)
 
