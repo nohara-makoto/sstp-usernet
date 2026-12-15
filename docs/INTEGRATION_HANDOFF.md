@@ -71,7 +71,11 @@ integration branch still needs separate review.
 
 ## Remaining BLOCKED / NOT RUN
 
-- Real Kubernetes cluster (manifest validated as YAML only) — BLOCKED (no cluster).
+- Real Kubernetes: excluded from required completion conditions
+  (2026-12-15 policy change); Docker/rootless-Podman OCI on a real
+  host is the completion criterion instead. K8s-specific behaviour
+  remains NOT RUN (manifest validated as YAML only). Real-host OCI
+  verification on rd.aristowork.com is pending SSH access provisioning.
 - HAProxy interop — BLOCKED (Debian package deps unsatisfiable in this env); nginx + Caddy verified.
 - Explicit upstream-proxy configuration API — BLOCKED upstream (env-only); `--proxy-required` gate mitigates silent bypass.
 - Windows: GUI/Wintun/service — NOT RUN (out of scope this round); WSS/Polling/UDP on Windows exercised only via shared code + loopback WS fetch in CI.
