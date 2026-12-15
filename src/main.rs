@@ -299,6 +299,7 @@ fn cmd_init(rest: &[String]) -> ExitCode {
 /// `serve --config PATH`: start the server.
 fn cmd_serve(rest: &[String]) -> ExitCode {
     let mut config: Option<String> = None;
+    let mut super_crazy = false;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -309,6 +310,10 @@ fn cmd_serve(rest: &[String]) -> ExitCode {
                 }
                 config = Some(rest[i + 1].clone());
                 i += 2;
+            }
+            "--i-am-a-crazy-fool-holding-my-own-beer-without-security" => {
+                super_crazy = true;
+                i += 1;
             }
             other => {
                 eprintln!("serve: unexpected argument '{other}'");
@@ -323,7 +328,7 @@ fn cmd_serve(rest: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let cfg = match sstp_usernet::config::ResolvedConfig::load(Path::new(&path)) {
+    let mut cfg = match sstp_usernet::config::ResolvedConfig::load(Path::new(&path)) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("serve: {e}");
@@ -340,6 +345,7 @@ fn cmd_serve(rest: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    cfg.super_crazy = super_crazy;
     match rt.block_on(sstp_usernet::serve::run(cfg)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

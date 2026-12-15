@@ -937,3 +937,141 @@ async fn pap_rejects_disabled_alias_and_wstp_only_user() {
     );
     let _ = std::fs::remove_dir_all(&dir2);
 }
+
+async fn connect_lcp(
+    addr: std::net::SocketAddr,
+    ca: &[u8],
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from(ca.to_vec())).unwrap();
+    let ccfg = ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+    .expect("compatible TLS versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut tls = TlsConnector::from(Arc::new(ccfg))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let head = b"SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1\r\nHost: localhost\r\nContent-Length: 18446744073709551615\r\n\r\n";
+    tls.write_all(head).await.unwrap();
+    tls.flush().await.unwrap();
+    let mut hbuf = Vec::new();
+    loop {
+        if hbuf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        let mut t = [0u8; 1024];
+        let r = tls.read(&mut t).await.unwrap();
+        hbuf.extend_from_slice(&t[..r]);
+    }
+    let req = build_control(
+        MessageType::CallConnectRequest,
+        &[Attribute {
+            id: sstp_usernet::sstp::ATTR_ENCAPSULATED_PROTOCOL_ID,
+            value: sstp_usernet::sstp::ENCAPSULATED_PROTOCOL_PPP
+                .to_be_bytes()
+                .to_vec(),
+        }],
+    )
+    .unwrap();
+    tls.write_all(&req).await.unwrap();
+    tls.flush().await.unwrap();
+    let _ack = read_ctrl(&mut tls).await;
+    let (_p1, lcp1_data) = read_ppp(&mut tls).await;
+    let lcp1 = p::parse_lcp(&lcp1_data).unwrap();
+    let mut lcp_req = p::PROTO_LCP.to_be_bytes().to_vec();
+    lcp_req.extend_from_slice(&p::build_lcp(p::LcpCode::ConfigureRequest as u8, 9, &[]).unwrap());
+    send_data(&mut tls, &lcp_req).await;
+    let (_p2, lcp_ack_data) = read_ppp(&mut tls).await;
+    let lcp_ack = p::parse_lcp(&lcp_ack_data).unwrap();
+    assert_eq!(lcp_ack.code, p::LcpCode::ConfigureAck as u8);
+    let mut lcp_ackb = p::PROTO_LCP.to_be_bytes().to_vec();
+    lcp_ackb.extend_from_slice(
+        &p::build_lcp(p::LcpCode::ConfigureAck as u8, lcp1.id, &lcp1.data).unwrap(),
+    );
+    send_data(&mut tls, &lcp_ackb).await;
+    tls
+}
+
+/// Super Crazy mode (AGENDA §10.2.6): pap_debug_plaintext requires
+/// the explicit startup acknowledgement flag; with it, dummy
+/// plaintext PAP auth succeeds (debug builds only). Run with:
+///   cargo test --features insecure-debug-pap --test pap_auth super_crazy
+#[cfg(all(feature = "insecure-debug-pap", debug_assertions))]
+#[tokio::test]
+async fn pap_super_crazy_requires_flag_and_authenticates() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let id = N.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("sstp-supercrazy-{}-{}", std::process::id(), id));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let info = generate_with_auth(
+        &InitOptions {
+            output_dir: dir.join("config"),
+            listen: "127.0.0.1:0".into(),
+            server_name: "localhost".into(),
+            cert_mode: CertMode::Test,
+            client_to_client: true,
+            external_access: true,
+            allow_cidrs: vec![],
+            icmp_echo: "auto".into(),
+            username: "alice".into(),
+            password: "clientPass".into(),
+        },
+        AuthMode::PapArgon2id,
+    )
+    .unwrap();
+    // Switch to plaintext dummy credential + debug-plaintext mode.
+    let users_text = std::fs::read_to_string(&info.users_path).unwrap();
+    let kept: Vec<&str> = users_text
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("password_hash"))
+        .collect();
+    let new_users = kept.join("\n") + "\npassword_plaintext = \"clientPass\"\n";
+    std::fs::write(&info.users_path, &new_users).unwrap();
+    let cfg_text = std::fs::read_to_string(&info.config_path).unwrap();
+    std::fs::write(
+        &info.config_path,
+        cfg_text.replace("mode = \"pap_argon2id\"", "mode = \"pap_debug_plaintext\""),
+    )
+    .unwrap();
+    let mut cfg = sstp_usernet::config::ResolvedConfig::load(&info.config_path).unwrap();
+    assert_eq!(cfg.auth_mode, AuthMode::PapDebugPlaintext);
+    let store = Arc::new(TlsStore::load(&cfg.cert_file, &cfg.key_file, Some("localhost")).unwrap());
+    let ca = std::fs::read(info.test_ca_path.as_ref().unwrap()).unwrap();
+
+    // Without the flag: startup must be refused.
+    assert!(!cfg.super_crazy);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let err = serve::run_on_managed(listener, store.clone(), cfg.clone())
+        .await
+        .err()
+        .expect("refused without flag");
+    assert!(
+        err.contains("--i-am-a-crazy-fool-holding-my-own-beer-without-security"),
+        "error must name the flag: {err}"
+    );
+
+    // With the flag: starts and plaintext PAP authenticates.
+    cfg.super_crazy = true;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = serve::run_on_managed(listener, store, cfg).await.unwrap();
+    let mut tls = connect_lcp(addr, &ca).await;
+    send_data(&mut tls, &pap_frame(5, "alice", "clientPass")).await;
+    let (proto, pay) = tokio::time::timeout(Duration::from_secs(20), read_ppp(&mut tls))
+        .await
+        .expect("PAP response within timeout");
+    assert_eq!(proto, p::PROTO_PAP);
+    assert!(
+        matches!(p::parse_pap(&pay).unwrap(), p::PapMessage::Ack { id: 5 }),
+        "Super Crazy dummy plaintext must authenticate"
+    );
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

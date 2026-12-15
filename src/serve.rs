@@ -504,6 +504,15 @@ pub async fn run_on(
 
 /// Like [`run_on`], but returns a [`ServerHandle`] immediately so a test can
 /// shut the server down and await full teardown.
+pub const SUPER_CRAZY_BANNER: &str = r#" .~~~~.
+ i====i_   [WARNING: HOLD MY OWN BEER MODE]
+ |cccc|_)  Bypassing mandatory Argon2id — way beyond CHAP RC4 —
+ |cccc|    to save SSTP PAP passwords in PLAINTEXT to disk?!
+ `-==-'    (That's for pre-SASL debug only! Author NEVER used this in prod.)
+ Good luck, you crazy fool!"#;
+
+pub const SUPER_CRAZY_FLAG: &str = "--i-am-a-crazy-fool-holding-my-own-beer-without-security";
+
 pub async fn run_on_managed(
     listener: TcpListener,
     store: Arc<TlsStore>,
@@ -513,12 +522,21 @@ pub async fn run_on_managed(
     // handed to us must be loopback, whatever the config file claimed
     // (config load enforces the same rule for file-based configs).
     if cfg.auth_mode == crate::config::AuthMode::PapDebugPlaintext {
+        // Super Crazy mode also requires the explicit operator
+        // acknowledgement flag; there is no implicit transition into
+        // plaintext mode from config or auth failure (AGENDA §10.2.6).
+        if !cfg.super_crazy {
+            return Err(format!(
+                "pap_debug_plaintext (Super Crazy mode) requires the {SUPER_CRAZY_FLAG} startup option"
+            ));
+        }
         let addr = listener
             .local_addr()
             .map_err(|e| format!("listener local addr: {e}"))?;
         if !addr.ip().is_loopback() {
             return Err("pap_debug_plaintext requires a loopback listener".into());
         }
+        eprintln!("{SUPER_CRAZY_BANNER}");
     }
     let sem = Arc::new(Semaphore::new(cfg.raw.server.max_clients.max(1)));
     let unauth = Arc::new(Semaphore::new(cfg.raw.server.max_unauthenticated.max(1)));
@@ -3268,5 +3286,23 @@ mod tests {
                 panic!("icmp parser panicked at iter {i}: {hex}");
             }
         }
+    }
+    #[test]
+    fn super_crazy_banner_is_verbatim() {
+        // AGENDA §10.2.6 banner must be preserved byte-for-byte
+        // (project owner's intentional wording); do not edit casually.
+        let expected = concat!(
+            " .~~~~.\n",
+            " i====i_   [WARNING: HOLD MY OWN BEER MODE]\n",
+            " |cccc|_)  Bypassing mandatory Argon2id \u{2014} way beyond CHAP RC4 \u{2014}\n",
+            " |cccc|    to save SSTP PAP passwords in PLAINTEXT to disk?!\n",
+            " `-==-'    (That's for pre-SASL debug only! Author NEVER used this in prod.)\n",
+            " Good luck, you crazy fool!"
+        );
+        assert_eq!(super::SUPER_CRAZY_BANNER, expected);
+        assert_eq!(
+            super::SUPER_CRAZY_FLAG,
+            "--i-am-a-crazy-fool-holding-my-own-beer-without-security"
+        );
     }
 }

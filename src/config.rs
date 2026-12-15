@@ -187,6 +187,9 @@ pub enum AuthMode {
     PapArgon2id,
     #[serde(rename = "pap_saslauthd")]
     PapSaslauthd,
+    /// Super Crazy mode (AGENDA §10.2.6): dummy passwords in
+    /// plaintext for manual PAP testing only. Debug builds only,
+    /// loopback only, plus the explicit startup flag (serve.rs).
     #[serde(rename = "pap_debug_plaintext")]
     PapDebugPlaintext,
 }
@@ -572,6 +575,9 @@ pub struct ResolvedConfig {
     pub server_enabled: bool,
     /// Present only when [wstp] is enabled.
     pub wstp: Option<ResolvedWstp>,
+    /// Super Crazy mode acknowledgement (CLI flag; see serve.rs).
+    /// Set only from the command line, never from config files.
+    pub super_crazy: bool,
 }
 
 fn resolve_wstp(raw: &Config, base_dir: &Path) -> Result<Option<ResolvedWstp>, String> {
@@ -929,6 +935,7 @@ impl ResolvedConfig {
             vxlan,
             server_enabled,
             wstp,
+            super_crazy: false,
         })
     }
 }
