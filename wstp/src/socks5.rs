@@ -200,10 +200,7 @@ where
             "egress denied by server policy",
         ))
     } else {
-        Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("CONNECT failed status={}", st[0]),
-        ))
+        Err(io::Error::other(format!("CONNECT failed status={}", st[0])))
     }
 }
 
