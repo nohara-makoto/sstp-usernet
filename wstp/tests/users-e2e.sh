@@ -96,12 +96,18 @@ echo "PASS per-user session limit"
 
 echo "== broken reload keeps previous generation"
 echo "garbage [[[" > users.toml
-sleep 4
+for _ in $(seq 1 15); do
+    grep -q "reload of users.toml rejected" serve.log && break
+    sleep 1
+done
 grep -q "reload of users.toml rejected" serve.log || fail "broken reload not logged as rejected"
 
 echo "== grant removal terminates held session"
 write_users '# grants removed'
-sleep 12
+for _ in $(seq 1 30); do
+    grep -q TERMINATED probe.log && break
+    sleep 1
+done
 grep -q TERMINATED probe.log || fail "held session was not terminated after grant removal"
 echo "PASS grant removal termination"
 
