@@ -105,6 +105,11 @@ integration branch still needs separate review.
   both ports released. Evidence:
   `/home/makoto/sstp-evidence-archive/20261215-final-8595eb1/integrated-soak-attempt2/`.
   Do not transfer pre-integration soak claims to this binary.
+- **6-hour integrated soak PASS** (same binary SHA `af7083ba…`):
+  wstp_ok=138607, sstp_ok=13860, fail=0, real elapsed 21601s,
+  RSS 11384→12276 kB, FD=11 constant, threads 7–8, serve ERROR=0,
+  exit rc=0, both ports released. Evidence:
+  `/home/makoto/sstp-evidence-archive/20261215-final-8595eb1/integrated-soak-6h/`.
 
 ## Resume commands
 
