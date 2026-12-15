@@ -57,6 +57,32 @@ Verdict: **adopt candidate** (simple, safe, no new deps, no unsafe)
 code. Estimated effect: flow-table lock time ~100× lower at 4000
 flows; end-to-end effect unmeasured (see §4).
 
+**Candidate implemented on this research branch** (`FlowTable` in
+`src/vxlan.rs`): per-session counters maintained under the same lock;
+per-key lazy expiry on access; full purge only at cap pressure or
+every 1024 operations (amortized); recv-loop idle purge retained.
+Measured on the *implementing code path* (bench
+`bench_flow_insert_old_vs_new`, release, same host):
+
+| flows | old insert | old refresh | new insert | new refresh |
+|---|---|---|---|---|
+| 128 | 708 ns | 383 ns | 251 ns | 106 ns |
+| 1024 | 5,273 ns | 2,720 ns | 262 ns | 146 ns |
+| 4000 | 20,585 ns | 10,777 ns | 285 ns | 217 ns |
+
+Generation-reuse race (found during implementation): the frozen code
+assigned gen=0 to fresh flows and `prev.gen + 1` on refresh, so a
+delete+recreate could alias a stale rollback's generation check and
+remove/restore the wrong entry. The candidate assigns every
+insert/refresh a never-reused generation from an uplink counter
+(`next_gen`), and rollback compares against the exact applied
+generation (`applied_gen` / `remove_if_gen`). Regression test:
+`flow_gen_unique_and_sid_conflict_rejected` (stale gen cannot remove
+a recreated flow). Counter consistency is asserted in unit tests
+(`purge_session_clears_counter`, cap-recovery test).
+Full lib tests (182) and vxlan_integration (4) pass on this branch;
+real-VTEP CI dispatch is the remaining check before any adoption.
+
 ### 1.2 Per-packet allocations/copies (INVENTORIED, not yet benchmarked)
 
 Hot path (VPN→VXLAN): SSTP frame parse (slice, no copy) → PPP split
