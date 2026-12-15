@@ -144,10 +144,36 @@ restarting the server.
 - OCI container execution is not yet verified (`docs/OCI_TEST_PROCEDURE.md`).
 - Status details: `docs/PHASE6.md` and `docs/TEST_MATRIX.md`.
 
+## WSTP sidecar (integration branch, experimental)
+
+An optional WSTP Maintenance Sidecar can run in the same binary
+(`[wstp] enabled = true` in `config.toml`; disabled by default, and
+old configs without the section behave exactly as before). It shares
+`users.toml` (SSTP credentials and WSTP Ed25519 keys/grants coexist
+per user) and provides SOCKS5/HTTP-CONNECT maintenance access over
+inner TLS 1.3 RPK. A WSTP-only server is also possible
+(`[server] enabled = false`; SSTP TLS/PPP sections may then be
+omitted). See `docs/INTEGRATION_HANDOFF.md` and
+`docs/maintenance-sidecar/README.md`. Client key tools:
+`genkey`, `pubkey`, `admin-add-user`, `admin-revoke`, plus
+`socks5`/`http-connect`/`connect` subcommands in this same binary.
+
+### Super Crazy mode (manual PAP testing only)
+
+`auth.mode = "pap_debug_plaintext"` stores *dummy* test passwords in
+plaintext — debug builds only, loopback listener only — and
+additionally requires the explicit startup flag
+`--i-am-a-crazy-fool-holding-my-own-beer-without-security`, which
+prints the project's traditional beer warning banner. It exists for
+isolated manual PAP testing only (AGENDA §10.2.6); never use it
+with real credentials or outside a throwaway test environment.
+All other modes are unaffected.
+
 ## Security notes
 
 - The server stores only NT Password Hashes (`MD4(UTF-16LE(password))`), never
-  plaintext passwords. Treat the hash as password-equivalent: protect
+  plaintext passwords (except the isolated Super Crazy test mode above).
+  Treat the hash as password-equivalent: protect
   `users.toml` with `0600` and never commit it.
 - MS-CHAPv2 has known weaknesses; correct TLS termination and Crypto Binding
   are mandatory and cannot be disabled. MPPE data encryption is not implemented
