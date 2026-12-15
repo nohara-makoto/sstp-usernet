@@ -83,7 +83,25 @@ a recreated flow). Counter consistency is asserted in unit tests
 Full lib tests (182) and vxlan_integration (4) pass on this branch;
 real-VTEP CI dispatch is the remaining check before any adoption.
 
-### 1.2 Per-packet allocations/copies (INVENTORIED, not yet benchmarked)
+### 1.2 Per-packet allocations/copies (INVENTORIED; reuse variant benched)
+
+Candidate implemented on this branch: `build_packet_into` (caller-owned
+scratch buffer, taken/returned around the send so no lock is held
+across the await) for the VPN->VXLAN and ARP-reply sends, and
+`parse_packet_ref` (borrowed payload, zero allocation) on the VXLAN
+receive path. Bench (`bench_copy_paths`, release, this host),
+build+parse pair per packet:
+
+| payload | allocating build+parse | reuse+borrowed parse |
+|---|---|---|
+| 64 B | 42 ns | 16 ns |
+| 512 B | 70 ns | 28 ns |
+| 1400 B | 171 ns | 56 ns |
+
+~2.5-3x for the VXLAN encode/decode stage only; not an end-to-end
+claim. Remaining copies on the path (router rewrite `to_vec`,
+PPP/SSTP framing allocation, TLS record copies) are unchanged.
+
 
 Hot path (VPN→VXLAN): SSTP frame parse (slice, no copy) → PPP split
 (slice) → Router classify (may `to_vec()` the IPv4 packet when
