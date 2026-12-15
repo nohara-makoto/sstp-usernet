@@ -88,6 +88,12 @@ async fn main() {
         "connect" => connect(&args).await,
         "socks5" => socks5_cmd(&args).await,
         "http-connect" => http_connect_cmd(&args).await,
+        "pubkey" => pubkey_cmd(&args),
+        "admin-add-user" => admin_cmd(&args, AdminOp::AddUser),
+        "admin-revoke" => admin_cmd(&args, AdminOp::Revoke),
+        "admin-disable" => admin_cmd(&args, AdminOp::SetDisabled(true)),
+        "admin-enable" => admin_cmd(&args, AdminOp::SetDisabled(false)),
+        "admin-list" => admin_cmd(&args, AdminOp::List),
         _ => {
             eprintln!("usage: wstp-e0 genkey --out PREFIX | serve --listen ADDR --transport ws|polling|both [--mode echo|relay] [--allow-cidr NET/PREFIX] --key PREFIX --peer-spki FILE | connect --url URL --transport ws|polling --key PREFIX --peer-spki FILE | socks5 --listen 127.0.0.1:1080 --url URL --transport ws|polling --key PREFIX --peer-spki FILE");
             std::process::exit(2);
@@ -695,4 +701,231 @@ async fn http_connect_cmd(args: &[String]) {
 async fn http_connect_cmd(_args: &[String]) {
     eprintln!("http-connect requires --features engineio-client");
     std::process::exit(2);
+}
+
+fn spki_fingerprint_hex(spki: &[u8]) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(spki);
+    hex::encode(digest)
+}
+
+fn b64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn spki_pem(spki: &[u8]) -> String {
+    let b64 = b64_encode(spki);
+    let mut pem = String::from("-----BEGIN PUBLIC KEY-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(chunk).unwrap());
+        pem.push('\n');
+    }
+    pem.push_str("-----END PUBLIC KEY-----\n");
+    pem
+}
+
+/// Print public-key material only (never the private key): PEM SPKI,
+/// SHA-256 fingerprint, and a users.toml fragment for the admin.
+fn pubkey_cmd(args: &[String]) {
+    let key_prefix = arg(args, "--key").expect("--key PREFIX");
+    let identity = load_identity(&key_prefix);
+    if let Err(e) = wstp_experimental::users::validate_spki_format(&identity.spki_der) {
+        eprintln!("pubkey: {e}");
+        std::process::exit(1);
+    }
+    print!("{}", spki_pem(&identity.spki_der));
+    println!(
+        "fingerprint-sha256: {}",
+        spki_fingerprint_hex(&identity.spki_der)
+    );
+    let hex_key = hex::encode(&identity.spki_der);
+    println!("spki-hex: {hex_key}");
+    if let Some(user) = arg(args, "--user") {
+        println!("# paste into users.toml under [users.{user}] (public key only)");
+        println!("keys = [\"{hex_key}\"]");
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AdminOp {
+    AddUser,
+    Revoke,
+    SetDisabled(bool),
+    List,
+}
+
+fn admin_pubkey_bytes(args: &[String]) -> Result<Vec<u8>, String> {
+    if let Some(h) = arg(args, "--pubkey-hex") {
+        let b = hex::decode(h.trim()).map_err(|e| format!("bad --pubkey-hex: {e}"))?;
+        wstp_experimental::users::validate_spki_format(&b)?;
+        return Ok(b);
+    }
+    if let Some(f) = arg(args, "--pubkey-file") {
+        let b = std::fs::read(&f).map_err(|e| format!("read pubkey file: {e}"))?;
+        wstp_experimental::users::validate_spki_format(&b)?;
+        return Ok(b);
+    }
+    // --key PREFIX: read only the .spki.der side; never prints/loads the private half here.
+    if let Some(prefix) = arg(args, "--key") {
+        let b = std::fs::read(format!("{prefix}.spki.der"))
+            .map_err(|e| format!("read spki file: {e}"))?;
+        wstp_experimental::users::validate_spki_format(&b)?;
+        return Ok(b);
+    }
+    Err("one of --pubkey-hex/--pubkey-file/--key is required".into())
+}
+
+/// Load-modify-validate-atomic-replace of the users file. Concurrent
+/// modification is detected by comparing file content before rename.
+fn users_file_edit<F>(path: &str, edit: F) -> Result<String, String>
+where
+    F: FnOnce(&mut wstp_experimental::users::UsersTomlFile) -> Result<(), String>,
+{
+    let orig_text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::from("[users]\n"),
+        Err(e) => return Err(format!("read users file: {e}")),
+    };
+    let mut file = wstp_experimental::users::parse_users_toml(&orig_text)?;
+    edit(&mut file)?;
+    let new_text = wstp_experimental::users::render_users_toml(&file)?;
+    if new_text == orig_text {
+        return Ok("unchanged".into());
+    }
+    let cur = std::fs::read_to_string(path).unwrap_or_default();
+    let cur_cmp = if cur.is_empty() && orig_text == "[users]\n" {
+        cur.clone()
+    } else {
+        cur
+    };
+    if cur_cmp != orig_text && !(orig_text == "[users]\n" && cur_cmp.is_empty()) {
+        return Err("users file changed during edit; refusing to overwrite".into());
+    }
+    let tmp_path = format!("{path}.tmp.{}", std::process::id());
+    write_new(&tmp_path, new_text.as_bytes(), 0o600)?;
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("rename users file: {e}")
+    })?;
+    Ok(format!("updated {path}"))
+}
+
+fn admin_cmd(args: &[String], op: AdminOp) {
+    let path = arg(args, "--users").expect("--users FILE");
+    let run = || -> Result<String, String> {
+        match op {
+            AdminOp::List => {
+                let text =
+                    std::fs::read_to_string(&path).map_err(|e| format!("read users file: {e}"))?;
+                let file = wstp_experimental::users::parse_users_toml(&text)?;
+                let mut out = String::new();
+                for (name, u) in &file.users {
+                    out.push_str(&format!(
+                        "user {name} disabled={} max_sessions={} grants={} keys={} revoked={}\n",
+                        u.disabled,
+                        u.max_sessions,
+                        u.grants.join(","),
+                        u.keys.len(),
+                        u.revoked_keys.len()
+                    ));
+                    for k in &u.keys {
+                        let b = hex::decode(k).unwrap_or_default();
+                        out.push_str(&format!(
+                            "  key sha256:{}...\n",
+                            &spki_fingerprint_hex(&b)[..16]
+                        ));
+                    }
+                }
+                Ok(out)
+            }
+            AdminOp::AddUser => {
+                let name = arg(args, "--user").ok_or("--user required")?;
+                let key = admin_pubkey_bytes(args)?;
+                let hexkey = hex::encode(&key);
+                users_file_edit(&path, |file| {
+                    let entry = file.users.entry(name.clone()).or_default();
+                    if entry.revoked_keys.iter().any(|k| k == &hexkey) {
+                        eprintln!("admin: re-adding a previously revoked key for {name} (explicit reactivation)");
+                        entry.revoked_keys.retain(|k| k != &hexkey);
+                    }
+                    if !entry.keys.contains(&hexkey) {
+                        entry.keys.push(hexkey);
+                    }
+                    for grant in args
+                        .windows(2)
+                        .filter(|w| w[0] == "--grant")
+                        .map(|w| w[1].clone())
+                    {
+                        if !entry.grants.contains(&grant) {
+                            entry.grants.push(grant);
+                        }
+                    }
+                    if let Some(ms) = arg(args, "--max-sessions") {
+                        entry.max_sessions = ms
+                            .parse()
+                            .map_err(|_| "--max-sessions must be a number".to_string())?;
+                    }
+                    if let Some(cidr) = arg(args, "--allow-cidr") {
+                        if !entry.allow_cidrs.contains(&cidr) {
+                            entry.allow_cidrs.push(cidr);
+                        }
+                    }
+                    Ok(())
+                })
+            }
+            AdminOp::Revoke => {
+                let name = arg(args, "--user").ok_or("--user required")?;
+                let key = admin_pubkey_bytes(args)?;
+                let hexkey = hex::encode(&key);
+                users_file_edit(&path, |file| {
+                    let entry = file.users.get_mut(&name).ok_or("unknown user")?;
+                    if !entry.keys.contains(&hexkey) && !entry.revoked_keys.contains(&hexkey) {
+                        return Err("key is not registered for this user".into());
+                    }
+                    entry.keys.retain(|k| k != &hexkey);
+                    if !entry.revoked_keys.contains(&hexkey) {
+                        entry.revoked_keys.push(hexkey);
+                    }
+                    Ok(())
+                })
+            }
+            AdminOp::SetDisabled(disabled) => {
+                let name = arg(args, "--user").ok_or("--user required")?;
+                users_file_edit(&path, |file| {
+                    let entry = file.users.get_mut(&name).ok_or("unknown user")?;
+                    entry.disabled = disabled;
+                    Ok(())
+                })
+            }
+        }
+    };
+    match run() {
+        Ok(msg) => print!("{msg}"),
+        Err(e) => {
+            eprintln!("admin: {e}");
+            std::process::exit(1);
+        }
+    }
 }

@@ -387,29 +387,7 @@ pub fn load_users_file(path: &std::path::Path) -> Result<UsersSnapshot, String> 
 }
 
 pub fn load_users_str(text: &str) -> Result<UsersSnapshot, String> {
-    // Reject unknown top-level tables/keys by deserializing strictly.
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct StrictFile {
-        users: std::collections::HashMap<String, StrictUser>,
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct StrictUser {
-        #[serde(default)]
-        keys: Vec<String>,
-        #[serde(default)]
-        revoked_keys: Vec<String>,
-        #[serde(default)]
-        grants: Vec<String>,
-        #[serde(default)]
-        disabled: bool,
-        #[serde(default = "default_max_sessions")]
-        max_sessions: usize,
-        #[serde(default)]
-        allow_cidrs: Vec<String>,
-    }
-    let file: StrictFile = toml::from_str(text).map_err(|e| format!("parse users toml: {e}"))?;
+    let file: UsersTomlFile = toml::from_str(text).map_err(|e| format!("parse users toml: {e}"))?;
     let mut editor = UsersEditor::default();
     for (name, u) in file.users {
         let mut rec = UserRecord::new(&name);
@@ -428,4 +406,54 @@ pub fn load_users_str(text: &str) -> Result<UsersSnapshot, String> {
         editor.add_user(rec)?;
     }
     editor.build(0)
+}
+
+/// Serializable users.toml shape (admin tooling). Unknown fields are
+/// rejected on parse (deny_unknown_fields), matching the loader.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsersTomlFile {
+    pub users: std::collections::BTreeMap<String, UserTomlEntry>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserTomlEntry {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+    #[serde(default = "default_max_sessions")]
+    pub max_sessions: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_cidrs: Vec<String>,
+}
+
+impl Default for UserTomlEntry {
+    fn default() -> Self {
+        Self {
+            keys: Vec::new(),
+            revoked_keys: Vec::new(),
+            grants: Vec::new(),
+            disabled: false,
+            max_sessions: default_max_sessions(),
+            allow_cidrs: Vec::new(),
+        }
+    }
+}
+
+pub fn parse_users_toml(text: &str) -> Result<UsersTomlFile, String> {
+    toml::from_str(text).map_err(|e| format!("parse users toml: {e}"))
+}
+
+/// Render and *validate* (via the same loader used by serve) before
+/// returning the text to write.
+pub fn render_users_toml(file: &UsersTomlFile) -> Result<String, String> {
+    let text = toml::to_string(file).map_err(|e| format!("serialize users toml: {e}"))?;
+    load_users_str(&text)?;
+    Ok(text)
 }
