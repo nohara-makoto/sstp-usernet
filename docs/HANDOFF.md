@@ -22,7 +22,11 @@
 > `49443102415` も全7ジョブPASS。musl release SHA-256 `1f5c93e5…abf`（8595eb1でも同一・製品コード不変）。
 > 生ログ保全先: `/home/makoto/sstp-evidence-archive/20261215-final-8595eb1/`（MANIFEST.txt参照）。
 > 単一製品プロセスSoak（`tests/product-soak.sh`、PAP/Argon2id・同一serveプロセスへの外部クライアント反復・
-> RSS/FD/threadsを毎サイクル記録）は120s検証で157サイクルPASS（RSS 8504kB安定・FD10）。3600s本試験は実施中。
+> RSS/FD/threadsを毎サイクル記録）は120s検証で157サイクルPASS（RSS 8504kB安定・FD10）。
+> 3600s本試験はPASS: 実稼働3603s（11:06:16–12:06:19）、成功4630・失敗0、RSS 8248→8588kB、FD=10一定、
+> threads 8–9、serve.log ERROR=0（WARNはセッション終了時のNATタスク終了通知が主）、正常終了rc=0・ポート解放。
+> 生ログは `/home/makoto/sstp-evidence-archive/20261215-final-8595eb1/product-soak-3600s/` に保全。
+> なお本試験はPAP/Argon2idであり、実saslauthd/VXLANの単一プロセス長時間試験とは区別する。
 > なお3600s反復耐久試験（`feature-soak.sh`）はcargo-test反復であり単一プロセス連続稼働とは区別する。
 > feature-check run `49413386225`（HEAD `83bf59d`、T36/T42/Soak追加後）も全ジョブPASS
 > （新設 `feature-short-soak` 含む）。T36遅延成功/再送再利用、T42期限切れ単体、
