@@ -10,7 +10,7 @@ Branch: `experimental/wstp` (base master `64b7a0d`). Independent crate
 | WSTP branch HEAD | `8995474` (+ this HANDOFF commit) |
 | SSTP feature HEAD | `4436a16` (frozen; see SSTP HANDOFF) |
 | master | `64b7a0d` |
-| WSTP CI (latest full PASS) | run `49455766280` at `5911f2f` (E0+E1+E2+E3 steps incl. users-e2e, musl, PT_INTERP check, fuzz-smoke) |
+| WSTP CI (latest full PASS) | run `49477775116` at `c4ce6ee` (code-identical successor of `5911f2f`; `49455766280` was the `5911f2f` run) (E0+E1+E2+E3 steps incl. users-e2e, musl, PT_INTERP check, fuzz-smoke) |
 | musl binary SHA-256 | `411871ac09c51e20ee22d84ee9694d27c33c3dc300a86c8f8414ea24470d0de6` (8.0 MiB, static-pie, no PT_INTERP/DT_NEEDED at build time; CI re-verifies) |
 
 ## Phase status (E0–E6)
@@ -56,6 +56,9 @@ T44 BLOCKED). WSTP-specific:
   **3600 s soak PASS** (musl binary): 50459 cycles ok, 5045 denied attempts,
   0 retries/failures, RSS 7744–8040 kB, FD 7–9, wall 3600 s.
   Evidence: /home/makoto/sstp-evidence-archive/wstp-soak-3600s-0882c7c/ (and fd-fix dir for the 180 s runs).
+  Re-run on the post-keymgmt/UDP musl binary (SHA `e5f47081…`): 50197 cycles ok,
+  5019 denied, 0 retries/failures, RSS 7936–8156 kB, FD constant 7, wall 3600 s.
+  Evidence: /home/makoto/sstp-evidence-archive/wstp-soak3600-latest-e5f47081/.
 - fuzz-smoke tests pass (adapter random, read_connect random, HTTP CONNECT garbage resilience).
 
 ## Resume commands (exact)
