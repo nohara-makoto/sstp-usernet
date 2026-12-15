@@ -938,6 +938,7 @@ async fn pap_rejects_disabled_alias_and_wstp_only_user() {
     let _ = std::fs::remove_dir_all(&dir2);
 }
 
+#[cfg(all(feature = "insecure-debug-pap", debug_assertions))]
 async fn connect_lcp(
     addr: std::net::SocketAddr,
     ca: &[u8],
