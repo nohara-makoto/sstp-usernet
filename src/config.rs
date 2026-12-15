@@ -12,8 +12,11 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub server: Server,
+    #[serde(default)]
     pub tls: Tls,
+    #[serde(default)]
     pub auth: Auth,
+    #[serde(default)]
     pub network: Network,
     #[serde(default)]
     pub egress: Egress,
@@ -31,7 +34,9 @@ pub struct Server {
     /// Set false for a WSTP-only server (no SSTP listener/TLS/PPP).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub enabled: bool,
+    #[serde(default = "default_listen")]
     pub listen: String,
+    #[serde(default = "default_max_clients")]
     pub max_clients: usize,
     /// Maximum concurrent unauthenticated (pre-auth) connections. 1..=4096.
     #[serde(default = "default_max_unauth")]
@@ -40,6 +45,14 @@ pub struct Server {
 
 fn default_max_unauth() -> usize {
     32
+}
+
+fn default_listen() -> String {
+    "127.0.0.1:8443".into()
+}
+
+fn default_max_clients() -> usize {
+    16
 }
 
 fn is_true(b: &bool) -> bool {
@@ -73,6 +86,11 @@ pub struct WstpCfg {
     pub max_sessions: usize,
     #[serde(default)]
     pub allow_cidrs: Vec<String>,
+    /// Optional outer TLS (wss/https termination by this process).
+    #[serde(default)]
+    pub outer_tls_cert: Option<String>,
+    #[serde(default)]
+    pub outer_tls_key: Option<String>,
 }
 
 fn default_wstp_reload() -> u64 {
@@ -85,6 +103,7 @@ fn default_wstp_max_sessions() -> usize {
 /// Resolved [wstp] configuration.
 #[derive(Debug, Clone)]
 pub struct ResolvedWstp {
+    pub outer_tls: Option<(PathBuf, PathBuf)>,
     pub listen: SocketAddr,
     pub path: Option<String>,
     pub transport: String,
@@ -98,7 +117,9 @@ pub struct ResolvedWstp {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tls {
+    #[serde(default)]
     pub cert_file: String,
+    #[serde(default)]
     pub key_file: String,
     #[serde(default)]
     pub server_name: Option<String>,
@@ -108,6 +129,50 @@ pub struct Tls {
 
 fn default_reload_interval() -> u64 {
     30
+}
+
+impl Default for Tls {
+    fn default() -> Self {
+        Self {
+            cert_file: String::new(),
+            key_file: String::new(),
+            server_name: None,
+            reload_interval_sec: default_reload_interval(),
+        }
+    }
+}
+
+impl Default for Auth {
+    fn default() -> Self {
+        Self {
+            mode: AuthMode::default(),
+            users_file: "users.toml".into(),
+            max_parallel_hashes: default_max_parallel_hashes(),
+            saslauthd: None,
+            max_attempts: default_max_attempts(),
+            lockout_sec: default_lockout_sec(),
+            global_max_attempts: default_global_max_attempts(),
+            max_tracked_users: default_max_tracked_users(),
+        }
+    }
+}
+
+impl Default for Network {
+    fn default() -> Self {
+        Self {
+            subnet: "10.100.0.0/24".into(),
+            server_ip: "10.100.0.1".into(),
+            pool_start: "10.100.0.100".into(),
+            pool_end: "10.100.0.199".into(),
+            dns: Vec::new(),
+            mru: default_mru(),
+            client_to_client: true,
+            external_access: true,
+            nat: Nat::default(),
+            gateway: Gateway::default(),
+            vxlan: None,
+        }
+    }
 }
 
 /// Whole-listener PPP authentication mode (AGENTS.md §15.1). Selected only by
@@ -553,7 +618,15 @@ fn resolve_wstp(raw: &Config, base_dir: &Path) -> Result<Option<ResolvedWstp>, S
     for c in &w.allow_cidrs {
         allow_cidrs.push(parse_cidr_str(c, "wstp.allow_cidrs")?);
     }
+    let outer_tls = match (&w.outer_tls_cert, &w.outer_tls_key) {
+        (Some(c), Some(k)) => Some((resolve_path(base_dir, c), resolve_path(base_dir, k))),
+        (None, None) => None,
+        _ => {
+            return Err("wstp.outer_tls_cert and wstp.outer_tls_key must be given together".into())
+        }
+    };
     Ok(Some(ResolvedWstp {
+        outer_tls,
         listen,
         path: w.path.clone().map(|p| p.trim_end_matches('/').to_string()),
         transport: transport.to_string(),

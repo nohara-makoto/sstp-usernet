@@ -66,16 +66,28 @@ fn write_new(path: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
         oo.mode(mode);
     }
     let mut f = oo.open(path).map_err(|e| format!("create {path}: {e}"))?;
-    f.write_all(bytes)
-        .map_err(|e| format!("write {path}: {e}"))?;
     #[cfg(windows)]
     {
-        // Windows ACL hardening for secret files (0600 semantics):
-        // strip inheritance, grant current user full control via the
-        // inbox icacls tool. Fail closed if it cannot be applied.
+        // Harden BEFORE writing any secret bytes: the file exists
+        // empty under the default inherited ACL only until this runs;
+        // no key material is ever written before the ACL is restricted.
+        // On failure the empty file is removed (fail closed, no
+        // secret residue).
         if mode == 0o600 {
-            harden_windows_file(path)?;
+            if let Err(e) = harden_windows_file(path) {
+                drop(f);
+                let _ = std::fs::remove_file(path);
+                return Err(e);
+            }
         }
+    }
+    if let Err(e) = f.write_all(bytes) {
+        #[cfg(windows)]
+        if mode == 0o600 {
+            drop(f);
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(format!("write {path}: {e}"));
     }
     Ok(())
 }
@@ -110,7 +122,10 @@ pub async fn run(args: Vec<String>) {
                 std::process::exit(1);
             }
             if let Err(e) = write_new(&format!("{out}.spki.der"), &id.spki_der, 0o644) {
-                eprintln!("genkey: {e} (private key file was created; remove both and retry)");
+                // No orphaned half-pair: remove the private key just
+                // created so a retry starts from a clean slate.
+                let _ = std::fs::remove_file(format!("{out}.pkcs8.der"));
+                eprintln!("genkey: {e} (rolled back private key file)");
                 std::process::exit(1);
             }
             println!(

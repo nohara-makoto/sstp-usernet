@@ -440,7 +440,7 @@ fn build_wstp_config(
             ],
         },
         req_path: w.path.clone(),
-        outer_tls: None,
+        outer_tls: w.outer_tls.clone(),
         engine_max_buffer: 128,
     }))
 }
