@@ -104,14 +104,19 @@ impl UsersFile {
     }
 
     /// SSTP service authorization under the unified schema: the user
-    /// must be effectively enabled, and if explicit grants are present
-    /// they must include "sstp". Legacy entries (empty grants) keep
-    /// pre-unification semantics (credential presence governs).
-    /// WSTP-only users (grants=["socks5-e1"], no SSTP credential) are
-    /// therefore rejected by every SSTP auth mode, fail-closed.
+    /// must be effectively enabled, and either hold an explicit
+    /// "sstp" grant or present an SSTP credential (legacy semantics).
+    /// A WSTP-only user (grants=["socks5-e1"], no SSTP credential) is
+    /// rejected by every SSTP auth mode, fail-closed; adding a WSTP
+    /// grant to an existing SSTP account via the admin CLI must not
+    /// lock that account out of SSTP.
     pub fn sstp_authorized(user: &User) -> bool {
         Self::effective_enabled(user)
-            && (user.grants.is_empty() || user.grants.iter().any(|g| g == "sstp"))
+            && (user.grants.iter().any(|g| g == "sstp")
+                || user.nt_hash.is_some()
+                || user.password_hash.is_some()
+                || user.password_plaintext.is_some()
+                || user.grants.is_empty())
     }
 
     pub fn validate(&self, cfg: &ResolvedConfig) -> Result<(), String> {
@@ -555,8 +560,9 @@ mod unified_authz_tests {
             &["sstp"],
             true
         )));
-        // WSTP-only grant: SSTP denied even with a credential present.
-        assert!(!UsersFile::sstp_authorized(&user(
+        // Existing SSTP credential keeps SSTP access when a WSTP
+        // grant is added (admin-add-user must not lock accounts out).
+        assert!(UsersFile::sstp_authorized(&user(
             true,
             false,
             &["socks5-e1"],
