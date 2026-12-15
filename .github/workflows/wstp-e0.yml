@@ -1,0 +1,83 @@
+name: WSTP E0 (experimental)
+on:
+  push:
+    branches: [experimental/wstp]
+    paths: ['wstp/**', '.github/workflows/wstp-e0.yml', 'docs/wstp-e0/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  wstp-e0:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: wstp
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --locked --all-targets --features engineio-client -- -D warnings
+      - name: unit + integration tests (RPK, adapter, Engine.IO ws/polling)
+        run: cargo test --locked --features engineio-client
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools
+      - name: musl release build + static check
+        run: |
+          cargo build --locked --release --target x86_64-unknown-linux-musl --features engineio-client --bin wstp-e0
+          BIN=target/x86_64-unknown-linux-musl/release/wstp-e0
+          file "$BIN"
+          if readelf -lW "$BIN" | grep -q INTERP; then echo "PT_INTERP present"; exit 1; fi
+          if readelf -d "$BIN" | grep -q NEEDED; then echo "DT_NEEDED present"; exit 1; fi
+          sha256sum "$BIN"
+      - name: musl binary E2E (ws + polling + wrong pin)
+        run: |
+          BIN=$PWD/target/x86_64-unknown-linux-musl/release/wstp-e0
+          TMP=$(mktemp -d); cd "$TMP"
+          "$BIN" genkey --out server >/dev/null
+          "$BIN" genkey --out client >/dev/null
+          for T in ws polling; do
+            "$BIN" serve --listen 127.0.0.1:18081 --transport $T --key server --peer-spki client.spki.der >serve-$T.log 2>&1 &
+            SRV=$!
+            sleep 1
+            timeout 20 "$BIN" connect --url http://127.0.0.1:18081 --transport $T --key client --peer-spki server.spki.der
+            kill $SRV 2>/dev/null || true
+            wait $SRV 2>/dev/null || true
+          done
+          "$BIN" serve --listen 127.0.0.1:18082 --transport ws --key server --peer-spki server.spki.der >serve-neg.log 2>&1 &
+          SRV=$!
+          sleep 1
+          if timeout 20 "$BIN" connect --url http://127.0.0.1:18082 --transport ws --key client --peer-spki server.spki.der; then
+            echo "ERROR: wrong client pin unexpectedly succeeded"; exit 1
+          fi
+          kill $SRV 2>/dev/null || true
+          grep -q UnknownIssuer serve-neg.log && echo "negative pin rejection confirmed"
+      - name: E2 users E2E (grants, session limit, broken reload, grant-removal termination)
+        run: bash tests/users-e2e.sh
+      - name: Key-management E2E (pubkey export, admin register/revoke/rotate)
+        run: bash tests/keymgmt-e2e.sh
+      - name: E1 SOCKS5 relay E2E (ws transport, curl through tunnel)
+        run: |
+          BIN=$PWD/target/x86_64-unknown-linux-musl/release/wstp-e0
+          TMP=$(mktemp -d); cd "$TMP"
+          "$BIN" genkey --out server >/dev/null
+          "$BIN" genkey --out client >/dev/null
+          echo "hello-wstp-e1" > hello.txt
+          python3 -m http.server 18090 --bind 127.0.0.1 >http.log 2>&1 &
+          HTTP=$!
+          "$BIN" serve --listen 127.0.0.1:18081 --transport ws --mode relay --allow-cidr 127.0.0.0/8 --key server --peer-spki client.spki.der >serve-relay.log 2>&1 &
+          SRV=$!
+          "$BIN" socks5 --listen 127.0.0.1:1080 --url http://127.0.0.1:18081 --transport ws --key client --peer-spki server.spki.der >socks5.log 2>&1 &
+          SK=$!
+          sleep 2
+          OUT=$(env -u no_proxy -u NO_PROXY curl -s --max-time 15 --socks5-hostname 127.0.0.1:1080 http://127.0.0.1:18090/hello.txt)
+          kill $SK $SRV $HTTP 2>/dev/null || true
+          echo "tunneled content: $OUT"
+          test "$OUT" = "hello-wstp-e1"

@@ -1,0 +1,299 @@
+//! Engine.IO v4 server side (upstream engineioxide, unmodified) bridged to
+//! the ordered byte-stream adapter of `adapter.rs`.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use engineioxide::handler::EngineIoHandler;
+use engineioxide::socket::DisconnectReason;
+use engineioxide::{Socket, Str};
+use tokio::sync::mpsc;
+
+use crate::adapter::{PipeStream, DEFAULT_MAX_MESSAGE, DEFAULT_QUEUE_CAPACITY};
+
+/// RAII session permit: dropping it decrements the handler's active
+/// session counter exactly once. Rejected sessions never acquire a
+/// permit; accepted sessions release it from `SessionData` when the
+/// socket disconnects (or when the data is dropped), so the counter
+/// can neither underflow nor leak.
+#[derive(Debug)]
+pub struct SessionPermit {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for SessionPermit {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Per-socket state: sender feeding the adapter's read side.
+#[derive(Debug, Default)]
+pub struct SessionData {
+    pub inbound: Mutex<Option<mpsc::Sender<Bytes>>>,
+    pub permit: Mutex<Option<SessionPermit>>,
+}
+
+pub type StreamHandler = Arc<dyn Fn(PipeStream) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct WstpHandler {
+    on_stream: StreamHandler,
+    queue_capacity: usize,
+    max_message: usize,
+    max_sessions: usize,
+    active_sessions: Arc<AtomicUsize>,
+}
+
+impl std::fmt::Debug for WstpHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WstpHandler").finish_non_exhaustive()
+    }
+}
+
+impl WstpHandler {
+    pub fn new(on_stream: StreamHandler) -> Self {
+        Self {
+            on_stream,
+            queue_capacity: DEFAULT_QUEUE_CAPACITY,
+            max_message: DEFAULT_MAX_MESSAGE,
+            max_sessions: 64,
+            active_sessions: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn with_limits(mut self, queue_capacity: usize, max_message: usize) -> Self {
+        self.queue_capacity = queue_capacity;
+        self.max_message = max_message;
+        self
+    }
+
+    /// Cap simultaneous Engine.IO sessions (applied at on_connect, the
+    /// earliest server-side point). Excess sessions are closed at once.
+    pub fn with_max_sessions(mut self, max_sessions: usize) -> Self {
+        self.max_sessions = max_sessions.max(1);
+        self
+    }
+
+    pub fn active_sessions(&self) -> usize {
+        self.active_sessions.load(Ordering::SeqCst)
+    }
+}
+
+impl EngineIoHandler for WstpHandler {
+    type Data = SessionData;
+
+    fn on_connect(self: Arc<Self>, socket: Arc<Socket<SessionData>>) {
+        let active = self.active_sessions.fetch_add(1, Ordering::SeqCst) + 1;
+        if active > self.max_sessions {
+            // Rejected: no permit is issued, counter balanced here and
+            // on_disconnect will find no permit to drop (no double
+            // decrement).
+            self.active_sessions.fetch_sub(1, Ordering::SeqCst);
+            socket.close(DisconnectReason::TransportError);
+            return;
+        }
+        *socket.data.permit.lock().unwrap_or_else(|p| p.into_inner()) = Some(SessionPermit {
+            counter: self.active_sessions.clone(),
+        });
+        let (in_tx, in_rx) = mpsc::channel::<Bytes>(self.queue_capacity);
+        let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(self.queue_capacity);
+        *socket
+            .data
+            .inbound
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(in_tx);
+
+        // Outbound pump: adapter writes -> engineioxide binary emit.
+        // engineioxide only exposes try-reserve for its internal queue;
+        // on Full we retry the same message after a short delay rather
+        // than dropping it (documented E0 limitation, see docs/wstp-e0).
+        let sock = socket.clone();
+        tokio::spawn(async move {
+            // Pump is tied to socket lifetime: on disconnect/abnormal
+            // close it exits promptly instead of lingering on a dead
+            // socket, including while retrying a full internal queue.
+            loop {
+                let msg = tokio::select! {
+                    biased;
+                    _ = sock.closed() => return,
+                    m = out_rx.recv() => match m {
+                        Some(m) => m,
+                        None => return,
+                    },
+                };
+                loop {
+                    match sock.emit_binary(msg.clone()) {
+                        Ok(()) => break,
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                            tokio::select! {
+                                biased;
+                                _ = sock.closed() => return,
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(2)) => {}
+                            }
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
+                    }
+                }
+            }
+        });
+
+        let stream = PipeStream::new(in_rx, out_tx, self.max_message);
+        // When the stream handler finishes and drops the stream, close
+        // the Engine.IO socket promptly so its FD/task are released
+        // even if the peer lingers.
+        let notify = stream.shutdown_notify();
+        let sock2 = socket.clone();
+        tokio::spawn(async move {
+            notify.notified().await;
+            sock2.close(DisconnectReason::TransportClose);
+        });
+        (self.on_stream)(stream);
+    }
+
+    fn on_disconnect(&self, socket: Arc<Socket<SessionData>>, _reason: DisconnectReason) {
+        // Permit drop performs the single decrement (RAII). Rejected
+        // sessions have no permit here, so no double decrement.
+        let _permit = socket
+            .data
+            .permit
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        drop(_permit);
+        if let Some(tx) = socket
+            .data
+            .inbound
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            drop(tx);
+        }
+    }
+
+    fn on_message(self: &Arc<Self>, _msg: Str, socket: Arc<Socket<SessionData>>) {
+        // Plaintext (non-binary) messages are not part of the byte stream.
+        socket.close(DisconnectReason::PacketParsingError);
+    }
+
+    fn on_binary(self: &Arc<Self>, data: Bytes, socket: Arc<Socket<SessionData>>) {
+        if data.len() > self.max_message {
+            // Oversized message rejected before queueing (fail-closed).
+            socket.close(DisconnectReason::PacketParsingError);
+            return;
+        }
+        let guard = socket
+            .data
+            .inbound
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match guard.as_ref() {
+            Some(tx) => match tx.try_send(data) {
+                Ok(()) => {}
+                Err(_) => {
+                    // Backpressure cannot be applied from this sync
+                    // callback: fail closed instead of dropping bytes.
+                    drop(guard);
+                    socket.close(DisconnectReason::TransportError);
+                }
+            },
+            None => {
+                drop(guard);
+                socket.close(DisconnectReason::TransportError);
+            }
+        }
+    }
+}
+
+/// Validate an operator-supplied Engine.IO HTTP path. Returns the
+/// canonical form (trailing slash stripped). Rejects relative paths,
+/// queries/fragments, backslashes, whitespace/control characters,
+/// empty segments and dot segments — paths are routing configuration,
+/// never a place to smuggle authority changes.
+pub fn validate_engine_path(path: &str) -> Result<String, String> {
+    if path.is_empty() || !path.starts_with('/') {
+        return Err(format!("engine path must start with '/': {path:?}"));
+    }
+    if path.len() < 2 {
+        return Err("engine path must not be '/'".into());
+    }
+    if path.contains(['?', '#', '\\']) || path.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!(
+            "engine path contains forbidden characters: {path:?}"
+        ));
+    }
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("engine path must not be '/'".into());
+    }
+    for seg in trimmed.strip_prefix('/').unwrap_or(trimmed).split('/') {
+        if seg.is_empty() {
+            return Err(format!("engine path contains empty segment: {path:?}"));
+        }
+        if seg == "." || seg == ".." {
+            return Err(format!("engine path contains dot segment: {path:?}"));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Build an axum router serving Engine.IO at `path` (default /engine.io)
+/// with explicit transport selection.
+pub fn router(
+    handler: Arc<WstpHandler>,
+    transports: Vec<engineioxide::TransportType>,
+    max_buffer_size: usize,
+) -> axum::Router {
+    router_with_path(handler, transports, max_buffer_size, None)
+}
+
+/// Like `router`, with an explicit Engine.IO HTTP path (validated).
+/// `None` keeps the upstream default `/engine.io`.
+pub fn router_with_path(
+    handler: Arc<WstpHandler>,
+    transports: Vec<engineioxide::TransportType>,
+    max_buffer_size: usize,
+    req_path: Option<&str>,
+) -> axum::Router {
+    let mut cfg = engineioxide::config::EngineIoConfig::builder()
+        .max_buffer_size(max_buffer_size)
+        .max_payload(1024 * 1024);
+    if let Some(p) = req_path {
+        let canonical = validate_engine_path(p).expect("validated engine path");
+        cfg = cfg.req_path(canonical);
+    }
+    cfg = cfg.transports_array(transports);
+    let layer = engineioxide::layer::EngineIoLayer::from_config(handler, cfg.build());
+    axum::Router::new()
+        .route("/", axum::routing::get(|| async { "wstp-e0" }))
+        .layer(layer)
+}
+
+trait TransportsArray {
+    fn transports_array(self, t: Vec<engineioxide::TransportType>) -> Self;
+}
+impl TransportsArray for engineioxide::config::EngineIoConfigBuilder {
+    fn transports_array(self, t: Vec<engineioxide::TransportType>) -> Self {
+        let mut bits: u8 = 0;
+        for x in &t {
+            bits |= *x as u8;
+        }
+        // EngineIoConfigBuilder::transports takes an array; use field via clone trick:
+        // builder.transports() requires const N, so handle the two E0 cases.
+        match bits {
+            x if x == engineioxide::TransportType::Websocket as u8 => {
+                self.transports([engineioxide::TransportType::Websocket])
+            }
+            x if x == engineioxide::TransportType::Polling as u8 => {
+                self.transports([engineioxide::TransportType::Polling])
+            }
+            _ => self.transports([
+                engineioxide::TransportType::Polling,
+                engineioxide::TransportType::Websocket,
+            ]),
+        }
+    }
+}

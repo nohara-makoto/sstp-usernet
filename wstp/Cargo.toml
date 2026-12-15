@@ -1,0 +1,53 @@
+[package]
+name = "wstp-experimental"
+version = "0.1.0"
+edition = "2021"
+description = "Experimental WSTP (inner TLS 1.3 RPK over Engine.IO v4) - E0 PoC, independent of SSTP product"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "wstp_experimental"
+path = "src/lib.rs"
+
+[features]
+# Real Engine.IO client transport (rust_engineio). Off by default so the
+# RPK/adapter core stays free of native-tls/openssl-sys dependencies.
+engineio-client = ["dep:socketio-next", "dep:url"]
+# Test-only raw Engine.IO echo mode in the PoC binary (no inner TLS).
+# Production builds must not enable this.
+raw-echo = []
+# Evaluation-only: upstream rust_engineio client for the documented
+# WebSocket binary-frame reproduction test (tests/rust_engineio_repro.rs).
+# Not used by the product paths; pulls native-tls/OpenSSL.
+rust-engineio-repro = ["dep:rust_engineio", "dep:url"]
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+rustls = { version = "0.23", features = ["aws_lc_rs"] }
+tokio-rustls = "0.26"
+rustls-pki-types = "1"
+rcgen = "0.14"
+bytes = "1"
+futures-util = "0.3"
+engineioxide = "0.18"
+axum = "0.8"
+axum-server = { version = "0.9", features = ["tls-rustls"] }
+tower = "0.5"
+socketio-next = { version = "0.2", optional = true, default-features = false, features = ["rustls"] }
+rust_engineio = { version = "0.6", optional = true, features = ["async"] }
+url = { version = "2", optional = true }
+tracing = "0.1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+hex = "0.4"
+sha2 = "0.10"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "test-util"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+overflow-checks = true
