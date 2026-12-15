@@ -181,15 +181,52 @@ async fn handle_users_stream(
         sid,
     };
 
-    // CONNECT request (bounded), then re-authorize against the LATEST
+    // Opcode (bounded), then re-authorize against the LATEST
     // generation before any relay starts.
-    let connect_req = tokio::time::timeout(
+    let opcode_req = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        wstp_experimental::relay::read_connect(&mut tls, 255),
+        wstp_experimental::relay::read_opcode(&mut tls),
     )
     .await;
-    let relay_result: Result<(), ()> = async {
-        let (addr, port) = connect_req.map_err(|_| ())?.map_err(|_| ())?;
+    let relay_result: Result<(), ()> = async move {
+        let opcode = opcode_req.map_err(|_| ())?.map_err(|_| ())?;
+        if opcode == wstp_experimental::relay::CONTROL_UDP {
+            let snap2 = rt.store.snapshot();
+            let user2 = match snap2.authenticate(&spki) {
+                Some(u) if u.name == username && snap2.authorize(&spki, "socks5-e1") => u.clone(),
+                _ => {
+                    let _ = tls
+                        .write_all(&[wstp_experimental::relay::STATUS_DENIED])
+                        .await;
+                    return Err(());
+                }
+            };
+            let mut eff_policy = rt.base_policy.clone();
+            eff_policy
+                .allow_cidrs
+                .extend(user2.allow_cidrs.iter().copied());
+            if tls
+                .write_all(&[wstp_experimental::relay::STATUS_OK])
+                .await
+                .is_err()
+            {
+                return Err(());
+            }
+            let _ = tls.flush().await;
+            let udp_fut = wstp_experimental::relay::handle_udp_stream(tls, eff_policy);
+            tokio::pin!(udp_fut);
+            tokio::select! {
+                biased;
+                _ = term_rx.changed() => {
+                    eprintln!("wstp-serve[users]: udp session {sid} terminated by reload/revocation");
+                }
+                _ = &mut udp_fut => {}
+            }
+            return Ok(());
+        }
+        let (addr, port) = wstp_experimental::relay::read_connect_rest(&mut tls, opcode, 255)
+            .await
+            .map_err(|_| ())?;
         let snap2 = rt.store.snapshot();
         let user2 = match snap2.authenticate(&spki) {
             Some(u)
