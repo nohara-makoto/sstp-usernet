@@ -69,6 +69,14 @@ Bench: insert 20,585ns→285ns, refresh 10,777ns→217ns at 4000 flows
 (microbenchmark, not an end-to-end claim). Adoption beyond this
 integration branch still needs separate review.
 
+## Known minor issues
+
+- WSTP CLI subcommands (standalone-derived) still use `expect()` for
+  operator-supplied local file/argument errors (startup-time only;
+  no network-reachable path). Graceful-error conversion is future work.
+- Pre-existing WARN teardown logs on SSTP session end (see SSTP HANDOFF
+  WARN classification; ERROR=0 in soaks).
+
 ## Remaining BLOCKED / NOT RUN
 
 - Real Kubernetes: excluded from required completion conditions
