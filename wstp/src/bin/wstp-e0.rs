@@ -9,6 +9,32 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use wstp_experimental::keys::{generate_identity, identity_from_der, IdentityKey};
 use wstp_experimental::rpk::{client_config, server_config, server_name};
 
+#[cfg(feature = "engineio-client")]
+async fn engine_connect(
+    url: &str,
+    transport: wstp_experimental::engine_client::ClientTransport,
+    outer_ca: Option<Vec<u8>>,
+) -> Result<
+    (
+        socketio_next::engineio::Client,
+        wstp_experimental::adapter::PipeStream,
+    ),
+    String,
+> {
+    wstp_experimental::engine_client::connect_with_outer_ca(
+        url,
+        transport,
+        wstp_experimental::adapter::DEFAULT_QUEUE_CAPACITY,
+        wstp_experimental::adapter::DEFAULT_MAX_MESSAGE,
+        outer_ca.as_deref(),
+    )
+    .await
+}
+
+fn outer_ca_arg(args: &[String]) -> Option<Vec<u8>> {
+    arg(args, "--outer-ca").map(|p| std::fs::read(&p).expect("--outer-ca file readable"))
+}
+
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
 }
@@ -61,6 +87,7 @@ async fn main() {
         "serve" => serve(&args).await,
         "connect" => connect(&args).await,
         "socks5" => socks5_cmd(&args).await,
+        "http-connect" => http_connect_cmd(&args).await,
         _ => {
             eprintln!("usage: wstp-e0 genkey --out PREFIX | serve --listen ADDR --transport ws|polling|both [--mode echo|relay] [--allow-cidr NET/PREFIX] --key PREFIX --peer-spki FILE | connect --url URL --transport ws|polling --key PREFIX --peer-spki FILE | socks5 --listen 127.0.0.1:1080 --url URL --transport ws|polling --key PREFIX --peer-spki FILE");
             std::process::exit(2);
@@ -423,6 +450,26 @@ async fn serve(args: &[String]) {
         }
     };
     let app = wstp_experimental::engine_server::router(handler, transports, 128);
+    let outer_cert = arg(args, "--outer-tls-cert");
+    let outer_key = arg(args, "--outer-tls-key");
+    if outer_cert.is_some() != outer_key.is_some() {
+        eprintln!("serve: --outer-tls-cert and --outer-tls-key must be given together");
+        std::process::exit(2);
+    }
+    if let (Some(cert), Some(key)) = (outer_cert, outer_key) {
+        let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
+            .await
+            .expect("outer TLS config from PEM");
+        eprintln!("wstp-e0 serve: listening on {listen} transport={transport} outer-tls=on");
+        axum_server::bind_rustls::<std::net::SocketAddr>(
+            listen.parse().expect("listen addr"),
+            tls_config,
+        )
+        .serve(app.into_make_service())
+        .await
+        .expect("serve (tls)");
+        return;
+    }
     let listener = tokio::net::TcpListener::bind(&listen).await.expect("bind");
     eprintln!("wstp-e0 serve: listening on {listen} transport={transport}");
     axum::serve(listener, app).await.expect("serve");
@@ -430,8 +477,14 @@ async fn serve(args: &[String]) {
 
 #[cfg(feature = "engineio-client")]
 async fn connect(args: &[String]) {
-    use wstp_experimental::engine_client::{connect_default, ClientTransport};
+    use wstp_experimental::engine_client::ClientTransport;
     let url = arg(args, "--url").expect("--url");
+    if args.iter().any(|a| a == "--proxy-required") {
+        if let Err(e) = wstp_experimental::engine_client::check_proxy_required(&url) {
+            eprintln!("wstp-e0: {e}");
+            std::process::exit(1);
+        }
+    }
     let transport_s = arg(args, "--transport").unwrap_or_else(|| "ws".into());
     let transport = match transport_s.as_str() {
         "polling" => ClientTransport::Polling,
@@ -446,7 +499,7 @@ async fn connect(args: &[String]) {
     let identity = load_identity(&key_prefix);
     let ccfg = client_config(&identity, &peer_spki).expect("client config");
     let out_file: Option<PathBuf> = arg(args, "--out-file").map(PathBuf::from);
-    let (_client, stream) = connect_default(&url, transport)
+    let (_client, stream) = engine_connect(&url, transport, outer_ca_arg(args))
         .await
         .expect("engine.io connect");
     let connector = TlsConnector::from(ccfg);
@@ -484,7 +537,7 @@ async fn connect(_args: &[String]) {
 
 #[cfg(feature = "engineio-client")]
 async fn socks5_cmd(args: &[String]) {
-    use wstp_experimental::engine_client::{connect_default, ClientTransport};
+    use wstp_experimental::engine_client::ClientTransport;
     let listen: std::net::SocketAddr = arg(args, "--listen")
         .expect("--listen")
         .parse()
@@ -494,6 +547,12 @@ async fn socks5_cmd(args: &[String]) {
         "socks5 listener must be loopback-only"
     );
     let url = arg(args, "--url").expect("--url");
+    if args.iter().any(|a| a == "--proxy-required") {
+        if let Err(e) = wstp_experimental::engine_client::check_proxy_required(&url) {
+            eprintln!("wstp-e0: {e}");
+            std::process::exit(1);
+        }
+    }
     let transport_s = arg(args, "--transport").unwrap_or_else(|| "ws".into());
     let transport = match transport_s.as_str() {
         "polling" => ClientTransport::Polling,
@@ -508,11 +567,13 @@ async fn socks5_cmd(args: &[String]) {
     let identity = load_identity(&key_prefix);
     let ccfg = client_config(&identity, &peer_spki).expect("client config");
     let connector = TlsConnector::from(ccfg);
+    let outer_ca = outer_ca_arg(args);
     let factory = move || {
         let url = url.clone();
         let connector = connector.clone();
+        let outer_ca = outer_ca.clone();
         async move {
-            let (_c, stream) = connect_default(&url, transport)
+            let (_c, stream) = engine_connect(&url, transport, outer_ca)
                 .await
                 .map_err(std::io::Error::other)?;
             connector
@@ -534,5 +595,76 @@ async fn socks5_cmd(args: &[String]) {
 #[cfg(not(feature = "engineio-client"))]
 async fn socks5_cmd(_args: &[String]) {
     eprintln!("socks5 requires --features engineio-client");
+    std::process::exit(2);
+}
+
+#[cfg(feature = "engineio-client")]
+async fn http_connect_cmd(args: &[String]) {
+    use wstp_experimental::engine_client::ClientTransport;
+    let listen: std::net::SocketAddr = arg(args, "--listen")
+        .expect("--listen")
+        .parse()
+        .expect("listen addr");
+    assert!(
+        listen.ip().is_loopback(),
+        "http-connect listener must be loopback-only"
+    );
+    let url = arg(args, "--url").expect("--url");
+    if args.iter().any(|a| a == "--proxy-required") {
+        if let Err(e) = wstp_experimental::engine_client::check_proxy_required(&url) {
+            eprintln!("wstp-e0: {e}");
+            std::process::exit(1);
+        }
+    }
+    let transport_s = arg(args, "--transport").unwrap_or_else(|| "ws".into());
+    let transport = match transport_s.as_str() {
+        "polling" => ClientTransport::Polling,
+        "ws" | "websocket" => ClientTransport::WebSocket,
+        other => {
+            eprintln!("http-connect: unknown --transport {other:?} (expected ws|polling)");
+            std::process::exit(2);
+        }
+    };
+    let key_prefix = arg(args, "--key").expect("--key");
+    let peer_spki = std::fs::read(arg(args, "--peer-spki").expect("--peer-spki")).unwrap();
+    let identity = load_identity(&key_prefix);
+    let ccfg = client_config(&identity, &peer_spki).expect("client config");
+    let connector = TlsConnector::from(ccfg);
+    let outer_ca = outer_ca_arg(args);
+    let factory = move || {
+        let url = url.clone();
+        let connector = connector.clone();
+        let outer_ca = outer_ca.clone();
+        async move {
+            let (_c, stream) = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                engine_connect(&url, transport, outer_ca),
+            )
+            .await
+            .map_err(|_| std::io::Error::other("engine.io connect timeout"))?
+            .map_err(std::io::Error::other)?;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                connector.connect(server_name(), stream),
+            )
+            .await
+            .map_err(|_| std::io::Error::other("inner TLS timeout"))?
+            .map_err(|e| std::io::Error::other(e.to_string()))
+        }
+    };
+    eprintln!("wstp-e0 http-connect: listening on {listen} (loopback only)");
+    let _ = wstp_experimental::http_connect::run_http_connect(
+        listen,
+        Arc::new(factory),
+        std::time::Duration::from_secs(15),
+        256,
+    )
+    .await;
+    std::process::exit(1);
+}
+
+#[cfg(not(feature = "engineio-client"))]
+async fn http_connect_cmd(_args: &[String]) {
+    eprintln!("http-connect requires --features engineio-client");
     std::process::exit(2);
 }

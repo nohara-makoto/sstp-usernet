@@ -150,40 +150,61 @@ where
     let port = u16::from_be_bytes(pb);
 
     // Fresh inner-TLS session for this flow.
-    let mut tls = match tokio::time::timeout(handshake_timeout, factory.create()).await {
-        Ok(Ok(s)) => s,
-        _ => {
-            reply(&mut app, 0x01).await?;
+    let tls = match open_tunnel(factory.as_ref(), &addr, port, handshake_timeout).await {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            reply(&mut app, 0x02).await?;
             return Ok(());
         }
-    };
-    if tls.write_all(&encode_connect(&addr, port)).await.is_err() {
-        reply(&mut app, 0x01).await?;
-        return Ok(());
-    }
-    let _ = tls.flush().await;
-    let mut st = [0u8; 1];
-    match tokio::time::timeout(handshake_timeout, tls.read_exact(&mut st)).await {
-        Ok(r) => match r {
-            Ok(_) if st[0] == STATUS_OK => {}
-            Ok(_) => {
-                reply(&mut app, 0x02).await?;
-                return Ok(());
-            }
-            Err(_) => {
-                reply(&mut app, 0x01).await?;
-                return Ok(());
-            }
-        },
         Err(_) => {
             reply(&mut app, 0x01).await?;
             return Ok(());
         }
-    }
+    };
     reply(&mut app, 0x00).await?;
     // Raw relay with half-close propagation and idle timeouts.
     let _ = crate::relay::relay_bidirectional(app, tls, Duration::from_secs(300)).await;
     Ok(())
+}
+
+/// Establish one inner-TLS session via the factory and request the
+/// CONNECT target. `PermissionDenied` = server-side policy denial;
+/// other errors = transport/handshake/protocol failure. Shared by the
+/// SOCKS5 and HTTP CONNECT local fronts.
+pub async fn open_tunnel<S, F>(
+    factory: &F,
+    addr: &str,
+    port: u16,
+    handshake_timeout: Duration,
+) -> io::Result<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: SessionFactory<S>,
+{
+    let mut tls = tokio::time::timeout(handshake_timeout, factory.create())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "session create timeout"))??;
+    tls.write_all(&encode_connect(addr, port))
+        .await
+        .map_err(|e| io::Error::new(e.kind(), format!("send CONNECT: {e}")))?;
+    let _ = tls.flush().await;
+    let mut st = [0u8; 1];
+    tokio::time::timeout(handshake_timeout, tls.read_exact(&mut st))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "status read timeout"))??;
+    if st[0] == STATUS_OK {
+        Ok(tls)
+    } else if st[0] == crate::relay::STATUS_DENIED {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "egress denied by server policy",
+        ))
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("CONNECT failed status={}", st[0]),
+        ))
+    }
 }
 
 async fn reply(app: &mut TcpStream, code: u8) -> io::Result<()> {

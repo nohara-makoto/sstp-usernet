@@ -28,8 +28,29 @@ pub async fn connect(
     queue_capacity: usize,
     max_message: usize,
 ) -> Result<(socketio_next::engineio::Client, PipeStream), String> {
+    connect_with_outer_ca(url_str, transport, queue_capacity, max_message, None).await
+}
+
+/// Like `connect`, optionally pinning outer-TLS (wss/https) roots to a
+/// PEM CA bundle instead of the default public roots. The inner TLS
+/// RPK layer is unaffected either way.
+pub async fn connect_with_outer_ca(
+    url_str: &str,
+    transport: ClientTransport,
+    queue_capacity: usize,
+    max_message: usize,
+    outer_ca_pem: Option<&[u8]>,
+) -> Result<(socketio_next::engineio::Client, PipeStream), String> {
     let url = url::Url::parse(url_str).map_err(|e| format!("url: {e}"))?;
     let builder = ClientBuilder::new(url);
+    let builder = match outer_ca_pem {
+        Some(pem) => {
+            let tls = socketio_next::engineio::TlsConfig::with_root_certificates_pem(pem)
+                .map_err(|e| format!("outer CA: {e}"))?;
+            builder.tls_config(tls)
+        }
+        None => builder,
+    };
     let client = match transport {
         ClientTransport::WebSocket => builder
             .build_websocket()
@@ -96,4 +117,40 @@ pub async fn connect_default(
         DEFAULT_MAX_MESSAGE,
     )
     .await
+}
+
+/// Proxy-required gate (E3): when the operator mandates proxy use,
+/// refuse to start if no proxy is configured in the environment or if
+/// the target would bypass the proxy via NO_PROXY. This prevents
+/// silent direct connections; the upstream transport itself remains
+/// env-configured (reqwest matcher) as evaluated in E0_ADDENDUM.
+pub fn check_proxy_required(url_str: &str) -> Result<(), String> {
+    let url = url::Url::parse(url_str).map_err(|e| format!("url: {e}"))?;
+    let scheme = url.scheme();
+    let env_key = if scheme == "https" || scheme == "wss" {
+        ["HTTPS_PROXY", "https_proxy"]
+    } else {
+        ["HTTP_PROXY", "http_proxy"]
+    };
+    let proxy = env_key
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()));
+    let Some(_proxy) = proxy else {
+        return Err("proxy-required: no proxy configured in environment".into());
+    };
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    for key in ["NO_PROXY", "no_proxy"] {
+        if let Ok(list) = std::env::var(key) {
+            for entry in list.split(',') {
+                let e = entry.trim().to_ascii_lowercase();
+                let e = e.strip_prefix('.').unwrap_or(&e);
+                if e == "*" || (!e.is_empty() && (host == e || host.ends_with(&format!(".{e}")))) {
+                    return Err(format!(
+                        "proxy-required: target {host} matches NO_PROXY entry {e} (would bypass proxy)"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }

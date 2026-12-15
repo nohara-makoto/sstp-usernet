@@ -8,6 +8,7 @@
 
 pub mod adapter;
 pub mod engine_server;
+pub mod http_connect;
 pub mod keys;
 pub mod relay;
 pub mod rpk;

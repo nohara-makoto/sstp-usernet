@@ -34,6 +34,7 @@ jobs:
           cargo build --locked --release --target x86_64-unknown-linux-musl --features engineio-client --bin wstp-e0
           BIN=target/x86_64-unknown-linux-musl/release/wstp-e0
           file "$BIN"
+          if readelf -lW "$BIN" | grep -q INTERP; then echo "PT_INTERP present"; exit 1; fi
           if readelf -d "$BIN" | grep -q NEEDED; then echo "DT_NEEDED present"; exit 1; fi
           sha256sum "$BIN"
       - name: musl binary E2E (ws + polling + wrong pin)
