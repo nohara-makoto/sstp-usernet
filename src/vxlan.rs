@@ -503,7 +503,170 @@ pub struct VxlanUplink {
     acl: Arc<Acl>,
     router: Arc<Router>,
     sock: Arc<UdpSocket>,
-    flows: Arc<Mutex<HashMap<FlowKey, FlowEntry>>>,
+    flows: Arc<Mutex<FlowTable>>,
+    next_gen: std::sync::atomic::AtomicU64,
+}
+
+/// Flow table with incrementally maintained per-session counters and
+/// lazy expiry (research candidate; see
+/// docs/research/USERNET_PERFORMANCE_REVIEW.md).
+/// Invariants: per_session[sid] always equals the number of entries
+/// in `flows` with that sid; expired entries may linger in the map
+/// but are never treated as live (per-key expiry check on access,
+/// full purge only at cap pressure or periodic amortization).
+#[derive(Default)]
+struct FlowTable {
+    flows: HashMap<FlowKey, FlowEntry>,
+    per_session: HashMap<u64, usize>,
+    ops_since_purge: u64,
+}
+
+const PURGE_EVERY_OPS: u64 = 1024;
+
+impl FlowTable {
+    fn dec(&mut self, sid: u64) {
+        if let Some(c) = self.per_session.get_mut(&sid) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                self.per_session.remove(&sid);
+            }
+        }
+    }
+
+    fn purge_expired(&mut self, now: tokio::time::Instant) {
+        self.flows.retain(|_, v| v.expires > now);
+        self.per_session.clear();
+        for v in self.flows.values() {
+            *self.per_session.entry(v.sid).or_insert(0) += 1;
+        }
+        self.ops_since_purge = 0;
+    }
+
+    fn maybe_purge(&mut self, now: tokio::time::Instant) {
+        self.ops_since_purge += 1;
+        if self.ops_since_purge >= PURGE_EVERY_OPS {
+            self.purge_expired(now);
+        }
+    }
+
+    /// Live entry for `key`: expired entries are removed on access
+    /// (counter decremented) and reported absent.
+    fn live_get(&mut self, key: &FlowKey, now: tokio::time::Instant) -> Option<&FlowEntry> {
+        let expired = self
+            .flows
+            .get(key)
+            .map(|e| e.expires <= now)
+            .unwrap_or(false);
+        if expired {
+            if let Some(old) = self.flows.remove(key) {
+                self.dec(old.sid);
+            }
+            return None;
+        }
+        self.maybe_purge(now);
+        self.flows.get(key)
+    }
+
+    fn live_cloned(&mut self, key: &FlowKey, now: tokio::time::Instant) -> Option<FlowEntry> {
+        self.live_get(key, now).cloned()
+    }
+
+    /// Insert/refresh with O(1) counter checks. `fresh_gen` must be a
+    /// never-reused generation from the uplink counter (fixes the
+    /// delete+recreate generation-reuse rollback race).
+    /// Returns (created_new, gen_applied).
+    fn insert(
+        &mut self,
+        key: FlowKey,
+        mut entry: FlowEntry,
+        fresh_gen: u64,
+    ) -> Result<(bool, u64), String> {
+        let now = tokio::time::Instant::now();
+        // Expired same-key entry: evict (counter) and treat as absent.
+        let existing_live = match self.flows.get(&key) {
+            Some(e) if e.expires > now => true,
+            Some(_) => {
+                let old_sid = self.flows.remove(&key).expect("present").sid;
+                self.dec(old_sid);
+                false
+            }
+            None => false,
+        };
+        if existing_live {
+            let existing = self.flows.get_mut(&key).expect("live checked");
+            if existing.sid != entry.sid {
+                return Err("vxlan flow owned by another session".into());
+            }
+            entry.gen = fresh_gen;
+            *existing = entry;
+            self.maybe_purge(now);
+            return Ok((false, fresh_gen));
+        }
+        let my = self.per_session.get(&entry.sid).copied().unwrap_or(0);
+        if my >= MAX_FLOWS_PER_SESSION || self.flows.len() >= MAX_FLOWS_GLOBAL {
+            // Cap pressure: one full purge + recount, then re-check.
+            self.purge_expired(now);
+            let my = self.per_session.get(&entry.sid).copied().unwrap_or(0);
+            if my >= MAX_FLOWS_PER_SESSION || self.flows.len() >= MAX_FLOWS_GLOBAL {
+                return Err("vxlan flow table full".into());
+            }
+        }
+        entry.gen = fresh_gen;
+        let sid = entry.sid;
+        self.flows.insert(key, entry);
+        *self.per_session.entry(sid).or_insert(0) += 1;
+        self.maybe_purge(now);
+        Ok((true, fresh_gen))
+    }
+
+    fn remove_if_gen(&mut self, key: &FlowKey, gen: u64) -> bool {
+        match self.flows.get(key) {
+            Some(e) if e.gen == gen => {
+                let sid = e.sid;
+                self.flows.remove(key);
+                self.dec(sid);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn remove_key(&mut self, key: &FlowKey) -> bool {
+        match self.flows.remove(key) {
+            Some(old) => {
+                self.dec(old.sid);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Restore a previous entry after failed delivery (caller checks
+    /// that the current gen is still the one its update applied).
+    fn restore(&mut self, key: FlowKey, prev: FlowEntry) {
+        match self.flows.get(&key) {
+            Some(cur) if cur.sid == prev.sid => {
+                self.flows.insert(key, prev);
+            }
+            Some(_) => {
+                // Different owner replaced it meanwhile: do not overwrite.
+            }
+            None => {
+                let sid = prev.sid;
+                self.flows.insert(key, prev);
+                *self.per_session.entry(sid).or_insert(0) += 1;
+            }
+        }
+    }
+
+    fn purge_session(&mut self, sid: u64) {
+        self.flows.retain(|_, v| v.sid != sid);
+        self.per_session.remove(&sid);
+    }
+
+    fn count(&self, sid: u64) -> usize {
+        self.per_session.get(&sid).copied().unwrap_or(0)
+    }
 }
 
 impl VxlanUplink {
@@ -526,7 +689,8 @@ impl VxlanUplink {
             acl,
             router,
             sock: sock.clone(),
-            flows: Arc::new(Mutex::new(HashMap::new())),
+            flows: Arc::new(Mutex::new(FlowTable::default())),
+            next_gen: std::sync::atomic::AtomicU64::new(1),
         });
         let task = {
             let up = up.clone();
@@ -549,40 +713,16 @@ impl VxlanUplink {
         }
     }
 
-    /// Insert/refresh a flow under the global + per-session caps (Q2):
-    /// expired entries are purged first; returns true when a *new* entry
-    /// was created (callers remove it again if the packet then fails
-    /// delivery, so unestablished flows never linger).
-    fn insert_flow_capped(
-        flows: &mut HashMap<FlowKey, FlowEntry>,
-        key: FlowKey,
-        mut entry: FlowEntry,
-    ) -> Result<(bool, u64), String> {
-        let now = tokio::time::Instant::now();
-        flows.retain(|_, v| v.expires > now);
-        if let Some(existing) = flows.get_mut(&key) {
-            if existing.sid != entry.sid {
-                return Err("vxlan flow owned by another session".into());
-            }
-            entry.gen = existing.gen + 1;
-            let gen = entry.gen;
-            *existing = entry;
-            return Ok((false, gen));
-        }
-        let per_session = flows.values().filter(|v| v.sid == entry.sid).count();
-        if per_session >= MAX_FLOWS_PER_SESSION || flows.len() >= MAX_FLOWS_GLOBAL {
-            return Err("vxlan flow table full".into());
-        }
-        let gen = entry.gen;
-        flows.insert(key, entry);
-        Ok((true, gen))
-    }
-
     /// Drop all flows belonging to a disconnected session (IP-reuse safety:
     /// a later session reusing the IP never inherits these flows).
     pub fn purge_session(&self, sid: u64) {
-        let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
-        flows.retain(|_, v| v.sid != sid);
+        let mut table = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+        table.purge_session(sid);
+    }
+
+    fn fresh_gen(&self) -> u64 {
+        self.next_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Send one validated IPv4 packet from a VPN session toward the VXLAN
@@ -616,11 +756,10 @@ impl VxlanUplink {
         }
         // Flow bookkeeping with TCP state tracking.
         let (_applied_tcp, remove_after, created_new, created_gen) = {
-            let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+            let mut table = self.flows.lock().unwrap_or_else(|e| e.into_inner());
             let now = tokio::time::Instant::now();
-            flows.retain(|_, v| v.expires > now);
-            let cur = flows
-                .get(&key)
+            let cur = table
+                .live_get(&key, now)
                 .and_then(|e| if e.sid == sid { e.tcp } else { None });
             let (new_tcp, remove_after) = if matches!(key, FlowKey::Tcp { .. }) {
                 let next = tcp_outbound(cur, syn, ack, fin, rst)?;
@@ -630,9 +769,9 @@ impl VxlanUplink {
                 // ICMP Echo Reply from the VPN side: only against an
                 // existing ingress-created flow owned by *this* session
                 // (sid + expiry); never mint a new one (Q3c).
-                let has = flows
-                    .get(&key)
-                    .map(|e| e.sid == sid && e.expires > now && e.icmp_ini == Some(Initiator::Peer))
+                let has = table
+                    .live_get(&key, now)
+                    .map(|e| e.sid == sid && e.icmp_ini == Some(Initiator::Peer))
                     .unwrap_or(false);
                 if has {
                     (None, false)
@@ -643,7 +782,7 @@ impl VxlanUplink {
                 // A fresh outbound Echo Request must not collide with a
                 // peer-initiated entry for the same tuple (R1b).
                 if matches!(key, FlowKey::IcmpEcho { .. }) && !is_reply {
-                    if let Some(e) = flows.get(&key) {
+                    if let Some(e) = table.live_get(&key, now) {
                         if e.icmp_ini == Some(Initiator::Peer) {
                             return Err("icmp echo direction collision".into());
                         }
@@ -655,8 +794,7 @@ impl VxlanUplink {
                 // RST: flow is removed after this packet is sent (below).
                 (new_tcp, true, false, 0)
             } else {
-                let (created, gen) = Self::insert_flow_capped(
-                    &mut flows,
+                let (created, gen) = table.insert(
                     key,
                     FlowEntry {
                         sid,
@@ -669,6 +807,7 @@ impl VxlanUplink {
                             None
                         },
                     },
+                    self.fresh_gen(),
                 )?;
                 (new_tcp, false, created, gen)
             }
@@ -691,32 +830,28 @@ impl VxlanUplink {
             }
             Ok(Err(e)) => {
                 if created_new {
-                    let mut flows = self
+                    let mut table = self
                         .flows
                         .lock()
                         .unwrap_or_else(|poison| poison.into_inner());
-                    if flows.get(&key).map(|e| e.gen) == Some(created_gen) {
-                        flows.remove(&key);
-                    }
+                    table.remove_if_gen(&key, created_gen);
                 }
                 return Err(format!("vxlan send: {e}"));
             }
             Err(_) => {
                 if created_new {
-                    let mut flows = self
+                    let mut table = self
                         .flows
                         .lock()
                         .unwrap_or_else(|poison| poison.into_inner());
-                    if flows.get(&key).map(|e| e.gen) == Some(created_gen) {
-                        flows.remove(&key);
-                    }
+                    table.remove_if_gen(&key, created_gen);
                 }
                 return Err("vxlan send timeout".into());
             }
         }
         if remove_after {
-            let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
-            flows.remove(&key);
+            let mut table = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+            table.remove_key(&key);
         }
         Ok(())
     }
@@ -752,7 +887,7 @@ impl VxlanUplink {
                     self.flows
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .retain(|_, v| v.expires > now);
+                        .purge_expired(now);
                     continue;
                 }
                 Ok(Err(_)) => {
@@ -909,14 +1044,14 @@ impl VxlanUplink {
         let mut remove_flow = false;
         let mut created_new_flow = false;
         let mut created_gen: u64 = 0;
+        let mut applied_gen: Option<u64> = None;
         let prev_entry: Option<FlowEntry>;
         {
-            let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+            let mut table = self.flows.lock().unwrap_or_else(|e| e.into_inner());
             let now = tokio::time::Instant::now();
-            flows.retain(|_, v| v.expires > now);
-            prev_entry = flows.get(&outbound_key).cloned();
-            let existing = flows.get(&outbound_key).and_then(|e| {
-                if e.expires > now && e.sid == dst_sid {
+            prev_entry = table.live_cloned(&outbound_key, now);
+            let existing = table.live_get(&outbound_key, now).and_then(|e| {
+                if e.sid == dst_sid {
                     e.tcp
                 } else {
                     None
@@ -938,8 +1073,7 @@ impl VxlanUplink {
                         }
                         match next {
                             Some(state) => {
-                                let created = Self::insert_flow_capped(
-                                    &mut flows,
+                                let created = table.insert(
                                     outbound_key,
                                     FlowEntry {
                                         sid: dst_sid,
@@ -948,9 +1082,11 @@ impl VxlanUplink {
                                         tcp: Some(state),
                                         icmp_ini: None,
                                     },
+                                    self.fresh_gen(),
                                 );
                                 match created {
                                     Ok((c, g)) => {
+                                        applied_gen = Some(g);
                                         if existing.is_none() && c {
                                             created_new_flow = true;
                                             created_gen = g;
@@ -972,11 +1108,9 @@ impl VxlanUplink {
             } else if is_icmp_reply {
                 // Echo Reply: only against an existing VPN-initiated flow
                 // (initiator recorded at creation; R1b).
-                let has_flow = flows
-                    .get(&outbound_key)
-                    .map(|e| {
-                        e.sid == dst_sid && e.expires > now && e.icmp_ini == Some(Initiator::Vpn)
-                    })
+                let has_flow = table
+                    .live_get(&outbound_key, now)
+                    .map(|e| e.sid == dst_sid && e.icmp_ini == Some(Initiator::Vpn))
                     .unwrap_or(false);
                 if !has_flow {
                     return;
@@ -989,12 +1123,12 @@ impl VxlanUplink {
                 // entry (or a fresh ingress-created one) may proceed; a
                 // request colliding with a VPN-initiated tuple is dropped
                 // (R1b direction separation).
-                let peer_ini = flows
-                    .get(&outbound_key)
+                let peer_ini = table
+                    .live_get(&outbound_key, now)
                     .map(|e| e.icmp_ini == Some(Initiator::Peer))
                     .unwrap_or(false);
-                let vpn_ini = flows
-                    .get(&outbound_key)
+                let vpn_ini = table
+                    .live_get(&outbound_key, now)
                     .map(|e| e.icmp_ini == Some(Initiator::Vpn))
                     .unwrap_or(false);
                 if vpn_ini {
@@ -1007,8 +1141,7 @@ impl VxlanUplink {
                     {
                         return;
                     }
-                    match Self::insert_flow_capped(
-                        &mut flows,
+                    match table.insert(
                         outbound_key,
                         FlowEntry {
                             sid: dst_sid,
@@ -1017,8 +1150,10 @@ impl VxlanUplink {
                             tcp: None,
                             icmp_ini: Some(Initiator::Peer),
                         },
+                        self.fresh_gen(),
                     ) {
                         Ok((c, g)) => {
+                            applied_gen = Some(g);
                             created_new_flow = c;
                             created_gen = g;
                         }
@@ -1027,9 +1162,9 @@ impl VxlanUplink {
                 }
             } else {
                 // UDP (or ICMP request matching an existing flow).
-                let has_flow = flows
-                    .get(&outbound_key)
-                    .map(|e| e.sid == dst_sid && e.expires > now)
+                let has_flow = table
+                    .live_get(&outbound_key, now)
+                    .map(|e| e.sid == dst_sid)
                     .unwrap_or(false);
                 tracing::debug!(?outbound_key, has_flow, "vxlan udp admission");
                 if !has_flow {
@@ -1038,8 +1173,7 @@ impl VxlanUplink {
                     {
                         return;
                     }
-                    match Self::insert_flow_capped(
-                        &mut flows,
+                    match table.insert(
                         outbound_key,
                         FlowEntry {
                             sid: dst_sid,
@@ -1048,8 +1182,10 @@ impl VxlanUplink {
                             tcp: None,
                             icmp_ini: None,
                         },
+                        self.fresh_gen(),
                     ) {
                         Ok((c, g)) => {
+                            applied_gen = Some(g);
                             created_new_flow = c;
                             created_gen = g;
                         }
@@ -1080,26 +1216,27 @@ impl VxlanUplink {
             tracing::debug!(sid = dst_sid, "vxlan delivered to session");
         }
         if delivered.is_err() && created_new_flow {
-            let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
-            if flows.get(&outbound_key).map(|e| e.gen) == Some(created_gen) {
-                flows.remove(&outbound_key);
-            }
+            let mut table = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+            table.remove_if_gen(&outbound_key, created_gen);
         }
         if delivered.is_err() {
             if let Some(prev) = prev_entry {
-                let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
-                // Restore only if our own update is still the latest
-                // (gen == prev.gen + 1); a newer update by another task
-                // (e.g. outbound refresh) must not be overwritten (B2).
-                let cur_gen = flows.get(&outbound_key).map(|e| e.gen);
-                if cur_gen == Some(prev.gen + 1) {
-                    flows.insert(outbound_key, prev);
+                if let Some(applied) = applied_gen {
+                    let mut table = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+                    // Restore only if our own update is still the latest
+                    // (current gen == the unique gen we applied); a newer
+                    // update by another task must not be overwritten (B2),
+                    // and a deleted+recreated flow can never alias it
+                    // because generations are never reused.
+                    if table.flows.get(&outbound_key).map(|e| e.gen) == Some(applied) {
+                        table.restore(outbound_key, prev);
+                    }
                 }
             }
         }
         if delivered.is_ok() && remove_flow {
-            let mut flows = self.flows.lock().unwrap_or_else(|e| e.into_inner());
-            flows.remove(&outbound_key);
+            let mut table = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+            table.remove_key(&outbound_key);
         }
     }
 }
@@ -1253,63 +1390,208 @@ mod tests {
     #[test]
     fn expired_flows_purged_and_cap_recovered() {
         let now = tokio::time::Instant::now();
-        let mut flows: HashMap<FlowKey, FlowEntry> = HashMap::new();
-        // Fill the per-session cap with expired entries.
+        let mut table = FlowTable::default();
+        // Fill the per-session cap with expired entries (inserted
+        // directly to simulate a table aged past expiry).
         for i in 0..MAX_FLOWS_PER_SESSION as u16 {
-            flows.insert(udp_key(48000 + i), entry(7, now - Duration::from_secs(1)));
+            table
+                .flows
+                .insert(udp_key(48000 + i), entry(7, now - Duration::from_secs(1)));
         }
-        assert_eq!(flows.len(), MAX_FLOWS_PER_SESSION);
-        // A fresh insert must succeed: expired entries are purged first.
-        let (created, _gen) = VxlanUplink::insert_flow_capped(
-            &mut flows,
-            udp_key(59999),
-            entry(7, now + Duration::from_secs(60)),
-        )
-        .expect("insert after expiry purge must succeed");
+        table.per_session.insert(7, MAX_FLOWS_PER_SESSION);
+        // Fresh insert at cap pressure must purge expired and succeed.
+        let (created, _gen) = table
+            .insert(udp_key(59999), entry(7, now + Duration::from_secs(60)), 42)
+            .expect("insert after expiry purge must succeed");
         assert!(created);
-        assert_eq!(flows.len(), 1, "only the fresh entry remains");
+        assert_eq!(table.flows.len(), 1, "only the fresh entry remains");
+        assert_eq!(table.count(7), 1, "counter consistent after purge");
     }
 
     #[test]
     fn expired_entry_does_not_block_same_key_refresh() {
         let now = tokio::time::Instant::now();
-        let mut flows: HashMap<FlowKey, FlowEntry> = HashMap::new();
-        flows.insert(udp_key(48000), entry(7, now - Duration::from_secs(1)));
-        // Same key after expiry: treated as a brand-new flow.
-        let (created, gen) = VxlanUplink::insert_flow_capped(
-            &mut flows,
-            udp_key(48000),
-            entry(7, now + Duration::from_secs(60)),
-        )
-        .unwrap();
+        let mut table = FlowTable::default();
+        table
+            .flows
+            .insert(udp_key(48000), entry(7, now - Duration::from_secs(1)));
+        table.per_session.insert(7, 1);
+        let (created, gen) = table
+            .insert(udp_key(48000), entry(7, now + Duration::from_secs(60)), 42)
+            .unwrap();
         assert!(created);
-        assert_eq!(gen, 0);
+        assert_eq!(gen, 42, "fresh generation is applied, never reused 0");
+        assert_eq!(table.count(7), 1);
     }
 
     #[test]
-    fn flow_gen_bumps_on_refresh_and_sid_conflict_rejected() {
+    fn flow_gen_unique_and_sid_conflict_rejected() {
         let now = tokio::time::Instant::now();
-        let mut flows: HashMap<FlowKey, FlowEntry> = HashMap::new();
-        let (_c, g1) = VxlanUplink::insert_flow_capped(
-            &mut flows,
-            udp_key(48000),
-            entry(7, now + Duration::from_secs(60)),
-        )
-        .unwrap();
-        let (created, g2) = VxlanUplink::insert_flow_capped(
-            &mut flows,
-            udp_key(48000),
-            entry(7, now + Duration::from_secs(60)),
-        )
-        .unwrap();
+        let mut table = FlowTable::default();
+        let (_c, g1) = table
+            .insert(udp_key(48000), entry(7, now + Duration::from_secs(60)), 10)
+            .unwrap();
+        let (created, g2) = table
+            .insert(udp_key(48000), entry(7, now + Duration::from_secs(60)), 11)
+            .unwrap();
         assert!(!created);
-        assert_eq!(g2, g1 + 1, "refresh bumps generation (rollback guard)");
-        // Another session (e.g. after IP reuse) must not take over the flow.
-        assert!(VxlanUplink::insert_flow_capped(
-            &mut flows,
-            udp_key(48000),
-            entry(8, now + Duration::from_secs(60)),
-        )
-        .is_err());
+        assert_eq!(
+            (g1, g2),
+            (10, 11),
+            "refresh applies the fresh unique generation"
+        );
+        assert!(table
+            .insert(udp_key(48000), entry(8, now + Duration::from_secs(60)), 12)
+            .is_err());
+        // Delete + recreate same key: generation must never repeat an
+        // older value (rollback aliasing regression guard).
+        assert!(table.remove_if_gen(&udp_key(48000), 11));
+        assert_eq!(table.count(7), 0);
+        let (_c, g3) = table
+            .insert(udp_key(48000), entry(7, now + Duration::from_secs(60)), 13)
+            .unwrap();
+        assert_eq!(g3, 13);
+        assert!(
+            !table.remove_if_gen(&udp_key(48000), 11),
+            "stale gen must not remove recreated flow"
+        );
+        assert_eq!(table.count(7), 1);
+        assert!(table.remove_if_gen(&udp_key(48000), 13));
+        assert_eq!(table.count(7), 0);
+    }
+
+    #[test]
+    fn purge_session_clears_counter() {
+        let now = tokio::time::Instant::now();
+        let mut table = FlowTable::default();
+        table
+            .insert(udp_key(1), entry(7, now + Duration::from_secs(60)), 1)
+            .unwrap();
+        table
+            .insert(udp_key(2), entry(7, now + Duration::from_secs(60)), 2)
+            .unwrap();
+        table
+            .insert(udp_key(3), entry(8, now + Duration::from_secs(60)), 3)
+            .unwrap();
+        table.purge_session(7);
+        assert_eq!(table.count(7), 0);
+        assert_eq!(table.count(8), 1);
+        assert_eq!(table.flows.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod perf_bench {
+    use super::*;
+    use std::time::Instant;
+
+    fn udp_key(i: u32) -> FlowKey {
+        FlowKey::Udp {
+            remote: Ipv4Addr::new(10, 20, 0, 5),
+            remote_port: 9999,
+            local: Ipv4Addr::new(10, 100, 0, 10),
+            local_port: (10000 + i) as u16,
+        }
+    }
+    fn entry(sid: u64, expires: tokio::time::Instant) -> FlowEntry {
+        FlowEntry {
+            sid,
+            gen: 0,
+            expires,
+            tcp: None,
+            icmp_ini: None,
+        }
+    }
+
+    /// Frozen (pre-candidate) algorithm, reproduced for comparison:
+    /// retain-purge on every insert + per-session count by full scan.
+    fn old_insert(
+        flows: &mut HashMap<FlowKey, FlowEntry>,
+        key: FlowKey,
+        mut entry: FlowEntry,
+    ) -> Result<(bool, u64), String> {
+        let now = tokio::time::Instant::now();
+        flows.retain(|_, v| v.expires > now);
+        if let Some(existing) = flows.get_mut(&key) {
+            if existing.sid != entry.sid {
+                return Err("vxlan flow owned by another session".into());
+            }
+            entry.gen = existing.gen + 1;
+            let gen = entry.gen;
+            *existing = entry;
+            return Ok((false, gen));
+        }
+        let per_session = flows.values().filter(|v| v.sid == entry.sid).count();
+        if per_session >= MAX_FLOWS_PER_SESSION || flows.len() >= MAX_FLOWS_GLOBAL {
+            return Err("vxlan flow table full".into());
+        }
+        let gen = entry.gen;
+        flows.insert(key, entry);
+        Ok((true, gen))
+    }
+
+    #[test]
+    #[ignore = "perf bench: run with cargo test --release --lib -- --ignored --nocapture bench_"]
+    fn bench_flow_insert_old_vs_new() {
+        for &n in &[128usize, 1024, 4000] {
+            let now = tokio::time::Instant::now();
+            let reps = 2000u32;
+            // Old algorithm on raw HashMap.
+            let mut flows: HashMap<FlowKey, FlowEntry> = HashMap::new();
+            for i in 0..n as u32 {
+                flows.insert(
+                    udp_key(i),
+                    entry(1000 + (i as u64 % 32), now + Duration::from_secs(300)),
+                );
+            }
+            let t0 = Instant::now();
+            for r in 0..reps {
+                let k = udp_key(50000 + r);
+                let _ = old_insert(
+                    &mut flows,
+                    k.clone(),
+                    entry(7, now + Duration::from_secs(60)),
+                );
+                flows.remove(&k);
+            }
+            let old_insert_ns = t0.elapsed().as_nanos() as f64 / reps as f64;
+            let t0 = Instant::now();
+            for _ in 0..reps {
+                let _ = old_insert(
+                    &mut flows,
+                    udp_key(1),
+                    entry(1001, now + Duration::from_secs(60)),
+                );
+            }
+            let old_refresh_ns = t0.elapsed().as_nanos() as f64 / reps as f64;
+
+            // New FlowTable candidate.
+            let mut table = FlowTable::default();
+            for i in 0..n as u32 {
+                let sid = 1000 + (i as u64 % 32);
+                table
+                    .flows
+                    .insert(udp_key(i), entry(sid, now + Duration::from_secs(300)));
+                *table.per_session.entry(sid).or_insert(0) += 1;
+            }
+            let mut gen = 1_000_000u64;
+            let t0 = Instant::now();
+            for r in 0..reps {
+                let k = udp_key(50000 + r);
+                gen += 1;
+                let _ = table.insert(k.clone(), entry(7, now + Duration::from_secs(60)), gen);
+                table.remove_key(&k);
+            }
+            let new_insert_ns = t0.elapsed().as_nanos() as f64 / reps as f64;
+            let t0 = Instant::now();
+            for _ in 0..reps {
+                gen += 1;
+                let _ = table.insert(udp_key(1), entry(1001, now + Duration::from_secs(60)), gen);
+            }
+            let new_refresh_ns = t0.elapsed().as_nanos() as f64 / reps as f64;
+            println!(
+                "BENCH n={n} old_insert={old_insert_ns:.0}ns old_refresh={old_refresh_ns:.0}ns new_insert={new_insert_ns:.0}ns new_refresh={new_refresh_ns:.0}ns"
+            );
+        }
     }
 }
