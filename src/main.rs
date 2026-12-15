@@ -64,6 +64,18 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
+        #[cfg(feature = "wstp")]
+        Some(
+            "genkey" | "pubkey" | "admin-add-user" | "admin-revoke" | "admin-disable"
+            | "admin-enable" | "admin-list" | "connect" | "socks5" | "http-connect",
+        ) => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            rt.block_on(wstp_experimental::cli::run(std::env::args().collect()));
+            ExitCode::SUCCESS
+        }
         Some("hash-password") => cmd_hash_password(&args[1..]),
         Some("check-config") => cmd_check_config(&args[1..]),
         Some("init") => cmd_init(&args[1..]),
@@ -342,11 +354,29 @@ fn check_config(path: &Path) -> Result<(), String> {
     let users = sstp_usernet::users::UsersFile::load(&cfg.users_file)?;
     users.validate(&cfg)?;
     // Verify the TLS certificate/key pair (no socket is opened).
-    let _store = sstp_usernet::tls::TlsStore::load(
-        &cfg.cert_file,
-        &cfg.key_file,
-        cfg.raw.tls.server_name.as_deref(),
-    )?;
+    // In WSTP-only mode ([server] enabled=false) no SSTP TLS material
+    // is required or loaded.
+    if cfg.server_enabled {
+        let _store = sstp_usernet::tls::TlsStore::load(
+            &cfg.cert_file,
+            &cfg.key_file,
+            cfg.raw.tls.server_name.as_deref(),
+        )?;
+    }
+    #[cfg(feature = "wstp")]
+    if let Some(w) = &cfg.wstp {
+        // WSTP users file must load under the WSTP loader, and the
+        // server key pair must correspond (no listener is opened).
+        let _snap = wstp_experimental::users::load_users_file(&w.users_file)
+            .map_err(|e| format!("wstp users: {e}"))?;
+        let pkcs8 = std::fs::read(format!("{}.pkcs8.der", w.key_prefix.display()))
+            .map_err(|e| format!("wstp server key read: {e}"))?;
+        let spki = std::fs::read(format!("{}.spki.der", w.key_prefix.display()))
+            .map_err(|e| format!("wstp server spki read: {e}"))?;
+        let identity = wstp_experimental::keys::identity_from_der(pkcs8, spki);
+        wstp_experimental::keys::verify_pair(&identity)
+            .map_err(|e| format!("wstp server key pair: {e}"))?;
+    }
     Ok(())
 }
 

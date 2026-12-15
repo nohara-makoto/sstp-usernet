@@ -516,6 +516,9 @@ fn resolve_wstp(raw: &Config, base_dir: &Path) -> Result<Option<ResolvedWstp>, S
     if !w.enabled {
         return Ok(None);
     }
+    if !cfg!(feature = "wstp") {
+        return Err("wstp section requires the `wstp` cargo feature".into());
+    }
     let listen_str = w.listen.as_deref().unwrap_or("127.0.0.1:18081");
     let listen: SocketAddr = listen_str
         .parse()

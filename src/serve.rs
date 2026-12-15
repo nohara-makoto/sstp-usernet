@@ -293,6 +293,7 @@ pub struct ServerHandle {
     stop: watch::Sender<bool>,
     reloader: Option<JoinHandle<()>>,
     vxlan_task: Option<JoinHandle<()>>,
+    wstp_task: Option<JoinHandle<()>>,
     store: Arc<TlsStore>,
 }
 
@@ -309,6 +310,9 @@ impl Drop for ServerHandle {
             h.abort();
         }
         if let Some(h) = self.vxlan_task.take() {
+            h.abort();
+        }
+        if let Some(h) = self.wstp_task.take() {
             h.abort();
         }
     }
@@ -370,6 +374,19 @@ impl ServerHandle {
                 );
             }
         }
+        if let Some(h) = self.wstp_task.take() {
+            let mut h = AbortOnDrop(h);
+            h.0.abort();
+            if tokio::time::timeout(SUPERVISOR_ABORT_JOIN_GRACE, &mut h.0)
+                .await
+                .is_err()
+            {
+                tracing::error!(
+                    "server: wstp task did not confirm reaping within {:?} after abort",
+                    SUPERVISOR_ABORT_JOIN_GRACE
+                );
+            }
+        }
     }
 
     /// Await the supervisor (runs until the server is signalled to stop).
@@ -382,8 +399,82 @@ impl ServerHandle {
     }
 }
 
+/// Build the WSTP users-mode runtime config from resolved config
+/// (None when [wstp] is absent/disabled). Key pair is verified;
+/// users file is loaded through the WSTP loader (which accepts the
+/// unified schema including SSTP credential fields).
+#[cfg(feature = "wstp")]
+fn build_wstp_config(
+    cfg: &ResolvedConfig,
+) -> Result<Option<wstp_experimental::server::UsersServeConfig>, String> {
+    let Some(w) = &cfg.wstp else {
+        return Ok(None);
+    };
+    let pkcs8 = std::fs::read(format!("{}.pkcs8.der", w.key_prefix.display()))
+        .map_err(|e| format!("wstp server key read: {e}"))?;
+    let spki = std::fs::read(format!("{}.spki.der", w.key_prefix.display()))
+        .map_err(|e| format!("wstp server spki read: {e}"))?;
+    let identity = wstp_experimental::keys::identity_from_der(pkcs8, spki);
+    wstp_experimental::keys::verify_pair(&identity)
+        .map_err(|e| format!("wstp server key pair: {e}"))?;
+    let snap = wstp_experimental::users::load_users_file(&w.users_file)
+        .map_err(|e| format!("wstp users load: {e}"))?;
+    let store = Arc::new(wstp_experimental::users::UserStore::from_snapshot(snap));
+    Ok(Some(wstp_experimental::server::UsersServeConfig {
+        identity,
+        store,
+        users_path: Some(w.users_file.clone()),
+        reload_sec: w.reload_sec,
+        base_policy: wstp_experimental::relay::EgressPolicy {
+            allow_cidrs: w.allow_cidrs.clone(),
+        },
+        max_sessions: w.max_sessions,
+        queue_capacity: wstp_experimental::adapter::DEFAULT_QUEUE_CAPACITY,
+        max_message: wstp_experimental::adapter::DEFAULT_MAX_MESSAGE,
+        transports: match w.transport.as_str() {
+            "ws" | "websocket" => vec![engineioxide::TransportType::Websocket],
+            "polling" => vec![engineioxide::TransportType::Polling],
+            _ => vec![
+                engineioxide::TransportType::Polling,
+                engineioxide::TransportType::Websocket,
+            ],
+        },
+        req_path: w.path.clone(),
+        outer_tls: None,
+        engine_max_buffer: 128,
+    }))
+}
+
 /// Run the server until a shutdown signal (SIGINT/SIGTERM).
 pub async fn run(cfg: ResolvedConfig) -> Result<(), String> {
+    if !cfg.server_enabled {
+        // WSTP-only server: no SSTP listener, TLS store, or PPP config
+        // is touched (spec §18.1: WSTP単独構成).
+        #[cfg(feature = "wstp")]
+        {
+            let listen = cfg
+                .wstp
+                .as_ref()
+                .map(|w| w.listen)
+                .ok_or("wstp section required when [server] enabled=false")?;
+            let wcfg = build_wstp_config(&cfg)?
+                .ok_or("wstp section required when [server] enabled=false")?;
+            tokio::select! {
+                r = wstp_experimental::server::serve_users(listen, wcfg) => {
+                    return r.map_err(|e| format!("wstp serve: {e}"));
+                }
+                _ = shutdown_signal() => {
+                    tracing::info!("shutdown signal received (wstp-only)");
+                    return Ok(());
+                }
+            }
+        }
+        #[cfg(not(feature = "wstp"))]
+        {
+            let _ = &cfg;
+            return Err("server.enabled=false requires the wstp feature".into());
+        }
+    }
     let store = Arc::new(TlsStore::load(
         &cfg.cert_file,
         &cfg.key_file,
@@ -501,6 +592,33 @@ pub async fn run_on_managed(
         }
         None => (None, None),
     };
+    // Optional WSTP Maintenance Sidecar: independent task; its failure
+    // is logged and does not stop SSTP (isolation), but startup
+    // configuration errors (key pair / users file) fail closed here.
+    #[cfg(feature = "wstp")]
+    let wstp_task = {
+        match build_wstp_config(&cfg) {
+            Ok(Some(wcfg)) => {
+                let listen = cfg
+                    .wstp
+                    .as_ref()
+                    .map(|w| w.listen)
+                    .expect("wstp config present");
+                Some(tokio::spawn(async move {
+                    if let Err(e) = wstp_experimental::server::serve_users(listen, wcfg).await {
+                        tracing::error!("wstp sidecar ended: {e}");
+                    }
+                }))
+            }
+            Ok(None) => None,
+            Err(e) => {
+                store.shutdown();
+                return Err(e);
+            }
+        }
+    };
+    #[cfg(not(feature = "wstp"))]
+    let wstp_task: Option<JoinHandle<()>> = None;
     let (stop_tx, stop_rx) = watch::channel(false);
     let supervisor = tokio::spawn(supervisor(
         JoinSet::new(),
@@ -527,6 +645,7 @@ pub async fn run_on_managed(
         stop: stop_tx,
         reloader: Some(reloader),
         vxlan_task,
+        wstp_task,
         store,
     })
 }
