@@ -1313,3 +1313,156 @@ mod tests {
         .is_err());
     }
 }
+
+#[cfg(test)]
+mod perf_bench {
+    use super::*;
+    use std::time::Instant;
+
+    fn udp_key(i: u32) -> FlowKey {
+        FlowKey::Udp {
+            remote: Ipv4Addr::new(10, 20, 0, 5),
+            remote_port: 9999,
+            local: Ipv4Addr::new(10, 100, 0, 10),
+            local_port: (10000 + i) as u16,
+        }
+    }
+    fn entry(sid: u64, expires: tokio::time::Instant) -> FlowEntry {
+        FlowEntry {
+            sid,
+            gen: 0,
+            expires,
+            tcp: None,
+            icmp_ini: None,
+        }
+    }
+
+    /// Alternative design: per-session counters + lazy expiry.
+    /// Expiry purge runs only (a) for the touched key on refresh and
+    /// (b) when a cap check fails (then a full retain as fallback).
+    /// Semantics preserved: expired entries are never counted toward
+    /// caps at decision time (fallback purge guarantees), expired
+    /// same-key entries are treated as absent (gen reset), ownership
+    /// and generation rules identical.
+    fn alt_insert(
+        flows: &mut HashMap<FlowKey, FlowEntry>,
+        per_session: &mut HashMap<u64, usize>,
+        key: FlowKey,
+        mut entry: FlowEntry,
+    ) -> Result<(bool, u64), String> {
+        let now = tokio::time::Instant::now();
+        if let Some(existing) = flows.get_mut(&key) {
+            if existing.expires > now {
+                if existing.sid != entry.sid {
+                    return Err("vxlan flow owned by another session".into());
+                }
+                entry.gen = existing.gen + 1;
+                let gen = entry.gen;
+                *existing = entry;
+                return Ok((false, gen));
+            }
+            // Expired same-key: drop it (decrement owner count) and
+            // fall through to fresh insertion.
+            let old_sid = existing.sid;
+            flows.remove(&key);
+            if let Some(c) = per_session.get_mut(&old_sid) {
+                *c = c.saturating_sub(1);
+            }
+        }
+        let my = per_session.entry(entry.sid).or_insert(0);
+        if *my >= MAX_FLOWS_PER_SESSION || flows.len() >= MAX_FLOWS_GLOBAL {
+            // Fallback: full purge of expired entries, recount, retry once.
+            flows.retain(|_, v| v.expires > now);
+            per_session.clear();
+            for v in flows.values() {
+                *per_session.entry(v.sid).or_insert(0) += 1;
+            }
+            let my = per_session.entry(entry.sid).or_insert(0);
+            if *my >= MAX_FLOWS_PER_SESSION || flows.len() >= MAX_FLOWS_GLOBAL {
+                return Err("vxlan flow table full".into());
+            }
+        }
+        let gen = entry.gen;
+        let sid = entry.sid;
+        flows.insert(key, entry);
+        *per_session.entry(sid).or_insert(0) += 1;
+        Ok((true, gen))
+    }
+    #[test]
+    #[ignore = "perf bench: run with cargo test -- --ignored --nocapture bench_"]
+    fn bench_flow_insert_vs_alt() {
+        for &n in &[128usize, 1024, 4000] {
+            let now = tokio::time::Instant::now();
+            // --- current design: insert new flow into full-ish table
+            let mut flows: HashMap<FlowKey, FlowEntry> = HashMap::new();
+            for i in 0..n as u32 {
+                flows.insert(
+                    udp_key(i),
+                    entry(1000 + (i as u64 % 32), now + Duration::from_secs(300)),
+                );
+            }
+            let reps = 2000u32;
+            let t0 = Instant::now();
+            for r in 0..reps {
+                let k = udp_key(50000 + r);
+                let _ = VxlanUplink::insert_flow_capped(
+                    &mut flows,
+                    k.clone(),
+                    entry(7, now + Duration::from_secs(60)),
+                );
+                flows.remove(&k);
+            }
+            let cur_insert = t0.elapsed().as_nanos() as f64 / reps as f64;
+            // refresh existing key
+            let t0 = Instant::now();
+            for _ in 0..reps {
+                let _ = VxlanUplink::insert_flow_capped(
+                    &mut flows,
+                    udp_key(1),
+                    entry(1001, now + Duration::from_secs(60)),
+                );
+            }
+            let cur_refresh = t0.elapsed().as_nanos() as f64 / reps as f64;
+
+            // --- alternative design (same table contents rebuilt)
+            let mut flows2: HashMap<FlowKey, FlowEntry> = HashMap::new();
+            let mut per: HashMap<u64, usize> = HashMap::new();
+            for i in 0..n as u32 {
+                flows2.insert(
+                    udp_key(i),
+                    entry(1000 + (i as u64 % 32), now + Duration::from_secs(300)),
+                );
+                *per.entry(1000 + (i as u64 % 32)).or_insert(0) += 1;
+            }
+            let t0 = Instant::now();
+            for r in 0..reps {
+                let k = udp_key(50000 + r);
+                let sid = 7u64;
+                let e = entry(sid, now + Duration::from_secs(60));
+                let _ = alt_insert(&mut flows2, &mut per, k.clone(), e);
+                if flows2.remove(&k).is_some() {
+                    // alt_insert's counter maintenance for the removed
+                    // fresh entry: decrement sid 7 (mirrors caller
+                    // rollback removal in production paths).
+                    if let Some(c) = per.get_mut(&sid) {
+                        *c = c.saturating_sub(1);
+                    }
+                }
+            }
+            let alt_insert_ns = t0.elapsed().as_nanos() as f64 / reps as f64;
+            let t0 = Instant::now();
+            for _ in 0..reps {
+                let _ = alt_insert(
+                    &mut flows2,
+                    &mut per,
+                    udp_key(1),
+                    entry(1001, now + Duration::from_secs(60)),
+                );
+            }
+            let alt_refresh = t0.elapsed().as_nanos() as f64 / reps as f64;
+            println!(
+                "BENCH n={n} current_insert={cur_insert:.0}ns current_refresh={cur_refresh:.0}ns alt_insert={alt_insert_ns:.0}ns alt_refresh={alt_refresh:.0}ns"
+            );
+        }
+    }
+}
