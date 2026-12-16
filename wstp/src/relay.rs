@@ -9,11 +9,14 @@
 //! half-close propagation via `tokio::io::copy_bidirectional`.
 
 use std::collections::HashSet;
+use std::fmt::Debug;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -510,43 +513,94 @@ pub async fn connect_egress_with_gateway(
     }
 }
 
-/// Future returned by [`InternalResolver`].
-pub type ResolveFuture = Pin<Box<dyn Future<Output = io::Result<Option<TcpStream>>> + Send>>;
+/// Object-safe stream trait for resolver results (R4): combines the
+/// AsyncRead/AsyncWrite boundaries with Send without requiring OS TcpStream.
+pub trait RelayStream: AsyncRead + AsyncWrite + Send + Debug {}
+impl<T> RelayStream for T where T: AsyncRead + AsyncWrite + Send + Debug + 'static {}
+
+/// Boxed generic bidirectional stream returned by an internal resolver.
+/// Keeps the resolver trait independent of OS `TcpStream`: internal
+/// transports (in-process/router/TUN/UDS/mocks) can implement the same
+/// AsyncRead+AsyncWrite boundary. TCP/UDP flow/session semantics stay with
+/// the caller/relay.
+pub type BoxedStream = Pin<Box<dyn RelayStream>>;
+
+/// Context passed to an internal resolver (R2/R3/R5): authenticated
+/// principal, WSTP session id, authz generation (user snapshot/revocation
+/// generation), DNS name and port, absolute deadline, and cooperative cancel.
+/// The resolver must not serve a stale/revoked principal/session and must not
+/// fall back to external on Err.
+#[derive(Debug, Clone)]
+pub struct ResolverContext {
+    pub addr: String,
+    pub port: u16,
+    pub principal: String,
+    pub session_id: u64,
+    pub authz_generation: u64,
+    pub deadline: Instant,
+    pub cancel: Arc<AtomicBool>,
+}
+
+/// Future returned by [`InternalResolver`]. `Ok(Some(stream))` = internal
+/// served; `Ok(None)` = not internal (normal gateway/external); `Err` = fail
+/// closed with no external fallback.
+pub type ResolveFuture = Pin<Box<dyn Future<Output = io::Result<Option<BoxedStream>>> + Send>>;
 
 /// Resolution hook for destinations that may be owned by another VPN endpoint
 /// or a permitted VXLAN leg (U2/U3/U4). The embedding provides this when the
 /// internal path is available; `None` preserves the gateway/external behavior.
-///
-/// Contract (fail closed, no external fallback):
-/// - `Ok(Some(stream))`: the destination is internal and served; the caller
-///   must relay to `stream` and must NOT use the external path.
-/// - `Ok(None)`: the destination is not internal; the caller may use the
-///   normal gateway/external path (still ACL-checked).
-/// - `Err`: an internal/VXLAN destination could not be served; the caller
-///   must return the error and must NOT fall back to external.
 pub trait InternalResolver: Send + Sync {
-    fn resolve(&self, addr: &str, port: u16) -> ResolveFuture;
+    fn resolve(&self, ctx: ResolverContext) -> ResolveFuture;
 }
 
 /// Connect with an optional internal resolver. The resolver is consulted
-/// before DNS/egress; `Ok(None)` falls through to the gateway/external path,
-/// while `Err` is returned without any external fallback.
+/// before DNS/egress with the authenticated/session context. `Ok(Some)` =
+/// internal served; `Ok(None)` = normal gateway/external; `Err`/pre-cancelled
+/// or expired deadline = no external fallback. The deadline/cancel are shared
+/// with the resolver; the external path keeps its own timeout.
 pub async fn connect_egress_with_internal(
-    addr: &str,
-    port: u16,
+    ctx: ResolverContext,
     policy: &EgressPolicy,
     gateway: Option<&GatewayConfig>,
     internal: Option<&dyn InternalResolver>,
     timeout: Duration,
-) -> io::Result<TcpStream> {
+) -> io::Result<BoxedStream> {
+    if ctx.cancel.load(Ordering::SeqCst) {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "resolver context cancelled",
+        ));
+    }
+    if Instant::now() >= ctx.deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "resolver context deadline exceeded",
+        ));
+    }
     if let Some(resolver) = internal {
-        match resolver.resolve(addr, port).await {
-            Ok(Some(stream)) => return Ok(stream),
+        match resolver.resolve(ctx.clone()).await {
+            Ok(Some(stream)) => {
+                if ctx.cancel.load(Ordering::SeqCst) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "cancelled during internal resolve",
+                    ));
+                }
+                return Ok(stream);
+            }
             Ok(None) => {}
             Err(e) => return Err(e),
         }
     }
-    connect_egress_with_gateway(addr, port, policy, gateway, timeout).await
+    let upstream =
+        connect_egress_with_gateway(&ctx.addr, ctx.port, policy, gateway, timeout).await?;
+    if ctx.cancel.load(Ordering::SeqCst) {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "cancelled during external connect",
+        ));
+    }
+    Ok(Box::pin(upstream))
 }
 
 async fn copy_idle<R, W>(r: &mut R, w: &mut W, idle: Duration) -> io::Result<()>
@@ -1032,15 +1086,21 @@ mod tests {
     }
 
     use std::sync::Arc;
+    use std::time::Instant;
+    use tokio::io::duplex;
     use tokio::net::TcpListener;
+
+    use super::{BoxedStream, ResolverContext};
 
     struct MockResolver {
         behavior: &'static str,
-        stream: Arc<std::sync::Mutex<Option<TcpStream>>>,
+        stream: Arc<std::sync::Mutex<Option<BoxedStream>>>,
+        seen: Arc<std::sync::Mutex<Option<ResolverContext>>>,
     }
 
     impl InternalResolver for MockResolver {
-        fn resolve(&self, _addr: &str, _port: u16) -> ResolveFuture {
+        fn resolve(&self, ctx: ResolverContext) -> ResolveFuture {
+            *self.seen.lock().unwrap() = Some(ctx.clone());
             let behavior = self.behavior;
             let stream = self.stream.clone();
             Box::pin(async move {
@@ -1053,6 +1113,23 @@ mod tests {
                     _ => Err(io::Error::new(io::ErrorKind::Other, "internal unavailable")),
                 }
             })
+        }
+    }
+
+    fn mock_context(
+        addr: &str,
+        port: u16,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        deadline: Instant,
+    ) -> ResolverContext {
+        ResolverContext {
+            addr: addr.to_string(),
+            port,
+            principal: "alice".to_string(),
+            session_id: 42,
+            authz_generation: 7,
+            deadline,
+            cancel,
         }
     }
 
@@ -1084,18 +1161,25 @@ mod tests {
 
     #[tokio::test]
     async fn internal_resolver_some_prevents_external_path() {
-        let echo = tcp_echo_addr().await;
-        let stream = TcpStream::connect(echo).await.unwrap();
+        // Generic stream: the resolver contract does not require OS TcpStream.
+        let (mut client_side, server_side) = duplex(64);
         let resolver = MockResolver {
             behavior: "some",
-            stream: Arc::new(std::sync::Mutex::new(Some(stream))),
+            stream: Arc::new(std::sync::Mutex::new(Some(Box::pin(server_side)))),
+            seen: Arc::new(std::sync::Mutex::new(None)),
         };
         // The destination is not allowed externally; only the internal
         // resolver can serve it.
         let policy = policy(&[(Ipv4Addr::new(127, 0, 0, 1), 32)], &[], false);
-        let mut s = connect_egress_with_internal(
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ctx = mock_context(
             "10.100.0.10",
             8080,
+            Arc::clone(&cancel),
+            Instant::now() + Duration::from_secs(2),
+        );
+        let mut s = connect_egress_with_internal(
+            ctx,
             &policy,
             None,
             Some(&resolver),
@@ -1105,8 +1189,17 @@ mod tests {
         .expect("internal resolver stream");
         s.write_all(b"internal").await.unwrap();
         let mut buf = [0u8; 8];
-        s.read_exact(&mut buf).await.unwrap();
+        client_side.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"internal");
+
+        let seen = resolver.seen.lock().unwrap().clone().expect("seen ctx");
+        assert_eq!(seen.principal, "alice");
+        assert_eq!(seen.session_id, 42);
+        assert_eq!(seen.authz_generation, 7);
+        assert_eq!(seen.addr, "10.100.0.10");
+        assert_eq!(seen.port, 8080);
+        assert!(!seen.cancel.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(seen.deadline > Instant::now());
     }
 
     #[tokio::test]
@@ -1115,11 +1208,18 @@ mod tests {
         let resolver = MockResolver {
             behavior: "none",
             stream: Arc::new(std::sync::Mutex::new(None)),
+            seen: Arc::new(std::sync::Mutex::new(None)),
         };
         let policy = policy(&[(Ipv4Addr::new(127, 0, 0, 1), 32)], &[], false);
-        let mut s = connect_egress_with_internal(
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ctx = mock_context(
             &echo.ip().to_string(),
             echo.port(),
+            Arc::clone(&cancel),
+            Instant::now() + Duration::from_secs(2),
+        );
+        let mut s = connect_egress_with_internal(
+            ctx,
             &policy,
             None,
             Some(&resolver),
@@ -1131,6 +1231,11 @@ mod tests {
         let mut buf = [0u8; 8];
         s.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"external");
+
+        let seen = resolver.seen.lock().unwrap().clone().expect("seen ctx");
+        assert_eq!(seen.principal, "alice");
+        assert_eq!(seen.session_id, 42);
+        assert_eq!(seen.authz_generation, 7);
     }
 
     #[tokio::test]
@@ -1139,11 +1244,18 @@ mod tests {
         let resolver = MockResolver {
             behavior: "err",
             stream: Arc::new(std::sync::Mutex::new(None)),
+            seen: Arc::new(std::sync::Mutex::new(None)),
         };
         let policy = policy(&[(Ipv4Addr::new(127, 0, 0, 1), 32)], &[], false);
-        let err = connect_egress_with_internal(
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ctx = mock_context(
             &echo.ip().to_string(),
             echo.port(),
+            cancel,
+            Instant::now() + Duration::from_secs(2),
+        );
+        let err = connect_egress_with_internal(
+            ctx,
             &policy,
             None,
             Some(&resolver),
@@ -1152,5 +1264,36 @@ mod tests {
         .await
         .expect_err("internal error must not fall back to external");
         assert_eq!(err.kind(), io::ErrorKind::Other);
+    }
+
+    #[tokio::test]
+    async fn internal_resolver_cancel_or_deadline_fails_closed() {
+        let echo = tcp_echo_addr().await;
+        let policy = policy(&[(Ipv4Addr::new(127, 0, 0, 1), 32)], &[], false);
+        // Pre-cancelled: must not call the external path.
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let ctx = mock_context(
+            &echo.ip().to_string(),
+            echo.port(),
+            Arc::clone(&cancel),
+            Instant::now() + Duration::from_secs(2),
+        );
+        let err = connect_egress_with_internal(ctx, &policy, None, None, Duration::from_secs(2))
+            .await
+            .expect_err("cancelled context must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+
+        // Expired deadline: must not fall back to external.
+        let cancel2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ctx2 = mock_context(
+            &echo.ip().to_string(),
+            echo.port(),
+            cancel2,
+            Instant::now() - Duration::from_secs(1),
+        );
+        let err2 = connect_egress_with_internal(ctx2, &policy, None, None, Duration::from_secs(2))
+            .await
+            .expect_err("expired deadline must fail closed");
+        assert_eq!(err2.kind(), io::ErrorKind::TimedOut);
     }
 }

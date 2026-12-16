@@ -170,46 +170,70 @@ pub async fn handle_users_stream(
             &rt.base_policy,
             &user2.allow_cidrs,
         );
-        match crate::relay::connect_egress_with_internal(
-            &addr,
+        // R2/R5: pass the authenticated principal/session/authz generation and a
+        // shared deadline/cancel to the resolver. The connect/relay are bounded
+        // by the shared deadline/cancel; term/revocation cancels before/during
+        // the connect and the relay. The resolver is fail-closed.
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ctx = crate::relay::ResolverContext {
+            addr: addr.clone(),
             port,
+            principal: username.clone(),
+            session_id: sid,
+            authz_generation: snap2.generation,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+            cancel: Arc::clone(&cancel),
+        };
+        let connect_fut = crate::relay::connect_egress_with_internal(
+            ctx,
             &eff_policy,
             Some(&gateway),
             internal_resolver.as_deref(),
             std::time::Duration::from_secs(10),
-        )
-        .await {
-            Ok(upstream) => {
-                if tls.write_all(&[crate::relay::STATUS_OK]).await.is_err() {
-                    return Err(());
-                }
-                let _ = tls.flush().await;
-                let relay_fut = crate::relay::relay_bidirectional(
-                    tls,
-                    upstream,
-                    std::time::Duration::from_secs(300),
+        );
+        tokio::pin!(connect_fut);
+        let upstream = match tokio::select! {
+            biased;
+            _ = term_rx.changed() => {
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                eprintln!(
+                    "wstp-serve[users]: session {sid} terminated before connect completed"
                 );
-                tokio::pin!(relay_fut);
-                tokio::select! {
-                    biased;
-                    _ = term_rx.changed() => {
-                        eprintln!("wstp-serve[users]: session {sid} terminated by reload/revocation");
-                    }
-                    r = &mut relay_fut => {
-                        let _ = r;
-                    }
-                }
-                Ok(())
+                return Err(());
             }
+            r = &mut connect_fut => r,
+        } {
+            Ok(upstream) => upstream,
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 let _ = tls.write_all(&[crate::relay::STATUS_DENIED]).await;
-                Err(())
+                return Err(());
             }
             Err(_) => {
                 let _ = tls.write_all(&[crate::relay::STATUS_FAILED]).await;
-                Err(())
+                return Err(());
+            }
+        };
+        if tls.write_all(&[crate::relay::STATUS_OK]).await.is_err() {
+            return Err(());
+        }
+        let _ = tls.flush().await;
+        let relay_fut = crate::relay::relay_bidirectional(
+            tls,
+            upstream,
+            std::time::Duration::from_secs(300),
+        );
+        tokio::pin!(relay_fut);
+        tokio::select! {
+            biased;
+            _ = term_rx.changed() => {
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                eprintln!("wstp-serve[users]: session {sid} terminated by reload/revocation");
+            }
+            r = &mut relay_fut => {
+                let _ = r;
             }
         }
+        Ok(())
     }
     .await;
     let _ = relay_result;

@@ -1,0 +1,83 @@
+# U-NET 第2次開発レビュー/対応（2026-12-17）
+
+- 対象: 第2次開発指示（R1、R2〜R6、U2残作業、共通IPAM追加回帰、U3 Linux TUN隔離PoC、ABC受け入れ、U4/U5、容量、自律継続、終了条件）。
+- 開始時基準: 製品コード `99c9606` / 製品文書 `90cc8e2` / 研究ブランチ `3128b99`。
+- 開始時差分: `90cc8e2..HEAD` は空（製品/研究とも基準と同一）。`99c9606..HEAD` は docs のみ（`DEPENDENCY_AUDIT_20261217.md`、夜間レポート/ステータス、`cargo-audit.log`、`dependency-tree.txt`、`sbom.cdx.json`、計 5337 insertions）。
+- R1 対応後: 製品 `b22583d`（`fix(wstp): intersect common/WSTP ACL and restrict per-user allow (R1)`）。研究 `3128b99`（変更なし）。
+- 承認範囲: U1レビュー指摘修正、U2残作業の設計/実装/統合試験、IPAM追加回帰、U3 Linux TUN隔離研究PoC実装、既存ライブラリAPI評価、U4試験準備、U5品質/依存監査/文書。研究ブランチ内の試作は承認済み。製品プロトコルの正式採用はPoCレビュー後。
+- 制約:  master/タグ/Release/本番/U3-U4正式採用は別承認。旧SoakはINTERRUPTED（27096/86400s）で再開/新規24h Soakは行わない。凍結Soak/worktree/バイナリ/Cargo.lock/証跡は不変。サーバーTUN/raw/packet/追加特権/カーネル機能/ホストrouting-FW-sysctl変更/自作TCP-IP-暗号/恒久fork/unsafe自作/秘密ログ/疑似成功は禁止。隔離・管理下・dummy data/credentials のみ。
+- R7 の定義: 指示には R1 と R2〜R6 の明記のみ。R7 は第2次指示の U2残作業/共通IPAM/U3 PoC/ABC/U4-U5/容量/自律/終了条件の統合レビュー項目として本レビューで定義する（個別番号が無いため）。
+
+## 1. R1: WSTP 共有ACL×WSTP ACL の積集合（優先）
+
+### 1.1 現状と設計要求の照合
+
+- 現状（修正前）: `src/serve.rs::build_wstp_base_policy` が `egress.allow_cidrs` に `wstp.allow_cidrs` を `extend`（和集合）。`wstp/src/server.rs` も base allow に per-user `allow_cidrs` を `extend`（追加）。`EgressPolicy` は allow 一致/明示 deny 優先/`allow_public` のグローバル許可。
+- 要求: `UNIFIED_USERNET_PLAN.md` §4 / `UNIFIED_USERNET_REVIEW.md` R-07: 統合有効時の外部ACLは既存共有ACLとWSTP ACLの**積集合**。Gatewayは既存ポート許可×ユーザー別許可の積集合、明示denyは変換前後とも優先。R1はTCP/UDP両方、既存設定互換/既定/空リスト/拒否優先/意図しない拡大なし、単体+統合回帰。
+- 判断: base の allow は和集合→積集合が必須。per-user allow は現行の「追加」設計（`wstp/src/users.rs` コメント）と要求の「意図せず拡大しない」が衝突するため、**per-user allow を base への制限（積集合、空=制限なし）**に変更する。これで per-user 設定が shared/WSTP の許可範囲を広げない。deny は union/優先。`allow_public` は AND（両層がグローバル許可時のみ）。TCP/UDP は policy が transport 非依存で、同じ合成を両方に適用。
+
+### 1.2 意味論（実装/テスト）
+
+- 空 allow 層 = 「明示的制限なし」（deny-all ではない）。両層 nonempty = 明示 allow の積集合（CIDR交差）。片方 empty = もう片方。
+- deny: base/wstp/user の deny は union し、allow/`allow_public` より優先。WSTP 現行スキーマに deny フィールドはないが、合成は union で将来対応。
+- `allow_public`: AND。両層 true のときのみグローバルユニキャスト許可。
+- per-user: 空 = 制限なし（base そのまま）。non-empty = base の明示 allow と積集合（base にない CIDR は追加されない）。`allow_public` は base を維持（グローバルは base 任せ）、deny は base deny を維持。
+- 既存設定: WSTP allow 空（既定）なら common allow を維持。common allow 空 + WSTP allow ありなら WSTP allow を使う（common 側は制限なし）。両方空 + `allow_public=true` は従来どおりグローバル許可。per-user allow を「追加」として使っていた既存設定は**狭くなる**（R1の意図的な least-privilege 変更）。追加が必要なら base の common/WSTP allow へ明示追加（積集合の都合で両側/適切な層へ）。これは互換性の限界として記録し、サイレント拡大はしない。
+
+### 1.3 変更/試験（R1実施済み）
+
+- `src/serve.rs`: `build_wstp_base_policy` を common/WSTP の `EgressPolicy::intersect_layers` へ。単体 5/5（積集合、空=制限なし、deny優先、allow_public false/AND、global維持）。
+- `wstp/src/relay.rs`: `EgressPolicy::intersect_layers` / `restrict_by_user` と CIDR 交差/重複除去を追加。単体 11/11（`base_layers_intersect_with_empty_as_no_restriction`、`per_user_allow_restricts_without_expansion` 含む）。
+- `wstp/src/server.rs`: TCP/UDP の per-user 適用を `restrict_by_user` に変更（extend 廃止）。`wstp/src/users.rs` コメントを制限/空=なしに更新。`src/serve.rs` の base/per-user コメント更新。
+- 統合回帰: `wstp/tests/gateway_relay.rs` に `base_intersection_tcp_udp_allowed_and_wstp_only_denied` 追加（実TLS/SOCKS5/UDP ASSOCIATE、TCP/UDP の許可/WS-TPのみ拒否/フォールバックなし）。gateway_relay 7/7（既存6+新1）。
+- 検証: root lib 203/0/2 ignored、wstp lib 11/11、gateway_relay 7/7、`cargo clippy --locked --all-targets --all-features -- -D warnings` clean、fmt clean。
+- CI: `49920927457`（b22583d）を dispatch（queued/in_progress）。旧 `49900927378` は 90cc8e2/docs 時点の success（R1前）。R1 のCI結果は別途記録。
+- 制約/影響: WSTP の per-user allow 意味変更（追加→制限）は既存ユーザー設定に影響し得る。WSTP TUN/着信/UDP内部は今回の対象外/未実装のまま。R1はU2統合前のACL修正であり、SSTPの既存ACL/ゲートウェイ動作を変更しない（WSTP base のみ）。
+
+## 2. R2〜R6: InternalResolver 再評価/インターフェース改善
+
+### 2.1 現行設計（`wstp/src/relay.rs`）
+
+- `pub type ResolveFuture = Pin<Box<dyn Future<Output = io::Result<Option<TcpStream>>> + Send>>;`
+- `trait InternalResolver { fn resolve(&self, addr: &str, port: u16) -> ResolveFuture; }`
+- `connect_egress_with_internal(addr, port, policy, gateway, internal, timeout)`: resolver 先、`Ok(Some)`=内部（外部不使用）、`Ok(None)`=通常 gateway/external、`Err`=拒否/フォールバックなし。root の WSTP config は `internal_resolver: None`。mock 3/3（Some/None/Err）。
+- UDP: 現行の `handle_udp_stream_with_gateway` は flow_id ごとの OS UDP ソケット/外部ACLのみ。内部/VXLAN UDP の resolver/抽象化はない（U4依存）。
+
+### 2.2 課題と評価
+
+- R2 認証済み主体/セッション世代: trait が `addr/port` だけを受け、ユーザー/SPKI/セッションID/generation/期限を持たない。resolver が別主体/旧世代/失効セッションの宛先を処理し得る。サーバーは opcode 後に最新スナップショットで再認証するが、宛先ごとの主体/世代束縛と resolver への受け渡しが不足。→ 解決コンテキストに principal/session/generation/deadline/cancel を追加し、resolver は現行セッション/世代のみ許可、失敗は Err（外部フォールバックなし）。SSTP SessionGate/認証/認可は弱めない。
+- R3 DNS解決後の実宛先分類: resolver は元の hostname/port を受け、外部は DNS 後に policy 再判定。内部は DNS/実IP の分類と ACL/内部経路の整合が不明。→ resolver に「解決後の実IPv4/ポート/種別（internal/external/denied）」を返す/検査する API か、呼び出し側で DNS 解決後の実宛先を再分類してから resolver/外部へ。DNS キャッシュ/検索ドメイン/複数回答の扱いと、拒否時フォールバック禁止を明記。
+- R4 OS TcpStream 型依存: `TcpStream` 固定で、仮想/内部トランスポート（ルーター/インプロセス/TUN/UDS等）やモックを表現しにくい。→ `ResolveFuture` の出力を `Box<dyn AsyncRead + AsyncWrite + Unpin + Send>`（または transport enum）に一般化。TCP/UDP の境界/フロー/世代は維持。WSTP 側は既存 API/型を広げ、root の実装は内部スタック整備後。
+- R5 共通タイムアウト/キャンセル: resolver に期限/キャンセルがなく、外部の total timeout も resolver 内には及ばない。セッション失効/切断で resolver future が残り得る。→ `deadline`/`CancellationToken`（または abort 可能な handle）を渡し、resolver/中継を共通期限で打ち切り、失効/切断で select/キャンセル。既存の connect/relay/idle タイムアウトを維持。
+- R6 UDP内部通信の抽象化: UDP は flow_id/OS ソケット/外部ACLのみ。内部/VXLAN UDP のフロー/戻り/送信元/世代/ACL の抽象化がない。→ UDP 用の internal transport/flow 抽象（または明示 BLOCKED）を設計。U4/VXLAN 依存項目は BLOCKED とし、U2全体を止めない。現行の外部UDP/回帰は維持。
+
+### 2.3 現行設計を維持できるか/変更範囲
+
+- TCP 能動/外部: 現行の None 挙動/外部 relay は維持可能。内部 TCP は U3/U4 の内部スタック/端末/戻りが前提なので、今回はインターフェース/コンテキスト/期限/キャンセル/一般化ストリームとモック試験まで。root の `internal_resolver: None` を維持し、製品挙動は変えない（None = 従来）。
+- 循環依存: trait/型は wstp に置き、root が実装（root → wstp 既存）。wstp から root への依存は追加しない。root の実装は root の router/IPAM/SessionGate を使う。WSTP-only で内部 backend がない場合は None/拒否（統合 backend なしは拒否の方針）。
+- サーバーTUN依存: 追加しない。内部経路は既存のユーザーモード/ルーター/仮想スタックの範囲。TUN はクライアント側/研究のみ。
+- 記録: 設計変更理由/代替案（trait拡張 vs 新trait vs ラッパー、TcpStream固定 vs 汎用stream、context追加 vs 呼び出し側で束縛、timeout/cancel方式、UDP抽象の段階）をレビュー/設計文書に残す。代替: 最小のcontext付きtrait+汎用streamを第一候補、UDPは後続/BLOCKED。
+
+### 2.4 実施/状態（R2〜R6、2026-12-17）
+
+- 実装（R2〜R5）: `wstp/src/relay.rs` に `ResolverContext`（addr/port/principal/session_id/authz_generation/deadline/cancel）、object-safe `RelayStream`/`BoxedStream`（`Pin<Box<dyn RelayStream>>`、OS TcpStream 非依存）、`InternalResolver::resolve(ctx)`、`connect_egress_with_internal(ctx, ...)` を追加。pre-cancel/expired deadline は `ConnectionAborted`/`TimedOut` で即失敗、resolver `Err` は外部フォールバックなし、`Ok(Some)` は汎用ストリームを返す。`wstp/src/server.rs` は TCP 接続前に `username`/`sid`/`snap2.generation`/deadline/cancel を渡し、`term_rx` で connect 前/中/relay 中を cancel（connect 完了前に term なら STATUS_OK を書かずに終了、relay 中は cancel して終了）。UDP 内部は未実装（R6）。
+- 試験: wstp lib relay 12/12（`internal_resolver_some_prevents_external_path` は duplex の汎用ストリーム、`none` は外部へ、`err` はフォールバックなし、`cancel_or_deadline_fails_closed`、context の principal/session/generation/deadline/cancel を検証）。gateway_relay 7/7（R1のTCP/UDP積集合含む）、root lib 203/0/2 ignored、`cargo check --workspace` clean、`cargo clippy --locked --all-targets --all-features -- -D warnings` clean、fmt clean。
+- R6（UDP内部抽象）: U4/VXLAN/内部UDPスタック依存のため **BLOCKED/NOT RUN**（U2全体は停止しない）。既存の外部UDP（flow_id/OSソケット/ACL/idle/上限/回収）と回帰は維持。UDP内部用 transport/flow 抽象はU4の対向/戻り/世代/API確認後に別途実装。疑似成功/外部フォールバックなし。
+- 循環依存: trait/stream は wstp に置き、root は None のまま（実装は内部スタック整備後）。wstp→root 依存なし。サーバーTUN/raw/特権/自作TCP-IPなし。SSTP認証/Crypto Binding/PPP/IPCP/SessionGate/資源制限は未変更。既存の外部TCP/UDP/SOCKS5/HTTP CONNECT回帰は維持。
+- 残: root への実resolver配線（内部TCP/VXLANスタック/端末/戻りが整ってから）、UDP内部抽象（U4）、接続中の完全非同期キャンセル（現在はboundary select/期限/協調cancel; 必要ならconnect試行内cancelを追加）。R2-R5のインターフェース/モック/サーバー配線は完了。
+
+## 3. R7: U2残作業/IPAM/U3/ABC/U4-U5/終了条件の統合
+
+- U2残作業: 共通宛先分類、内部/Gateway整合、認証/認可維持、TCP/UDP範囲、IPAM整合、非ready端末、失効/切断/回収、外部中継回帰、SSTP回帰。U3/U4非依存を先行、依存項目だけ BLOCKED。モック/実通信を区別。
+- IPAM: 同時予約/重複/固定/枯渇/切断/再利用/旧世代分離/Gateway-broker予約/異常終了解放/上限、SSTP互換。IPAM成立とWSTP端末IP割当は別項目（後者はU3依存/BLOCKED可）。
+- U3: 研究ブランチで隔離PoC実装（TUN単体 smoke は維持）、API評価、IP所有/ライフサイクル、発信/新規着信の独立評価、TCP/UDP、MTU/MRU、half-close、切断/再接続/キャンセル、資源回収、既存互換。dummy/隔離のみ。自作TCP-IP/暗号/fork/ホスト設定変更/製品正式統合は対象外。成立しない場合はコード/コンパイル/実行/制約API/根拠/代替案。
+- ABC: 6方向×TCP/UDP=12セル、実/模擬、新規接続、データ一致、終了、回収、commit/binary/env、既存応答を新規成功に数えない、matrix selftestをABC成功にしない。
+- U4: U3非依存の試験準備（VXLAN API/制約、対向/underlay/ABCD 24セルのハーネス/NOT RUN記録）。U5: fmt/check/clippy/test、host/musl CI、Windows native CI、非特権OCI、ライセンス/SBOM手段評価、cargo audit。CI待機中も独立作業。長時間試験のツールtimeoutと試験異常終了を区別。
+- 容量: AGENTS §17（/home<50G警告/<30G新規ビルド停止、/<15G/<10G、/tmp≥70%/≥85%、専用build area、target増殖防止、各段階で使用量記録、mail/Maildir保護、旧Soak証跡保持/再開なし）。
+- 自律/終了: 承認範囲の通常判断で停止しない。BLOCKEDは独立課題へ。実装/試験/レビュー/修正/再試験/commit-pushを反復。承認済み実行可能作業が全て完了、または残りが設備不足/仕様判断依存まで継続。最終報告 `docs/UNIFIED_USERNET_PHASE2_REPORT_20261217.md`（12項目）。
+
+## 4. R1 以外の現行未解決/NOT RUN（維持）
+
+- U2: 内部TCP/VXLAN実配線、rootへのresolver実配線、UDP内部はU4依存。WSTP端末へのIP割当はU3依存（IPAM成立とは別）。Windows標準SSTP実クライアント/K8s/SNI/T27-T31実機は未完了/NOT RUN。
+- U3: WSTP TUNクライアント/受動受付/ABC 6方向は研究/隔離PoC段階。U4: 対向/underlay/ABCD 24セルは NOT RUN/BLOCKED。VXLAN核は既存実装/試験済み。
+- 旧Soak INTERRUPTED（再開不要）。master/merge/tag/Release/本番/U3-U4正式採用は別承認。
