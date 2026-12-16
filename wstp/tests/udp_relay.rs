@@ -42,6 +42,7 @@ async fn setup(allow_loopback: bool) -> Harness {
     let policy = if allow_loopback {
         EgressPolicy {
             allow_cidrs: vec![(Ipv4Addr::new(127, 0, 0, 0), 8)],
+            ..Default::default()
         }
     } else {
         EgressPolicy::default()

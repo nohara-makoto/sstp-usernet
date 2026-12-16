@@ -42,6 +42,7 @@ async fn run(transport: ClientTransport) {
                     tls,
                     EgressPolicy {
                         allow_cidrs: vec![(Ipv4Addr::new(127, 0, 0, 0), 8)],
+                        ..Default::default()
                     },
                     Duration::from_secs(5),
                     Duration::from_secs(30),

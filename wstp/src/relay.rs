@@ -8,6 +8,7 @@
 //! After a success byte the stream is a raw bidirectional relay with
 //! half-close propagation via `tokio::io::copy_bidirectional`.
 
+use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -28,10 +29,24 @@ pub const STATUS_FAILED: u8 = 0x03;
 
 /// Egress policy: deny non-global destinations by default; explicitly
 /// allowlisted CIDRs (e.g. a private LAN) may override for private ranges.
+/// `deny_cidrs` take precedence over every allow, including `allow_public`.
 /// Loopback/link-local/multicast/unspecified/broadcast are always denied.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct EgressPolicy {
     pub allow_cidrs: Vec<(Ipv4Addr, u8)>, // (network, prefix_len)
+    pub deny_cidrs: Vec<(Ipv4Addr, u8)>,  // (network, prefix_len)
+    pub allow_public: bool,
+}
+
+impl Default for EgressPolicy {
+    fn default() -> Self {
+        Self {
+            allow_cidrs: Vec::new(),
+            deny_cidrs: Vec::new(),
+            // Preserve the historical default: global unicast is allowed.
+            allow_public: true,
+        }
+    }
 }
 
 impl EgressPolicy {
@@ -47,18 +62,214 @@ impl EgressPolicy {
             return false;
         }
         let bits = u32::from(v4);
-        for (net, prefix) in &self.allow_cidrs {
-            if *prefix == 0 {
-                return true;
-            }
-            let mask: u32 = u32::MAX << (32 - *prefix);
-            if bits & mask == u32::from(*net) & mask {
-                return true;
+        // deny_cidrs take precedence over any allow (including allow_public).
+        if self
+            .deny_cidrs
+            .iter()
+            .any(|(net, prefix)| cidr_match(bits, *net, *prefix))
+        {
+            return false;
+        }
+        if self
+            .allow_cidrs
+            .iter()
+            .any(|(net, prefix)| cidr_match(bits, *net, *prefix))
+        {
+            return true;
+        }
+        // Default (when enabled): only globally routable unicast (IANA
+        // special-purpose ranges excluded explicitly; std `is_global` is
+        // unstable).
+        self.allow_public && is_global_unicast(v4)
+    }
+}
+
+fn cidr_match(bits: u32, net: Ipv4Addr, prefix: u8) -> bool {
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    bits & mask == u32::from(net) & mask
+}
+
+/// The virtual gateway (the server's own IP) and the local TCP/UDP ports it
+/// exposes. A destination equal to `server_ip` on an allowed port is relayed
+/// to 127.0.0.1:<port> on the server instead of being treated as an external
+/// destination. Disabled when no ports are configured.
+#[derive(Debug, Clone)]
+pub struct GatewayConfig {
+    pub server_ip: Ipv4Addr,
+    pub tcp_ports: HashSet<u16>,
+    pub udp_ports: HashSet<u16>,
+    pub enabled: bool,
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            server_ip: Ipv4Addr::UNSPECIFIED,
+            tcp_ports: HashSet::new(),
+            udp_ports: HashSet::new(),
+            enabled: false,
+        }
+    }
+}
+
+impl GatewayConfig {
+    pub fn new(server_ip: Ipv4Addr, tcp_ports: Vec<u16>, udp_ports: Vec<u16>) -> Self {
+        let enabled = !tcp_ports.is_empty() || !udp_ports.is_empty();
+        Self {
+            server_ip,
+            tcp_ports: tcp_ports.into_iter().collect(),
+            udp_ports: udp_ports.into_iter().collect(),
+            enabled,
+        }
+    }
+}
+
+fn denied_error() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, "gateway denied by policy")
+}
+
+/// Whether the gateway IP is explicitly allowed and the loopback relay target
+/// is not explicitly denied. Mirrors the SSTP side's explicit-deny gateway
+/// check: implicit special-address bans do not apply to the local gateway
+/// exception, but an explicit deny of the gateway IP or 127.0.0.1 wins.
+fn gateway_allowed(policy: &EgressPolicy, ip: Ipv4Addr) -> bool {
+    if !policy.is_allowed(IpAddr::V4(ip)) {
+        return false;
+    }
+    !policy
+        .deny_cidrs
+        .iter()
+        .any(|(net, prefix)| cidr_match(u32::from(Ipv4Addr::LOCALHOST), *net, *prefix))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatewayVerdict {
+    Local,
+    Denied,
+    External,
+}
+
+fn classify_gateway(
+    ip: Ipv4Addr,
+    port: u16,
+    allowed_ports: &HashSet<u16>,
+    policy: &EgressPolicy,
+    gateway: &GatewayConfig,
+) -> GatewayVerdict {
+    if !gateway.enabled || ip != gateway.server_ip {
+        return GatewayVerdict::External;
+    }
+    if allowed_ports.contains(&port) && gateway_allowed(policy, ip) {
+        GatewayVerdict::Local
+    } else {
+        // The destination is the gateway but is not an allowed local service.
+        // Callers must NOT fall back to an external connect.
+        GatewayVerdict::Denied
+    }
+}
+
+/// DNS partition result. A gateway candidate is preferred; a denied gateway
+/// forbids fallback to any external candidate (anti-rebinding / no fallback).
+#[derive(Debug, Default)]
+pub struct DnsPlan {
+    pub gateway_candidate: Option<SocketAddr>,
+    pub gateway_denied: bool,
+    pub external_allowed: Vec<SocketAddr>,
+}
+
+pub fn plan_dns_candidates(
+    candidates: &[SocketAddr],
+    port: u16,
+    policy: &EgressPolicy,
+    gateway: Option<&GatewayConfig>,
+) -> DnsPlan {
+    let mut plan = DnsPlan::default();
+    for cand in candidates {
+        if let Some(gw) = gateway.filter(|g| g.enabled) {
+            if let IpAddr::V4(v4) = cand.ip() {
+                if v4 == gw.server_ip {
+                    match classify_gateway(v4, port, &gw.tcp_ports, policy, gw) {
+                        GatewayVerdict::Local => plan.gateway_candidate = Some(*cand),
+                        GatewayVerdict::Denied => plan.gateway_denied = true,
+                        GatewayVerdict::External => {}
+                    }
+                    continue;
+                }
             }
         }
-        // Default: only globally routable unicast (IANA special-purpose
-        // ranges excluded explicitly; std `is_global` is unstable).
-        is_global_unicast(v4)
+        if policy.is_allowed(cand.ip()) {
+            plan.external_allowed.push(*cand);
+        }
+    }
+    plan
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectChoice {
+    LocalGateway,
+    External,
+    Denied,
+}
+
+pub fn choose_connect(plan: &DnsPlan) -> ConnectChoice {
+    if plan.gateway_denied {
+        // Never fall back to an external address when the gateway is denied.
+        return ConnectChoice::Denied;
+    }
+    if plan.gateway_candidate.is_some() {
+        return ConnectChoice::LocalGateway;
+    }
+    if plan.external_allowed.is_empty() {
+        return ConnectChoice::Denied;
+    }
+    ConnectChoice::External
+}
+
+async fn connect_loopback(port: u16, deadline: tokio::time::Instant) -> io::Result<TcpStream> {
+    match tokio::time::timeout_at(deadline, TcpStream::connect((Ipv4Addr::LOCALHOST, port))).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(e)) => Err(io::Error::new(
+            e.kind(),
+            format!("gateway local connect: {e}"),
+        )),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "gateway local connect timeout",
+        )),
+    }
+}
+
+async fn connect_literal(
+    ip: IpAddr,
+    port: u16,
+    policy: &EgressPolicy,
+    gateway: Option<&GatewayConfig>,
+    deadline: tokio::time::Instant,
+) -> io::Result<TcpStream> {
+    let v4 = match ip {
+        IpAddr::V4(v4) => v4,
+        IpAddr::V6(_) => return Err(denied_error()),
+    };
+    if let Some(gw) = gateway.filter(|g| g.enabled) {
+        if v4 == gw.server_ip {
+            return match classify_gateway(v4, port, &gw.tcp_ports, policy, gw) {
+                GatewayVerdict::Local => connect_loopback(port, deadline).await,
+                GatewayVerdict::Denied => Err(denied_error()),
+                GatewayVerdict::External => unreachable!("gateway IP classified"),
+            };
+        }
+    }
+    if !policy.is_allowed(ip) {
+        return Err(denied_error());
+    }
+    match tokio::time::timeout_at(deadline, TcpStream::connect((ip, port))).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(e)) => Err(io::Error::new(e.kind(), format!("connect failed: {e}"))),
+        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "connect timeout")),
     }
 }
 
@@ -136,18 +347,34 @@ pub async fn read_connect_rest<S: AsyncRead + Unpin>(
 
 /// Resolve and connect with policy re-check on the resolved address
 /// (anti-rebinding: the address actually connected to is the checked one).
+/// Without a gateway this preserves the historical behavior.
 pub async fn connect_egress(
     addr: &str,
     port: u16,
     policy: &EgressPolicy,
     timeout: Duration,
 ) -> io::Result<TcpStream> {
+    connect_egress_with_gateway(addr, port, policy, None, timeout).await
+}
+
+/// Connect with an optional virtual gateway. A destination equal to the
+/// gateway on an allowed port is relayed to 127.0.0.1:<port>; a denied
+/// gateway returns PermissionDenied and never falls back to an external
+/// address (including when DNS also returns external candidates).
+pub async fn connect_egress_with_gateway(
+    addr: &str,
+    port: u16,
+    policy: &EgressPolicy,
+    gateway: Option<&GatewayConfig>,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
     // One total deadline covers DNS resolution plus every candidate
     // connect attempt (not per-candidate multiplication).
     let deadline = tokio::time::Instant::now() + timeout;
-    let candidates: Vec<SocketAddr> = if let Ok(ip) = addr.parse::<IpAddr>() {
-        vec![SocketAddr::new(ip, port)]
-    } else {
+    if let Ok(ip) = addr.parse::<IpAddr>() {
+        return connect_literal(ip, port, policy, gateway, deadline).await;
+    }
+    let candidates: Vec<SocketAddr> =
         match tokio::time::timeout_at(deadline, tokio::net::lookup_host((addr, port))).await {
             Ok(r) => r?.collect(),
             Err(_) => {
@@ -156,32 +383,29 @@ pub async fn connect_egress(
                     "dns resolution timeout",
                 ));
             }
-        }
-    };
-    let mut any_allowed = false;
-    let mut last_err: Option<io::Error> = None;
-    for cand in candidates {
-        if !policy.is_allowed(cand.ip()) {
-            continue;
-        }
-        any_allowed = true;
-        match tokio::time::timeout_at(deadline, TcpStream::connect(cand)).await {
-            Ok(Ok(stream)) => return Ok(stream),
-            Ok(Err(e)) => {
-                last_err = Some(io::Error::new(e.kind(), format!("connect failed: {e}")));
+        };
+    let plan = plan_dns_candidates(&candidates, port, policy, gateway);
+    match choose_connect(&plan) {
+        ConnectChoice::Denied => Err(denied_error()),
+        ConnectChoice::LocalGateway => connect_loopback(port, deadline).await,
+        ConnectChoice::External => {
+            let mut last_err: Option<io::Error> = None;
+            for cand in &plan.external_allowed {
+                match tokio::time::timeout_at(deadline, TcpStream::connect(cand)).await {
+                    Ok(Ok(stream)) => return Ok(stream),
+                    Ok(Err(e)) => {
+                        last_err = Some(io::Error::new(e.kind(), format!("connect failed: {e}")));
+                    }
+                    Err(_) => {
+                        last_err = Some(io::Error::new(io::ErrorKind::TimedOut, "connect timeout"));
+                        break;
+                    }
+                }
             }
-            Err(_) => {
-                last_err = Some(io::Error::new(io::ErrorKind::TimedOut, "connect timeout"));
-            }
+            Err(last_err
+                .unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no address")))
         }
     }
-    if !any_allowed {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "egress denied",
-        ));
-    }
-    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no address")))
 }
 
 async fn copy_idle<R, W>(r: &mut R, w: &mut W, idle: Duration) -> io::Result<()>
@@ -252,10 +476,24 @@ where
     }
 }
 
-/// Handle one inner-TLS stream: read CONNECT (with timeout), enforce
-/// policy, connect (total deadline), relay with idle timeouts.
-pub async fn handle_stream<S>(mut tls: S, policy: EgressPolicy, timeout: Duration, idle: Duration)
+/// Handle one inner-TLS stream with a disabled gateway (backward-compatible
+/// entry point for tests/tools that do not configure the virtual gateway).
+pub async fn handle_stream<S>(tls: S, policy: EgressPolicy, timeout: Duration, idle: Duration)
 where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    handle_stream_with_gateway(tls, policy, GatewayConfig::default(), timeout, idle).await
+}
+
+/// Handle one inner-TLS stream: read CONNECT/UDP (with timeout), enforce
+/// policy/gateway, connect (total deadline), relay with idle timeouts.
+pub async fn handle_stream_with_gateway<S>(
+    mut tls: S,
+    policy: EgressPolicy,
+    gateway: GatewayConfig,
+    timeout: Duration,
+    idle: Duration,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let opcode = match tokio::time::timeout(timeout, read_opcode(&mut tls)).await {
@@ -267,7 +505,7 @@ where
             return;
         }
         let _ = tls.flush().await;
-        handle_udp_stream(tls, policy).await;
+        handle_udp_stream_with_gateway(tls, policy, gateway.clone()).await;
         return;
     }
     let (addr, port) =
@@ -275,7 +513,7 @@ where
             Ok(Ok(v)) => v,
             _ => return,
         };
-    match connect_egress(&addr, port, &policy, timeout).await {
+    match connect_egress_with_gateway(&addr, port, &policy, Some(&gateway), timeout).await {
         Ok(upstream) => {
             if tls.write_all(&[STATUS_OK]).await.is_err() {
                 return;
@@ -364,6 +602,17 @@ pub async fn handle_udp_stream<S>(tls: S, policy: EgressPolicy)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    handle_udp_stream_with_gateway(tls, policy, GatewayConfig::default()).await
+}
+
+/// Server-side UDP session with an optional virtual gateway. Gateway flows
+/// are connected to 127.0.0.1:<port> and replies are framed with the original
+/// gateway destination; denied gateway flows are dropped without an external
+/// socket. Non-gateway flows use the normal ACL-checked egress path.
+pub async fn handle_udp_stream_with_gateway<S>(tls: S, policy: EgressPolicy, gateway: GatewayConfig)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -416,29 +665,45 @@ where
                 if flows.len() >= MAX_UDP_FLOWS {
                     continue; // drop datagram, fail-closed at cap
                 }
-                if !policy.is_allowed(IpAddr::V4(frame.ip)) {
+                let gateway_flow = gateway.enabled
+                    && frame.ip == gateway.server_ip
+                    && gateway.udp_ports.contains(&frame.port);
+                if gateway_flow {
+                    // The gateway IP is local: explicit port + ACL allow required.
+                    // Denied must not fall back to an external socket.
+                    if !gateway_allowed(&policy, frame.ip) {
+                        continue;
+                    }
+                } else if !policy.is_allowed(IpAddr::V4(frame.ip)) {
                     continue; // ACL deny: drop silently (UDP semantics)
                 }
+                let connect_addr = if gateway_flow {
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), frame.port)
+                } else {
+                    SocketAddr::new(IpAddr::V4(frame.ip), frame.port)
+                };
                 let sock = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
                     Ok(s) => Arc::new(s),
                     Err(_) => continue,
                 };
-                if sock.connect((frame.ip, frame.port)).await.is_err() {
+                if sock.connect(connect_addr).await.is_err() {
                     continue;
                 }
                 let flow_id = frame.flow_id;
+                // Replies are framed with the original destination: for gateway
+                // flows this is the virtual gateway IP/port, not the
+                // 127.0.0.1 relay address. For normal flows the socket is
+                // connected to the same destination, so this equals peer_addr.
+                let out_ip = frame.ip;
+                let out_port = frame.port;
                 let sock_rx = sock.clone();
                 let reply_tx2 = reply_tx.clone();
                 let task = tokio::spawn(async move {
                     let mut buf = [0u8; MAX_UDP_PAYLOAD];
                     while let Ok(n) = sock_rx.recv(&mut buf).await {
-                        if let Ok(peer) = sock_rx.peer_addr() {
-                            if let (IpAddr::V4(ip), port) = (peer.ip(), peer.port()) {
-                                if let Some(enc) = encode_udp_frame(flow_id, ip, port, &buf[..n]) {
-                                    // Bounded queue: full => drop reply (UDP semantics).
-                                    let _ = reply_tx2.try_send(enc);
-                                }
-                            }
+                        if let Some(enc) = encode_udp_frame(flow_id, out_ip, out_port, &buf[..n]) {
+                            // Bounded queue: full => drop reply (UDP semantics).
+                            let _ = reply_tx2.try_send(enc);
                         }
                     }
                 });
@@ -461,4 +726,110 @@ where
     }
     drop(reply_tx);
     let _ = writer.await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn policy(
+        allow: &[(Ipv4Addr, u8)],
+        deny: &[(Ipv4Addr, u8)],
+        allow_public: bool,
+    ) -> EgressPolicy {
+        EgressPolicy {
+            allow_cidrs: allow.to_vec(),
+            deny_cidrs: deny.to_vec(),
+            allow_public,
+        }
+    }
+
+    #[test]
+    fn deny_precedes_allow_and_public() {
+        let p = policy(
+            &[(Ipv4Addr::new(10, 100, 0, 1), 32)],
+            &[(Ipv4Addr::new(10, 100, 0, 1), 32)],
+            true,
+        );
+        assert!(!p.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 100, 0, 1))));
+        assert!(p.is_allowed(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+    }
+
+    #[test]
+    fn allow_public_can_be_disabled() {
+        let p = policy(&[], &[], false);
+        assert!(!p.is_allowed(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+        assert!(!p.is_allowed(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+        let p = policy(&[], &[], true);
+        assert!(p.is_allowed(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+        assert!(!p.is_allowed(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+    }
+
+    #[test]
+    fn gateway_requires_port_and_explicit_allow() {
+        let gw = GatewayConfig::new(Ipv4Addr::new(10, 100, 0, 1), vec![8080], vec![53]);
+        let p = policy(&[(Ipv4Addr::new(10, 100, 0, 1), 32)], &[], false);
+        assert_eq!(
+            classify_gateway(Ipv4Addr::new(10, 100, 0, 1), 8080, &gw.tcp_ports, &p, &gw),
+            GatewayVerdict::Local
+        );
+        assert_eq!(
+            classify_gateway(Ipv4Addr::new(10, 100, 0, 1), 9090, &gw.tcp_ports, &p, &gw),
+            GatewayVerdict::Denied
+        );
+        assert_eq!(
+            classify_gateway(Ipv4Addr::new(10, 100, 0, 1), 53, &gw.udp_ports, &p, &gw),
+            GatewayVerdict::Local
+        );
+        assert_eq!(
+            classify_gateway(Ipv4Addr::new(10, 100, 0, 1), 5353, &gw.udp_ports, &p, &gw),
+            GatewayVerdict::Denied
+        );
+        assert_eq!(
+            classify_gateway(Ipv4Addr::new(8, 8, 8, 8), 8080, &gw.tcp_ports, &p, &gw),
+            GatewayVerdict::External
+        );
+    }
+
+    #[test]
+    fn explicit_loopback_deny_wins_for_gateway() {
+        let gw = GatewayConfig::new(Ipv4Addr::new(10, 100, 0, 1), vec![8080], vec![]);
+        let p = policy(
+            &[(Ipv4Addr::new(10, 100, 0, 1), 32)],
+            &[(Ipv4Addr::new(127, 0, 0, 1), 32)],
+            false,
+        );
+        assert_eq!(
+            classify_gateway(Ipv4Addr::new(10, 100, 0, 1), 8080, &gw.tcp_ports, &p, &gw),
+            GatewayVerdict::Denied
+        );
+    }
+
+    #[test]
+    fn dns_gateway_allowed_prefers_local() {
+        let gw = GatewayConfig::new(Ipv4Addr::new(10, 100, 0, 1), vec![8080], vec![]);
+        let p = policy(&[(Ipv4Addr::new(10, 100, 0, 1), 32)], &[], false);
+        let cands = [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 100, 0, 1)), 8080),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 8080),
+        ];
+        let plan = plan_dns_candidates(&cands, 8080, &p, Some(&gw));
+        assert_eq!(plan.gateway_candidate, Some(cands[0]));
+        assert_eq!(choose_connect(&plan), ConnectChoice::LocalGateway);
+    }
+
+    #[test]
+    fn dns_gateway_denied_never_falls_back() {
+        let gw = GatewayConfig::new(Ipv4Addr::new(10, 100, 0, 1), vec![8080], vec![]);
+        // 8.8.8.8 is allowed as external, but the gateway IP is denied.
+        let p = policy(&[(Ipv4Addr::new(127, 0, 0, 1), 32)], &[], true);
+        let cands = [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 100, 0, 1)), 8080),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 8080),
+        ];
+        let plan = plan_dns_candidates(&cands, 8080, &p, Some(&gw));
+        assert!(plan.gateway_denied);
+        assert!(plan.external_allowed.contains(&cands[1]));
+        assert_eq!(choose_connect(&plan), ConnectChoice::Denied);
+    }
 }

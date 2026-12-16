@@ -269,6 +269,7 @@ async fn serve(args: &[String]) {
             users_path: users_path.as_ref().map(std::path::PathBuf::from),
             reload_sec,
             base_policy: policy.clone(),
+            gateway: crate::relay::GatewayConfig::default(),
             max_sessions: 64,
             queue_capacity: crate::adapter::DEFAULT_QUEUE_CAPACITY,
             max_message: crate::adapter::DEFAULT_MAX_MESSAGE,

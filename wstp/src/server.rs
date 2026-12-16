@@ -26,6 +26,7 @@ pub struct UsersRuntime {
     registry:
         Arc<std::sync::Mutex<std::collections::HashMap<u64, tokio::sync::watch::Sender<bool>>>>,
     base_policy: crate::relay::EgressPolicy,
+    gateway: crate::relay::GatewayConfig,
     next_sid: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -98,6 +99,7 @@ pub async fn handle_users_stream(
         user: username.clone(),
         sid,
     };
+    let gateway = rt.gateway.clone();
 
     // Opcode (bounded), then re-authorize against the LATEST
     // generation before any relay starts.
@@ -131,7 +133,8 @@ pub async fn handle_users_stream(
                 return Err(());
             }
             let _ = tls.flush().await;
-            let udp_fut = crate::relay::handle_udp_stream(tls, eff_policy);
+            let udp_fut =
+                crate::relay::handle_udp_stream_with_gateway(tls, eff_policy, gateway.clone());
             tokio::pin!(udp_fut);
             tokio::select! {
                 biased;
@@ -159,7 +162,14 @@ pub async fn handle_users_stream(
         };
         let mut eff_policy = rt.base_policy.clone();
         eff_policy.allow_cidrs.extend(user2.allow_cidrs.iter().copied());
-        match crate::relay::connect_egress(&addr, port, &eff_policy, std::time::Duration::from_secs(10)).await {
+        match crate::relay::connect_egress_with_gateway(
+            &addr,
+            port,
+            &eff_policy,
+            Some(&gateway),
+            std::time::Duration::from_secs(10),
+        )
+        .await {
             Ok(upstream) => {
                 if tls.write_all(&[crate::relay::STATUS_OK]).await.is_err() {
                     return Err(());
@@ -206,6 +216,7 @@ pub async fn serve_users(listen: SocketAddr, cfg: UsersServeConfig) -> io::Resul
         tracker: Arc::new(Mutex::new(crate::users::SessionTracker::new())),
         registry: Arc::new(Mutex::new(HashMap::new())),
         base_policy: cfg.base_policy.clone(),
+        gateway: cfg.gateway.clone(),
         next_sid: Arc::new(AtomicU64::new(1)),
     };
     if let Some(path) = &cfg.users_path {
@@ -325,6 +336,7 @@ pub struct UsersServeConfig {
     pub users_path: Option<PathBuf>,
     pub reload_sec: u64,
     pub base_policy: EgressPolicy,
+    pub gateway: crate::relay::GatewayConfig,
     pub max_sessions: usize,
     pub queue_capacity: usize,
     pub max_message: usize,

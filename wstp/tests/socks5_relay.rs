@@ -64,6 +64,7 @@ async fn socks5_connect_echo_and_half_close() {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<PipeStream>(16);
     let policy = EgressPolicy {
         allow_cidrs: vec![(Ipv4Addr::new(127, 0, 0, 0), 8)],
+        ..Default::default()
     };
     tokio::spawn(async move {
         while let Some(server_half) = rx.recv().await {
@@ -216,6 +217,7 @@ async fn abrupt_app_disconnect_reclaims_relay() {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<PipeStream>(16);
     let policy = EgressPolicy {
         allow_cidrs: vec![(Ipv4Addr::new(127, 0, 0, 0), 8)],
+        ..Default::default()
     };
     tokio::spawn(async move {
         while let Some(server_half) = rx.recv().await {

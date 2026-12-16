@@ -404,6 +404,70 @@ impl ServerHandle {
 /// users file is loaded through the WSTP loader (which accepts the
 /// unified schema including SSTP credential fields).
 #[cfg(feature = "wstp")]
+fn build_wstp_base_policy(
+    egress_allow: &[String],
+    egress_deny: &[String],
+    egress_allow_public: bool,
+    wstp_allow: &[(std::net::Ipv4Addr, u8)],
+) -> Result<wstp_experimental::relay::EgressPolicy, String> {
+    let mut allow_cidrs: Vec<(std::net::Ipv4Addr, u8)> = egress_allow
+        .iter()
+        .map(|c| crate::config::parse_cidr(c))
+        .collect::<Result<Vec<_>, String>>()
+        .map_err(|e| format!("egress.allow_cidrs: {e}"))?;
+    allow_cidrs.extend(wstp_allow.iter().copied());
+    let deny_cidrs: Vec<(std::net::Ipv4Addr, u8)> = egress_deny
+        .iter()
+        .map(|c| crate::config::parse_cidr(c))
+        .collect::<Result<Vec<_>, String>>()
+        .map_err(|e| format!("egress.deny_cidrs: {e}"))?;
+    Ok(wstp_experimental::relay::EgressPolicy {
+        allow_cidrs,
+        deny_cidrs,
+        allow_public: egress_allow_public,
+    })
+}
+
+#[cfg(test)]
+#[cfg(feature = "wstp")]
+mod wstp_policy_tests {
+    use super::*;
+
+    #[test]
+    fn merges_common_and_wstp_allows_with_deny_precedence() {
+        let allow = vec!["8.8.8.8/32".to_string()];
+        let deny = vec!["192.168.0.0/16".to_string()];
+        let p = build_wstp_base_policy(
+            &allow,
+            &deny,
+            true,
+            &[
+                (std::net::Ipv4Addr::new(10, 100, 0, 1), 32),
+                (std::net::Ipv4Addr::new(192, 168, 1, 5), 32),
+            ],
+        )
+        .unwrap();
+        assert!(p.is_allowed(std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8))));
+        assert!(p.is_allowed(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 100, 0, 1))));
+        // The common deny wins over the WSTP allow for 192.168.1.5.
+        assert!(!p.is_allowed(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+            192, 168, 1, 5
+        ))));
+        // Loopback is not globally routable and is not allowlisted.
+        assert!(!p.is_allowed(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1))));
+    }
+
+    #[test]
+    fn allow_public_false_denies_unlisted_global() {
+        let allow = vec!["8.8.8.8/32".to_string()];
+        let p = build_wstp_base_policy(&allow, &[], false, &[]).unwrap();
+        assert!(p.is_allowed(std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8))));
+        let p2 = build_wstp_base_policy(&[], &[], false, &[]).unwrap();
+        assert!(!p2.is_allowed(std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8))));
+    }
+}
+
+#[cfg(feature = "wstp")]
 fn build_wstp_config(
     cfg: &ResolvedConfig,
 ) -> Result<Option<wstp_experimental::server::UsersServeConfig>, String> {
@@ -420,14 +484,28 @@ fn build_wstp_config(
     let snap = wstp_experimental::users::load_users_file(&w.users_file)
         .map_err(|e| format!("wstp users load: {e}"))?;
     let store = Arc::new(wstp_experimental::users::UserStore::from_snapshot(snap));
+    // WSTP shares the common egress ACL (allow/deny/public) with SSTP, plus
+    // the WSTP-specific allow_cidrs. The virtual gateway is the same server_ip
+    // and the same port lists as the SSTP side; per-user allow_cidrs are
+    // unioned per session in handle_users_stream.
+    let base_policy = build_wstp_base_policy(
+        &cfg.raw.egress.allow_cidrs,
+        &cfg.raw.egress.deny_cidrs,
+        cfg.raw.egress.allow_public,
+        &w.allow_cidrs,
+    )?;
+    let gateway = wstp_experimental::relay::GatewayConfig::new(
+        cfg.server_ip,
+        cfg.gateway_tcp_ports.clone(),
+        cfg.gateway_udp_ports.clone(),
+    );
     Ok(Some(wstp_experimental::server::UsersServeConfig {
         identity,
         store,
         users_path: Some(w.users_file.clone()),
         reload_sec: w.reload_sec,
-        base_policy: wstp_experimental::relay::EgressPolicy {
-            allow_cidrs: w.allow_cidrs.clone(),
-        },
+        base_policy,
+        gateway,
         max_sessions: w.max_sessions,
         queue_capacity: wstp_experimental::adapter::DEFAULT_QUEUE_CAPACITY,
         max_message: wstp_experimental::adapter::DEFAULT_MAX_MESSAGE,
