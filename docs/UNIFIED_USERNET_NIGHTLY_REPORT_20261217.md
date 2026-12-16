@@ -1,8 +1,8 @@
 # U-NET 夜間開発レポート（2026-12-17）
 
 - 対象: `feature/unified-usernet`（製品 worktree `/tmp/opencode/unified`）
-- 最終コードコミット: `99c9606`（P3 live IPAM integration）。docs のみ `4e76e4b` / `856019b`。
-- 研究ブランチ: `research/unified-usernet-u3u4` @ `b1a1627`（U3/U4 計画/ハーネス、TUN mechanics smoke）。
+- 最終コードコミット: `99c9606`（P3 live IPAM integration）。docs 追記: `4e76e4b`, `856019b`, `4889eb4`, `e1dc6a8`, `9bb4633`, `569cd03`, `a7859e1`, `7c4b141`（最新 `7c4b141`）。
+- 研究ブランチ: `research/unified-usernet-u3u4` @ `bc93165`（U3/U4 計画/設計/ハーネス、TUN mechanics smoke）。
 - 状態: 夜間継続開発中。master 統合/正式タグ/GitHub Release/本番配備/新規24h Soak は未実施（別承認）。
 - 本レポートは実測と NOT RUN/BLOCKED を分離して記録する。モック/計画/ハーネスの成功を実機 PASS にしない。
 
@@ -19,7 +19,7 @@
 - `src/ipam.rs`（新規）: 固定/動的、server/broker/extra 予約、per-user 1 セッション、世代、解放/再利用、pool/max_sessions 上限、`deliver_if_current`、snapshot。9 unit tests。
 - `src/session.rs`: `IpAllocator` は共有 `Ipam` を保持。`SessionRegistry::reserve` は固定/動的を `Ipam` で実行し、`Reservation` に `generation` を保持。`deliver_if_current` を公開。`IpAllocator::allocate_dynamic` は廃止し、固定/動的は `Ipam` 経由。session tests 13/13（固定/動的、世代/旧フロー拒否、固定予約、8-way 競合、同一ユーザー競合含む）。
 - `src/serve.rs`: `IpAllocator` → `SessionRegistry` の順で生成し、ppp/connection/handle/supervisor から allocator 引数を削除。ライブSSTPは互換（同じ first-free/dynamic、固定予約、per-user 1）。IP再利用で世代が増え、旧フローは `deliver_if_current` で拒否。ライブrouterは従来どおり session id 基準。
-- commit: `c989b1f`（IPAM）、`6c059fd`（起動時IPAM検証/test）、`99c9606`（ライブ統合）。docs `4e76e4b`/`856019b`。
+- commit: `c989b1f`（IPAM）、`6c059fd`（起動時IPAM検証/test）、`99c9606`（ライブ統合）。docs 追記（`4e76e4b`〜`7c4b141`、最新 `7c4b141`）。
 - 検証: IPAM 9/9、session 13/13、lib 200/0/2 ignored、session_teardown 10/10、serve_handshake 3/3、router_integration 1/1、tcp_flow_limit 2/2、udp_flow_limit 5/5、tcp_close 5/5、teardown_cancel 2/2、mru_mtu 6/6、mru_session 1/1、keepalive 9/9、ratelimit 10/10、gateway_relay 9/9、usernet_integration 4/4、phase0/1/2、ppp_neg 5/5、sstp_ppp_control 40/40、ppp_auth 1/1、tls_generation 8/8、fuzz_smoke 7/7。fmt/check/clippy `--locked --all-targets -- -D warnings` clean。
 - ライブrouterのIP再利用は session id 登録解除で旧フローを拒否。`deliver_if_current` は将来の U3/U4 ingress/egress 用に公開（SSTPは従来 sid 基準）。
 - CI: `gh workflow run CI --ref feature/unified-usernet`（run `49900927378`, 99c9606）が in_progress。本レポート作成時点の結果は未確定。host/musl の test ジョブは mandatory な `idle_30min_tcp_still_works`（`IDLE_SECONDS_OVERRIDE` 既定 1800 秒、約30分）を含むため、in_progress は想定内（hangではない）。旧 run `49899066273`/`49892153278`/`49899213679` は重複/旧commitのため cancel。ローカル full workspace の再実行は以前 1800s tool timeout で SIGTERM（出力0バイト）であり、**NOT RUN/未完了**（FAILではない）。CI/分割実行で確認する。
@@ -67,7 +67,7 @@
 
 ## 9. 再現/証跡
 
-- コード: `/tmp/opencode/unified`（`feature/unified-usernet`、`99c9606` + docs commits）。研究: `/tmp/opencode/research-u3u4`（`@ b1a1627`）。
+- コード: `/tmp/opencode/unified`（`feature/unified-usernet`、`99c9606` + docs 追記、最新 `7c4b141`）。研究: `/tmp/opencode/research-u3u4`（`@ bc93165`）。
 - 主要コマンド: `cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked --workspace --lib`、`cargo test --locked --test <name>`、`unshare -Urn -- python3 harnesses/u3_tun_smoke.py`、`gh workflow run CI --ref feature/unified-usernet` / `gh run view 49900927378`。
 - CI: run `49900927378`（in_progress at report time）。旧 run は cancel。証跡/ログは results dir と CI run に保存。
 - 秘密（パスワード/NTハッシュ/秘密鍵/ペイロード）は本レポート/ログに出さない。
