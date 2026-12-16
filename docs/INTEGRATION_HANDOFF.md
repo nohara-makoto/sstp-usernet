@@ -129,11 +129,14 @@ gh workflow run windows-client.yml --ref integration/sstp-wstp
 ## 2026-12-16 update (current status; supersedes the 2026-12-15 header for status)
 
 - CI at `390bdb3`: feature-check `49788144588` ALL 5 JOBS PASS; main CI `49788140152` ALL 7 JOBS PASS; feature-check `49788144588` ALL 5 JOBS PASS. Earlier main CI `49523556968` at `75e5cbc` was all 7 PASS.
-- Integration HEAD `5ae5120` (Windows cert preflight/config fix);
+- Integration HEAD `fbf8d9b` (Windows harness fix; product
+  code/binaries unchanged from `5ae5120`);
   master origin `6e07ba2` (local `27817e0` has separate docs commits;
   do not merge/rewrite without approval); feature `ace9889`;
   experimental/wstp `50c676c`; research/usernet-perf `6c62f1e`;
-  research/tun-udp `a2d899b`.
+  research/tun-udp `a2d899b`; research/tun-client-distribution
+  `b80db1a` (design-only); research/next-candidate-harnesses `9848e78`
+  (harness designs).
 - Integrated musl `af7083ba…` is unchanged by the gated client-only
   bin/feature (rebuilt/verified). Client-only Linux musl
   `wstp-client` `8da1cb7c…`; Windows client artifact `87bbcb17…`
@@ -150,12 +153,33 @@ gh workflow run windows-client.yml --ref integration/sstp-wstp
   (missing `server.pem`; Windows `-subj` mangling) were test-harness
   issues fixed by `5ae5120`. This is not the Windows standard SSTP
   real-client test.
+- Windows harness improvements (a77179d, fbf8d9b): UDP receive
+  timeout, TCP timeouts, `tasklist` command-failure detection, and
+  privilege/standard-user logging (`privilege.log`). First improved
+  run 49815672218 failed only in cleanup because Git Bash/MSYS rewrote
+  `/FI` to a path for native `tasklist`; all functional matrix checks
+  had passed. Commit `fbf8d9b` uses `MSYS_NO_PATHCONV=1` (and
+  `cmd /c` for whoami/net session); re-run 49817380934 is recorded
+  when it completes. The original matrix PASS at 5ae5120 remains the
+  product transport evidence; this is not the Windows standard SSTP
+  real-client test.
 - Research TUN PoC musl/UDP PASS (`research/tun-udp` a2d899b,
   `docs/tun-udp-verification.md`, `tests/tun-udp-poc.sh`):
   `tun_poc` `0a8de67c…`, WSTP `wstp-e0` `7616030d…`; TCP+UDP content
   match (`TUN_UDP_POC_OK`), server unprivileged/client NET_ADMIN only,
   cleanup verified, licenses documented. Not in the integrated binary;
-  client-side research only.
+  client-side research only. A formal client-only distribution design is
+  on `research/tun-client-distribution` `b80db1a`
+  (`docs/tun-client-distribution-design.md`): separate crate/dependency
+  split, client-only privilege separation, license/NOTICE/SBOM,
+  packaging, and acceptance; design-only, not built/merged, server and
+  soak target untouched.
+- Next-candidate harness designs (`research/next-candidate-harnesses`
+  `9848e78`, `docs/next-candidate-harnesses.md`) for #5/#6/#7: isolated
+  single-process saslauthd+VXLAN 24 h (or approved shorter milestone),
+  real-traffic 4096 global-flow test across sessions, and WARN teardown
+  fault-injection/regression plan. These are designs, not completed
+  runs; they do not change the 24 h soak target/binary/worktree/lock.
 - Build reproducibility: local default/`--bin` builds at 75e5cbc with
   the default CARGO_HOME = `af7083ba…`; CI artifact `de4e36f7…` is a
   distinct environment build (path remap alone insufficient:
@@ -168,15 +192,20 @@ gh workflow run windows-client.yml --ref integration/sstp-wstp
   is the public RFC 2759 `clientPass` vector; no private-key blocks in
   tracked files or the integrated binary.
 - Issues: #4 research PoC musl/TCP/UDP PASS (product TUN not included);
+  formal client-only distribution design is on
+  `research/tun-client-distribution` `b80db1a` (design-only);
   #5 24 h integrated soak RUNNING/partial with `af7083ba…`
-  (26109/2610 cycles, fail=0, RSS ~7992 kB, FD 11, threads 9 at
-  20:36 JST; started 19:25 JST, frozen worktree
+  (88043/8804 cycles, fail=0, RSS 8056 kB, FD 11, threads 9 at
+  23:16 JST; started 19:25 JST, frozen worktree
   `/home/makoto/sstp-soak24`), while real saslauthd/VXLAN
   single-process 24 h is NOT RUN (short feature-check soaks PASS);
   #6 4096 global cap real traffic NOT RUN (unit/expiry/per-session 128
   PASS); #7 WARN teardown classification observed (ERROR=0) but not
   fixed (post-candidate binary change); #8 Windows matrix PASS, Windows
-  SSTP real client still NOT RUN.
+  SSTP real client still NOT RUN. Harness/design branches:
+  `research/next-candidate-harnesses` `9848e78` for #5/#6/#7 and
+  `research/tun-client-distribution` `b80db1a` for #4; Windows harness
+  fix `fbf8d9b` with re-run 49817380934 pending/recording.
 - Super Crazy: banner/PAP tests pass; release rejects
   `pap_debug_plaintext` without the debug feature (rc=1); normal mode
   unaffected. Distribution: 189 tracked files, no private-key blocks,

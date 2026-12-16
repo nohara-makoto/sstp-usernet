@@ -24,12 +24,14 @@ Windows standard SSTP client test with the integrated server.
 
 | Item | Value |
 |---|---|
-| Integration HEAD | `5ae51209b842345408e61e377def9b218be901cc` (Windows cert preflight/config fix) |
+| Integration HEAD | `fbf8d9b` (Windows harness fix; product code/binaries unchanged from `5ae5120`) |
 | master (origin) | `6e07ba2` (local master `27817e0` has separate docs commits; do not merge/rewrite without approval) |
 | SSTP feature (frozen) | `ace9889` (product code `8595eb1`) |
 | experimental/wstp | `50c676c` |
 | research/usernet-perf | `6c62f1e` |
 | research/tun-udp | `a2d899b` (new branch; TUN musl/UDP verification) |
+| research/tun-client-distribution | `b80db1a` (design-only; formal client TUN distribution) |
+| research/next-candidate-harnesses | `9848e78` (harness designs for #5/#6/#7) |
 | Integrated musl `sstp-usernet` | `af7083ba4ea9f85643683cf49bd2f4a66963a8bad228845156bb72a63c42618c` (unchanged by the client-only bin/feature; 6 h/24 h soak binary) |
 | Client-only Linux musl `wstp-client` | `8da1cb7cbc70ac9814610020600eb4511d48328d9ed990c05fd2a92c17d09b9e` |
 | Windows client artifact `wstp-client.exe` | `87bbcb17104c6c30e45f2cfd42b7e2fc7142d4a65ca72c78203d2aff8455ef95` (CI run 49785775997) |
@@ -150,31 +152,112 @@ Branch `research/tun-udp` at `a2d899b`, doc
 
 - #4 Linux TUN: research PoC musl static TCP+UDP PASS
   (`research/tun-udp` a2d899b). Integrated product TUN still not
-  included/not a product feature. Client-only distribution considered
-  and documented (separate privileged client tooling; server unchanged).
+  included/not a product feature. A formal client-only distribution
+  design (dependency/workspace split, client-only privilege separation,
+  license/NOTICE/SBOM, packaging, acceptance) is on branch
+  `research/tun-client-distribution` at `b80db1a`
+  (`docs/tun-client-distribution-design.md`); it is design-only, not
+  built/merged, and does not change the server or the soak target.
 - #5 Long soak: 24 h integrated soak (SSTP PAP + WSTP) is RUNNING with
   `af7083ba…` (started 19:25 JST, 86400 s, frozen worktree
-  `/home/makoto/sstp-soak24` at 07bfb0d). At 20:36 JST:
-  26109 WSTP / 2610 SSTP cycles, fail=0, RSS ~7992 kB, FD 11,
+  `/home/makoto/sstp-soak24` at 07bfb0d). At 23:16 JST:
+  88043 WSTP / 8804 SSTP cycles, fail=0, RSS 8056 kB, FD 11,
   threads 9. Partial/RUNNING at reporting time; the harness/binary are
   fixed and the process continues. Real saslauthd/VXLAN single-process
   24 h soak: NOT RUN (feature-check real saslauthd/VXLAN and 240 s
   short soaks PASS; a 24 h single-process harness/setup was not
-  available without environment changes).
+  available without environment changes). A harness/design for the
+  isolated single-process soak is on branch
+  `research/next-candidate-harnesses` at `9848e78`
+  (`docs/next-candidate-harnesses.md`).
 - #6 T42 4096 global flow cap: real-traffic 4096 test NOT RUN.
   Unit cap logic, lazy expiry, per-session 128 cap, and real-traffic
   expiry (68 s) PASS; filling 4096 real flows across sessions was not
-  attempted.
+  attempted. The same `research/next-candidate-harnesses` doc defines
+  an isolated real-traffic 4096 harness (multiple sessions, since the
+  per-session cap is 128), including 4097th drop, expiry/recovery,
+  generation/ownership and resource release.
 - #7 WARN teardown logs: observed normal-teardown WARNs with
   `serve.log` ERROR=0; root-cause/cascade classification exists for
   base tasks but the shutdown path still logs generic errors. A proper
   reason-classified fix is a post-candidate binary change (not applied,
-  to preserve the 24 h soak binary identity). Not claimed fixed.
+  to preserve the 24 h soak binary identity). Not claimed fixed. The
+  next-candidate harness doc covers fault-injection coverage and a
+  regression test plan.
 - #8 Windows transport matrix: PASS (run 49785775997 at 5ae5120) for
   the WSTP client/harness, including UDP/negative/cleanup. Windows
   standard SSTP real client with the integrated server remains NOT RUN
   (no Windows machine; sstpc blocked by `/dev/ppp` permissions on the
   Linux host). Do not conflate the matrix with the real SSTP client.
+  The harness was then improved (UDP receive timeout, process-check
+  command failure detection, privilege logging); the first improved
+  run 49815672218 (a77179d) failed only in the cleanup process check
+  because Git Bash/MSYS rewrote `/FI` to a path for native `tasklist`;
+  the functional matrix had passed. Commit `fbf8d9b` fixes the
+  invocation (`MSYS_NO_PATHCONV=1` for `tasklist`/`cmd /c`); the
+  re-run is recorded below when it completes.
+
+## Windows harness improvements and re-run (a77179d, fbf8d9b)
+
+The matrix script was extended with: a UDP ASSOCIATE receive timeout
+(fail fast instead of blocking), TCP SOCKS5/read timeouts, a Windows
+process check via `tasklist` that distinguishes "command failed" from
+"process remains", and recorded privilege/standard-user evidence
+(`privilege.log`: whoami/groups, `net session`, admin vs standard
+execution; GitHub-hosted runners are admin, so standard-user execution
+is recorded as not-verified there, not claimed).
+
+First improved run `49815672218` at `a77179d`: the functional matrix
+passed (all negative tests PASS, port cleanup OK) but the job failed
+in the cleanup process check with
+`PROCESS_CHECK_COMMAND_FAILED tasklist ...: ERROR: Invalid argument/option
+- 'C:/Program Files/Git/FI'` — MSYS2 path conversion rewrote the native
+`/FI` switch to a Windows path. This is a harness invocation bug, not a
+product failure. Commit `fbf8d9b` prefixes the native commands with
+`MSYS_NO_PATHCONV=1` (and uses `cmd /c` for `whoami`/`net session`).
+The re-run at `fbf8d9b` (run `49817380934`) is the harness-validity
+evidence; the original matrix PASS at `5ae5120` remains the product
+transport evidence.
+
+## Next-candidate harness designs (#5/#6/#7) and TUN client design branch
+
+Branch `research/next-candidate-harnesses` at `9848e78`,
+`docs/next-candidate-harnesses.md`, defines isolated harnesses (no
+changes to the 24 h soak target/binary/worktree/Cargo.lock):
+
+- #5: single-process 24 h (or approved shorter milestone) soak with
+  real saslauthd in an isolated environment and the real-kernel VXLAN
+  VTEP rig, fixed binary/worktree/lock, resource sampling, exit/port/
+  ERROR evidence; explicit BLOCKED if the isolated equipment is
+  unavailable. Baseline: feature-check real saslauthd/VXLAN and 240 s
+  short soaks PASS.
+- #6: real-traffic 4096-global-flow test using the VXLAN VTEP rig and
+  multiple sessions (per-session cap is 128), verifying the 4097th
+  drop, expiry/recovery, generation/ownership, teardown/resource
+  release, and bounded resources. Baseline: unit/expiry/per-session 128
+  PASS.
+- #7: fault-injection/test-double coverage for clean close, channel
+  closure, cancellation, and abnormal errors/panics, asserting
+  expected teardown vs abnormal WARN/ERROR classification, no log-level
+  hiding, no secrets, and a meaningful ERROR count. The production fix
+  would be a separate candidate binary with its own CI/soak validation.
+
+Issue comments were added to #4 (PoC acceptance met; formal
+distribution design branch), #5/#6/#7 (baselines + harness design +
+NOT RUN/next-candidate status). These are design/harness steps, not
+claims of the unfinished long runs.
+
+Branch `research/tun-client-distribution` at `b80db1a`,
+`docs/tun-client-distribution-design.md`, defines the formal client-only
+TUN distribution (separate `tun-client` crate with optional TUN
+dependencies, server/TUN dependency-tree and binary-hash checks,
+client-only `CAP_NET_ADMIN`/`/dev/net/tun` with no server privilege,
+route/sysctl/firewall changes left to the operator, license/NOTICE and
+a separate client-only SBOM, musl static packaging, and acceptance
+tests). It is design-only: not built/merged, and the integrated server
+binary and soak target are untouched. The research PoC (`a2d899b`)
+remains the baseline evidence; product TUN integration still requires a
+separate approval/merge decision.
 
 ## 24 h soak status (RUNNING/partial at reporting)
 
