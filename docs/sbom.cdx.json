@@ -1,0 +1,4569 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "metadata": {
+    "component": {
+      "type": "application",
+      "bom-ref": "pkg:cargo/sstp-usernet@0.1.0",
+      "name": "sstp-usernet",
+      "version": "0.1.0",
+      "purl": "pkg:cargo/sstp-usernet@0.1.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ]
+    },
+    "tools": {
+      "components": [
+        {
+          "type": "application",
+          "name": "cargo-metadata-sbom",
+          "version": "1.0"
+        }
+      ]
+    },
+    "properties": [
+      {
+        "name": "generation",
+        "value": "cargo metadata derived (2026-12-17)"
+      },
+      {
+        "name": "hash_limitation",
+        "value": "no archive/source hashes; cargo-cyclonedx/cargo-deny not installed"
+      }
+    ]
+  },
+  "components": [
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/aho-corasick@1.1.5",
+      "name": "aho-corasick",
+      "version": "1.1.5",
+      "purl": "pkg:cargo/aho-corasick@1.1.5",
+      "licenses": [
+        {
+          "expression": "Unlicense OR MIT"
+        }
+      ],
+      "description": "Fast multiple substring searching."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/android_system_properties@0.1.7",
+      "name": "android_system_properties",
+      "version": "0.1.7",
+      "purl": "pkg:cargo/android_system_properties@0.1.7",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Minimal Android system properties wrapper"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/arc-swap@1.9.5",
+      "name": "arc-swap",
+      "version": "1.9.5",
+      "purl": "pkg:cargo/arc-swap@1.9.5",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Atomically swappable Arc"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/argon2@0.5.3",
+      "name": "argon2",
+      "version": "0.5.3",
+      "purl": "pkg:cargo/argon2@0.5.3",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Pure Rust implementation of the Argon2 password hashing function with support\nfor the Argon2d, Argon2i, and Argon2id algorithmic variants\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/arrayvec@0.7.9",
+      "name": "arrayvec",
+      "version": "0.7.9",
+      "purl": "pkg:cargo/arrayvec@0.7.9",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A vector with fixed capacity, backed by an array (it can be stored on the stack too). Implements fixed capacity ArrayVec and ArrayString."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/asn1-rs@0.6.2",
+      "name": "asn1-rs",
+      "version": "0.6.2",
+      "purl": "pkg:cargo/asn1-rs@0.6.2",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Parser/encoder for ASN.1 BER/DER data"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/asn1-rs@0.7.2",
+      "name": "asn1-rs",
+      "version": "0.7.2",
+      "purl": "pkg:cargo/asn1-rs@0.7.2",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Parser/encoder for ASN.1 BER/DER data"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/asn1-rs-derive@0.5.1",
+      "name": "asn1-rs-derive",
+      "version": "0.5.1",
+      "purl": "pkg:cargo/asn1-rs-derive@0.5.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Derive macros for the `asn1-rs` crate"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/asn1-rs-derive@0.6.0",
+      "name": "asn1-rs-derive",
+      "version": "0.6.0",
+      "purl": "pkg:cargo/asn1-rs-derive@0.6.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Derive macros for the `asn1-rs` crate"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/asn1-rs-impl@0.2.0",
+      "name": "asn1-rs-impl",
+      "version": "0.2.0",
+      "purl": "pkg:cargo/asn1-rs-impl@0.2.0",
+      "licenses": [
+        {
+          "expression": "MIT/Apache-2.0"
+        }
+      ],
+      "description": "Implementation details for the `asn1-rs` crate"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/atomic-waker@1.1.2",
+      "name": "atomic-waker",
+      "version": "1.1.2",
+      "purl": "pkg:cargo/atomic-waker@1.1.2",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "description": "A synchronization primitive for task wakeup"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/autocfg@1.5.1",
+      "name": "autocfg",
+      "version": "1.5.1",
+      "purl": "pkg:cargo/autocfg@1.5.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "description": "Automatic cfg for Rust compiler features"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/aws-lc-rs@1.19.0",
+      "name": "aws-lc-rs",
+      "version": "1.19.0",
+      "purl": "pkg:cargo/aws-lc-rs@1.19.0",
+      "licenses": [
+        {
+          "expression": "ISC AND (Apache-2.0 OR ISC)"
+        }
+      ],
+      "description": "aws-lc-rs is a cryptographic library using AWS-LC for its cryptographic operations. This library strives to be API-compatible with the popular Rust library named ring."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/aws-lc-sys@0.47.0",
+      "name": "aws-lc-sys",
+      "version": "0.47.0",
+      "purl": "pkg:cargo/aws-lc-sys@0.47.0",
+      "licenses": [
+        {
+          "expression": "ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)"
+        }
+      ],
+      "description": "AWS-LC is a general-purpose cryptographic library maintained by the AWS Cryptography team for AWS and their customers. It іs based on code from the Google BoringSSL project and the OpenSSL project."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/axum@0.8.9",
+      "name": "axum",
+      "version": "0.8.9",
+      "purl": "pkg:cargo/axum@0.8.9",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "HTTP routing and request handling library that focuses on ergonomics and modularity"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/axum-core@0.5.6",
+      "name": "axum-core",
+      "version": "0.5.6",
+      "purl": "pkg:cargo/axum-core@0.5.6",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Core types and traits for axum"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/axum-server@0.9.2",
+      "name": "axum-server",
+      "version": "0.9.2",
+      "purl": "pkg:cargo/axum-server@0.9.2",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "High level server designed to be used with axum framework."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/base64@0.22.1",
+      "name": "base64",
+      "version": "0.22.1",
+      "purl": "pkg:cargo/base64@0.22.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "encodes and decodes base64 as bytes or utf8"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/base64@0.23.1",
+      "name": "base64",
+      "version": "0.23.1",
+      "purl": "pkg:cargo/base64@0.23.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "encodes and decodes base64 as bytes or utf8"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/base64ct@1.8.3",
+      "name": "base64ct",
+      "version": "1.8.3",
+      "purl": "pkg:cargo/base64ct@1.8.3",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "description": "Pure Rust implementation of Base64 (RFC 4648) which avoids any usages of\ndata-dependent branches/LUTs and thereby provides portable \"best effort\"\nconstant-time operation and embedded-friendly no_std support\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/bit-vec@0.9.1",
+      "name": "bit-vec",
+      "version": "0.9.1",
+      "purl": "pkg:cargo/bit-vec@0.9.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "description": "A vector of bits"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/bitflags@1.3.2",
+      "name": "bitflags",
+      "version": "1.3.2",
+      "purl": "pkg:cargo/bitflags@1.3.2",
+      "licenses": [
+        {
+          "expression": "MIT/Apache-2.0"
+        }
+      ],
+      "description": "A macro to generate structures which behave like bitflags.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/bitflags@2.13.2",
+      "name": "bitflags",
+      "version": "2.13.2",
+      "purl": "pkg:cargo/bitflags@2.13.2",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A macro to generate structures which behave like bitflags.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/blake2@0.10.6",
+      "name": "blake2",
+      "version": "0.10.6",
+      "purl": "pkg:cargo/blake2@0.10.6",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "BLAKE2 hash functions"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/block-buffer@0.10.4",
+      "name": "block-buffer",
+      "version": "0.10.4",
+      "purl": "pkg:cargo/block-buffer@0.10.4",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Buffer type for block processing of data"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/block-buffer@0.12.2",
+      "name": "block-buffer",
+      "version": "0.12.2",
+      "purl": "pkg:cargo/block-buffer@0.12.2",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Buffer types for block processing of data"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/bumpalo@3.20.4",
+      "name": "bumpalo",
+      "version": "3.20.4",
+      "purl": "pkg:cargo/bumpalo@3.20.4",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A fast bump allocation arena for Rust."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/byteorder@1.5.1",
+      "name": "byteorder",
+      "version": "1.5.1",
+      "purl": "pkg:cargo/byteorder@1.5.1",
+      "licenses": [
+        {
+          "expression": "Unlicense OR MIT"
+        }
+      ],
+      "description": "Library for reading/writing numbers in big-endian and little-endian."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/bytes@1.12.2",
+      "name": "bytes",
+      "version": "1.12.2",
+      "purl": "pkg:cargo/bytes@1.12.2",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Types and traits for working with bytes"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/cc@1.12.0",
+      "name": "cc",
+      "version": "1.12.0",
+      "purl": "pkg:cargo/cc@1.12.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A build-time dependency for Cargo build scripts to assist in invoking the native\nC compiler to compile native C code into a static archive to be linked into Rust\ncode.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/cfg-if@1.0.5",
+      "name": "cfg-if",
+      "version": "1.0.5",
+      "purl": "pkg:cargo/cfg-if@1.0.5",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A macro to ergonomically define an item depending on a large number of #[cfg]\nparameters. Structured like an if-else chain, the first matching branch is the\nitem that gets emitted.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/chacha20@0.10.2",
+      "name": "chacha20",
+      "version": "0.10.2",
+      "purl": "pkg:cargo/chacha20@0.10.2",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "The ChaCha20 stream cipher (RFC 8439) implemented in pure Rust using traits\nfrom the RustCrypto `cipher` crate, with optional architecture-specific\nhardware acceleration (AVX2, SSE2). Additionally provides the ChaCha8, ChaCha12,\nXChaCha20, XChaCha12 and XChaCha8 stream ciphers, and also optional\nrand_core-compatible RNGs based on those ciphers.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/cipher@0.4.4",
+      "name": "cipher",
+      "version": "0.4.4",
+      "purl": "pkg:cargo/cipher@0.4.4",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Traits for describing block ciphers and stream ciphers"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/cmake@0.1.58",
+      "name": "cmake",
+      "version": "0.1.58",
+      "purl": "pkg:cargo/cmake@0.1.58",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A build dependency for running `cmake` to build a native library\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/const-oid@0.10.3",
+      "name": "const-oid",
+      "version": "0.10.3",
+      "purl": "pkg:cargo/const-oid@0.10.3",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "description": "Const-friendly implementation of the ISO/IEC Object Identifier (OID) standard\nas defined in ITU X.660, with support for BER/DER encoding/decoding as well as\nno_std + no_alloc (i.e. embedded) support\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/core-foundation@0.10.1",
+      "name": "core-foundation",
+      "version": "0.10.1",
+      "purl": "pkg:cargo/core-foundation@0.10.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Bindings to Core Foundation for macOS"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/core-foundation-sys@0.8.7",
+      "name": "core-foundation-sys",
+      "version": "0.8.7",
+      "purl": "pkg:cargo/core-foundation-sys@0.8.7",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Bindings to Core Foundation for macOS"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/cpufeatures@0.2.17",
+      "name": "cpufeatures",
+      "version": "0.2.17",
+      "purl": "pkg:cargo/cpufeatures@0.2.17",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Lightweight runtime CPU feature detection for aarch64, loongarch64, and x86/x86_64 targets, \nwith no_std support and support for mobile targets including Android and iOS\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/cpufeatures@0.3.2",
+      "name": "cpufeatures",
+      "version": "0.3.2",
+      "purl": "pkg:cargo/cpufeatures@0.3.2",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Lightweight runtime CPU feature detection for aarch64, loongarch64, and x86/x86_64 targets,\nwith no_std support and support for mobile targets including Android and iOS\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/crypto-common@0.1.7",
+      "name": "crypto-common",
+      "version": "0.1.7",
+      "purl": "pkg:cargo/crypto-common@0.1.7",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Common cryptographic traits"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/crypto-common@0.2.2",
+      "name": "crypto-common",
+      "version": "0.2.2",
+      "purl": "pkg:cargo/crypto-common@0.2.2",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Common traits used by cryptographic algorithms"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/data-encoding@2.11.1",
+      "name": "data-encoding",
+      "version": "2.11.1",
+      "purl": "pkg:cargo/data-encoding@2.11.1",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Efficient and customizable data-encoding functions like base64, base32, and hex"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/defmt@1.2.0",
+      "name": "defmt",
+      "version": "1.2.0",
+      "purl": "pkg:cargo/defmt@1.2.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A highly efficient logging framework that targets resource-constrained devices, like microcontrollers"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/defmt-macros@1.2.0",
+      "name": "defmt-macros",
+      "version": "1.2.0",
+      "purl": "pkg:cargo/defmt-macros@1.2.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "defmt macros"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/defmt-parser@1.1.0",
+      "name": "defmt-parser",
+      "version": "1.1.0",
+      "purl": "pkg:cargo/defmt-parser@1.1.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Parsing library for defmt format strings"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/der-parser@9.0.0",
+      "name": "der-parser",
+      "version": "9.0.0",
+      "purl": "pkg:cargo/der-parser@9.0.0",
+      "licenses": [
+        {
+          "expression": "MIT/Apache-2.0"
+        }
+      ],
+      "description": "Parser/encoder for ASN.1 BER/DER data"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/der-parser@10.0.0",
+      "name": "der-parser",
+      "version": "10.0.0",
+      "purl": "pkg:cargo/der-parser@10.0.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Parser/encoder for ASN.1 BER/DER data"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/deranged@0.5.9",
+      "name": "deranged",
+      "version": "0.5.9",
+      "purl": "pkg:cargo/deranged@0.5.9",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Ranged integers"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/des@0.8.1",
+      "name": "des",
+      "version": "0.8.1",
+      "purl": "pkg:cargo/des@0.8.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "DES and Triple DES (3DES, TDES) block ciphers implementation"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/digest@0.10.7",
+      "name": "digest",
+      "version": "0.10.7",
+      "purl": "pkg:cargo/digest@0.10.7",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Traits for cryptographic hash functions and message authentication codes"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/digest@0.11.3",
+      "name": "digest",
+      "version": "0.11.3",
+      "purl": "pkg:cargo/digest@0.11.3",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Traits for cryptographic hash functions and message authentication codes"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/displaydoc@0.2.7",
+      "name": "displaydoc",
+      "version": "0.2.7",
+      "purl": "pkg:cargo/displaydoc@0.2.7",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A derive macro for implementing the display Trait via a doc comment and string interpolation\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/dunce@1.0.5",
+      "name": "dunce",
+      "version": "1.0.5",
+      "purl": "pkg:cargo/dunce@1.0.5",
+      "licenses": [
+        {
+          "expression": "CC0-1.0 OR MIT-0 OR Apache-2.0"
+        }
+      ],
+      "description": "Normalize Windows paths to the most compatible format, avoiding UNC where possible"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/either@1.19.0",
+      "name": "either",
+      "version": "1.19.0",
+      "purl": "pkg:cargo/either@1.19.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "The enum `Either` with variants `Left` and `Right` is a general purpose sum type with two cases.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/engineioxide@0.18.1",
+      "name": "engineioxide",
+      "version": "0.18.1",
+      "purl": "pkg:cargo/engineioxide@0.18.1",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Engine IO server implementation as a Tower Service."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/engineioxide-core@0.3.0",
+      "name": "engineioxide-core",
+      "version": "0.3.0",
+      "purl": "pkg:cargo/engineioxide-core@0.3.0",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Engineioxide core types and utilities"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/equivalent@1.0.3",
+      "name": "equivalent",
+      "version": "1.0.3",
+      "purl": "pkg:cargo/equivalent@1.0.3",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "description": "Traits for key comparison in maps."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/errno@0.3.15",
+      "name": "errno",
+      "version": "0.3.15",
+      "purl": "pkg:cargo/errno@0.3.15",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Cross-platform interface to the `errno` variable."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/etherparse@0.16.1",
+      "name": "etherparse",
+      "version": "0.16.1",
+      "purl": "pkg:cargo/etherparse@0.16.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A library for parsing & writing a bunch of packet based protocols (EthernetII, IPv4, IPv6, UDP, TCP ...)."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/find-msvc-tools@0.1.16",
+      "name": "find-msvc-tools",
+      "version": "0.1.16",
+      "purl": "pkg:cargo/find-msvc-tools@0.1.16",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Find windows-specific tools, read MSVC versions from the registry and from COM interfaces"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/fnv@1.0.7",
+      "name": "fnv",
+      "version": "1.0.7",
+      "purl": "pkg:cargo/fnv@1.0.7",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 / MIT"
+        }
+      ],
+      "description": "Fowler–Noll–Vo hash function"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/form_urlencoded@1.2.3",
+      "name": "form_urlencoded",
+      "version": "1.2.3",
+      "purl": "pkg:cargo/form_urlencoded@1.2.3",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Parser and serializer for the application/x-www-form-urlencoded syntax, as used by HTML forms."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/fs-err@3.3.2",
+      "name": "fs-err",
+      "version": "3.3.2",
+      "purl": "pkg:cargo/fs-err@3.3.2",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A drop-in replacement for std::fs with more helpful error messages."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/fs_extra@1.3.0",
+      "name": "fs_extra",
+      "version": "1.3.0",
+      "purl": "pkg:cargo/fs_extra@1.3.0",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Expanding std::fs and std::io. Recursively copy folders with information about process and much more."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/futures@0.3.34",
+      "name": "futures",
+      "version": "0.3.34",
+      "purl": "pkg:cargo/futures@0.3.34",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "An implementation of futures and streams featuring zero allocations,\ncomposability, and iterator-like interfaces.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/futures-channel@0.3.34",
+      "name": "futures-channel",
+      "version": "0.3.34",
+      "purl": "pkg:cargo/futures-channel@0.3.34",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Channels for asynchronous communication using futures-rs.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/futures-core@0.3.34",
+      "name": "futures-core",
+      "version": "0.3.34",
+      "purl": "pkg:cargo/futures-core@0.3.34",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "The core traits and types in for the `futures` library.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/futures-executor@0.3.34",
+      "name": "futures-executor",
+      "version": "0.3.34",
+      "purl": "pkg:cargo/futures-executor@0.3.34",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Executors for asynchronous tasks based on the futures-rs library.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/futures-io@0.3.34",
+      "name": "futures-io",
+      "version": "0.3.34",
+      "purl": "pkg:cargo/futures-io@0.3.34",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "The `AsyncRead`, `AsyncWrite`, `AsyncSeek`, and `AsyncBufRead` traits for the futures-rs library.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/futures-macro@0.3.34",
+      "name": "futures-macro",
+      "version": "0.3.34",
+      "purl": "pkg:cargo/futures-macro@0.3.34",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "The futures-rs procedural macro implementations.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/futures-sink@0.3.34",
+      "name": "futures-sink",
+      "version": "0.3.34",
+      "purl": "pkg:cargo/futures-sink@0.3.34",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "The asynchronous `Sink` trait for the futures-rs library.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/futures-task@0.3.34",
+      "name": "futures-task",
+      "version": "0.3.34",
+      "purl": "pkg:cargo/futures-task@0.3.34",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Tools for working with tasks.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/futures-util@0.3.34",
+      "name": "futures-util",
+      "version": "0.3.34",
+      "purl": "pkg:cargo/futures-util@0.3.34",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Common utilities and extension traits for the futures-rs library.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/generic-array@0.14.7",
+      "name": "generic-array",
+      "version": "0.14.7",
+      "purl": "pkg:cargo/generic-array@0.14.7",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Generic types implementing functionality of arrays"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/getrandom@0.2.17",
+      "name": "getrandom",
+      "version": "0.2.17",
+      "purl": "pkg:cargo/getrandom@0.2.17",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A small cross-platform library for retrieving random data from system source"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/getrandom@0.3.4",
+      "name": "getrandom",
+      "version": "0.3.4",
+      "purl": "pkg:cargo/getrandom@0.3.4",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A small cross-platform library for retrieving random data from system source"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/getrandom@0.4.3",
+      "name": "getrandom",
+      "version": "0.4.3",
+      "purl": "pkg:cargo/getrandom@0.4.3",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A small cross-platform library for retrieving random data from system source"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/h2@0.4.21",
+      "name": "h2",
+      "version": "0.4.21",
+      "purl": "pkg:cargo/h2@0.4.21",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "An HTTP/2 client and server"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/hash32@0.3.1",
+      "name": "hash32",
+      "version": "0.3.1",
+      "purl": "pkg:cargo/hash32@0.3.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "32-bit hashing algorithms"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/hashbrown@0.17.2",
+      "name": "hashbrown",
+      "version": "0.17.2",
+      "purl": "pkg:cargo/hashbrown@0.17.2",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A Rust port of Google's SwissTable hash map"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/heapless@0.9.4",
+      "name": "heapless",
+      "version": "0.9.4",
+      "purl": "pkg:cargo/heapless@0.9.4",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "`static` friendly data structures that don't require dynamic memory allocation"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/hex@0.4.3",
+      "name": "hex",
+      "version": "0.4.3",
+      "purl": "pkg:cargo/hex@0.4.3",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Encoding and decoding data into/from hexadecimal representation."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/hmac@0.12.1",
+      "name": "hmac",
+      "version": "0.12.1",
+      "purl": "pkg:cargo/hmac@0.12.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Generic implementation of Hash-based Message Authentication Code (HMAC)"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/http@1.6.0",
+      "name": "http",
+      "version": "1.6.0",
+      "purl": "pkg:cargo/http@1.6.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A set of types for representing HTTP requests and responses.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/http-body@1.1.0",
+      "name": "http-body",
+      "version": "1.1.0",
+      "purl": "pkg:cargo/http-body@1.1.0",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Trait representing an asynchronous, streaming, HTTP request or response body.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/http-body-util@0.1.5",
+      "name": "http-body-util",
+      "version": "0.1.5",
+      "purl": "pkg:cargo/http-body-util@0.1.5",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Combinators and adapters for HTTP request or response bodies.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/httparse@1.10.1",
+      "name": "httparse",
+      "version": "1.10.1",
+      "purl": "pkg:cargo/httparse@1.10.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A tiny, safe, speedy, zero-copy HTTP/1.x parser."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/httpdate@1.0.4",
+      "name": "httpdate",
+      "version": "1.0.4",
+      "purl": "pkg:cargo/httpdate@1.0.4",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "HTTP date parsing and formatting"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/hybrid-array@0.4.16",
+      "name": "hybrid-array",
+      "version": "0.4.16",
+      "purl": "pkg:cargo/hybrid-array@0.4.16",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Hybrid typenum-based and const generic array types designed to provide the\nflexibility of typenum-based expressions while also allowing interoperability\nand a transition path to const generics\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/hyper@1.13.1",
+      "name": "hyper",
+      "version": "1.13.1",
+      "purl": "pkg:cargo/hyper@1.13.1",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "A protective and efficient HTTP library for all."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/hyper-rustls@0.27.10",
+      "name": "hyper-rustls",
+      "version": "0.27.10",
+      "purl": "pkg:cargo/hyper-rustls@0.27.10",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR ISC OR MIT"
+        }
+      ],
+      "description": "Rustls+hyper integration for pure rust HTTPS"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/hyper-util@0.1.22",
+      "name": "hyper-util",
+      "version": "0.1.22",
+      "purl": "pkg:cargo/hyper-util@0.1.22",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "hyper utilities"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/icu_collections@2.4.0",
+      "name": "icu_collections",
+      "version": "2.4.0",
+      "purl": "pkg:cargo/icu_collections@2.4.0",
+      "licenses": [
+        {
+          "expression": "Unicode-3.0"
+        }
+      ],
+      "description": "Collection of API for use in ICU libraries."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/icu_locale_core@2.4.0",
+      "name": "icu_locale_core",
+      "version": "2.4.0",
+      "purl": "pkg:cargo/icu_locale_core@2.4.0",
+      "licenses": [
+        {
+          "expression": "Unicode-3.0"
+        }
+      ],
+      "description": "API for managing Unicode Language and Locale Identifiers"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/icu_normalizer@2.4.0",
+      "name": "icu_normalizer",
+      "version": "2.4.0",
+      "purl": "pkg:cargo/icu_normalizer@2.4.0",
+      "licenses": [
+        {
+          "expression": "Unicode-3.0"
+        }
+      ],
+      "description": "API for normalizing text into Unicode Normalization Forms"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/icu_normalizer_data@2.4.0",
+      "name": "icu_normalizer_data",
+      "version": "2.4.0",
+      "purl": "pkg:cargo/icu_normalizer_data@2.4.0",
+      "licenses": [
+        {
+          "expression": "Unicode-3.0"
+        }
+      ],
+      "description": "Data for the icu_normalizer crate"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/icu_properties@2.4.0",
+      "name": "icu_properties",
+      "version": "2.4.0",
+      "purl": "pkg:cargo/icu_properties@2.4.0",
+      "licenses": [
+        {
+          "expression": "Unicode-3.0"
+        }
+      ],
+      "description": "Definitions for Unicode properties"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/icu_properties_data@2.4.0",
+      "name": "icu_properties_data",
+      "version": "2.4.0",
+      "purl": "pkg:cargo/icu_properties_data@2.4.0",
+      "licenses": [
+        {
+          "expression": "Unicode-3.0"
+        }
+      ],
+      "description": "Data for the icu_properties crate"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/icu_provider@2.4.0",
+      "name": "icu_provider",
+      "version": "2.4.0",
+      "purl": "pkg:cargo/icu_provider@2.4.0",
+      "licenses": [
+        {
+          "expression": "Unicode-3.0"
+        }
+      ],
+      "description": "Trait and struct definitions for the ICU data provider"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/idna@1.1.0",
+      "name": "idna",
+      "version": "1.1.0",
+      "purl": "pkg:cargo/idna@1.1.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "IDNA (Internationalizing Domain Names in Applications) and Punycode."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/idna_adapter@1.2.2",
+      "name": "idna_adapter",
+      "version": "1.2.2",
+      "purl": "pkg:cargo/idna_adapter@1.2.2",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "description": "Back end adapter for idna"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/indexmap@2.14.2",
+      "name": "indexmap",
+      "version": "2.14.2",
+      "purl": "pkg:cargo/indexmap@2.14.2",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "description": "A hash table with consistent order and fast iteration."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/inout@0.1.4",
+      "name": "inout",
+      "version": "0.1.4",
+      "purl": "pkg:cargo/inout@0.1.4",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Custom reference types for code generic over in-place and buffer-to-buffer modes of operation."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/ipnet@2.12.3",
+      "name": "ipnet",
+      "version": "2.12.3",
+      "purl": "pkg:cargo/ipnet@2.12.3",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Provides types and useful methods for working with IPv4 and IPv6 network addresses, commonly called IP prefixes. The new `IpNet`, `Ipv4Net`, and `Ipv6Net` types build on the existing `IpAddr`, `Ipv4Addr`, and `Ipv6Addr` types already provided in Rust's standard library and align to their design to stay consistent. The module also provides useful traits that extend `Ipv4Addr` and `Ipv6Addr` with methods for `Add`, `Sub`, `BitAnd`, and `BitOr` operations. The module only uses stable feature so it is guaranteed to compile using the stable toolchain."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/itoa@1.0.19",
+      "name": "itoa",
+      "version": "1.0.19",
+      "purl": "pkg:cargo/itoa@1.0.19",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Fast integer primitive to string conversion"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/jni@0.22.5",
+      "name": "jni",
+      "version": "0.22.5",
+      "purl": "pkg:cargo/jni@0.22.5",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Rust bindings to the JNI"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/jni-macros@0.22.5",
+      "name": "jni-macros",
+      "version": "0.22.5",
+      "purl": "pkg:cargo/jni-macros@0.22.5",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Procedural macros for the jni crate"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/jni-sys@0.4.1",
+      "name": "jni-sys",
+      "version": "0.4.1",
+      "purl": "pkg:cargo/jni-sys@0.4.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Rust definitions corresponding to jni.h"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/jni-sys-macros@0.4.1",
+      "name": "jni-sys-macros",
+      "version": "0.4.1",
+      "purl": "pkg:cargo/jni-sys-macros@0.4.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Macros for jni-sys crate"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/jobserver@0.1.35",
+      "name": "jobserver",
+      "version": "0.1.35",
+      "purl": "pkg:cargo/jobserver@0.1.35",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "An implementation of the GNU Make jobserver for Rust.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/js-sys@0.3.107",
+      "name": "js-sys",
+      "version": "0.3.107",
+      "purl": "pkg:cargo/js-sys@0.3.107",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Bindings for all JS global objects and functions in all JS environments like\nNode.js and browsers, built on `#[wasm_bindgen]` using the `wasm-bindgen` crate.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/lazy_static@1.5.1",
+      "name": "lazy_static",
+      "version": "1.5.1",
+      "purl": "pkg:cargo/lazy_static@1.5.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A macro for declaring lazily evaluated statics in Rust."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/libc@0.2.191",
+      "name": "libc",
+      "version": "0.2.191",
+      "purl": "pkg:cargo/libc@0.2.191",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Raw FFI bindings to platform libraries like libc."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/litemap@0.8.3",
+      "name": "litemap",
+      "version": "0.8.3",
+      "purl": "pkg:cargo/litemap@0.8.3",
+      "licenses": [
+        {
+          "expression": "Unicode-3.0"
+        }
+      ],
+      "description": "A key-value Map implementation based on a flat, sorted Vec."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/lock_api@0.4.14",
+      "name": "lock_api",
+      "version": "0.4.14",
+      "purl": "pkg:cargo/lock_api@0.4.14",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Wrappers to create fully-featured Mutex and RwLock types. Compatible with no_std."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/log@0.4.35",
+      "name": "log",
+      "version": "0.4.35",
+      "purl": "pkg:cargo/log@0.4.35",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A lightweight logging facade for Rust\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/managed@0.8.0",
+      "name": "managed",
+      "version": "0.8.0",
+      "purl": "pkg:cargo/managed@0.8.0",
+      "licenses": [
+        {
+          "expression": "0BSD"
+        }
+      ],
+      "description": "An interface for logically owning objects, whether or not heap allocation is available."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/matchers@0.2.0",
+      "name": "matchers",
+      "version": "0.2.0",
+      "purl": "pkg:cargo/matchers@0.2.0",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Regex matching on character and byte streams.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/matchit@0.8.4",
+      "name": "matchit",
+      "version": "0.8.4",
+      "purl": "pkg:cargo/matchit@0.8.4",
+      "licenses": [
+        {
+          "expression": "MIT AND BSD-3-Clause"
+        }
+      ],
+      "description": "A high performance, zero-copy URL router."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/md4@0.10.2",
+      "name": "md4",
+      "version": "0.10.2",
+      "purl": "pkg:cargo/md4@0.10.2",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "MD4 hash function"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/memchr@2.8.3",
+      "name": "memchr",
+      "version": "2.8.3",
+      "purl": "pkg:cargo/memchr@2.8.3",
+      "licenses": [
+        {
+          "expression": "Unlicense OR MIT"
+        }
+      ],
+      "description": "Provides extremely fast (uses SIMD on x86_64, aarch64 and wasm32) routines for\n1, 2 or 3 byte search and single substring search.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/mime@0.3.18",
+      "name": "mime",
+      "version": "0.3.18",
+      "purl": "pkg:cargo/mime@0.3.18",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Strongly Typed Mimes"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/minimal-lexical@0.2.1",
+      "name": "minimal-lexical",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/minimal-lexical@0.2.1",
+      "licenses": [
+        {
+          "expression": "MIT/Apache-2.0"
+        }
+      ],
+      "description": "Fast float parsing conversion routines."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/mio@1.2.5",
+      "name": "mio",
+      "version": "1.2.5",
+      "purl": "pkg:cargo/mio@1.2.5",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Lightweight non-blocking I/O."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/netstack-smoltcp@0.2.5",
+      "name": "netstack-smoltcp",
+      "version": "0.2.5",
+      "purl": "pkg:cargo/netstack-smoltcp@0.2.5",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A netstack for the special purpose of turning packets from/to a TUN interface\ninto TCP streams and UDP packets. It uses smoltcp-rs as the backend netstack.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/nom@7.1.3",
+      "name": "nom",
+      "version": "7.1.3",
+      "purl": "pkg:cargo/nom@7.1.3",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "A byte-oriented, zero-copy, parser combinators library"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/nu-ansi-term@0.50.3",
+      "name": "nu-ansi-term",
+      "version": "0.50.3",
+      "purl": "pkg:cargo/nu-ansi-term@0.50.3",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Library for ANSI terminal colors and styles (bold, underline)"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/num-bigint@0.4.8",
+      "name": "num-bigint",
+      "version": "0.4.8",
+      "purl": "pkg:cargo/num-bigint@0.4.8",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Big integer implementation for Rust"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/num-conv@0.2.2",
+      "name": "num-conv",
+      "version": "0.2.2",
+      "purl": "pkg:cargo/num-conv@0.2.2",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "`num_conv` is a crate to convert between integer types without using `as` casts. This provides\nbetter certainty when refactoring, makes the exact behavior of code more explicit, and allows using\nturbofish syntax.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/num-integer@0.1.47",
+      "name": "num-integer",
+      "version": "0.1.47",
+      "purl": "pkg:cargo/num-integer@0.1.47",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Integer traits and functions"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/num-traits@0.2.19",
+      "name": "num-traits",
+      "version": "0.2.19",
+      "purl": "pkg:cargo/num-traits@0.2.19",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Numeric traits for generic mathematics"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/oid-registry@0.7.1",
+      "name": "oid-registry",
+      "version": "0.7.1",
+      "purl": "pkg:cargo/oid-registry@0.7.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Object Identifier (OID) database"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/oid-registry@0.8.1",
+      "name": "oid-registry",
+      "version": "0.8.1",
+      "purl": "pkg:cargo/oid-registry@0.8.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Object Identifier (OID) database"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/once_cell@1.21.4",
+      "name": "once_cell",
+      "version": "1.21.4",
+      "purl": "pkg:cargo/once_cell@1.21.4",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Single assignment cells and lazy values."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/openssl-probe@0.2.2",
+      "name": "openssl-probe",
+      "version": "0.2.2",
+      "purl": "pkg:cargo/openssl-probe@0.2.2",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A library for helping to find system-wide trust anchor (\"root\") certificate\nlocations based on paths typically used by `openssl`.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/password-hash@0.5.0",
+      "name": "password-hash",
+      "version": "0.5.0",
+      "purl": "pkg:cargo/password-hash@0.5.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Traits which describe the functionality of password hashing algorithms,\nas well as a `no_std`-friendly implementation of the PHC string format\n(a well-defined subset of the Modular Crypt Format a.k.a. MCF)\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/pem@4.0.0",
+      "name": "pem",
+      "version": "4.0.0",
+      "purl": "pkg:cargo/pem@4.0.0",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Parse and encode PEM-encoded data."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/percent-encoding@2.3.2",
+      "name": "percent-encoding",
+      "version": "2.3.2",
+      "purl": "pkg:cargo/percent-encoding@2.3.2",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Percent encoding and decoding"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/pin-project-lite@0.2.19",
+      "name": "pin-project-lite",
+      "version": "0.2.19",
+      "purl": "pkg:cargo/pin-project-lite@0.2.19",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "description": "A lightweight version of pin-project written with declarative macros.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/pkg-config@0.3.34",
+      "name": "pkg-config",
+      "version": "0.3.34",
+      "purl": "pkg:cargo/pkg-config@0.3.34",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A library to run the pkg-config system tool at build time in order to be used in\nCargo build scripts.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/potential_utf@0.1.6",
+      "name": "potential_utf",
+      "version": "0.1.6",
+      "purl": "pkg:cargo/potential_utf@0.1.6",
+      "licenses": [
+        {
+          "expression": "Unicode-3.0"
+        }
+      ],
+      "description": "Unvalidated string and character types"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/powerfmt@0.2.1",
+      "name": "powerfmt",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/powerfmt@0.2.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "    `powerfmt` is a library that provides utilities for formatting values. This crate makes it\n    significantly easier to support filling to a minimum width with alignment, avoid heap\n    allocation, and avoid repetitive calculations.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/ppv-lite86@0.2.21",
+      "name": "ppv-lite86",
+      "version": "0.2.21",
+      "purl": "pkg:cargo/ppv-lite86@0.2.21",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Cross-platform cryptography-oriented low-level SIMD library."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/proc-macro2@1.0.107",
+      "name": "proc-macro2",
+      "version": "1.0.107",
+      "purl": "pkg:cargo/proc-macro2@1.0.107",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A substitute implementation of the compiler's `proc_macro` API to decouple token-based libraries from the procedural macro use case."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/quote@1.0.47",
+      "name": "quote",
+      "version": "1.0.47",
+      "purl": "pkg:cargo/quote@1.0.47",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Quasi-quoting macro quote!(...)"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/r-efi@5.3.0",
+      "name": "r-efi",
+      "version": "5.3.0",
+      "purl": "pkg:cargo/r-efi@5.3.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0 OR LGPL-2.1-or-later"
+        }
+      ],
+      "description": "UEFI Reference Specification Protocol Constants and Definitions"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/r-efi@6.0.0",
+      "name": "r-efi",
+      "version": "6.0.0",
+      "purl": "pkg:cargo/r-efi@6.0.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0 OR LGPL-2.1-or-later"
+        }
+      ],
+      "description": "UEFI Reference Specification Protocol Constants and Definitions"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/rand@0.8.8",
+      "name": "rand",
+      "version": "0.8.8",
+      "purl": "pkg:cargo/rand@0.8.8",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Random number generators and other randomness functionality.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/rand@0.10.5",
+      "name": "rand",
+      "version": "0.10.5",
+      "purl": "pkg:cargo/rand@0.10.5",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Random number generators and other randomness functionality.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/rand_chacha@0.3.1",
+      "name": "rand_chacha",
+      "version": "0.3.1",
+      "purl": "pkg:cargo/rand_chacha@0.3.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "ChaCha random number generator\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/rand_core@0.6.4",
+      "name": "rand_core",
+      "version": "0.6.4",
+      "purl": "pkg:cargo/rand_core@0.6.4",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Core random number generator traits and tools for implementation.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/rand_core@0.10.1",
+      "name": "rand_core",
+      "version": "0.10.1",
+      "purl": "pkg:cargo/rand_core@0.10.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Core random number generation traits and tools for implementation."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/rcgen@0.14.10",
+      "name": "rcgen",
+      "version": "0.14.10",
+      "purl": "pkg:cargo/rcgen@0.14.10",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Rust X.509 certificate generator"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/regex-automata@0.4.19",
+      "name": "regex-automata",
+      "version": "0.4.19",
+      "purl": "pkg:cargo/regex-automata@0.4.19",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Automata construction and matching using regular expressions."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/regex-syntax@0.8.12",
+      "name": "regex-syntax",
+      "version": "0.8.12",
+      "purl": "pkg:cargo/regex-syntax@0.8.12",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A regular expression parser."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/reqwest@0.13.5",
+      "name": "reqwest",
+      "version": "0.13.5",
+      "purl": "pkg:cargo/reqwest@0.13.5",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "higher level HTTP client library"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/ring@0.17.14",
+      "name": "ring",
+      "version": "0.17.14",
+      "purl": "pkg:cargo/ring@0.17.14",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 AND ISC"
+        }
+      ],
+      "description": "An experiment."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/rpassword@7.5.5",
+      "name": "rpassword",
+      "version": "7.5.5",
+      "purl": "pkg:cargo/rpassword@7.5.5",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "description": "Read passwords in console applications (unix, windows, macos, wasm)."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/rtoolbox@0.0.6",
+      "name": "rtoolbox",
+      "version": "0.0.6",
+      "purl": "pkg:cargo/rtoolbox@0.0.6",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "description": "Utility functions for other crates, no backwards compatibility guarantees."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/rustc_version@0.4.1",
+      "name": "rustc_version",
+      "version": "0.4.1",
+      "purl": "pkg:cargo/rustc_version@0.4.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A library for querying the version of a installed rustc compiler"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/rusticata-macros@4.1.0",
+      "name": "rusticata-macros",
+      "version": "4.1.0",
+      "purl": "pkg:cargo/rusticata-macros@4.1.0",
+      "licenses": [
+        {
+          "expression": "MIT/Apache-2.0"
+        }
+      ],
+      "description": "Helper macros for Rusticata"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/rustls@0.23.48",
+      "name": "rustls",
+      "version": "0.23.48",
+      "purl": "pkg:cargo/rustls@0.23.48",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR ISC OR MIT"
+        }
+      ],
+      "description": "Rustls is a modern TLS library written in Rust."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/rustls-native-certs@0.8.5",
+      "name": "rustls-native-certs",
+      "version": "0.8.5",
+      "purl": "pkg:cargo/rustls-native-certs@0.8.5",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR ISC OR MIT"
+        }
+      ],
+      "description": "rustls-native-certs allows rustls to use the platform native certificate store"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/rustls-pki-types@1.16.0",
+      "name": "rustls-pki-types",
+      "version": "1.16.0",
+      "purl": "pkg:cargo/rustls-pki-types@1.16.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Shared types for the rustls PKI ecosystem"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/rustls-platform-verifier@0.7.1",
+      "name": "rustls-platform-verifier",
+      "version": "0.7.1",
+      "purl": "pkg:cargo/rustls-platform-verifier@0.7.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "rustls-platform-verifier supports verifying TLS certificates in rustls with the operating system verifier"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/rustls-platform-verifier-android@0.2.0",
+      "name": "rustls-platform-verifier-android",
+      "version": "0.2.0",
+      "purl": "pkg:cargo/rustls-platform-verifier-android@0.2.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "The internal JVM support component of the rustls-platform-verifier crate. You shouldn't depend on this directly."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/rustls-webpki@0.103.17",
+      "name": "rustls-webpki",
+      "version": "0.103.17",
+      "purl": "pkg:cargo/rustls-webpki@0.103.17",
+      "licenses": [
+        {
+          "expression": "ISC"
+        }
+      ],
+      "description": "Web PKI X.509 Certificate Verification."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/rustversion@1.0.23",
+      "name": "rustversion",
+      "version": "1.0.23",
+      "purl": "pkg:cargo/rustversion@1.0.23",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Conditional compilation according to rustc compiler version"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/ryu@1.0.23",
+      "name": "ryu",
+      "version": "1.0.23",
+      "purl": "pkg:cargo/ryu@1.0.23",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR BSL-1.0"
+        }
+      ],
+      "description": "Fast floating point to string conversion"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/schannel@0.1.31",
+      "name": "schannel",
+      "version": "0.1.31",
+      "purl": "pkg:cargo/schannel@0.1.31",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Schannel bindings for rust, allowing SSL/TLS (e.g. https) without openssl"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/scopeguard@1.2.0",
+      "name": "scopeguard",
+      "version": "1.2.0",
+      "purl": "pkg:cargo/scopeguard@1.2.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A RAII scope guard that will run a given closure when it goes out of scope,\neven if the code between panics (assuming unwinding panic).\n\nDefines the macros `defer!`, `defer_on_unwind!`, `defer_on_success!` as\nshorthands for guards with one of the implemented strategies.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/security-framework@3.7.0",
+      "name": "security-framework",
+      "version": "3.7.0",
+      "purl": "pkg:cargo/security-framework@3.7.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Security.framework bindings for macOS and iOS"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/security-framework-sys@2.17.0",
+      "name": "security-framework-sys",
+      "version": "2.17.0",
+      "purl": "pkg:cargo/security-framework-sys@2.17.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Apple `Security.framework` low-level FFI bindings"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/semver@1.0.28",
+      "name": "semver",
+      "version": "1.0.28",
+      "purl": "pkg:cargo/semver@1.0.28",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Parser and evaluator for Cargo's flavor of Semantic Versioning"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/serde@1.0.230",
+      "name": "serde",
+      "version": "1.0.230",
+      "purl": "pkg:cargo/serde@1.0.230",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A generic serialization/deserialization framework"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/serde_core@1.0.230",
+      "name": "serde_core",
+      "version": "1.0.230",
+      "purl": "pkg:cargo/serde_core@1.0.230",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Serde traits only, with no support for derive -- use the `serde` crate instead"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/serde_derive@1.0.230",
+      "name": "serde_derive",
+      "version": "1.0.230",
+      "purl": "pkg:cargo/serde_derive@1.0.230",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Macros 1.1 implementation of #[derive(Serialize, Deserialize)]"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/serde_json@1.0.157",
+      "name": "serde_json",
+      "version": "1.0.157",
+      "purl": "pkg:cargo/serde_json@1.0.157",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A JSON serialization file format"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/serde_path_to_error@0.1.20",
+      "name": "serde_path_to_error",
+      "version": "0.1.20",
+      "purl": "pkg:cargo/serde_path_to_error@0.1.20",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Path to the element that failed to deserialize"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/serde_spanned@0.6.9",
+      "name": "serde_spanned",
+      "version": "0.6.9",
+      "purl": "pkg:cargo/serde_spanned@0.6.9",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Serde-compatible spanned Value"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/serde_urlencoded@0.7.1",
+      "name": "serde_urlencoded",
+      "version": "0.7.1",
+      "purl": "pkg:cargo/serde_urlencoded@0.7.1",
+      "licenses": [
+        {
+          "expression": "MIT/Apache-2.0"
+        }
+      ],
+      "description": "`x-www-form-urlencoded` meets Serde"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/sha1@0.10.7",
+      "name": "sha1",
+      "version": "0.10.7",
+      "purl": "pkg:cargo/sha1@0.10.7",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "SHA-1 hash function"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/sha1@0.11.0",
+      "name": "sha1",
+      "version": "0.11.0",
+      "purl": "pkg:cargo/sha1@0.11.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "SHA-1 hash function"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/sha2@0.10.9",
+      "name": "sha2",
+      "version": "0.10.9",
+      "purl": "pkg:cargo/sha2@0.10.9",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Pure Rust implementation of the SHA-2 hash function family\nincluding SHA-224, SHA-256, SHA-384, and SHA-512.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/sharded-slab@0.1.7",
+      "name": "sharded-slab",
+      "version": "0.1.7",
+      "purl": "pkg:cargo/sharded-slab@0.1.7",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "A lock-free concurrent slab.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/shlex@2.0.1",
+      "name": "shlex",
+      "version": "2.0.1",
+      "purl": "pkg:cargo/shlex@2.0.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Split a string into shell words, like Python's shlex."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/signal-hook-registry@1.4.8",
+      "name": "signal-hook-registry",
+      "version": "1.4.8",
+      "purl": "pkg:cargo/signal-hook-registry@1.4.8",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Backend crate for signal-hook"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/simd_cesu8@1.2.1",
+      "name": "simd_cesu8",
+      "version": "1.2.1",
+      "purl": "pkg:cargo/simd_cesu8@1.2.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "description": "An extremely fast, SIMD accelerated, encoding and decoding library for CESU-8 and Modified UTF-8."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/simdutf8@0.1.5",
+      "name": "simdutf8",
+      "version": "0.1.5",
+      "purl": "pkg:cargo/simdutf8@0.1.5",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "SIMD-accelerated UTF-8 validation."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/slab@0.4.12",
+      "name": "slab",
+      "version": "0.4.12",
+      "purl": "pkg:cargo/slab@0.4.12",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Pre-allocated storage for a uniform data type"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/smallvec@1.16.6",
+      "name": "smallvec",
+      "version": "1.16.6",
+      "purl": "pkg:cargo/smallvec@1.16.6",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "'Small vector' optimization: store up to a small number of items on the stack"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/smoltcp@0.14.0",
+      "name": "smoltcp",
+      "version": "0.14.0",
+      "purl": "pkg:cargo/smoltcp@0.14.0",
+      "licenses": [
+        {
+          "expression": "0BSD"
+        }
+      ],
+      "description": "A TCP/IP stack designed for bare-metal, real-time systems without a heap."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/socket2@0.6.5",
+      "name": "socket2",
+      "version": "0.6.5",
+      "purl": "pkg:cargo/socket2@0.6.5",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Utilities for handling networking sockets with a maximal amount of configuration\npossible intended.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/socketio-next@0.2.1",
+      "name": "socketio-next",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/socketio-next@0.2.1",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Socket.IO v4 / Engine.IO v4 client with socket.io-client 4.8 parity: async (tokio) and blocking, rustls or native-tls"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/spin@0.9.9",
+      "name": "spin",
+      "version": "0.9.9",
+      "purl": "pkg:cargo/spin@0.9.9",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Spin-based synchronization primitives"
+    },
+    {
+      "type": "application",
+      "bom-ref": "pkg:cargo/sstp-usernet@0.1.0",
+      "name": "sstp-usernet",
+      "version": "0.1.0",
+      "purl": "pkg:cargo/sstp-usernet@0.1.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Minimal, unprivileged, fully userspace SSTP VPN server"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/stable_deref_trait@1.2.1",
+      "name": "stable_deref_trait",
+      "version": "1.2.1",
+      "purl": "pkg:cargo/stable_deref_trait@1.2.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "An unsafe marker trait for types like Box and Rc that dereference to a stable address even when moved, and hence can be used with libraries such as owning_ref and rental.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/subtle@2.6.1",
+      "name": "subtle",
+      "version": "2.6.1",
+      "purl": "pkg:cargo/subtle@2.6.1",
+      "licenses": [
+        {
+          "expression": "BSD-3-Clause"
+        }
+      ],
+      "description": "Pure-Rust traits and utilities for constant-time cryptographic implementations."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/syn@2.0.119",
+      "name": "syn",
+      "version": "2.0.119",
+      "purl": "pkg:cargo/syn@2.0.119",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Parser for Rust source code"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/syn@3.0.10",
+      "name": "syn",
+      "version": "3.0.10",
+      "purl": "pkg:cargo/syn@3.0.10",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Parser for Rust source code"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/sync_wrapper@1.0.3",
+      "name": "sync_wrapper",
+      "version": "1.0.3",
+      "purl": "pkg:cargo/sync_wrapper@1.0.3",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "description": "A tool for enlisting the compiler's help in proving the absence of concurrency"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/synstructure@0.13.2",
+      "name": "synstructure",
+      "version": "0.13.2",
+      "purl": "pkg:cargo/synstructure@0.13.2",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Helper methods and macros for custom derives"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/synstructure@0.14.0",
+      "name": "synstructure",
+      "version": "0.14.0",
+      "purl": "pkg:cargo/synstructure@0.14.0",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Helper methods and macros for custom derives"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/thiserror@1.0.69",
+      "name": "thiserror",
+      "version": "1.0.69",
+      "purl": "pkg:cargo/thiserror@1.0.69",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "derive(Error)"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/thiserror@2.0.21",
+      "name": "thiserror",
+      "version": "2.0.21",
+      "purl": "pkg:cargo/thiserror@2.0.21",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "derive(Error)"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/thiserror-impl@1.0.69",
+      "name": "thiserror-impl",
+      "version": "1.0.69",
+      "purl": "pkg:cargo/thiserror-impl@1.0.69",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Implementation detail of the `thiserror` crate"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/thiserror-impl@2.0.21",
+      "name": "thiserror-impl",
+      "version": "2.0.21",
+      "purl": "pkg:cargo/thiserror-impl@2.0.21",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Implementation detail of the `thiserror` crate"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/thread_local@1.1.10",
+      "name": "thread_local",
+      "version": "1.1.10",
+      "purl": "pkg:cargo/thread_local@1.1.10",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Per-object thread-local storage"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/time@0.3.55",
+      "name": "time",
+      "version": "0.3.55",
+      "purl": "pkg:cargo/time@0.3.55",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Date and time library. Fully interoperable with the standard library. Mostly compatible with #![no_std]."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/time-core@0.1.9",
+      "name": "time-core",
+      "version": "0.1.9",
+      "purl": "pkg:cargo/time-core@0.1.9",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "This crate is an implementation detail and should not be relied upon directly."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/time-macros@0.2.32",
+      "name": "time-macros",
+      "version": "0.2.32",
+      "purl": "pkg:cargo/time-macros@0.2.32",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "    Procedural macros for the time crate.\n    This crate is an implementation detail and should not be relied upon directly.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/tinystr@0.8.5",
+      "name": "tinystr",
+      "version": "0.8.5",
+      "purl": "pkg:cargo/tinystr@0.8.5",
+      "licenses": [
+        {
+          "expression": "Unicode-3.0"
+        }
+      ],
+      "description": "A small ASCII-only bounded length string representation."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/tokio@1.54.1",
+      "name": "tokio",
+      "version": "1.54.1",
+      "purl": "pkg:cargo/tokio@1.54.1",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "An event-driven, non-blocking I/O platform for writing asynchronous I/O\nbacked applications.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/tokio-macros@2.7.2",
+      "name": "tokio-macros",
+      "version": "2.7.2",
+      "purl": "pkg:cargo/tokio-macros@2.7.2",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Tokio's proc macros.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/tokio-rustls@0.26.6",
+      "name": "tokio-rustls",
+      "version": "0.26.6",
+      "purl": "pkg:cargo/tokio-rustls@0.26.6",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Asynchronous TLS/SSL streams for Tokio using Rustls."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/tokio-tungstenite@0.30.0",
+      "name": "tokio-tungstenite",
+      "version": "0.30.0",
+      "purl": "pkg:cargo/tokio-tungstenite@0.30.0",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Tokio binding for Tungstenite, the Lightweight stream-based WebSocket implementation"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/tokio-util@0.7.20",
+      "name": "tokio-util",
+      "version": "0.7.20",
+      "purl": "pkg:cargo/tokio-util@0.7.20",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Additional utilities for working with Tokio.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/toml@0.8.23",
+      "name": "toml",
+      "version": "0.8.23",
+      "purl": "pkg:cargo/toml@0.8.23",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A native Rust encoder and decoder of TOML-formatted files and streams. Provides\nimplementations of the standard Serialize/Deserialize traits for TOML data to\nfacilitate deserializing and serializing Rust structures.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/toml_datetime@0.6.11",
+      "name": "toml_datetime",
+      "version": "0.6.11",
+      "purl": "pkg:cargo/toml_datetime@0.6.11",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A TOML-compatible datetime type"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/toml_edit@0.22.27",
+      "name": "toml_edit",
+      "version": "0.22.27",
+      "purl": "pkg:cargo/toml_edit@0.22.27",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Yet another format-preserving TOML parser."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/toml_write@0.1.2",
+      "name": "toml_write",
+      "version": "0.1.2",
+      "purl": "pkg:cargo/toml_write@0.1.2",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "A low-level interface for writing out TOML\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/tower@0.5.3",
+      "name": "tower",
+      "version": "0.5.3",
+      "purl": "pkg:cargo/tower@0.5.3",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Tower is a library of modular and reusable components for building robust\nclients and servers.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/tower-http@0.6.11",
+      "name": "tower-http",
+      "version": "0.6.11",
+      "purl": "pkg:cargo/tower-http@0.6.11",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Tower middleware and utilities for HTTP clients and servers"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/tower-layer@0.3.3",
+      "name": "tower-layer",
+      "version": "0.3.3",
+      "purl": "pkg:cargo/tower-layer@0.3.3",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Decorates a `Service` to allow easy composition between `Service`s.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/tower-service@0.3.3",
+      "name": "tower-service",
+      "version": "0.3.3",
+      "purl": "pkg:cargo/tower-service@0.3.3",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Trait representing an asynchronous, request / response based, client or server.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/tracing@0.1.44",
+      "name": "tracing",
+      "version": "0.1.44",
+      "purl": "pkg:cargo/tracing@0.1.44",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Application-level tracing for Rust.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/tracing-attributes@0.1.31",
+      "name": "tracing-attributes",
+      "version": "0.1.31",
+      "purl": "pkg:cargo/tracing-attributes@0.1.31",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Procedural macro attributes for automatically instrumenting functions.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/tracing-core@0.1.36",
+      "name": "tracing-core",
+      "version": "0.1.36",
+      "purl": "pkg:cargo/tracing-core@0.1.36",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Core primitives for application-level tracing.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/tracing-log@0.2.0",
+      "name": "tracing-log",
+      "version": "0.2.0",
+      "purl": "pkg:cargo/tracing-log@0.2.0",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Provides compatibility between `tracing` and the `log` crate.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/tracing-subscriber@0.3.23",
+      "name": "tracing-subscriber",
+      "version": "0.3.23",
+      "purl": "pkg:cargo/tracing-subscriber@0.3.23",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Utilities for implementing and composing `tracing` subscribers.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/try-lock@0.2.5",
+      "name": "try-lock",
+      "version": "0.2.5",
+      "purl": "pkg:cargo/try-lock@0.2.5",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "A lightweight atomic lock."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/tungstenite@0.30.0",
+      "name": "tungstenite",
+      "version": "0.30.0",
+      "purl": "pkg:cargo/tungstenite@0.30.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Lightweight stream-based WebSocket implementation"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/typenum@1.20.1",
+      "name": "typenum",
+      "version": "1.20.1",
+      "purl": "pkg:cargo/typenum@1.20.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Typenum is a Rust library for type-level numbers evaluated at\n    compile time. It currently supports bits, unsigned integers, and signed\n    integers. It also provides a type-level array of type-level numbers, but its\n    implementation is incomplete."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/unicode-ident@1.0.27",
+      "name": "unicode-ident",
+      "version": "1.0.27",
+      "purl": "pkg:cargo/unicode-ident@1.0.27",
+      "licenses": [
+        {
+          "expression": "(MIT OR Apache-2.0) AND Unicode-3.0"
+        }
+      ],
+      "description": "Determine whether characters have the XID_Start or XID_Continue properties according to Unicode Standard Annex #31"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/untrusted@0.9.0",
+      "name": "untrusted",
+      "version": "0.9.0",
+      "purl": "pkg:cargo/untrusted@0.9.0",
+      "licenses": [
+        {
+          "expression": "ISC"
+        }
+      ],
+      "description": "Safe, fast, zero-panic, zero-crashing, zero-allocation parsing of untrusted inputs in Rust."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/url@2.5.9",
+      "name": "url",
+      "version": "2.5.9",
+      "purl": "pkg:cargo/url@2.5.9",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "URL library for Rust, based on the WHATWG URL Standard"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/utf8_iter@1.1.0",
+      "name": "utf8_iter",
+      "version": "1.1.0",
+      "purl": "pkg:cargo/utf8_iter@1.1.0",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "description": "Iterator by char over potentially-invalid UTF-8 in &[u8]"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/utf_types@1.0.0",
+      "name": "utf_types",
+      "version": "1.0.0",
+      "purl": "pkg:cargo/utf_types@1.0.0",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "description": "Types for UTF-8 and UTF-16 code units and code unit sequences"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/valuable@0.1.1",
+      "name": "valuable",
+      "version": "0.1.1",
+      "purl": "pkg:cargo/valuable@0.1.1",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Object-safe value inspection, used to pass un-typed structured data across trait-object boundaries.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/version_check@0.9.5",
+      "name": "version_check",
+      "version": "0.9.5",
+      "purl": "pkg:cargo/version_check@0.9.5",
+      "licenses": [
+        {
+          "expression": "MIT/Apache-2.0"
+        }
+      ],
+      "description": "Tiny crate to check the version of the installed/running rustc."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/want@0.3.2",
+      "name": "want",
+      "version": "0.3.2",
+      "purl": "pkg:cargo/want@0.3.2",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "Detect when another Future wants a result."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/wasi@0.11.1+wasi-snapshot-preview1",
+      "name": "wasi",
+      "version": "0.11.1+wasi-snapshot-preview1",
+      "purl": "pkg:cargo/wasi@0.11.1+wasi-snapshot-preview1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+        }
+      ],
+      "description": "Experimental WASI API bindings for Rust"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/wasip2@1.0.4+wasi-0.2.12",
+      "name": "wasip2",
+      "version": "1.0.4+wasi-0.2.12",
+      "purl": "pkg:cargo/wasip2@1.0.4+wasi-0.2.12",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+        }
+      ],
+      "description": "WASIp2 API bindings for Rust"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/wasm-bindgen@0.2.130",
+      "name": "wasm-bindgen",
+      "version": "0.2.130",
+      "purl": "pkg:cargo/wasm-bindgen@0.2.130",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Easy support for interacting between JS and Rust.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/wasm-bindgen-futures@0.4.80",
+      "name": "wasm-bindgen-futures",
+      "version": "0.4.80",
+      "purl": "pkg:cargo/wasm-bindgen-futures@0.4.80",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Bridging the gap between Rust Futures and JavaScript Promises"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/wasm-bindgen-macro@0.2.130",
+      "name": "wasm-bindgen-macro",
+      "version": "0.2.130",
+      "purl": "pkg:cargo/wasm-bindgen-macro@0.2.130",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Definition of the `#[wasm_bindgen]` attribute, an internal dependency\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/wasm-bindgen-macro-support@0.2.130",
+      "name": "wasm-bindgen-macro-support",
+      "version": "0.2.130",
+      "purl": "pkg:cargo/wasm-bindgen-macro-support@0.2.130",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Implementation APIs for the `#[wasm_bindgen]` attribute"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/wasm-bindgen-shared@0.2.130",
+      "name": "wasm-bindgen-shared",
+      "version": "0.2.130",
+      "purl": "pkg:cargo/wasm-bindgen-shared@0.2.130",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Shared support between wasm-bindgen and wasm-bindgen cli, an internal\ndependency.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/web-sys@0.3.107",
+      "name": "web-sys",
+      "version": "0.3.107",
+      "purl": "pkg:cargo/web-sys@0.3.107",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Bindings for all Web APIs, a procedurally generated crate from WebIDL\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/webpki-root-certs@1.0.12",
+      "name": "webpki-root-certs",
+      "version": "1.0.12",
+      "purl": "pkg:cargo/webpki-root-certs@1.0.12",
+      "licenses": [
+        {
+          "expression": "CDLA-Permissive-2.0"
+        }
+      ],
+      "description": "Mozilla trusted certificate authorities in self-signed X.509 format for use with crates other than webpki"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/webpki-roots@0.26.11",
+      "name": "webpki-roots",
+      "version": "0.26.11",
+      "purl": "pkg:cargo/webpki-roots@0.26.11",
+      "licenses": [
+        {
+          "expression": "CDLA-Permissive-2.0"
+        }
+      ],
+      "description": "Mozilla's CA root certificates for use with webpki"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/webpki-roots@1.0.12",
+      "name": "webpki-roots",
+      "version": "1.0.12",
+      "purl": "pkg:cargo/webpki-roots@1.0.12",
+      "licenses": [
+        {
+          "expression": "CDLA-Permissive-2.0"
+        }
+      ],
+      "description": "Mozilla's CA root certificates for use with webpki"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/windows-link@0.2.1",
+      "name": "windows-link",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/windows-link@0.2.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Linking for Windows"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/windows-link@0.100.0",
+      "name": "windows-link",
+      "version": "0.100.0",
+      "purl": "pkg:cargo/windows-link@0.100.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Linking for Windows"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/windows-sys@0.52.0",
+      "name": "windows-sys",
+      "version": "0.52.0",
+      "purl": "pkg:cargo/windows-sys@0.52.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Rust for Windows"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/windows-sys@0.61.2",
+      "name": "windows-sys",
+      "version": "0.61.2",
+      "purl": "pkg:cargo/windows-sys@0.61.2",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Rust for Windows"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/windows-targets@0.52.6",
+      "name": "windows-targets",
+      "version": "0.52.6",
+      "purl": "pkg:cargo/windows-targets@0.52.6",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Import libs for Windows"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/windows_aarch64_gnullvm@0.52.6",
+      "name": "windows_aarch64_gnullvm",
+      "version": "0.52.6",
+      "purl": "pkg:cargo/windows_aarch64_gnullvm@0.52.6",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Import lib for Windows"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/windows_aarch64_msvc@0.52.6",
+      "name": "windows_aarch64_msvc",
+      "version": "0.52.6",
+      "purl": "pkg:cargo/windows_aarch64_msvc@0.52.6",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Import lib for Windows"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/windows_i686_gnu@0.52.6",
+      "name": "windows_i686_gnu",
+      "version": "0.52.6",
+      "purl": "pkg:cargo/windows_i686_gnu@0.52.6",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Import lib for Windows"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/windows_i686_gnullvm@0.52.6",
+      "name": "windows_i686_gnullvm",
+      "version": "0.52.6",
+      "purl": "pkg:cargo/windows_i686_gnullvm@0.52.6",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Import lib for Windows"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/windows_i686_msvc@0.52.6",
+      "name": "windows_i686_msvc",
+      "version": "0.52.6",
+      "purl": "pkg:cargo/windows_i686_msvc@0.52.6",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Import lib for Windows"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/windows_x86_64_gnu@0.52.6",
+      "name": "windows_x86_64_gnu",
+      "version": "0.52.6",
+      "purl": "pkg:cargo/windows_x86_64_gnu@0.52.6",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Import lib for Windows"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/windows_x86_64_gnullvm@0.52.6",
+      "name": "windows_x86_64_gnullvm",
+      "version": "0.52.6",
+      "purl": "pkg:cargo/windows_x86_64_gnullvm@0.52.6",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Import lib for Windows"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/windows_x86_64_msvc@0.52.6",
+      "name": "windows_x86_64_msvc",
+      "version": "0.52.6",
+      "purl": "pkg:cargo/windows_x86_64_msvc@0.52.6",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Import lib for Windows"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/winnow@0.7.15",
+      "name": "winnow",
+      "version": "0.7.15",
+      "purl": "pkg:cargo/winnow@0.7.15",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "A byte-oriented, zero-copy, parser combinators library"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/wit-bindgen@0.57.1",
+      "name": "wit-bindgen",
+      "version": "0.57.1",
+      "purl": "pkg:cargo/wit-bindgen@0.57.1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+        }
+      ],
+      "description": "Rust bindings generator and runtime support for WIT and the component model.\nUsed when compiling Rust programs to the component model.\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/writeable@0.6.4",
+      "name": "writeable",
+      "version": "0.6.4",
+      "purl": "pkg:cargo/writeable@0.6.4",
+      "licenses": [
+        {
+          "expression": "Unicode-3.0"
+        }
+      ],
+      "description": "A more efficient alternative to fmt::Display"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/wstp-experimental@0.1.0",
+      "name": "wstp-experimental",
+      "version": "0.1.0",
+      "purl": "pkg:cargo/wstp-experimental@0.1.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Experimental WSTP (inner TLS 1.3 RPK over Engine.IO v4) - E0 PoC, independent of SSTP product"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/x509-parser@0.16.0",
+      "name": "x509-parser",
+      "version": "0.16.0",
+      "purl": "pkg:cargo/x509-parser@0.16.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Parser for the X.509 v3 format (RFC 5280 certificates)"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/x509-parser@0.18.1",
+      "name": "x509-parser",
+      "version": "0.18.1",
+      "purl": "pkg:cargo/x509-parser@0.18.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "Parser for the X.509 v3 format (RFC 5280 certificates)"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/yasna@0.6.0",
+      "name": "yasna",
+      "version": "0.6.0",
+      "purl": "pkg:cargo/yasna@0.6.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "description": "ASN.1 library for Rust"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/yoke@0.8.4",
+      "name": "yoke",
+      "version": "0.8.4",
+      "purl": "pkg:cargo/yoke@0.8.4",
+      "licenses": [
+        {
+          "expression": "Unicode-3.0"
+        }
+      ],
+      "description": "Abstraction allowing borrowed data to be carried along with the backing data it borrows from"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/yoke-derive@0.8.4",
+      "name": "yoke-derive",
+      "version": "0.8.4",
+      "purl": "pkg:cargo/yoke-derive@0.8.4",
+      "licenses": [
+        {
+          "expression": "Unicode-3.0"
+        }
+      ],
+      "description": "Custom derive for the yoke crate"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/zerocopy@0.8.66",
+      "name": "zerocopy",
+      "version": "0.8.66",
+      "purl": "pkg:cargo/zerocopy@0.8.66",
+      "licenses": [
+        {
+          "expression": "BSD-2-Clause OR Apache-2.0 OR MIT"
+        }
+      ],
+      "description": "Zerocopy makes zero-cost memory manipulation effortless. We write \"unsafe\" so you don't have to."
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/zerocopy-derive@0.8.66",
+      "name": "zerocopy-derive",
+      "version": "0.8.66",
+      "purl": "pkg:cargo/zerocopy-derive@0.8.66",
+      "licenses": [
+        {
+          "expression": "BSD-2-Clause OR Apache-2.0 OR MIT"
+        }
+      ],
+      "description": "Custom derive for traits from the zerocopy crate"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/zerofrom@0.1.8",
+      "name": "zerofrom",
+      "version": "0.1.8",
+      "purl": "pkg:cargo/zerofrom@0.1.8",
+      "licenses": [
+        {
+          "expression": "Unicode-3.0"
+        }
+      ],
+      "description": "ZeroFrom trait for constructing"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/zerofrom-derive@0.1.8",
+      "name": "zerofrom-derive",
+      "version": "0.1.8",
+      "purl": "pkg:cargo/zerofrom-derive@0.1.8",
+      "licenses": [
+        {
+          "expression": "Unicode-3.0"
+        }
+      ],
+      "description": "Custom derive for the zerofrom crate"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/zeroize@1.9.2",
+      "name": "zeroize",
+      "version": "1.9.2",
+      "purl": "pkg:cargo/zeroize@1.9.2",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "description": "Securely clear secrets from memory with a simple trait built on\nstable Rust primitives which guarantee memory is zeroed using an\noperation will not be 'optimized away' by the compiler.\nUses a portable pure Rust implementation that works everywhere,\neven WASM, with `asm!` optimizations on select platforms\n"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/zerotrie@0.2.5",
+      "name": "zerotrie",
+      "version": "0.2.5",
+      "purl": "pkg:cargo/zerotrie@0.2.5",
+      "licenses": [
+        {
+          "expression": "Unicode-3.0"
+        }
+      ],
+      "description": "A data structure that efficiently maps strings to integers"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/zerovec@0.11.9",
+      "name": "zerovec",
+      "version": "0.11.9",
+      "purl": "pkg:cargo/zerovec@0.11.9",
+      "licenses": [
+        {
+          "expression": "Unicode-3.0"
+        }
+      ],
+      "description": "Zero-copy vector backed by a byte array"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/zerovec-derive@0.11.7",
+      "name": "zerovec-derive",
+      "version": "0.11.7",
+      "purl": "pkg:cargo/zerovec-derive@0.11.7",
+      "licenses": [
+        {
+          "expression": "Unicode-3.0"
+        }
+      ],
+      "description": "Custom derive for the zerovec crate"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/zmij@1.0.23",
+      "name": "zmij",
+      "version": "1.0.23",
+      "purl": "pkg:cargo/zmij@1.0.23",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "description": "A double-to-string conversion algorithm based on Schubfach and xjb"
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "pkg:cargo/aho-corasick@1.1.5"
+    },
+    {
+      "ref": "pkg:cargo/android_system_properties@0.1.7"
+    },
+    {
+      "ref": "pkg:cargo/arc-swap@1.9.5"
+    },
+    {
+      "ref": "pkg:cargo/argon2@0.5.3"
+    },
+    {
+      "ref": "pkg:cargo/arrayvec@0.7.9"
+    },
+    {
+      "ref": "pkg:cargo/asn1-rs@0.6.2"
+    },
+    {
+      "ref": "pkg:cargo/asn1-rs@0.7.2"
+    },
+    {
+      "ref": "pkg:cargo/asn1-rs-derive@0.5.1"
+    },
+    {
+      "ref": "pkg:cargo/asn1-rs-derive@0.6.0"
+    },
+    {
+      "ref": "pkg:cargo/asn1-rs-impl@0.2.0"
+    },
+    {
+      "ref": "pkg:cargo/atomic-waker@1.1.2"
+    },
+    {
+      "ref": "pkg:cargo/autocfg@1.5.1"
+    },
+    {
+      "ref": "pkg:cargo/aws-lc-rs@1.19.0"
+    },
+    {
+      "ref": "pkg:cargo/aws-lc-sys@0.47.0"
+    },
+    {
+      "ref": "pkg:cargo/axum@0.8.9"
+    },
+    {
+      "ref": "pkg:cargo/axum-core@0.5.6"
+    },
+    {
+      "ref": "pkg:cargo/axum-server@0.9.2"
+    },
+    {
+      "ref": "pkg:cargo/base64@0.22.1"
+    },
+    {
+      "ref": "pkg:cargo/base64@0.23.1"
+    },
+    {
+      "ref": "pkg:cargo/base64ct@1.8.3"
+    },
+    {
+      "ref": "pkg:cargo/bit-vec@0.9.1"
+    },
+    {
+      "ref": "pkg:cargo/bitflags@1.3.2"
+    },
+    {
+      "ref": "pkg:cargo/bitflags@2.13.2"
+    },
+    {
+      "ref": "pkg:cargo/blake2@0.10.6"
+    },
+    {
+      "ref": "pkg:cargo/block-buffer@0.10.4"
+    },
+    {
+      "ref": "pkg:cargo/block-buffer@0.12.2"
+    },
+    {
+      "ref": "pkg:cargo/bumpalo@3.20.4"
+    },
+    {
+      "ref": "pkg:cargo/byteorder@1.5.1"
+    },
+    {
+      "ref": "pkg:cargo/bytes@1.12.2"
+    },
+    {
+      "ref": "pkg:cargo/cc@1.12.0"
+    },
+    {
+      "ref": "pkg:cargo/cfg-if@1.0.5"
+    },
+    {
+      "ref": "pkg:cargo/chacha20@0.10.2"
+    },
+    {
+      "ref": "pkg:cargo/cipher@0.4.4"
+    },
+    {
+      "ref": "pkg:cargo/cmake@0.1.58"
+    },
+    {
+      "ref": "pkg:cargo/const-oid@0.10.3"
+    },
+    {
+      "ref": "pkg:cargo/core-foundation@0.10.1"
+    },
+    {
+      "ref": "pkg:cargo/core-foundation-sys@0.8.7"
+    },
+    {
+      "ref": "pkg:cargo/cpufeatures@0.2.17"
+    },
+    {
+      "ref": "pkg:cargo/cpufeatures@0.3.2"
+    },
+    {
+      "ref": "pkg:cargo/crypto-common@0.1.7"
+    },
+    {
+      "ref": "pkg:cargo/crypto-common@0.2.2"
+    },
+    {
+      "ref": "pkg:cargo/data-encoding@2.11.1"
+    },
+    {
+      "ref": "pkg:cargo/defmt@1.2.0"
+    },
+    {
+      "ref": "pkg:cargo/defmt-macros@1.2.0"
+    },
+    {
+      "ref": "pkg:cargo/defmt-parser@1.1.0"
+    },
+    {
+      "ref": "pkg:cargo/der-parser@9.0.0"
+    },
+    {
+      "ref": "pkg:cargo/der-parser@10.0.0"
+    },
+    {
+      "ref": "pkg:cargo/deranged@0.5.9"
+    },
+    {
+      "ref": "pkg:cargo/des@0.8.1"
+    },
+    {
+      "ref": "pkg:cargo/digest@0.10.7"
+    },
+    {
+      "ref": "pkg:cargo/digest@0.11.3"
+    },
+    {
+      "ref": "pkg:cargo/displaydoc@0.2.7"
+    },
+    {
+      "ref": "pkg:cargo/dunce@1.0.5"
+    },
+    {
+      "ref": "pkg:cargo/either@1.19.0"
+    },
+    {
+      "ref": "pkg:cargo/engineioxide@0.18.1"
+    },
+    {
+      "ref": "pkg:cargo/engineioxide-core@0.3.0"
+    },
+    {
+      "ref": "pkg:cargo/equivalent@1.0.3"
+    },
+    {
+      "ref": "pkg:cargo/errno@0.3.15"
+    },
+    {
+      "ref": "pkg:cargo/etherparse@0.16.1"
+    },
+    {
+      "ref": "pkg:cargo/find-msvc-tools@0.1.16"
+    },
+    {
+      "ref": "pkg:cargo/fnv@1.0.7"
+    },
+    {
+      "ref": "pkg:cargo/form_urlencoded@1.2.3"
+    },
+    {
+      "ref": "pkg:cargo/fs-err@3.3.2"
+    },
+    {
+      "ref": "pkg:cargo/fs_extra@1.3.0"
+    },
+    {
+      "ref": "pkg:cargo/futures@0.3.34"
+    },
+    {
+      "ref": "pkg:cargo/futures-channel@0.3.34"
+    },
+    {
+      "ref": "pkg:cargo/futures-core@0.3.34"
+    },
+    {
+      "ref": "pkg:cargo/futures-executor@0.3.34"
+    },
+    {
+      "ref": "pkg:cargo/futures-io@0.3.34"
+    },
+    {
+      "ref": "pkg:cargo/futures-macro@0.3.34"
+    },
+    {
+      "ref": "pkg:cargo/futures-sink@0.3.34"
+    },
+    {
+      "ref": "pkg:cargo/futures-task@0.3.34"
+    },
+    {
+      "ref": "pkg:cargo/futures-util@0.3.34"
+    },
+    {
+      "ref": "pkg:cargo/generic-array@0.14.7"
+    },
+    {
+      "ref": "pkg:cargo/getrandom@0.2.17"
+    },
+    {
+      "ref": "pkg:cargo/getrandom@0.3.4"
+    },
+    {
+      "ref": "pkg:cargo/getrandom@0.4.3"
+    },
+    {
+      "ref": "pkg:cargo/h2@0.4.21"
+    },
+    {
+      "ref": "pkg:cargo/hash32@0.3.1"
+    },
+    {
+      "ref": "pkg:cargo/hashbrown@0.17.2"
+    },
+    {
+      "ref": "pkg:cargo/heapless@0.9.4"
+    },
+    {
+      "ref": "pkg:cargo/hex@0.4.3"
+    },
+    {
+      "ref": "pkg:cargo/hmac@0.12.1"
+    },
+    {
+      "ref": "pkg:cargo/http@1.6.0"
+    },
+    {
+      "ref": "pkg:cargo/http-body@1.1.0"
+    },
+    {
+      "ref": "pkg:cargo/http-body-util@0.1.5"
+    },
+    {
+      "ref": "pkg:cargo/httparse@1.10.1"
+    },
+    {
+      "ref": "pkg:cargo/httpdate@1.0.4"
+    },
+    {
+      "ref": "pkg:cargo/hybrid-array@0.4.16"
+    },
+    {
+      "ref": "pkg:cargo/hyper@1.13.1"
+    },
+    {
+      "ref": "pkg:cargo/hyper-rustls@0.27.10"
+    },
+    {
+      "ref": "pkg:cargo/hyper-util@0.1.22"
+    },
+    {
+      "ref": "pkg:cargo/icu_collections@2.4.0"
+    },
+    {
+      "ref": "pkg:cargo/icu_locale_core@2.4.0"
+    },
+    {
+      "ref": "pkg:cargo/icu_normalizer@2.4.0"
+    },
+    {
+      "ref": "pkg:cargo/icu_normalizer_data@2.4.0"
+    },
+    {
+      "ref": "pkg:cargo/icu_properties@2.4.0"
+    },
+    {
+      "ref": "pkg:cargo/icu_properties_data@2.4.0"
+    },
+    {
+      "ref": "pkg:cargo/icu_provider@2.4.0"
+    },
+    {
+      "ref": "pkg:cargo/idna@1.1.0"
+    },
+    {
+      "ref": "pkg:cargo/idna_adapter@1.2.2"
+    },
+    {
+      "ref": "pkg:cargo/indexmap@2.14.2"
+    },
+    {
+      "ref": "pkg:cargo/inout@0.1.4"
+    },
+    {
+      "ref": "pkg:cargo/ipnet@2.12.3"
+    },
+    {
+      "ref": "pkg:cargo/itoa@1.0.19"
+    },
+    {
+      "ref": "pkg:cargo/jni@0.22.5"
+    },
+    {
+      "ref": "pkg:cargo/jni-macros@0.22.5"
+    },
+    {
+      "ref": "pkg:cargo/jni-sys@0.4.1"
+    },
+    {
+      "ref": "pkg:cargo/jni-sys-macros@0.4.1"
+    },
+    {
+      "ref": "pkg:cargo/jobserver@0.1.35"
+    },
+    {
+      "ref": "pkg:cargo/js-sys@0.3.107"
+    },
+    {
+      "ref": "pkg:cargo/lazy_static@1.5.1"
+    },
+    {
+      "ref": "pkg:cargo/libc@0.2.191"
+    },
+    {
+      "ref": "pkg:cargo/litemap@0.8.3"
+    },
+    {
+      "ref": "pkg:cargo/lock_api@0.4.14"
+    },
+    {
+      "ref": "pkg:cargo/log@0.4.35"
+    },
+    {
+      "ref": "pkg:cargo/managed@0.8.0"
+    },
+    {
+      "ref": "pkg:cargo/matchers@0.2.0"
+    },
+    {
+      "ref": "pkg:cargo/matchit@0.8.4"
+    },
+    {
+      "ref": "pkg:cargo/md4@0.10.2"
+    },
+    {
+      "ref": "pkg:cargo/memchr@2.8.3"
+    },
+    {
+      "ref": "pkg:cargo/mime@0.3.18"
+    },
+    {
+      "ref": "pkg:cargo/minimal-lexical@0.2.1"
+    },
+    {
+      "ref": "pkg:cargo/mio@1.2.5"
+    },
+    {
+      "ref": "pkg:cargo/netstack-smoltcp@0.2.5"
+    },
+    {
+      "ref": "pkg:cargo/nom@7.1.3"
+    },
+    {
+      "ref": "pkg:cargo/nu-ansi-term@0.50.3"
+    },
+    {
+      "ref": "pkg:cargo/num-bigint@0.4.8"
+    },
+    {
+      "ref": "pkg:cargo/num-conv@0.2.2"
+    },
+    {
+      "ref": "pkg:cargo/num-integer@0.1.47"
+    },
+    {
+      "ref": "pkg:cargo/num-traits@0.2.19"
+    },
+    {
+      "ref": "pkg:cargo/oid-registry@0.7.1"
+    },
+    {
+      "ref": "pkg:cargo/oid-registry@0.8.1"
+    },
+    {
+      "ref": "pkg:cargo/once_cell@1.21.4"
+    },
+    {
+      "ref": "pkg:cargo/openssl-probe@0.2.2"
+    },
+    {
+      "ref": "pkg:cargo/password-hash@0.5.0"
+    },
+    {
+      "ref": "pkg:cargo/pem@4.0.0"
+    },
+    {
+      "ref": "pkg:cargo/percent-encoding@2.3.2"
+    },
+    {
+      "ref": "pkg:cargo/pin-project-lite@0.2.19"
+    },
+    {
+      "ref": "pkg:cargo/pkg-config@0.3.34"
+    },
+    {
+      "ref": "pkg:cargo/potential_utf@0.1.6"
+    },
+    {
+      "ref": "pkg:cargo/powerfmt@0.2.1"
+    },
+    {
+      "ref": "pkg:cargo/ppv-lite86@0.2.21"
+    },
+    {
+      "ref": "pkg:cargo/proc-macro2@1.0.107"
+    },
+    {
+      "ref": "pkg:cargo/quote@1.0.47"
+    },
+    {
+      "ref": "pkg:cargo/r-efi@5.3.0"
+    },
+    {
+      "ref": "pkg:cargo/r-efi@6.0.0"
+    },
+    {
+      "ref": "pkg:cargo/rand@0.8.8"
+    },
+    {
+      "ref": "pkg:cargo/rand@0.10.5"
+    },
+    {
+      "ref": "pkg:cargo/rand_chacha@0.3.1"
+    },
+    {
+      "ref": "pkg:cargo/rand_core@0.6.4"
+    },
+    {
+      "ref": "pkg:cargo/rand_core@0.10.1"
+    },
+    {
+      "ref": "pkg:cargo/rcgen@0.14.10"
+    },
+    {
+      "ref": "pkg:cargo/regex-automata@0.4.19"
+    },
+    {
+      "ref": "pkg:cargo/regex-syntax@0.8.12"
+    },
+    {
+      "ref": "pkg:cargo/reqwest@0.13.5"
+    },
+    {
+      "ref": "pkg:cargo/ring@0.17.14"
+    },
+    {
+      "ref": "pkg:cargo/rpassword@7.5.5"
+    },
+    {
+      "ref": "pkg:cargo/rtoolbox@0.0.6"
+    },
+    {
+      "ref": "pkg:cargo/rustc_version@0.4.1"
+    },
+    {
+      "ref": "pkg:cargo/rusticata-macros@4.1.0"
+    },
+    {
+      "ref": "pkg:cargo/rustls@0.23.48"
+    },
+    {
+      "ref": "pkg:cargo/rustls-native-certs@0.8.5"
+    },
+    {
+      "ref": "pkg:cargo/rustls-pki-types@1.16.0"
+    },
+    {
+      "ref": "pkg:cargo/rustls-platform-verifier@0.7.1"
+    },
+    {
+      "ref": "pkg:cargo/rustls-platform-verifier-android@0.2.0"
+    },
+    {
+      "ref": "pkg:cargo/rustls-webpki@0.103.17"
+    },
+    {
+      "ref": "pkg:cargo/rustversion@1.0.23"
+    },
+    {
+      "ref": "pkg:cargo/ryu@1.0.23"
+    },
+    {
+      "ref": "pkg:cargo/schannel@0.1.31"
+    },
+    {
+      "ref": "pkg:cargo/scopeguard@1.2.0"
+    },
+    {
+      "ref": "pkg:cargo/security-framework@3.7.0"
+    },
+    {
+      "ref": "pkg:cargo/security-framework-sys@2.17.0"
+    },
+    {
+      "ref": "pkg:cargo/semver@1.0.28"
+    },
+    {
+      "ref": "pkg:cargo/serde@1.0.230"
+    },
+    {
+      "ref": "pkg:cargo/serde_core@1.0.230"
+    },
+    {
+      "ref": "pkg:cargo/serde_derive@1.0.230"
+    },
+    {
+      "ref": "pkg:cargo/serde_json@1.0.157"
+    },
+    {
+      "ref": "pkg:cargo/serde_path_to_error@0.1.20"
+    },
+    {
+      "ref": "pkg:cargo/serde_spanned@0.6.9"
+    },
+    {
+      "ref": "pkg:cargo/serde_urlencoded@0.7.1"
+    },
+    {
+      "ref": "pkg:cargo/sha1@0.10.7"
+    },
+    {
+      "ref": "pkg:cargo/sha1@0.11.0"
+    },
+    {
+      "ref": "pkg:cargo/sha2@0.10.9"
+    },
+    {
+      "ref": "pkg:cargo/sharded-slab@0.1.7"
+    },
+    {
+      "ref": "pkg:cargo/shlex@2.0.1"
+    },
+    {
+      "ref": "pkg:cargo/signal-hook-registry@1.4.8"
+    },
+    {
+      "ref": "pkg:cargo/simd_cesu8@1.2.1"
+    },
+    {
+      "ref": "pkg:cargo/simdutf8@0.1.5"
+    },
+    {
+      "ref": "pkg:cargo/slab@0.4.12"
+    },
+    {
+      "ref": "pkg:cargo/smallvec@1.16.6"
+    },
+    {
+      "ref": "pkg:cargo/smoltcp@0.14.0"
+    },
+    {
+      "ref": "pkg:cargo/socket2@0.6.5"
+    },
+    {
+      "ref": "pkg:cargo/socketio-next@0.2.1"
+    },
+    {
+      "ref": "pkg:cargo/spin@0.9.9"
+    },
+    {
+      "ref": "pkg:cargo/sstp-usernet@0.1.0"
+    },
+    {
+      "ref": "pkg:cargo/stable_deref_trait@1.2.1"
+    },
+    {
+      "ref": "pkg:cargo/subtle@2.6.1"
+    },
+    {
+      "ref": "pkg:cargo/syn@2.0.119"
+    },
+    {
+      "ref": "pkg:cargo/syn@3.0.10"
+    },
+    {
+      "ref": "pkg:cargo/sync_wrapper@1.0.3"
+    },
+    {
+      "ref": "pkg:cargo/synstructure@0.13.2"
+    },
+    {
+      "ref": "pkg:cargo/synstructure@0.14.0"
+    },
+    {
+      "ref": "pkg:cargo/thiserror@1.0.69"
+    },
+    {
+      "ref": "pkg:cargo/thiserror@2.0.21"
+    },
+    {
+      "ref": "pkg:cargo/thiserror-impl@1.0.69"
+    },
+    {
+      "ref": "pkg:cargo/thiserror-impl@2.0.21"
+    },
+    {
+      "ref": "pkg:cargo/thread_local@1.1.10"
+    },
+    {
+      "ref": "pkg:cargo/time@0.3.55"
+    },
+    {
+      "ref": "pkg:cargo/time-core@0.1.9"
+    },
+    {
+      "ref": "pkg:cargo/time-macros@0.2.32"
+    },
+    {
+      "ref": "pkg:cargo/tinystr@0.8.5"
+    },
+    {
+      "ref": "pkg:cargo/tokio@1.54.1"
+    },
+    {
+      "ref": "pkg:cargo/tokio-macros@2.7.2"
+    },
+    {
+      "ref": "pkg:cargo/tokio-rustls@0.26.6"
+    },
+    {
+      "ref": "pkg:cargo/tokio-tungstenite@0.30.0"
+    },
+    {
+      "ref": "pkg:cargo/tokio-util@0.7.20"
+    },
+    {
+      "ref": "pkg:cargo/toml@0.8.23"
+    },
+    {
+      "ref": "pkg:cargo/toml_datetime@0.6.11"
+    },
+    {
+      "ref": "pkg:cargo/toml_edit@0.22.27"
+    },
+    {
+      "ref": "pkg:cargo/toml_write@0.1.2"
+    },
+    {
+      "ref": "pkg:cargo/tower@0.5.3"
+    },
+    {
+      "ref": "pkg:cargo/tower-http@0.6.11"
+    },
+    {
+      "ref": "pkg:cargo/tower-layer@0.3.3"
+    },
+    {
+      "ref": "pkg:cargo/tower-service@0.3.3"
+    },
+    {
+      "ref": "pkg:cargo/tracing@0.1.44"
+    },
+    {
+      "ref": "pkg:cargo/tracing-attributes@0.1.31"
+    },
+    {
+      "ref": "pkg:cargo/tracing-core@0.1.36"
+    },
+    {
+      "ref": "pkg:cargo/tracing-log@0.2.0"
+    },
+    {
+      "ref": "pkg:cargo/tracing-subscriber@0.3.23"
+    },
+    {
+      "ref": "pkg:cargo/try-lock@0.2.5"
+    },
+    {
+      "ref": "pkg:cargo/tungstenite@0.30.0"
+    },
+    {
+      "ref": "pkg:cargo/typenum@1.20.1"
+    },
+    {
+      "ref": "pkg:cargo/unicode-ident@1.0.27"
+    },
+    {
+      "ref": "pkg:cargo/untrusted@0.9.0"
+    },
+    {
+      "ref": "pkg:cargo/url@2.5.9"
+    },
+    {
+      "ref": "pkg:cargo/utf8_iter@1.1.0"
+    },
+    {
+      "ref": "pkg:cargo/utf_types@1.0.0"
+    },
+    {
+      "ref": "pkg:cargo/valuable@0.1.1"
+    },
+    {
+      "ref": "pkg:cargo/version_check@0.9.5"
+    },
+    {
+      "ref": "pkg:cargo/want@0.3.2"
+    },
+    {
+      "ref": "pkg:cargo/wasi@0.11.1+wasi-snapshot-preview1"
+    },
+    {
+      "ref": "pkg:cargo/wasip2@1.0.4+wasi-0.2.12"
+    },
+    {
+      "ref": "pkg:cargo/wasm-bindgen@0.2.130"
+    },
+    {
+      "ref": "pkg:cargo/wasm-bindgen-futures@0.4.80"
+    },
+    {
+      "ref": "pkg:cargo/wasm-bindgen-macro@0.2.130"
+    },
+    {
+      "ref": "pkg:cargo/wasm-bindgen-macro-support@0.2.130"
+    },
+    {
+      "ref": "pkg:cargo/wasm-bindgen-shared@0.2.130"
+    },
+    {
+      "ref": "pkg:cargo/web-sys@0.3.107"
+    },
+    {
+      "ref": "pkg:cargo/webpki-root-certs@1.0.12"
+    },
+    {
+      "ref": "pkg:cargo/webpki-roots@0.26.11"
+    },
+    {
+      "ref": "pkg:cargo/webpki-roots@1.0.12"
+    },
+    {
+      "ref": "pkg:cargo/windows-link@0.2.1"
+    },
+    {
+      "ref": "pkg:cargo/windows-link@0.100.0"
+    },
+    {
+      "ref": "pkg:cargo/windows-sys@0.52.0"
+    },
+    {
+      "ref": "pkg:cargo/windows-sys@0.61.2"
+    },
+    {
+      "ref": "pkg:cargo/windows-targets@0.52.6"
+    },
+    {
+      "ref": "pkg:cargo/windows_aarch64_gnullvm@0.52.6"
+    },
+    {
+      "ref": "pkg:cargo/windows_aarch64_msvc@0.52.6"
+    },
+    {
+      "ref": "pkg:cargo/windows_i686_gnu@0.52.6"
+    },
+    {
+      "ref": "pkg:cargo/windows_i686_gnullvm@0.52.6"
+    },
+    {
+      "ref": "pkg:cargo/windows_i686_msvc@0.52.6"
+    },
+    {
+      "ref": "pkg:cargo/windows_x86_64_gnu@0.52.6"
+    },
+    {
+      "ref": "pkg:cargo/windows_x86_64_gnullvm@0.52.6"
+    },
+    {
+      "ref": "pkg:cargo/windows_x86_64_msvc@0.52.6"
+    },
+    {
+      "ref": "pkg:cargo/winnow@0.7.15"
+    },
+    {
+      "ref": "pkg:cargo/wit-bindgen@0.57.1"
+    },
+    {
+      "ref": "pkg:cargo/writeable@0.6.4"
+    },
+    {
+      "ref": "pkg:cargo/wstp-experimental@0.1.0"
+    },
+    {
+      "ref": "pkg:cargo/x509-parser@0.16.0"
+    },
+    {
+      "ref": "pkg:cargo/x509-parser@0.18.1"
+    },
+    {
+      "ref": "pkg:cargo/yasna@0.6.0"
+    },
+    {
+      "ref": "pkg:cargo/yoke@0.8.4"
+    },
+    {
+      "ref": "pkg:cargo/yoke-derive@0.8.4"
+    },
+    {
+      "ref": "pkg:cargo/zerocopy@0.8.66"
+    },
+    {
+      "ref": "pkg:cargo/zerocopy-derive@0.8.66"
+    },
+    {
+      "ref": "pkg:cargo/zerofrom@0.1.8"
+    },
+    {
+      "ref": "pkg:cargo/zerofrom-derive@0.1.8"
+    },
+    {
+      "ref": "pkg:cargo/zeroize@1.9.2"
+    },
+    {
+      "ref": "pkg:cargo/zerotrie@0.2.5"
+    },
+    {
+      "ref": "pkg:cargo/zerovec@0.11.9"
+    },
+    {
+      "ref": "pkg:cargo/zerovec-derive@0.11.7"
+    },
+    {
+      "ref": "pkg:cargo/zmij@1.0.23"
+    }
+  ]
+}

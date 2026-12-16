@@ -41,7 +41,7 @@
 
 - 上記の targeted 回帰（lib 200/0/2 ignored、session/teardown/serve/router/flow limit/MRU/keepalive/ratelimit/gateway/usernet/phase0-2/ppp_neg/tls_generation）は PASS。
 - 全自動試験の完全な local 再実行は NOT RUN（tool timeout）。CI run 49900927378（headSha 99c9606）は host/gnu 43m42s / musl 43m28s の full `cargo test` を含む全ジョブ **success**（release/fault/scratch/fmt/clippy も success）。
-- 静的リンク/musl release のCI検証（release job success）、scratch non-root/all caps dropped/read-only real TLS handshake（CI job success）は確認。Windows標準SSTP実機、Kubernetes、依存監査/SBOM は未完了/NOT RUN。Windows実機は自動試験と区別して記録する。疑似成功・検証無効化での合格はしない。
+- 静的リンク/musl release のCI検証（release job success）、scratch non-root/all caps dropped/read-only real TLS handshake（CI job success）は確認。Windows標準SSTP実機、Kubernetes は未完了/NOT RUN。依存監査: `cargo audit` exit 0（316 deps/1651 advisories、no vulnerability markers、環境CA警告のみ）で PASS。`docs/dependency-tree.txt`（633 lines/283 packages）と metadata-derived CycloneDX SBOM `docs/sbom.cdx.json`（283 components、no archive/source hashes）を生成。`cargo-deny`/`cargo-cyclonedx`/`cargo sbom` は未インストールで、正式なハッシュ付きSBOM/ライセンスポリシーは tooling pending（NOT RUN）。Windows実機は自動試験と区別して記録する。疑似成功・検証無効化での合格はしない。
 
 ## 6. 容量/ビルド領域
 
@@ -62,7 +62,7 @@
 1. CI run 49900927378 は **success**（headSha 99c9606、全ジョブ）で確認済み。次に P3 live 統合の追加回帰と、必要なら router への generation 導入方針（既存 sid 基準を壊さない）。full workspace の local 分割実行は必要なら実施（NOT RUNの補完）。
 2. P3 のライブ統合の追加回帰（SSTPハンドシェイク/再接続/IP再利用/固定IP/上限）と、必要なら router への generation 導入方針の設計（既存 sid 基準を壊さない）。
 3. U3: WSTP TUN クライアント/フロー変換の設計・単体/隔離ハーネス、ABC 6方向の実対向/模擬の区別。U4: 対向/underlay 可用性確認と ABCD 24セルのハーネス/NOT RUN 記録。
-4. U5: CI/品質（musl static、Windows/依存/ライセンス/SBOM、scratch/rootless/K8s）の実行/記録、Issue #9 更新、夜間最終レポート確定。
+4. U5: CI/品質（musl static、Windows、scratch/rootless/K8s）の実行/記録。依存は `cargo audit` exit 0 / `docs/dependency-tree.txt` / metadata-derived `docs/sbom.cdx.json` を記録済み。正式なハッシュ付きSBOM/license policy は `cargo-deny`/`cargo-cyclonedx` 等の tooling で再実行（pending）。Issue #9 更新済み、夜間最終レポート確定。
 5. 各段階終了時に容量監視と Soak/正式条件への影響なしを確認。master 統合/タグ/Release/本番/新規24h Soak/U3/U4正式採用は別承認。
 
 ## 9. 再現/証跡
