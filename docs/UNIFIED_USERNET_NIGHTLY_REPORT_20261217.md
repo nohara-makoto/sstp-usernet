@@ -1,0 +1,73 @@
+# U-NET 夜間開発レポート（2026-12-17）
+
+- 対象: `feature/unified-usernet`（製品 worktree `/tmp/opencode/unified`）
+- 最終コードコミット: `99c9606`（P3 live IPAM integration）。docs のみ `4e76e4b` / `856019b`。
+- 研究ブランチ: `research/unified-usernet-u3u4` @ `b1a1627`（U3/U4 計画/ハーネス、TUN mechanics smoke）。
+- 状態: 夜間継続開発中。master 統合/正式タグ/GitHub Release/本番配備/新規24h Soak は未実施（別承認）。
+- 本レポートは実測と NOT RUN/BLOCKED を分離して記録する。モック/計画/ハーネスの成功を実機 PASS にしない。
+
+## 1. 旧24h Soak（INTERRUPTED）
+
+- 旧Soakは 2026-12-16 19:25:58 開始、最終 02:57:34、`real_elapsed=27096s/86400s`（31.4%）。**24h完走ではない。試験失敗でもない（計画外停止）。**
+- SUMMARY: `wstp_ok=172960 sstp_ok=17295 fail=1`。直近健全サイクルは `fail=0`。最終 fail は周期 `timeout 120 cargo test --test pap_auth pap_external_env` の強制終了/FAILED（UnexpectedEof）由来。`server_exit_rc=0`、ports free、RSS 7492–12416 kB。
+- binary SHA256 `af7083ba4ea9f85643683cf49bd2f4a66963a8bad228845156bb72a63c42618c`、console.log SHA256 `e9a92fd4ddfd3f157b21c91670b07b2c9eb2f99c08e7b77de2360cab6100a41d`。
+- 証跡: `/home/makoto/sstp-soak-results/integrated-20261216192558/`（console/evidence/serve/http/client.log、INTERRUPTED記録）と `/home/makoto/sstp-soak24` worktree `07bfb0d`。自動収集 `aut_27f2b1849001DabQ9BbXCruvL9` は paused（false final 防止）。旧Soakの再開は不要。総合耐久試験は統合開発後に別途実施。
+- 詳細: `docs/UNIFIED_USERNET_SOAK_INTERRUPTED_20261217.md`、results 側 `INTERRUPTED_20261217.md`。
+
+## 2. P3 共有IPAMとライブSSTP統合（完了/検証）
+
+- `src/ipam.rs`（新規）: 固定/動的、server/broker/extra 予約、per-user 1 セッション、世代、解放/再利用、pool/max_sessions 上限、`deliver_if_current`、snapshot。9 unit tests。
+- `src/session.rs`: `IpAllocator` は共有 `Ipam` を保持。`SessionRegistry::reserve` は固定/動的を `Ipam` で実行し、`Reservation` に `generation` を保持。`deliver_if_current` を公開。`IpAllocator::allocate_dynamic` は廃止し、固定/動的は `Ipam` 経由。session tests 13/13（固定/動的、世代/旧フロー拒否、固定予約、8-way 競合、同一ユーザー競合含む）。
+- `src/serve.rs`: `IpAllocator` → `SessionRegistry` の順で生成し、ppp/connection/handle/supervisor から allocator 引数を削除。ライブSSTPは互換（同じ first-free/dynamic、固定予約、per-user 1）。IP再利用で世代が増え、旧フローは `deliver_if_current` で拒否。ライブrouterは従来どおり session id 基準。
+- commit: `c989b1f`（IPAM）、`6c059fd`（起動時IPAM検証/test）、`99c9606`（ライブ統合）。docs `4e76e4b`/`856019b`。
+- 検証: IPAM 9/9、session 13/13、lib 200/0/2 ignored、session_teardown 10/10、serve_handshake 3/3、router_integration 1/1、tcp_flow_limit 2/2、udp_flow_limit 5/5、tcp_close 5/5、teardown_cancel 2/2、mru_mtu 6/6、mru_session 1/1、keepalive 9/9、ratelimit 10/10、gateway_relay 9/9、usernet_integration 4/4、phase0/1/2、ppp_neg 5/5、tls_generation 8/8。fmt/check/clippy `--locked --all-targets -- -D warnings` clean。
+- ライブrouterのIP再利用は session id 登録解除で旧フローを拒否。`deliver_if_current` は将来の U3/U4 ingress/egress 用に公開（SSTPは従来 sid 基準）。
+- CI: `gh workflow run CI --ref feature/unified-usernet`（run `49900927378`, 99c9606）が in_progress。本レポート作成時点の結果は未確定。旧 run `49899066273`/`49892153278`/`49899213679` は重複/旧commitのため cancel。ローカル full workspace の再実行は以前 1800s tool timeout で SIGTERM（出力0バイト）であり、**NOT RUN/未完了**（FAILではない）。CI/分割実行で確認する。
+
+## 3. U1/U2（既存実装の維持）
+
+- U1: WSTP 共通 Gateway（TCP/UDP、deny/allow_public、DNS no-fallback、共通ACL、明示ポート）。`gateway_relay` 9/9、relay unit 9/9（InternalResolver 含む）、既存WSTP 7/7、SSTP gateway 4/4。
+- U2: `InternalResolver` フック（Some=内部/外部不使用、None=外部、Err=フォールバックなし）を WSTP TCP 経路に接続。unit 3/3。現状 None で従来動作。UDP 内部/VXLAN は U4 依存で未実装（ACL で fail closed）。root への実配線は内部スタック整備後。
+- 疑似成功なし。未解決のWAN直接TCPクラウド遮断、`sstpc` の `/dev/ppp` 依存、Windows標準SSTP実クライアント NOT RUN、K8s NOT RUN は保持。
+
+## 4. U3/U4 研究（正式採用は別レビュー）
+
+- 研究ブランチ `research/unified-usernet-u3u4` @ `b1a1627`: `docs/U3_U4_RESEARCH_20261217.md`（候補比較、ABC 6方向/ABCD 12方向、隔離/資源/記録、正式採用は別レビュー）と `harnesses/u3u4_matrix.py`（独立新規接続必須、既存応答を数えない、模擬/計画と実機PASSを分離）。
+- TUN mechanics smoke: `harnesses/u3_tun_smoke.py` を `unshare -Urn` 内で 3/3 PASS（TUN 作成 10.200.0.1/30、ユーザースペース bridge 経由で 10.200.0.2 へ UDP 1 往復）。TUN read/write と隔離 netns の routing は確認。**WSTP TUN クライアント/フロー変換/ABC 6方向の新規 TCP/UDP は未実装のため U3 の実機 PASS ではない（NOT RUN/BLOCKED）。** `ip`/`python3` は開発時ハーネス専用で、サーバーの実行依存ではない。
+- U4: VXLAN は製品では userspace（`src/vxlan.rs`）再利用前提、カーネル module/ホスト routing/FW/sysctl 変更はしない。対向/underlay/WSTP TUN 端末/戻り経路が無いため ABCD 12方向の24セルは NOT RUN/BLOCKED。ハーネス/試験仕様/再現手順の準備を継続。モックの成功だけを実機互換/正式採用にしない。
+- `/dev/net/tun` 0666＋`unshare -Urn`（uid 0/フルcaps/TUNアクセス）でU3のTUN層は隔離実行可能。`vxlan` kernel module は未ロードだが製品VXLANはuserspace。
+
+## 5. U5 回帰/品質（実施分）
+
+- 上記の targeted 回帰（lib 200/0/2 ignored、session/teardown/serve/router/flow limit/MRU/keepalive/ratelimit/gateway/usernet/phase0-2/ppp_neg/tls_generation）は PASS。
+- 全自動試験の完全な local 再実行は NOT RUN（tool timeout）。CI run 49900927378 が full workspace（host/musl/fault-injection/release）を検証中。
+- 静的リンク/musl release のCI検証、Windows標準SSTP実機、Kubernetes/scratch rootless 全Capability剥奪、依存監査/SBOM は未完了/NOT RUN。Windows実機は自動試験と区別して記録する。疑似成功・検証無効化での合格はしない。
+
+## 6. 容量/ビルド領域
+
+- 2026-12-17 時点で `/home` 25G使用/255G空き（9%）、`/` 18G/78G空き（19%）、`/tmp` 28M/3.9G（1%）。警告/停止閾値（/home<50G警告/<30G新規ビルド停止、/<15G/<10G、/tmp≥70%/≥85%）に非該当。
+- ビルドは `/tmp/opencode/unified` で `TMPDIR=/home/makoto/build/tmp`、`CARGO_TARGET_DIR=/home/makoto/build/sstp-usernet/target`、`CARGO_INCREMENTAL=0`、dev/test `debug=0`、`CARGO_BUILD_JOBS=2`。正式/Soak/独立は専用target、正式条件は不変。SSTP/WSTP成果物は50GB以内目標。`/home/makoto/build/cleanup-20261217.txt` に整理記録。`/var/tmp` container storage と podman PID 10513 は未確認/保持。
+
+## 7. 未解決/BLOCKED/NOT RUN（重要）
+
+- U3: WSTP TUN クライアント/フロー変換、ABC 6方向の新規 TCP/UDP、受動着信/能動発信の分離、IP再利用/旧世代混入なしの対向試験。TUN mechanics smoke は harness のみ。
+- U4: VXLAN 対向/underlay/WSTP TUN 端末/戻り経路、ABCD 12方向の24セル。userspace VXLAN 再利用の設計/ハーネスは準備。
+- U2: UDP 内部/VXLAN 実配線（U4 依存）、root への `InternalResolver` 実配線（内部スタック整備後）。TCP フックの unit は PASS。
+- 実機/環境: Windows標準SSTPクライアント（MS-CHAPv2/Crypto Binding/IPCP/内部・外部通信/ping/再接続）、Kubernetes/scratch rootless 全Capability剥奪、実WAN直接TCP（クラウド遮断）、`sstpc` の `/dev/ppp` 依存、SNIプロキシ実機、証明書ホットリロードのT27-T31は CI/別環境/実機で未完了。
+- full workspace の local 再実行は NOT RUN（tool timeout）。CI run 49900927378 の結果待ち。FAILと誤記しない。
+- 旧Soakは INTERRUPTED（24h完走/試験失敗ではない）。再開不要。
+
+## 8. 次のアクション（承認範囲内）
+
+1. CI run 49900927378 の結果確認（PASS/FAIL/ジョブ別）と、失敗があれば原因修正/再実行。full workspace の local 分割実行も必要なら実施。
+2. P3 のライブ統合の追加回帰（SSTPハンドシェイク/再接続/IP再利用/固定IP/上限）と、必要なら router への generation 導入方針の設計（既存 sid 基準を壊さない）。
+3. U3: WSTP TUN クライアント/フロー変換の設計・単体/隔離ハーネス、ABC 6方向の実対向/模擬の区別。U4: 対向/underlay 可用性確認と ABCD 24セルのハーネス/NOT RUN 記録。
+4. U5: CI/品質（musl static、Windows/依存/ライセンス/SBOM、scratch/rootless/K8s）の実行/記録、Issue #9 更新、夜間最終レポート確定。
+5. 各段階終了時に容量監視と Soak/正式条件への影響なしを確認。master 統合/タグ/Release/本番/新規24h Soak/U3/U4正式採用は別承認。
+
+## 9. 再現/証跡
+
+- コード: `/tmp/opencode/unified`（`feature/unified-usernet`、`99c9606` + docs commits）。研究: `/tmp/opencode/research-u3u4`（`@ b1a1627`）。
+- 主要コマンド: `cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked --workspace --lib`、`cargo test --locked --test <name>`、`unshare -Urn -- python3 harnesses/u3_tun_smoke.py`、`gh workflow run CI --ref feature/unified-usernet` / `gh run view 49900927378`。
+- CI: run `49900927378`（in_progress at report time）。旧 run は cancel。証跡/ログは results dir と CI run に保存。
+- 秘密（パスワード/NTハッシュ/秘密鍵/ペイロード）は本レポート/ログに出さない。
