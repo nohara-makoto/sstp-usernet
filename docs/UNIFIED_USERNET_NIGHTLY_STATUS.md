@@ -81,3 +81,8 @@
 - U1: full workspace 10 ok/0 fail（抽出前）。抽出後は root policy tests 2/2、SSTP gateway tests 4/4、WSTP gateway 6/6、relay unit 9/9（InternalResolver 3件を含む）、既存WSTP 7/7。fmt/check/clippy clean。commits `d3ae288`（U1）、`2aa9764`（U2 interface）。push後CIが全体を再実行。
 - U2: `InternalResolver` hook（Some/None/Err）をWSTP TCP経路に接続。Noneは従来動作。unit 3/3で Some=内部使用/外部不使用、None=外部へフォールスルー、Err=外部フォールバックなしの拒否を確認。UDP内部/VXLANは未実装（U4依存、ACLでfail closed）。rootへのresolver配線は内部TCP/VXLANスタック整備後の次の工程。疑似成功なし。
 - 次: P3 共有IP管理（固定/動的、Gateway/broker予約、所有権/世代/解放/再利用/競合/上限、SSTP互換）を実装/単体試験。U3/U4は研究/隔離PoC/ハーネスへ。
+
+### 6.3 P3 shared IPAM（2026-12-17）
+
+- `src/ipam.rs` + `pub mod ipam`: fixed/dynamic allocation、server/broker/extra予約、per-user single session、generation、release/reuse、pool/max_sessions上限、`deliver_if_current`、snapshot。9 unit tests pass（fixed/dynamic、duplicate、reuse/old-generation rejection、reserved server/broker、pool exhaustion、max_sessions、invalid configs、8-way concurrency + same-user race）。SSTPデータパスは未変更（SessionRegistry/IpAllocator）。ライブregistry/routerへの統合は次の工程。commit `c989b1f`。
+- 次: P3 integration/validation（SSTP互換維持）、U3/U4 research branch/harnesses。
