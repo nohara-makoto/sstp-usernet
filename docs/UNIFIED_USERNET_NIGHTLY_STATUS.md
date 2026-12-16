@@ -74,4 +74,10 @@
 - `wstp/src/relay.rs`: `EgressPolicy` に `deny_cidrs`/`allow_public` を追加（deny 優先、allow_public 独立）。`GatewayConfig`（server_ip/ports/enabled）、gateway ACL（明示許可＋127.0.0.1 の明示 deny 優先）、DNS plan（gateway 優先、gateway deny 時は外部へフォールバックしない）、TCP/UDP の 127.0.0.1:<port> ローカル中継、UDP 応答を元の gateway IP/port でフレーム化。
 - `src/serve.rs` `build_wstp_config`: 共通 `[egress]` の allow/deny/public と `[wstp] allow_cidrs` の和集合を base policy に、gateway は `cfg.server_ip` + 共有 gateway port リスト。per-user `allow_cidrs` はセッションごとに union（既存）。
 - 試験: `wstp/tests/gateway_relay.rs` 6/6（TCP/UDP 許可、拒否ポート、ACL 拒否時のローカル/外部フォールバック禁止）、relay unit 6/6（deny 優先、allow_public OFF、gateway ポート/明示許可、loopback deny、DNS ローカル優先、DNS deny 非フォールバック）、既存 WSTP relay 7/7（socks5 3、udp_engineio 2、udp_relay 2）。
-- `cargo test --locked --workspace` は本追記時点でバックグラウンド実行中。clippy `--locked --all-targets -- -D warnings` と commit/push は結果後に実施。正式ビルド条件は不変、通常開発の build area/flags を使用。
+- 検証: full workspace 10 ok/0 fail（policy-builder抽出前）。抽出後は root policy tests 2/2、SSTP gateway 4/4、WSTP gateway 6/6、relay unit 9/9（InternalResolver 3件含む）、既存WSTP 7/7。fmt/check/clippy `--locked --all-targets -- -D warnings` clean。U1 `d3ae288`、U2 interface `2aa9764` でcommit/push。push後CIが全体を再実行。正式ビルド条件は不変、通常開発の build area/flags を使用。
+
+### 6.2 U1 verification/U2 interface（2026-12-17）
+
+- U1: full workspace 10 ok/0 fail（抽出前）。抽出後は root policy tests 2/2、SSTP gateway tests 4/4、WSTP gateway 6/6、relay unit 9/9（InternalResolver 3件を含む）、既存WSTP 7/7。fmt/check/clippy clean。commits `d3ae288`（U1）、`2aa9764`（U2 interface）。push後CIが全体を再実行。
+- U2: `InternalResolver` hook（Some/None/Err）をWSTP TCP経路に接続。Noneは従来動作。unit 3/3で Some=内部使用/外部不使用、None=外部へフォールスルー、Err=外部フォールバックなしの拒否を確認。UDP内部/VXLANは未実装（U4依存、ACLでfail closed）。rootへのresolver配線は内部TCP/VXLANスタック整備後の次の工程。疑似成功なし。
+- 次: P3 共有IP管理（固定/動的、Gateway/broker予約、所有権/世代/解放/再利用/競合/上限、SSTP互換）を実装/単体試験。U3/U4は研究/隔離PoC/ハーネスへ。
