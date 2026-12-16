@@ -32,6 +32,10 @@ Linuxネイティブ、Docker、rootless Podman、Kubernetesなどの異なる�
 
 詳細、対象外、Upstream Firstおよび受け入れ条件は [WSTP追加機能仕様書](docs/EXPERIMENTAL_WSTP_SPEC.md) Draft 0.6以降に従う。本節は従来のSSTP初期仕様を置き換えるものではなく、WSTPに限った承認済みの追加方針である。承認と実装・検証済み状態を区別する。
 
+### 0.2 第2次開発の承認 (2026-12-17)
+
+責任者は第2次開発を承認: U1レビュー指摘修正、U2残作業の設計/実装/統合試験、共通IPAM追加回帰、U3 Linux TUN隔離PoC実装/API評価、U4試験準備、U5品質/依存監査/文書。研究ブランチ内の試作は承認済み、製品プロトコルの正式採用はPoCレビュー後。R1（WSTP共有ACL×WSTP ACLの積集合/per-user制限）とR2-R5（resolver context/generic stream/timeout-cancel）を実装し、R6 UDP内部はU4依存でBLOCKED。master/タグ/Release/本番/新規24h Soak/U3-U4正式採用は別承認。詳細/状態は `docs/UNIFIED_USERNET_REVIEW_PHASE2.md` と夜間status。
+
 ## 1. 価値判断の優先順位
 
 設計上の選択肢が競合する場合、次の順序を原則とする。

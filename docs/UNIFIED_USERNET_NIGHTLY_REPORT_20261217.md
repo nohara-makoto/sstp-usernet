@@ -78,4 +78,10 @@
 - ブロック/NOT RUN: U3/U4 実対向/端末/underlay が無いため ABC/ABCD の実機PASSなし。full local 再実行は tool timeout で NOT RUN（CI full PASS）。旧Soakは INTERRUPTED（再開不要）。
 - 引継ぎ: master/タグ/Release/本番/新規24h Soak/U3-U4正式採用は別承認。Issue #9 と status/report に記録。秘密は記載しない。
 
+## 11. 第2次開発 (2026-12-17) 開始/R1-R2R5
+
+- 承認: 第2次開発指示（R1, R2-R6, U2残, IPAM, U3 PoC, ABC, U4/U5, disk, autonomy, exit）。研究試作承認、正式採用はPoCレビュー後。master/tag/Release/prod/new Soak/U3-U4正式採用は別承認。
+- R1 `b22583d`: base common∩WSTP（空=制限なし、deny優先、allow_public AND）、per-user non-empty は base へ制限（拡張なし）、空=制限なし。root policy 5/5、relay 12/12、gateway_relay 7/7（TCP/UDP積集合統合）、root lib 203/0/2、clippy clean。CI 49922758212 (d475488) queued/in_progress（49920927457はsuperseded/cancel）。
+- R2-R5 `d475488`: ResolverContext/RelayStream/BoxedStream/trait/connect fail-closed、server が principal/session/authz generation/deadline/cancel を渡し term でcancel。relay 12/12（generic duplex/context/None/Err/cancel-deadline）、gateway 7/7、root 203/0/2、check/clippy clean。R6 UDP内部は U4依存 BLOCKED/NOT RUN、外部UDP/回帰維持。
+- 詳細: `docs/UNIFIED_USERNET_REVIEW_PHASE2.md`。次: U2残/IPAM追加回帰/U3隔離PoC実装/U4準備/U5、最終Phase2報告。旧Soak INTERRUPTED（再開不要）。
 - 秘密（パスワード/NTハッシュ/秘密鍵/ペイロード）は本レポート/ログに出さない。

@@ -1223,6 +1223,13 @@ Soak run2の対象バイナリ・ユニット・証跡・既存worktreeを変更
 - 保持: ソース、Git管理情報、Cargo.lock、releaseバイナリ、試験証跡、旧Soak関連一式、Cargoキャッシュ、Rustup、メール関連データ、他プロジェクトの成果物、用途不明のファイル。
 - 2026-12-17の旧24時間Soakは責任者によるディスク枯渇対応の計画外停止であり、`INTERRUPTED`として扱う（27096/86400s、fail=1は中断時の最終サイクル）。24時間完走として扱わず、他試験と合算しない。自動収集 `aut_27f2b1849001DabQ9BbXCruvL9` は誤ったfinal collection防止のためpaused。詳細は `docs/UNIFIED_USERNET_SOAK_INTERRUPTED_20261217.md` とSoak結果ディレクトリの記録を参照。次回の総合耐久試験は統合開発後に実施する。
 
+## 18. 第2次開発 (2026-12-17) — R1/R2-R5
+
+- 承認: 第2次開発指示（R1, R2-R6, U2残, IPAM, U3 PoC, ABC, U4/U5, disk, autonomy, exit）。研究ブランチ試作承認、製品正式採用はPoCレビュー後。master/tag/Release/prod/new Soak/U3-U4正式採用は別承認。旧Soak INTERRUPTED/再開なし。
+- 完了: R1 `b22583d`（base common∩WSTP、per-user restriction/空=制限なし、deny優先/allow_public AND、TCP/UDP統合試験）、R2-R5 `d475488`（ResolverContext/RelayStream/BoxedStream/fail-closed/server cancel wiring; wstp relay 12/12, gateway 7/7, root lib 203/0/2, clippy/check clean）。R6 UDP内部は U4依存 BLOCKED/NOT RUN。Review doc `docs/UNIFIED_USERNET_REVIEW_PHASE2.md`。
+- 次: U2残（U3/U4非依存を先行、依存のみBLOCKED）、IPAM追加回帰（SSTP互換、IPAM成立とWSTP IP割当は別）、U3隔離PoC実装（research、TUN smoke維持、dummy/隔離、自作TCP-IP/暗号/fork/ホスト設定変更/製品正式統合は禁止）、U4準備/U5品質、最終Phase2報告。
+- 制約: 既存認証/認可/SessionGate/資源制限/外部relay/SSTP回帰を維持。循環依存なし、サーバーTUN/raw/特権なし。疑似成功/検証無効化/未実施PASSを禁止。容量は §17、Soak/正式条件は不変。
+
 ---
 
 **機能は最小限。安全性は妥協しない。特殊な実行環境への依存をなくす。既存ライブラリは無改変で使い、自分たちが保守するコードを少なくする。**

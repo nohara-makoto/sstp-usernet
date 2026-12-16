@@ -60,3 +60,11 @@
 - 本表は設計レビュー/計画の対応表であり、実装完了/合格の主張ではない。状態は U0/レビュー/試験で更新する。Draft 1.0 はブランチに無く、`UNIFIED_USERNET_PLAN.md` Appendix A と本表で自己完結化している（R-06〜R-08 は正本の§4の記述に対応）。
 - U0 実行結果（2026-12-17）: PoC-1 受動 accept **PASS**、PoC-2 能動外向き **PASS**/受動着信 **NOT_RUN/BLOCKED**、PoC-3 **BLOCKED/NOT RUN**、PoC-4 共通 IP 論理 **PASS 14/14**、PoC-5 **BLOCKED/NOT RUN**。`docs/u0/U0_REPORT.md` と `docs/u0/evidence/` を参照。
 - 凍結 Soak（07bfb0d/af7083ba/Cargo.lock/実行/証跡）は不変。24h Soak は実行中で、本計画の候補/証跡と別。master 統合/タグ/正式リリース/本番配備は別承認。
+
+## 6. 2026-12-17 Phase 2 更新
+
+- R-07: R1 fixed (`b22583d` / R2-R5 `d475488`). base = common explicit allow ∩ WSTP allow（空=明示制限なし、deny union/優先、allow_public AND）; per-user non-empty は base 明示allowと積集合（拡張なし）、空=制限なし。root policy 5/5、relay 12/12、gateway_relay 7/7（TCP/UDP統合）、root lib 203/0/2、clippy/check clean。per-user non-empty は union/追加から制限へ変更（documented migration）。CI 49922758212 (d475488) in_progress、49920927457 は superseded/cancel。
+- R-09/R-02/R-04: U3 PoC実装承認。研究/API/TUN smoke/matrixは維持、製品正式採用はPoCレビュー後。R2-R5 interface 実装（context/generic stream/timeout-cancel/server wiring）、R6 UDP内部は U4依存 BLOCKED/NOT RUN。WSTP TUN端末へのIP割当はU3依存（IPAM成立とは別）。
+- R-05/R-11: SSTP live IPAM integration (`99c9606`)。WSTP IP割当はU3依存。VXLAN核は既存/試験済み、ABCD/対向/underlay/戻りは NOT RUN/BLOCKED。
+- R-12: ABC/ABCD matrix/harness/evidence checker は整備、実機PASSは未取得（既存応答/モック/ selftest を実通信PASSにしない）。U5: cargo audit exit 0、dependency tree/metadata SBOM（hashes/tooling pending）、CI 49900927378 success (99c9606)、d475488 CI 49922758212 確認中。
+- 正式採用/ master/merge/tag/Release/本番/新規24h Soak は別承認。
