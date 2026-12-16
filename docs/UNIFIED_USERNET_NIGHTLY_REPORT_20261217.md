@@ -32,7 +32,7 @@
 
 ## 4. U3/U4 研究（正式採用は別レビュー）
 
-- 研究ブランチ `research/unified-usernet-u3u4` @ `b1a1627`: `docs/U3_U4_RESEARCH_20261217.md`（候補比較、ABC 6方向/ABCD 12方向、隔離/資源/記録、正式採用は別レビュー）と `harnesses/u3u4_matrix.py`（独立新規接続必須、既存応答を数えない、模擬/計画と実機PASSを分離）。
+- 研究ブランチ `research/unified-usernet-u3u4` @ `bc93165`: `docs/U3_U4_RESEARCH_20261217.md`（候補比較、ABC 6方向/ABCD 12方向、隔離/資源/記録、正式採用は別レビュー）、`docs/U3_WSTP_TUN_INTERFACE_DESIGN_20261217.md`（設計/インターフェースのみ）、`harnesses/u3u4_matrix.py`（独立新規接続必須、既存応答を数えない、模擬/計画と実機PASSを分離、phase ごとの全セル/重複/実機モードを要求、`--selftest` 5/5）、`harnesses/u3_tun_smoke.py`（TUN mechanics smoke 3/3）。
 - TUN mechanics smoke: `harnesses/u3_tun_smoke.py` を `unshare -Urn` 内で 3/3 PASS（TUN 作成 10.200.0.1/30、ユーザースペース bridge 経由で 10.200.0.2 へ UDP 1 往復）。TUN read/write と隔離 netns の routing は確認。**WSTP TUN クライアント/フロー変換/ABC 6方向の新規 TCP/UDP は未実装のため U3 の実機 PASS ではない（NOT RUN/BLOCKED）。** `ip`/`python3` は開発時ハーネス専用で、サーバーの実行依存ではない。
 - U4: VXLAN は製品では userspace（`src/vxlan.rs`）再利用前提、カーネル module/ホスト routing/FW/sysctl 変更はしない。対向/underlay/WSTP TUN 端末/戻り経路が無いため ABCD 12方向の24セルは NOT RUN/BLOCKED。ハーネス/試験仕様/再現手順の準備を継続。モックの成功だけを実機互換/正式採用にしない。
 - `/dev/net/tun` 0666＋`unshare -Urn`（uid 0/フルcaps/TUNアクセス）でU3のTUN層は隔離実行可能。`vxlan` kernel module は未ロードだが製品VXLANはuserspace。
