@@ -214,11 +214,10 @@ Branch `research/tun-udp` at `a2d899b`, doc
 - feature-check `49788144588` at `390bdb3`: **ALL 5 jobs PASS**
   (feature-enabled 240 s soak, fmt/clippy/unit+pap+saslauthd, short
   soak, real kernel VXLAN VTEP interop, real saslauthd interop).
-- main CI `49788140152` at `390bdb3`: in progress at the time of
-  writing. fault-injection, rustfmt, release musl static build/verify,
-  clippy (default + fault-injection), and non-privileged scratch
-  container are PASS; the host/gnu and musl full regression jobs were
-  still running. Earlier main CI `49523556968` at `75e5cbc` was all 7
-  PASS. The final result is recorded when the run completes. The code
- /binary changes since 75e5cbc are the gated client-only bin/feature
-  and docs; the integrated binary remains `af7083ba…`.
+- main CI `49788140152` at `390bdb3`: **ALL 7 JOBS PASS**
+  (fault-injection, rustfmt, release musl static build/verify,
+  tests host/gnu, tests musl, clippy default+fault-injection,
+  non-privileged scratch container). Earlier main CI
+  `49523556968` at `75e5cbc` was all 7 PASS. The code/binary changes
+  since 75e5cbc are the gated client-only bin/feature and docs; the
+  integrated binary remains `af7083ba…`.

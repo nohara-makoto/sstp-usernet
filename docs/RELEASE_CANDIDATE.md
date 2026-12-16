@@ -58,6 +58,7 @@ WSTP sidecar deployment shapes.
 
 ## 2026-12-16 updates
 
+- CI at `390bdb3`: main `49788140152` 7/7 PASS; feature-check `49788144588` 5/5 PASS.
 - Windows transport matrix PASS: run `49785775997` (duplicate
   `49785775591` also success) at `5ae5120`, both jobs success,
   `TRANSPORT_MATRIX_FAIL=0`; covers ws/wss/polling/HTTPS polling/HTTP
