@@ -477,7 +477,11 @@ mod tests {
         // a fixed address equal to reserved_extra is rejected at construction
         let mut c2 = cfg("10.100.0.100", "10.100.0.199", 16);
         c2.reserved_extra = vec!["10.100.0.150".parse().unwrap()];
-        assert!(Ipam::new(c2, &[("carol".to_string(), "10.100.0.150".parse().unwrap())]).is_err());
+        assert!(Ipam::new(
+            c2,
+            &[("carol".to_string(), "10.100.0.150".parse().unwrap())]
+        )
+        .is_err());
     }
 
     #[test]
