@@ -76,17 +76,58 @@ fetch_fail() {
 cd "${GITHUB_WORKSPACE:-$PWD}"
 
 # Test assets: CA, server cert, users file, HTTP/UDP echo servers.
+# Use explicit config files: the Windows openssl build mangles a leading
+# slash in -subj (it prepends the Git install path), which breaks the
+# common one-line subject form.
 command -v openssl >/dev/null 2>&1 || { echo "OPENSSL_NOT_FOUND"; exit 1; }
+
+cat > ca.cnf <<'EOF'
+[req]
+distinguished_name = dn
+x509_extensions = v3_ca
+prompt = no
+[dn]
+CN = WSTP Matrix CA
+[v3_ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+EOF
+
+cat > server.cnf <<'EOF'
+[req]
+distinguished_name = dn
+prompt = no
+[dn]
+CN = localhost
+[v3_server]
+basicConstraints = CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:localhost,IP:127.0.0.1
+EOF
+
+cat > ca2.cnf <<'EOF'
+[req]
+distinguished_name = dn
+x509_extensions = v3_ca
+prompt = no
+[dn]
+CN = WSTP Wrong CA
+[v3_ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+EOF
+
 openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem \
-    -days 2 -subj "/CN=WSTP Matrix CA" || { echo "CERT_GEN_FAILED ca"; exit 1; }
+    -days 2 -config ca.cnf || { echo "CERT_GEN_FAILED ca"; exit 1; }
 openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr \
-    -subj "/CN=localhost" || { echo "CERT_GEN_FAILED server csr"; exit 1; }
-printf "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n" > san.cnf || { echo "CERT_GEN_FAILED san"; exit 1; }
+    -config server.cnf || { echo "CERT_GEN_FAILED server csr"; exit 1; }
 openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key \
-    -CAcreateserial -out server.pem -days 2 -extfile san.cnf || { echo "CERT_GEN_FAILED server cert"; exit 1; }
+    -CAcreateserial -out server.pem -days 2 \
+    -extfile server.cnf -extensions v3_server || { echo "CERT_GEN_FAILED server cert"; exit 1; }
 openssl req -x509 -newkey rsa:2048 -nodes -keyout ca2.key -out ca2.pem \
-    -days 2 -subj "/CN=WSTP Wrong CA" || { echo "CERT_GEN_FAILED ca2"; exit 1; }
-for f in ca.pem server.key server.pem san.cnf; do
+    -days 2 -config ca2.cnf || { echo "CERT_GEN_FAILED ca2"; exit 1; }
+for f in ca.pem server.key server.pem ca2.pem ca.cnf server.cnf ca2.cnf; do
     [ -s "$f" ] || { echo "MISSING_ASSET $f"; exit 1; }
 done
 
