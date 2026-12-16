@@ -128,6 +128,7 @@ gh workflow run windows-client.yml --ref integration/sstp-wstp
 
 ## 2026-12-16 update (current status; supersedes the 2026-12-15 header for status)
 
+- CI at `390bdb3`: feature-check `49788144588` ALL 5 JOBS PASS; main CI `49788140152` in progress (5/7 jobs success; host/gnu + musl full regression running). Earlier main CI `49523556968` at `75e5cbc` was all 7 PASS.
 - Integration HEAD `5ae5120` (Windows cert preflight/config fix);
   master origin `6e07ba2` (local `27817e0` has separate docs commits;
   do not merge/rewrite without approval); feature `ace9889`;
