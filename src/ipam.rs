@@ -463,7 +463,7 @@ mod tests {
 
     #[test]
     fn reserved_extra_excludes_dynamic_and_rejects_fixed_collision() {
-        let mut c = cfg("10.100.0.100", "10.100.0.199", 16, &[]);
+        let mut c = cfg("10.100.0.100", "10.100.0.199", 16);
         c.reserved_extra = vec!["10.100.0.150".parse().unwrap()];
         let ipam = Ipam::new(c, &[]).unwrap();
         // reserved_extra is reserved: dynamic preferred on it is rejected
@@ -475,7 +475,7 @@ mod tests {
         let d = ipam.allocate("bob", None, false).unwrap();
         assert_ne!(d.ip, "10.100.0.150".parse::<Ipv4Addr>().unwrap());
         // a fixed address equal to reserved_extra is rejected at construction
-        let mut c2 = cfg("10.100.0.100", "10.100.0.199", 16, &[]);
+        let mut c2 = cfg("10.100.0.100", "10.100.0.199", 16);
         c2.reserved_extra = vec!["10.100.0.150".parse().unwrap()];
         assert!(Ipam::new(c2, &[("carol".to_string(), "10.100.0.150".parse().unwrap())]).is_err());
     }
