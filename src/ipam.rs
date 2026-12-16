@@ -462,6 +462,25 @@ mod tests {
     }
 
     #[test]
+    fn reserved_extra_excludes_dynamic_and_rejects_fixed_collision() {
+        let mut c = cfg("10.100.0.100", "10.100.0.199", 16, &[]);
+        c.reserved_extra = vec!["10.100.0.150".parse().unwrap()];
+        let ipam = Ipam::new(c, &[]).unwrap();
+        // reserved_extra is reserved: dynamic preferred on it is rejected
+        assert!(matches!(
+            ipam.allocate("alice", Some("10.100.0.150".parse().unwrap()), false),
+            Err(IpamError::IpReserved)
+        ));
+        // a normal dynamic allocation is not the reserved extra
+        let d = ipam.allocate("bob", None, false).unwrap();
+        assert_ne!(d.ip, "10.100.0.150".parse::<Ipv4Addr>().unwrap());
+        // a fixed address equal to reserved_extra is rejected at construction
+        let mut c2 = cfg("10.100.0.100", "10.100.0.199", 16, &[]);
+        c2.reserved_extra = vec!["10.100.0.150".parse().unwrap()];
+        assert!(Ipam::new(c2, &[("carol".to_string(), "10.100.0.150".parse().unwrap())]).is_err());
+    }
+
+    #[test]
     fn invalid_configs_rejected() {
         let bad_pool = cfg("10.100.0.200", "10.100.0.100", 8);
         assert!(Ipam::new(bad_pool, &[]).is_err());
