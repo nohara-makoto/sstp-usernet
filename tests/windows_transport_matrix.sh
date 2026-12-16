@@ -76,15 +76,19 @@ fetch_fail() {
 cd "${GITHUB_WORKSPACE:-$PWD}"
 
 # Test assets: CA, server cert, users file, HTTP/UDP echo servers.
+command -v openssl >/dev/null 2>&1 || { echo "OPENSSL_NOT_FOUND"; exit 1; }
 openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem \
-    -days 2 -subj "/CN=WSTP Matrix CA" >/dev/null 2>&1
+    -days 2 -subj "/CN=WSTP Matrix CA" || { echo "CERT_GEN_FAILED ca"; exit 1; }
 openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr \
-    -subj "/CN=localhost" >/dev/null 2>&1
-printf "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n" > san.cnf
+    -subj "/CN=localhost" || { echo "CERT_GEN_FAILED server csr"; exit 1; }
+printf "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n" > san.cnf || { echo "CERT_GEN_FAILED san"; exit 1; }
 openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key \
-    -CAcreateserial -out server.pem -days 2 -extfile san.cnf >/dev/null 2>&1
+    -CAcreateserial -out server.pem -days 2 -extfile san.cnf || { echo "CERT_GEN_FAILED server cert"; exit 1; }
 openssl req -x509 -newkey rsa:2048 -nodes -keyout ca2.key -out ca2.pem \
-    -days 2 -subj "/CN=WSTP Wrong CA" >/dev/null 2>&1
+    -days 2 -subj "/CN=WSTP Wrong CA" || { echo "CERT_GEN_FAILED ca2"; exit 1; }
+for f in ca.pem server.key server.pem san.cnf; do
+    [ -s "$f" ] || { echo "MISSING_ASSET $f"; exit 1; }
+done
 
 "$CLIENT" genkey --out alice >/dev/null
 "$CLIENT" genkey --out server >/dev/null
