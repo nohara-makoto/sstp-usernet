@@ -5,6 +5,32 @@
 # post-negative server health plus process/port cleanup.
 set -u
 
+IS_WINDOWS=0
+if uname -s 2>/dev/null | grep -qiE 'MINGW|MSYS|CYGWIN'; then IS_WINDOWS=1; fi
+
+PRIVLOG=privilege.log
+{
+    echo "date=$(date -Is)"
+    echo "whoami=$(whoami 2>&1)"
+    if [ "$IS_WINDOWS" = "1" ]; then
+        echo "groups:"; whoami /groups 2>&1 || true
+        if whoami /groups 2>/dev/null | grep -q 'S-1-16-12288'; then
+            echo "INTEGRITY=high"
+        fi
+        if net session >/dev/null 2>&1; then
+            echo "PRIVILEGE=admin"
+            echo "STANDARD_USER_EXECUTION=not-verified (runner has admin rights)"
+        else
+            echo "PRIVILEGE=standard-or-non-admin"
+            echo "STANDARD_USER_EXECUTION=verified-by-net-session-check"
+        fi
+    else
+        echo "PRIVILEGE=linux-unknown"
+        echo "STANDARD_USER_EXECUTION=not-applicable-on-linux"
+    fi
+} > "$PRIVLOG" 2>&1
+cat "$PRIVLOG"
+
 BIN_DIR="${BIN_DIR:-target/release}"
 SERVER="$BIN_DIR/wstp-e0.exe"
 CLIENT="$BIN_DIR/wstp-client.exe"
@@ -19,12 +45,49 @@ cleanup() {
 trap cleanup EXIT
 
 check_port_free() {
-    local p="$1"
-    if netstat -ano | grep -qE ":$p[[:space:]].*LISTENING"; then
+    local p="$1" out
+    local -a cmd
+    local pattern="LISTENING"
+    if [ "$IS_WINDOWS" = "1" ]; then
+        cmd=(netstat -ano)
+        pattern="LISTENING"
+    else
+        cmd=(ss -ltn)
+        pattern="LISTEN"
+    fi
+    if ! command -v "${cmd[0]}" >/dev/null 2>&1; then
+        echo "CHECK_COMMAND_FAILED ${cmd[0]}"
+        return 2
+    fi
+    if ! out="$("${cmd[@]}" 2>&1)"; then
+        echo "CHECK_COMMAND_FAILED ${cmd[0]}: $out"
+        return 2
+    fi
+    if printf '%s\n' "$out" | grep -qE ":$p[[:space:]].*$pattern"; then
         echo "PORT_STILL_LISTENING $p"
         return 1
     fi
     return 0
+}
+
+process_check() {
+    local image="$1" out
+    if [ "$IS_WINDOWS" -ne 1 ]; then
+        echo "PROCESS_CHECK_SKIPPED non-Windows ($image)"
+        return 1
+    fi
+    if ! command -v tasklist >/dev/null 2>&1; then
+        echo "PROCESS_CHECK_COMMAND_FAILED tasklist"
+        return 2
+    fi
+    if ! out="$(tasklist /FI "IMAGENAME eq $image" /NH 2>&1)"; then
+        echo "PROCESS_CHECK_COMMAND_FAILED tasklist $image: $out"
+        return 2
+    fi
+    if printf '%s\n' "$out" | grep -q "$image"; then
+        return 0
+    fi
+    return 1
 }
 
 wait_port() {
@@ -210,6 +273,7 @@ socks = ("127.0.0.1", int(sys.argv[1]))
 target = ("127.0.0.1", int(sys.argv[2]))
 payload = sys.argv[3].encode()
 c = socket.create_connection(socks, timeout=5)
+c.settimeout(5)
 c.sendall(b"\x05\x01\x00")
 ver, method = c.recv(2)
 assert (ver, method) == (5, 0), (ver, method)
@@ -219,9 +283,14 @@ assert resp[0] == 5 and resp[1] == 0, resp
 bnd_ip = socket.inet_ntoa(resp[4:8])
 bnd_port = struct.unpack("!H", resp[8:10])[0]
 u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+u.settimeout(5)
 hdr = b"\x00\x00\x00\x01" + socket.inet_aton(target[0]) + struct.pack("!H", target[1])
 u.sendto(hdr + payload, (bnd_ip, bnd_port))
-data, _ = u.recvfrom(2048)
+try:
+    data, _ = u.recvfrom(2048)
+except socket.timeout:
+    print("UDP_ASSOCIATE_TIMEOUT")
+    sys.exit(2)
 assert data[:3] == b"\x00\x00\x00", data[:3]
 assert data[3] == 1, data[3]
 got = data[10:]
@@ -276,14 +345,23 @@ cleanup
 PIDS=""
 sleep 1
 for p in 18181 18182 18190 18191 11101 11102 11103 11104 11105 11106 11107 11108 11109 11110; do
-    check_port_free "$p" || { echo "CLEANUP_FAIL port $p"; FAIL=1; }
+    check_port_free "$p"
+    rc=$?
+    if [ "$rc" -eq 2 ]; then
+        echo "CLEANUP_CHECK_COMMAND_FAILED port $p"; FAIL=1
+    elif [ "$rc" -ne 0 ]; then
+        echo "CLEANUP_FAIL port $p"; FAIL=1
+    fi
 done
-if tasklist /FI "IMAGENAME eq wstp-client.exe" 2>/dev/null | grep -q wstp-client; then
-    echo "CLEANUP_FAIL wstp-client process remains"; FAIL=1
-fi
-if tasklist /FI "IMAGENAME eq wstp-e0.exe" 2>/dev/null | grep -q wstp-e0; then
-    echo "CLEANUP_FAIL wstp-e0 process remains"; FAIL=1
-fi
+for image in wstp-client.exe wstp-e0.exe; do
+    process_check "$image"
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+        echo "CLEANUP_FAIL $image process remains"; FAIL=1
+    elif [ "$rc" -eq 2 ]; then
+        echo "CLEANUP_CHECK_COMMAND_FAILED process-check $image"; FAIL=1
+    fi
+done
 
 echo "TRANSPORT_MATRIX_FAIL=$FAIL"
 exit "$FAIL"

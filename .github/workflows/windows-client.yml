@@ -35,7 +35,7 @@ jobs:
           cat serve-reject.log
           test "$RC" -ne 0
           grep -q "client-only" serve-reject.log
-      - name: Key management smoke (native build, standard user)
+      - name: Key management smoke (native build; privilege recorded)
         shell: bash
         run: |
           BIN=./target/release/wstp-e0.exe
