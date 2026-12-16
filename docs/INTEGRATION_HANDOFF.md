@@ -125,3 +125,66 @@ gh workflow run ci.yml --ref integration/sstp-wstp
 gh workflow run feature-check.yml --ref integration/sstp-wstp
 gh workflow run windows-client.yml --ref integration/sstp-wstp
 ```
+
+## 2026-12-16 update (current status; supersedes the 2026-12-15 header for status)
+
+- Integration HEAD `5ae5120` (Windows cert preflight/config fix);
+  master origin `6e07ba2` (local `27817e0` has separate docs commits;
+  do not merge/rewrite without approval); feature `ace9889`;
+  experimental/wstp `50c676c`; research/usernet-perf `6c62f1e`;
+  research/tun-udp `a2d899b`.
+- Integrated musl `af7083ba…` is unchanged by the gated client-only
+  bin/feature (rebuilt/verified). Client-only Linux musl
+  `wstp-client` `8da1cb7c…`; Windows client artifact `87bbcb17…`
+  (run 49785775997). Standalone WSTP musl current `7616030d…` (TUN
+  UDP PoC); old remote-soak `e5f47081…` is a different binary. CI
+  integrated artifact `de4e36f7…` is a distinct build variant.
+- Windows transport matrix PASS: run `49785775997` (duplicate
+  `49785775591` also success) at `5ae5120`, both jobs success,
+  `TRANSPORT_MATRIX_FAIL=0`; covers ws/wss/polling/HTTPS polling/HTTP
+  CONNECT/UDP ASSOCIATE/negative inner/outer/default CA/after-negatives/
+  cleanup. Evidence:
+  `/home/makoto/sstp-evidence-archive/20261216-windows-matrix/`
+  (MANIFEST, win-run.log, logs, client exe). Earlier failures
+  (missing `server.pem`; Windows `-subj` mangling) were test-harness
+  issues fixed by `5ae5120`. This is not the Windows standard SSTP
+  real-client test.
+- Research TUN PoC musl/UDP PASS (`research/tun-udp` a2d899b,
+  `docs/tun-udp-verification.md`, `tests/tun-udp-poc.sh`):
+  `tun_poc` `0a8de67c…`, WSTP `wstp-e0` `7616030d…`; TCP+UDP content
+  match (`TUN_UDP_POC_OK`), server unprivileged/client NET_ADMIN only,
+  cleanup verified, licenses documented. Not in the integrated binary;
+  client-side research only.
+- Build reproducibility: local default/`--bin` builds at 75e5cbc with
+  the default CARGO_HOME = `af7083ba…`; CI artifact `de4e36f7…` is a
+  distinct environment build (path remap alone insufficient:
+  828ff59b/ef87402c). Do not transfer soak evidence between them.
+- expect() classification: operator-local CLI/config (fail-closed),
+  internal invariants, test-only; no network-reachable expect found in
+  the reviewed SSTP/PPP/IP paths; the Windows missing-cert panic was
+  operator-local and the test now preflights assets. Graceful errors
+  are a post-candidate polish. The only credential-like binary string
+  is the public RFC 2759 `clientPass` vector; no private-key blocks in
+  tracked files or the integrated binary.
+- Issues: #4 research PoC musl/TCP/UDP PASS (product TUN not included);
+  #5 24 h integrated soak RUNNING/partial with `af7083ba…`
+  (26109/2610 cycles, fail=0, RSS ~7992 kB, FD 11, threads 9 at
+  20:36 JST; started 19:25 JST, frozen worktree
+  `/home/makoto/sstp-soak24`), while real saslauthd/VXLAN
+  single-process 24 h is NOT RUN (short feature-check soaks PASS);
+  #6 4096 global cap real traffic NOT RUN (unit/expiry/per-session 128
+  PASS); #7 WARN teardown classification observed (ERROR=0) but not
+  fixed (post-candidate binary change); #8 Windows matrix PASS, Windows
+  SSTP real client still NOT RUN.
+- Super Crazy: banner/PAP tests pass; release rejects
+  `pap_debug_plaintext` without the debug feature (rc=1); normal mode
+  unaffected. Distribution: 189 tracked files, no private-key blocks,
+  no real NT hashes/user secrets; the public `clientPass` vector is the
+  only credential-like string; SBOM/audit valid; master worktree
+  untracked `deploy/stage/`/`.deb` are not part of the integration
+  release.
+- Merge candidate: two-step reviewable merge (feature `ace9889` →
+  master, then integration `5ae5120` → master), no squash; no master
+  merge/tag/release/deployment. TUN UDP is on `research/tun-udp`,
+  separate. The 24 h soak continues in the background; record it as
+  RUNNING/partial until completion.

@@ -55,3 +55,40 @@ podman run --rm -it --cap-drop=ALL --security-opt=no-new-privileges \
 See `docs/INTEGRATION_HANDOFF.md` for modes, evidence locations and
 resume commands, and `docs/maintenance-sidecar/README.md` for the
 WSTP sidecar deployment shapes.
+
+## 2026-12-16 updates
+
+- Windows transport matrix PASS: run `49785775997` (duplicate
+  `49785775591` also success) at `5ae5120`, both jobs success,
+  `TRANSPORT_MATRIX_FAIL=0`; covers ws/wss/polling/HTTPS polling/HTTP
+  CONNECT/UDP ASSOCIATE/negative inner/outer/default CA/after-negatives/
+  cleanup. Evidence:
+  `/home/makoto/sstp-evidence-archive/20261216-windows-matrix/`.
+  This is the WSTP client/harness matrix, not the Windows standard SSTP
+  real-client test.
+- Client-only `wstp-client`: Linux musl SHA `8da1cb7c…`, Windows
+  artifact `87bbcb17…`; gated `client-bin` feature/bin, rejects
+  `serve`; integrated binary unchanged at `af7083ba…`.
+- Research TUN PoC musl TCP+UDP PASS: `research/tun-udp` a2d899b,
+  `tun_poc` `0a8de67c…`, WSTP `wstp-e0` `7616030d…`,
+  `TUN_UDP_POC_OK`; server unprivileged/client NET_ADMIN only;
+  cleanup/licences documented. Not in the integrated binary.
+- Build reproducibility: local default/`--bin` builds at 75e5cbc =
+  `af7083ba…`; CI artifact `de4e36f7…` is a distinct environment build
+  (path remap alone insufficient: 828ff59b/ef87402c). Do not transfer
+  soak evidence between them.
+- Updated limitations: Windows standard SSTP real client NOT RUN;
+  real saslauthd/VXLAN single-process 24 h soak NOT RUN (short
+  feature-check soaks PASS); 4096 global-flow real-traffic test NOT
+  RUN (unit/expiry/per-session 128 PASS); 24 h integrated soak
+  RUNNING/partial with `af7083ba…` (26109/2610, fail=0, RSS ~7992 kB,
+  FD 11, threads 9 at 20:36 JST; started 19:25 JST, frozen worktree);
+  direct WAN BLOCKED; K8s excluded/not run.
+- Super Crazy: banner/PAP tests pass; release rejects
+  `pap_debug_plaintext` without the debug feature; normal mode
+  unaffected. Distribution scan: no private-key blocks/real NT hashes
+  in tracked files or the integrated binary; the public `clientPass`
+  test vector is the only credential-like string; SBOM/audit valid.
+  Master merge/tag/release/deployment not performed. TUN UDP is on
+  `research/tun-udp`, separate. See
+  `docs/RELEASE_ADDENDUM_20261216.md` for full evidence.
