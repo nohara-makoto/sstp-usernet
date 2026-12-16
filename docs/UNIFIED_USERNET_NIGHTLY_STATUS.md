@@ -68,3 +68,10 @@
 - ビルド領域: `/home/makoto/build/{sstp-usernet,tmp}`、`env.sh`/`README`。通常開発は `TMPDIR=build/tmp`、`CARGO_TARGET_DIR=build/sstp-usernet/target`、`CARGO_INCREMENTAL=0`、dev/test `debug=0`（正式/Soak/独立は専用target、正式条件は不変）。AGENTS.md に §17 として追記。SSTP/WSTP成果物は50GB以内目標。
 - 自動収集: `aut_27f2b1849001DabQ9BbXCruvL9` をpaused。`evidence.log` にSUMMARYなし、`880496` dead。再開/変更は責任者判断。
 - 再開: U1 Gateway（WSTP側のgateway判定/共通ACL/UDP含む）を実装・試験。U2、P3、P4/P5研究、P6回帰へ。CI/別環境で検証。master/タグ/Release/本番/新規24h Soakは別承認。
+
+### 6.1 U1 WSTP Gateway implementation（targeted, 2026-12-17）
+
+- `wstp/src/relay.rs`: `EgressPolicy` に `deny_cidrs`/`allow_public` を追加（deny 優先、allow_public 独立）。`GatewayConfig`（server_ip/ports/enabled）、gateway ACL（明示許可＋127.0.0.1 の明示 deny 優先）、DNS plan（gateway 優先、gateway deny 時は外部へフォールバックしない）、TCP/UDP の 127.0.0.1:<port> ローカル中継、UDP 応答を元の gateway IP/port でフレーム化。
+- `src/serve.rs` `build_wstp_config`: 共通 `[egress]` の allow/deny/public と `[wstp] allow_cidrs` の和集合を base policy に、gateway は `cfg.server_ip` + 共有 gateway port リスト。per-user `allow_cidrs` はセッションごとに union（既存）。
+- 試験: `wstp/tests/gateway_relay.rs` 6/6（TCP/UDP 許可、拒否ポート、ACL 拒否時のローカル/外部フォールバック禁止）、relay unit 6/6（deny 優先、allow_public OFF、gateway ポート/明示許可、loopback deny、DNS ローカル優先、DNS deny 非フォールバック）、既存 WSTP relay 7/7（socks5 3、udp_engineio 2、udp_relay 2）。
+- `cargo test --locked --workspace` は本追記時点でバックグラウンド実行中。clippy `--locked --all-targets -- -D warnings` と commit/push は結果後に実施。正式ビルド条件は不変、通常開発の build area/flags を使用。
