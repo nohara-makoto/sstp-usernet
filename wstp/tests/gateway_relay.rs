@@ -136,6 +136,47 @@ async fn udp_echo() -> SocketAddr {
     addr
 }
 
+async fn udp_echo_on(ip: Ipv4Addr) -> SocketAddr {
+    let sock = UdpSocket::bind((ip, 0)).await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                break;
+            };
+            let _ = sock.send_to(&buf[..n], peer).await;
+        }
+    });
+    addr
+}
+
+async fn tcp_echo_on(ip: Ipv4Addr) -> SocketAddr {
+    let listener = TcpListener::bind((ip, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
 async fn free_tcp_port() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let p = l.local_addr().unwrap().port();
@@ -350,5 +391,99 @@ async fn udp_gateway_acl_denied_gets_no_reply() {
     assert!(
         r.is_err(),
         "ACL-denied UDP gateway datagram must not be answered"
+    );
+}
+
+#[tokio::test]
+async fn base_intersection_tcp_udp_allowed_and_wstp_only_denied() {
+    let common_allow = [
+        (Ipv4Addr::new(127, 0, 0, 1), 32),
+        (Ipv4Addr::new(127, 0, 0, 2), 32),
+    ];
+    let wstp_allow = [
+        (Ipv4Addr::new(127, 0, 0, 1), 32),
+        (Ipv4Addr::new(127, 0, 0, 2), 32),
+        // WSTP-only must be denied after intersection.
+        (Ipv4Addr::new(127, 0, 0, 3), 32),
+    ];
+    let common = EgressPolicy {
+        allow_cidrs: common_allow.to_vec(),
+        deny_cidrs: Vec::new(),
+        allow_public: false,
+    };
+    let wstp = EgressPolicy {
+        allow_cidrs: wstp_allow.to_vec(),
+        deny_cidrs: Vec::new(),
+        allow_public: false,
+    };
+    let policy = EgressPolicy::intersect_layers(&common, &wstp);
+    assert!(policy.is_allowed("127.0.0.2".parse().unwrap()));
+    assert!(!policy.is_allowed("127.0.0.3".parse().unwrap()));
+
+    let echo = tcp_echo_on(Ipv4Addr::new(127, 0, 0, 2)).await;
+    let listen = spawn_server(policy.clone(), GatewayConfig::default()).await;
+
+    // TCP allowed through the intersection.
+    let mut s = socks_connect(listen, echo).await;
+    let payload = b"intersection-tcp-payload";
+    s.write_all(payload).await.unwrap();
+    s.shutdown().await.unwrap();
+    let mut got = Vec::new();
+    let mut buf = [0u8; 256];
+    loop {
+        let n = s.read(&mut buf).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(got, payload);
+
+    // TCP denied (WSTP-only), no local fallback.
+    let denied_port = free_tcp_port().await;
+    let rep = socks_connect_reply(
+        listen,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3)), denied_port),
+    )
+    .await;
+    assert_ne!(
+        rep[1], 0,
+        "WSTP-only TCP allow must not survive intersection"
+    );
+
+    // UDP allowed through the intersection.
+    let udp_echo = udp_echo_on(Ipv4Addr::new(127, 0, 0, 2)).await;
+    let (_ctrl, relay_addr) = udp_associate(listen).await;
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    udp.connect(relay_addr).await.unwrap();
+    udp.send(&socks_udp_packet(udp_echo, b"udp-intersection"))
+        .await
+        .unwrap();
+    let mut buf = [0u8; 256];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(10), udp.recv_from(&mut buf))
+        .await
+        .expect("UDP allowed reply timeout")
+        .unwrap();
+    assert!(buf[..n].ends_with(b"udp-intersection"));
+
+    // UDP denied (WSTP-only) gets no reply. Use a fresh association/
+    // flow: the UDP associate flow is bound to the first destination,
+    // so reusing it would test flow reuse, not policy intersection.
+    drop(udp);
+    drop(_ctrl);
+    let (_ctrl2, relay_addr2) = udp_associate(listen).await;
+    let denied_udp = free_udp_port().await;
+    let udp2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    udp2.connect(relay_addr2).await.unwrap();
+    udp2.send(&socks_udp_packet(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3)), denied_udp),
+        b"must-not-pass",
+    ))
+    .await
+    .unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(3), udp2.recv_from(&mut buf)).await;
+    assert!(
+        r.is_err(),
+        "WSTP-only UDP allow must not survive intersection"
     );
 }

@@ -123,10 +123,13 @@ pub async fn handle_users_stream(
                     return Err(());
                 }
             };
-            let mut eff_policy = rt.base_policy.clone();
-            eff_policy
-                .allow_cidrs
-                .extend(user2.allow_cidrs.iter().copied());
+            // Per-user allow_cidrs are a restriction on the base policy (R1):
+            // non-empty intersects (no expansion), empty = no restriction.
+            // Deny and global allow_public semantics remain base-owned.
+            let eff_policy = crate::relay::EgressPolicy::restrict_by_user(
+                &rt.base_policy,
+                &user2.allow_cidrs,
+            );
             if tls
                 .write_all(&[crate::relay::STATUS_OK])
                 .await
@@ -162,8 +165,11 @@ pub async fn handle_users_stream(
                 return Err(());
             }
         };
-        let mut eff_policy = rt.base_policy.clone();
-        eff_policy.allow_cidrs.extend(user2.allow_cidrs.iter().copied());
+        // Per-user allow_cidrs restrict the base (R1); empty = no restriction.
+        let eff_policy = crate::relay::EgressPolicy::restrict_by_user(
+            &rt.base_policy,
+            &user2.allow_cidrs,
+        );
         match crate::relay::connect_egress_with_internal(
             &addr,
             port,

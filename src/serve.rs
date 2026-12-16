@@ -408,60 +408,100 @@ fn build_wstp_base_policy(
     egress_allow_public: bool,
     wstp_allow: &[(std::net::Ipv4Addr, u8)],
 ) -> Result<wstp_experimental::relay::EgressPolicy, String> {
-    let mut allow_cidrs: Vec<(std::net::Ipv4Addr, u8)> = egress_allow
-        .iter()
-        .map(|c| crate::config::parse_cidr(c))
-        .collect::<Result<Vec<_>, String>>()
-        .map_err(|e| format!("egress.allow_cidrs: {e}"))?;
-    allow_cidrs.extend(wstp_allow.iter().copied());
-    let deny_cidrs: Vec<(std::net::Ipv4Addr, u8)> = egress_deny
-        .iter()
-        .map(|c| crate::config::parse_cidr(c))
-        .collect::<Result<Vec<_>, String>>()
-        .map_err(|e| format!("egress.deny_cidrs: {e}"))?;
-    Ok(wstp_experimental::relay::EgressPolicy {
-        allow_cidrs,
-        deny_cidrs,
+    let parse = |list: &[String], what: &str| -> Result<Vec<_>, String> {
+        list.iter()
+            .map(|c| crate::config::parse_cidr(c))
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(|e| format!("{what}: {e}"))
+    };
+    let common = wstp_experimental::relay::EgressPolicy {
+        allow_cidrs: parse(egress_allow, "egress.allow_cidrs")?,
+        deny_cidrs: parse(egress_deny, "egress.deny_cidrs")?,
         allow_public: egress_allow_public,
-    })
+    };
+    // The WSTP schema has no deny/public override; it contributes explicit
+    // allow CIDRs. Empty allow means "no explicit restriction", not deny-all.
+    let wstp = wstp_experimental::relay::EgressPolicy {
+        allow_cidrs: wstp_allow.to_vec(),
+        deny_cidrs: Vec::new(),
+        allow_public: egress_allow_public,
+    };
+    // R1: base = common explicit allow ∩ WSTP explicit allow (empty = no
+    // restriction), deny union/precedence, allow_public ANDed. Never union
+    // the allow lists: that would widen the configured scope.
+    Ok(wstp_experimental::relay::EgressPolicy::intersect_layers(
+        &common, &wstp,
+    ))
 }
 
 #[cfg(test)]
 #[cfg(feature = "wstp")]
 mod wstp_policy_tests {
     use super::*;
+    use std::net::Ipv4Addr;
+
+    fn v4(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+        Ipv4Addr::new(a, b, c, d)
+    }
 
     #[test]
-    fn merges_common_and_wstp_allows_with_deny_precedence() {
-        let allow = vec!["8.8.8.8/32".to_string()];
-        let deny = vec!["192.168.0.0/16".to_string()];
-        let p = build_wstp_base_policy(
-            &allow,
-            &deny,
-            true,
-            &[
-                (std::net::Ipv4Addr::new(10, 100, 0, 1), 32),
-                (std::net::Ipv4Addr::new(192, 168, 1, 5), 32),
-            ],
-        )
-        .unwrap();
-        assert!(p.is_allowed(std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8))));
-        assert!(p.is_allowed(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 100, 0, 1))));
-        // The common deny wins over the WSTP allow for 192.168.1.5.
-        assert!(!p.is_allowed(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
-            192, 168, 1, 5
-        ))));
-        // Loopback is not globally routable and is not allowlisted.
-        assert!(!p.is_allowed(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1))));
+    fn intersects_common_and_wstp_explicit_allows_with_deny_precedence() {
+        let common_allow = vec!["10.0.0.0/8".to_string()];
+        let wstp_allow = [(v4(10, 1, 0, 0), 16)];
+        let p = build_wstp_base_policy(&common_allow, &[], false, &wstp_allow).unwrap();
+        assert!(p.is_allowed("10.1.2.3".parse().unwrap()));
+        assert!(!p.is_allowed("10.2.2.3".parse().unwrap()));
+        assert!(
+            !p.is_allowed("8.8.8.8".parse().unwrap()),
+            "allow_public=false"
+        );
+    }
+
+    #[test]
+    fn empty_allow_layer_means_no_explicit_restriction() {
+        let common = vec!["10.0.0.0/8".to_string()];
+        let p1 = build_wstp_base_policy(&common, &[], false, &[]).unwrap();
+        assert!(p1.is_allowed("10.9.9.9".parse().unwrap()));
+
+        let p2 = build_wstp_base_policy(&[], &[], false, &[(v4(10, 1, 0, 0), 16)]).unwrap();
+        assert!(p2.is_allowed("10.1.2.3".parse().unwrap()));
+        assert!(!p2.is_allowed("10.9.9.9".parse().unwrap()));
+
+        let p3 = build_wstp_base_policy(&[], &[], false, &[]).unwrap();
+        assert!(!p3.is_allowed("10.1.2.3".parse().unwrap()));
+        assert!(!p3.is_allowed("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn deny_wins_after_intersection() {
+        let common = vec!["10.0.0.0/8".to_string()];
+        let deny = vec!["10.1.0.0/16".to_string()];
+        let p = build_wstp_base_policy(&common, &deny, false, &[(v4(10, 0, 0, 0), 8)]).unwrap();
+        assert!(!p.is_allowed("10.1.2.3".parse().unwrap()));
+        assert!(p.is_allowed("10.2.2.3".parse().unwrap()));
     }
 
     #[test]
     fn allow_public_false_denies_unlisted_global() {
         let allow = vec!["8.8.8.8/32".to_string()];
         let p = build_wstp_base_policy(&allow, &[], false, &[]).unwrap();
-        assert!(p.is_allowed(std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8))));
+        assert!(p.is_allowed("8.8.8.8".parse().unwrap()));
         let p2 = build_wstp_base_policy(&[], &[], false, &[]).unwrap();
-        assert!(!p2.is_allowed(std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8))));
+        assert!(!p2.is_allowed("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn common_allow_public_with_wstp_restriction_keeps_global() {
+        let p = build_wstp_base_policy(
+            &["10.0.0.0/8".to_string()],
+            &[],
+            true,
+            &[(v4(10, 1, 0, 0), 16)],
+        )
+        .unwrap();
+        assert!(p.is_allowed("8.8.8.8".parse().unwrap()));
+        assert!(p.is_allowed("10.1.2.3".parse().unwrap()));
+        assert!(!p.is_allowed("10.2.2.3".parse().unwrap()));
     }
 }
 
@@ -482,10 +522,11 @@ fn build_wstp_config(
     let snap = wstp_experimental::users::load_users_file(&w.users_file)
         .map_err(|e| format!("wstp users load: {e}"))?;
     let store = Arc::new(wstp_experimental::users::UserStore::from_snapshot(snap));
-    // WSTP shares the common egress ACL (allow/deny/public) with SSTP, plus
-    // the WSTP-specific allow_cidrs. The virtual gateway is the same server_ip
-    // and the same port lists as the SSTP side; per-user allow_cidrs are
-    // unioned per session in handle_users_stream.
+    // WSTP base policy is the intersection of the common explicit allow
+    // and the WSTP-specific allow (R1); empty allow means no explicit
+    // restriction. Per-user allow_cidrs restrict the base (intersection),
+    // empty = no restriction; they never widen the base. The virtual gateway
+    // is the same server_ip/port lists as the SSTP side.
     let base_policy = build_wstp_base_policy(
         &cfg.raw.egress.allow_cidrs,
         &cfg.raw.egress.deny_cidrs,

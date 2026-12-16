@@ -21,8 +21,9 @@ pub struct UserRecord {
     /// Service grants, e.g. "socks5-e1".
     pub grants: HashSet<String>,
     pub max_sessions: usize,
-    /// Additional egress CIDRs allowed for this user (union with the
-    /// server-global policy; hard-denied ranges still always denied).
+    /// Per-user egress allow CIDRs restrict the server-global policy (intersection;
+    /// empty means no additional restriction). Hard-denied ranges still always
+    /// denied. This prevents per-user config from widening the shared/WSTP ACL.
     pub allow_cidrs: Vec<(std::net::Ipv4Addr, u8)>,
 }
 

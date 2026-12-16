@@ -84,6 +84,51 @@ impl EgressPolicy {
         // unstable).
         self.allow_public && is_global_unicast(v4)
     }
+
+    /// Compose two allow layers. An empty allow list means "no explicit
+    /// restriction" (not deny-all), preserving defaults. Explicit allow lists
+    /// are intersected; deny CIDRs are unioned and win. `allow_public` is
+    /// ANDed, so both layers must permit global unicast.
+    pub fn intersect_layers(base: &EgressPolicy, restrict: &EgressPolicy) -> EgressPolicy {
+        let allow_cidrs = if base.allow_cidrs.is_empty() {
+            restrict.allow_cidrs.clone()
+        } else if restrict.allow_cidrs.is_empty() {
+            base.allow_cidrs.clone()
+        } else {
+            dedup_cidrs(&intersect_cidr_lists(
+                &base.allow_cidrs,
+                &restrict.allow_cidrs,
+            ))
+        };
+        let deny_cidrs = dedup_cidrs(
+            &base
+                .deny_cidrs
+                .iter()
+                .chain(restrict.deny_cidrs.iter())
+                .copied()
+                .collect::<Vec<_>>(),
+        );
+        Self {
+            allow_cidrs,
+            deny_cidrs,
+            allow_public: base.allow_public && restrict.allow_public,
+        }
+    }
+
+    /// Per-user allow is a restriction on the base's explicit allow list,
+    /// not an addition: non-empty intersects (no expansion), empty means no
+    /// restriction. Global `allow_public` is preserved and deny always wins.
+    /// This keeps per-user config from widening the shared/WSTP ACL.
+    pub fn restrict_by_user(base: &EgressPolicy, user_allow: &[(Ipv4Addr, u8)]) -> EgressPolicy {
+        if user_allow.is_empty() {
+            return base.clone();
+        }
+        Self {
+            allow_cidrs: dedup_cidrs(&intersect_cidr_lists(&base.allow_cidrs, user_allow)),
+            deny_cidrs: base.deny_cidrs.clone(),
+            allow_public: base.allow_public,
+        }
+    }
 }
 
 fn cidr_match(bits: u32, net: Ipv4Addr, prefix: u8) -> bool {
@@ -93,6 +138,61 @@ fn cidr_match(bits: u32, net: Ipv4Addr, prefix: u8) -> bool {
         u32::MAX << (32 - prefix)
     };
     bits & mask == u32::from(net) & mask
+}
+
+fn cidr_prefix_mask(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    }
+}
+
+/// Intersection of two CIDR blocks, if non-empty.
+fn cidr_intersection(a: (Ipv4Addr, u8), b: (Ipv4Addr, u8)) -> Option<(Ipv4Addr, u8)> {
+    let (na, pa) = a;
+    let (nb, pb) = b;
+    if pa == pb {
+        return if na == nb { Some(a) } else { None };
+    }
+    if pa < pb {
+        // a is wider; the intersection is b only when b is inside a.
+        return if (u32::from(nb) & cidr_prefix_mask(pa)) == u32::from(na) {
+            Some(b)
+        } else {
+            None
+        };
+    }
+    // a is narrower; the intersection is a only when a is inside b.
+    if (u32::from(na) & cidr_prefix_mask(pb)) == u32::from(nb) {
+        Some(a)
+    } else {
+        None
+    }
+}
+
+fn intersect_cidr_lists(a: &[(Ipv4Addr, u8)], b: &[(Ipv4Addr, u8)]) -> Vec<(Ipv4Addr, u8)> {
+    let mut out = Vec::new();
+    for &x in a {
+        for &y in b {
+            if let Some(z) = cidr_intersection(x, y) {
+                if !out.contains(&z) {
+                    out.push(z);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn dedup_cidrs(list: &[(Ipv4Addr, u8)]) -> Vec<(Ipv4Addr, u8)> {
+    let mut out = Vec::new();
+    for c in list {
+        if !out.contains(c) {
+            out.push(*c);
+        }
+    }
+    out
 }
 
 /// The virtual gateway (the server's own IP) and the local TCP/UDP ports it
@@ -804,6 +904,63 @@ mod tests {
         let p = policy(&[], &[], true);
         assert!(p.is_allowed(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
         assert!(!p.is_allowed(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+    }
+
+    #[test]
+    fn base_layers_intersect_with_empty_as_no_restriction() {
+        let common = policy(&[(Ipv4Addr::new(10, 0, 0, 0), 8)], &[], true);
+        let wstp = policy(&[(Ipv4Addr::new(10, 1, 0, 0), 16)], &[], true);
+        let p = EgressPolicy::intersect_layers(&common, &wstp);
+        assert!(p.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))));
+        assert!(!p.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 2, 2, 3))));
+        assert!(p.is_allowed(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+
+        // Empty WSTP allow = no explicit restriction.
+        let p2 = EgressPolicy::intersect_layers(&common, &policy(&[], &[], true));
+        assert!(p2.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 9, 9, 9))));
+        // Empty common allow = no explicit restriction.
+        let p3 = EgressPolicy::intersect_layers(&policy(&[], &[], true), &wstp);
+        assert!(p3.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))));
+
+        // Deny CIDRs are unioned and win. Use a wide WSTP allow so the
+        // intersection is the whole /8 and the deny is the only exclusion.
+        let common_deny = policy(
+            &[(Ipv4Addr::new(10, 0, 0, 0), 8)],
+            &[(Ipv4Addr::new(10, 1, 0, 0), 16)],
+            true,
+        );
+        let wstp_wide = policy(&[(Ipv4Addr::new(10, 0, 0, 0), 8)], &[], true);
+        let p4 = EgressPolicy::intersect_layers(&common_deny, &wstp_wide);
+        assert!(!p4.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))));
+        assert!(p4.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 2, 2, 3))));
+    }
+
+    #[test]
+    fn per_user_allow_restricts_without_expansion() {
+        let base = policy(
+            &[
+                (Ipv4Addr::new(10, 0, 0, 0), 8),
+                (Ipv4Addr::new(192, 168, 0, 0), 16),
+            ],
+            &[(Ipv4Addr::new(10, 1, 0, 0), 16)],
+            true,
+        );
+        let none = EgressPolicy::restrict_by_user(&base, &[]);
+        assert!(none.is_allowed(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+
+        let restricted = EgressPolicy::restrict_by_user(&base, &[(Ipv4Addr::new(10, 0, 0, 0), 8)]);
+        assert!(restricted.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 2, 2, 3))));
+        assert!(!restricted.is_allowed(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert!(
+            !restricted.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))),
+            "deny wins"
+        );
+
+        // A user allow outside the base does not add coverage.
+        let no_expansion =
+            EgressPolicy::restrict_by_user(&base, &[(Ipv4Addr::new(172, 16, 0, 0), 12)]);
+        assert!(!no_expansion.is_allowed(IpAddr::V4(Ipv4Addr::new(172, 16, 1, 1))));
+        assert!(no_expansion.is_allowed(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
     }
 
     #[test]
