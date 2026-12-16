@@ -31,9 +31,9 @@
 
 ## 2. 開始時ステータス（2026-12-17 02:28 JST 目安）
 
-- Soak: 実行中/凍結対象（worktree 07bfb0d、binary af7083ba…、Cargo.lock/プロセス/証跡/自動収集は不変）。最新 162299 WSTP/16229 SSTP、fail=0、RSS 8052 kB、FD 11、threads 9。終了予定 2026-12-17 19:25 JST、収集自動化 19:35 JST。
-- Git: `feature/unified-usernet` @ `748c5ea`（U0 報告/証跡/ハーネス、U0 設計/レビュー/計画/対応表/追補案）。リモート一致確認済み。U1 の製品実装は未着手（本ステータス作成後）。
-- 環境: ローカルは Soak ホストのため、完遂/集計までビルド/負荷試験をしない（/tmp tmpfs 592M 空き、/ 857M 空きと逼迫）。リモート `rd.aristowork.com` は別ホストだが 952Mi/空き 341Mi、podman/docker あり・cargo なし。CI（GitHub Actions）は別環境でビルド/試験に優先使用。remote への未承認外部ホスト使用なし。sudo/ホスト設定変更なし。
+- Soak: **INTERRUPTED**（責任者によるディスク枯渇対応の計画外停止、2026-12-17 02:57:34 JST、27096/86400s）。24h完走/試験失敗ではない。最終 SUMMARY wstp_ok=172960/sstp_ok=17295/fail=1（最終サイクルの周期 `cargo test` 強制終了由来）、直近健全サイクルは fail=0、RSS 8052 kB/FD 11/threads 9。詳細 `docs/UNIFIED_USERNET_SOAK_INTERRUPTED_20261217.md`。自動収集 `aut_27f2b1849001DabQ9BbXCruvL9` はpaused。旧Soak再開不要。次回の総合耐久試験は統合開発後。
+- Git: `feature/unified-usernet` @ `cd3e45b`（/tmp/opencode/unified を再作成、clean）。U1 Gateway のWSTP側実装を着手。
+- 環境: `/home` は新300GBディスク `/dev/sdb1` へ移行。03:41 JSTの整理後 `/home` 21G使用/259G空き、`/` 18G/78G空き、`/tmp` 22M/3.9G空き。通常開発は `/home/makoto/build/sstp-usernet/target` + `TMPDIR=/home/makoto/build/tmp`、`CARGO_INCREMENTAL=0`、dev/test `debug=0`。正式/Soak/独立は専用target。旧Soakのビルド制限は解除。Cargo/Rustup 1.100.1。
 - 実行方針: まず U1 のコード/試験を準備し、CI（または別環境/隔離）で検証。ビルドは Soak ホストで行わない。メモリ/ディスク/ハングに注意し、失敗手段に固執しない。
 
 ## 3. 次の作業（優先順）
@@ -58,3 +58,13 @@
 - 検証: `cargo fmt --check`、`cargo check/clippy/test`（CI/別環境。Soak ホストでは不可）、U1/U2 の試験、コミット/リモート一致。
 - 次アクション: U1 Gateway の実装/試験から。U1 成立後に U2、並行して P3 設計/実装可能部分、P4/P5 研究（別ブランチ）。U3/U4 の正式採用は別レビュー。
 - 記録: 変更/検証/BLOCKED/再開は `docs/UNIFIED_USERNET_NIGHTLY_STATUS.md` と Issue #9 に追記。夜間最終報告は `docs/UNIFIED_USERNET_NIGHTLY_REPORT_20261217.md`。
+
+## 6. 2026-12-17 追記：停止解除/Soak INTERRUPTED/移行/整理/再開
+
+- 責任者が全開発プロセスと24h Soakを手動停止（ディスク容量枯渇対応）。旧Soak継続指示は解除。旧Soakは**INTERRUPTED**（24h完走/試験失敗ではない）。再開不要。次回の総合耐久試験は統合開発後。
+- Soak実績: 開始 2026-12-16 19:25:58 JST、最終 02:57:34 JST、`real_elapsed=27096s/86400s`（31.4%）。SUMMARY `wstp_ok=172960 sstp_ok=17295 fail=1`。直近健全サイクル 02:57:32 は `wstp_ok=172959 sstp_ok=17295 fail=0`、RSS 8052 kB/FD 11/threads 9。最終サイクルは周期 `timeout 120 cargo test --test pap_auth pap_external_env` の強制終了/FAILED（UnexpectedEof）由来。`server_exit_rc=0`、ports free、rss_min 7492/rss_max 12416。binary `af7083ba…`（SHA256 `af7083ba4e…42618c`）。console.log SHA256 `e9a92fd4…`（16,403,060 bytes）。証跡は results dir と soak worktree に保全。自動収集 `aut_27f2b1849001DabQ9BbXCruvL9` はpaused（19:35のfalse final collection防止）。詳細は `docs/UNIFIED_USERNET_SOAK_INTERRUPTED_20261217.md` と results/.../INTERRUPTED_20261217.md。
+- 移行: `/home` は `/dev/sdb1`（300G ext4）へ。03:41 JST 整理後 `/home` 21G使用/259G空き、`/` 18G/78G空き、`/tmp` 22M/3.9G。git worktree: main 27817e0 [master]、sstp-feature ace9889、integration 9c3c4a1、research 9848e78、soak24 07bfb0d (detached)、sstp-wstp 50c676c、`/tmp/opencode/unified` cd3e45b [feature/unified-usernet]（prunableだったため再作成、clean）。main の未追跡 `deploy/stage/`（binary/BUILD-INFO/sha256）と python3-pip .deb は用途不明/保持。Cargo/Rustup 1.100.1、active toolchain は project の rust-toolchain.toml。
+- 整理（承認済み）: `target/debug` 6件（integration 27G + wstp 3.6G、sstp-wstp 8.7G、project/sstp-usernet 7.0G、research 6.7G、feature 1.8G）を削除。/home 76G→21G使用（259G空き）。release 4件、Soak target 1.9G/バイナリ、Cargo cache/Rustup は保持。/tmp の u0/rebuild 系はtmpfsクリアで不存在。/var/tmp container image storage と podman PID 10513 は未確認/保持（用途不明/他プロジェクトの可能性）。記録: `/home/makoto/build/cleanup-20261217.txt`。
+- ビルド領域: `/home/makoto/build/{sstp-usernet,tmp}`、`env.sh`/`README`。通常開発は `TMPDIR=build/tmp`、`CARGO_TARGET_DIR=build/sstp-usernet/target`、`CARGO_INCREMENTAL=0`、dev/test `debug=0`（正式/Soak/独立は専用target、正式条件は不変）。AGENTS.md に §17 として追記。SSTP/WSTP成果物は50GB以内目標。
+- 自動収集: `aut_27f2b1849001DabQ9BbXCruvL9` をpaused。`evidence.log` にSUMMARYなし、`880496` dead。再開/変更は責任者判断。
+- 再開: U1 Gateway（WSTP側のgateway判定/共通ACL/UDP含む）を実装・試験。U2、P3、P4/P5研究、P6回帰へ。CI/別環境で検証。master/タグ/Release/本番/新規24h Soakは別承認。

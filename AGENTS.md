@@ -1196,6 +1196,33 @@ Soak run2の対象バイナリ・ユニット・証跡・既存worktreeを変更
 - TUNはクライアント側の明示的な特権（必要な場合のみCAP_NET_ADMIN//dev/net/tun）とオペレータ管理のルーティングを前提とし、生ソケットフォールバックや権限昇格は行わない。TUN不可時はfail closed。
 - 実装は次サイクルの設計レビューと小刻みな作業で進め、正式配布/マスター統合・タグ・リリースは別途承認まで行わない。詳細は `docs/client-commonization-policy.md`。
 
+## 17. ディスク容量管理とビルド領域（2026-12-17 追加）
+
+責任者指示。新規ビルド前と各開発段階の終了時に容量を確認する。容量不足時も設計/コードレビュー/文書整備などの低負荷作業は継続する。
+
+### 17.1 警告/停止しきい値
+
+- `/home`: 空き50GB未満で警告・整理、30GB未満で新規ビルド停止。
+- `/`: 空き15GB未満で警告、10GB未満で新規ビルド停止。
+- `/tmp`: 使用率70%以上で警告、85%以上で新規一時ファイル生成停止。
+- SSTP/WSTP関連ビルド成果物は通常運用で合計50GB以内を目標とする。`/home/makoto/build/cleanup-20261217.txt` に2026-12-17の整理前後を記録（/home 76G→21G使用、debug target 6件を削除、release/Soak/証跡/キャッシュは保持）。
+- 監視はビルド前・段階終了時に実施し、しきい値超過時は新規ビルド/一時ファイル生成を止めて低負荷作業へ移行する。既存の正式ビルド条件（CI/Soak/正式検証）はこの方針で変更しない。
+
+### 17.2 ビルド領域とTMPDIR
+
+- 専用ビルド領域: `/home/makoto/build/sstp-usernet/`、一時領域: `/home/makoto/build/tmp/`。
+- 大容量ビルドで`/tmp`のtmpfsを消費しない。`TMPDIR=/home/makoto/build/tmp`を使用する。
+- 通常開発のworktreeは `CARGO_TARGET_DIR=/home/makoto/build/sstp-usernet/target` を検討する。互換性のある通常開発worktree間の共有は可だが、機能/feature/依存が異なる場合は共有せず `/home/makoto/build/<name>/target` に分離する。
+- 正式検証、独立試験、Soak/凍結対象は専用targetを分離する（例: `/home/makoto/build/formal/<case>/target`、Soakは既存worktreeのtarget）。通常開発のshared targetを正式/Soakに流用しない。
+- 通常開発の推奨環境: `CARGO_INCREMENTAL=0`、`CARGO_PROFILE_DEV_DEBUG=0`、`CARGO_PROFILE_TEST_DEBUG=0`。デバッグ情報が必要な試験は個別に変更して有効化する。`/home/makoto/build/env.sh` をsourceして利用する。
+- 既存の正式ビルド条件（musl static、overflow-checks、CI、Soakのビルド/実行条件）は変更しない。`/home/makoto/build` はビルドキャッシュ/一時領域であり、ソース/証跡/旧Soak一式とは分離する。
+
+### 17.3 整理と保護
+
+- 削除承認済み: 再生成可能なdebugビルド成果物（target/debug）と不要な一時ビルド成果物。削除前にパス/使用状況/証跡参照/実行中プロセスを確認し、容量前後を記録する。
+- 保持: ソース、Git管理情報、Cargo.lock、releaseバイナリ、試験証跡、旧Soak関連一式、Cargoキャッシュ、Rustup、メール関連データ、他プロジェクトの成果物、用途不明のファイル。
+- 2026-12-17の旧24時間Soakは責任者によるディスク枯渇対応の計画外停止であり、`INTERRUPTED`として扱う（27096/86400s、fail=1は中断時の最終サイクル）。24時間完走として扱わず、他試験と合算しない。自動収集 `aut_27f2b1849001DabQ9BbXCruvL9` は誤ったfinal collection防止のためpaused。詳細は `docs/UNIFIED_USERNET_SOAK_INTERRUPTED_20261217.md` とSoak結果ディレクトリの記録を参照。次回の総合耐久試験は統合開発後に実施する。
+
 ---
 
 **機能は最小限。安全性は妥協しない。特殊な実行環境への依存をなくす。既存ライブラリは無改変で使い、自分たちが保守するコードを少なくする。**
