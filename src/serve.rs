@@ -146,7 +146,6 @@ async fn supervisor(
     store: Arc<TlsStore>,
     cfg: ResolvedConfig,
     reg: Arc<crate::session::SessionRegistry>,
-    alloc: Arc<crate::session::IpAllocator>,
     users: Arc<UsersFile>,
     router: Arc<crate::router::Router>,
     unauth: Arc<Semaphore>,
@@ -198,7 +197,6 @@ async fn supervisor(
                     let store = store.clone();
                     let cfg = cfg.clone();
                     let reg = reg.clone();
-                    let alloc = alloc.clone();
                     let users = users.clone();
                     let router = router.clone();
                     let limiter = limiter.clone();
@@ -207,7 +205,7 @@ async fn supervisor(
                     let vxlan = vxlan.clone();
                     let abort = set.spawn(async move {
                         handle_connection(
-                            tcp, store, cfg, permit, unauth_permit, reg, alloc, users, router,
+                            tcp, store, cfg, permit, unauth_permit, reg, users, router,
                             closing, notify, limiter, hash_sem, sasl_client, vxlan,
                         )
                         .await;
@@ -635,8 +633,8 @@ pub async fn run_on_managed(
         .saslauthd
         .clone()
         .map(|s| Arc::new(crate::saslauthd::SaslauthdClient::new(s)));
-    let reg = crate::session::SessionRegistry::new();
     let alloc = Arc::new(crate::session::IpAllocator::new(&cfg, &users)?);
+    let reg = crate::session::SessionRegistry::new(Arc::clone(&alloc));
     let router = crate::router::Router::new_with_gateway(
         cfg.server_ip,
         cfg.subnet,
@@ -728,7 +726,6 @@ pub async fn run_on_managed(
         store.clone(),
         cfg,
         reg,
-        alloc,
         users,
         router,
         unauth,
@@ -805,7 +802,6 @@ async fn handle_connection(
     _permit: OwnedSemaphorePermit,
     unauth_permit: OwnedSemaphorePermit,
     reg: Arc<crate::session::SessionRegistry>,
-    alloc: Arc<crate::session::IpAllocator>,
     users: Arc<UsersFile>,
     router: Arc<crate::router::Router>,
     closing: Arc<AtomicBool>,
@@ -830,7 +826,6 @@ async fn handle_connection(
             deadline,
             unauth_permit,
             reg,
-            alloc,
             &users,
             router,
             closing,
@@ -900,7 +895,6 @@ async fn connection(
     deadline: Instant,
     unauth_permit: OwnedSemaphorePermit,
     reg: Arc<crate::session::SessionRegistry>,
-    alloc: Arc<crate::session::IpAllocator>,
     users: &UsersFile,
     router: Arc<crate::router::Router>,
     closing: Arc<AtomicBool>,
@@ -991,7 +985,6 @@ async fn connection(
         &gen,
         &nonce,
         &reg,
-        &alloc,
         closing,
         &limiter,
         &hash_sem,
@@ -1829,7 +1822,6 @@ async fn ppp_negotiate(
     gen: &TlsGeneration,
     nonce: &[u8; 32],
     reg: &Arc<crate::session::SessionRegistry>,
-    alloc: &crate::session::IpAllocator,
     closing: Arc<AtomicBool>,
     limiter: &Arc<crate::auth_limit::AuthLimiter>,
     hash_sem: &Arc<Semaphore>,
@@ -2048,7 +2040,7 @@ async fn ppp_negotiate(
 
     // ---- reserve IP (RAII) ----
     let fixed = fixed_ip;
-    let reservation = reg.reserve(&username, fixed, alloc)?;
+    let reservation = reg.reserve(&username, fixed)?;
     let assigned = reservation.ip;
 
     // ---- IPCP: both-side Configure, finite retries, absolute deadline ----

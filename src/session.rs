@@ -8,13 +8,13 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::config::ResolvedConfig;
-use crate::ipam::{Ipam, IpamConfig};
+use crate::ipam::{Allocation, Ipam, IpamConfig, IpamError};
 use crate::users::UsersFile;
 
 /// Tracks the independent conditions that must all hold before data flows.
@@ -101,33 +101,17 @@ impl SessionGate {
     }
 }
 
-/// Allocates dynamic IPv4 addresses from [start, end], excluding fixed IPs and
-/// already-used addresses. Does not expand the whole pool into memory.
+/// Shared IPAM-backed allocator (P3). Fixed/dynamic allocation, reservations,
+/// generations and release/reuse live in `crate::ipam`; this wrapper keeps the
+/// SSTP call sites on the existing `IpAllocator` name and validates the full
+/// address plan (subnet/server/pool/fixed/reserved) at startup.
 pub struct IpAllocator {
-    start: u32,
-    end: u32,
-    fixed: BTreeSet<u32>,
+    ipam: Arc<Ipam>,
 }
 
 impl IpAllocator {
     pub fn new(cfg: &ResolvedConfig, users: &UsersFile) -> Result<Self, String> {
-        let fixed: BTreeSet<u32> = users
-            .users
-            .values()
-            .filter_map(|u| u.ip.as_ref())
-            .filter_map(|s| s.parse::<Ipv4Addr>().ok())
-            .map(u32::from)
-            .collect();
-        let start = u32::from(cfg.pool_start);
-        let end = u32::from(cfg.pool_end);
-        if start > end {
-            return Err("pool_start > pool_end".into());
-        }
-        // Shared IPAM validation (P3): the same address plan (subnet/server/
-        // pool/fixed/reserved) must be consistent. The live SSTP allocation
-        // still uses IpAllocator/SessionRegistry; this rejects clear plan
-        // errors at startup/check-config without changing valid behavior.
-        let ipam_fixed: Vec<(String, Ipv4Addr)> = users
+        let fixed: Vec<(String, Ipv4Addr)> = users
             .users
             .iter()
             .filter_map(|(name, u)| {
@@ -146,22 +130,27 @@ impl IpAllocator {
             reserved_extra: Vec::new(),
             max_sessions: cfg.raw.server.max_clients,
         };
-        Ipam::new(ipam_cfg, &ipam_fixed).map_err(|e| format!("IPAM validation: {e}"))?;
-        Ok(Self { start, end, fixed })
+        let ipam = Ipam::new(ipam_cfg, &fixed).map_err(|e| format!("IPAM validation: {e}"))?;
+        Ok(Self {
+            ipam: Arc::new(ipam),
+        })
     }
 
-    /// First free dynamic address not fixed and not in `used`.
-    pub fn allocate_dynamic(&self, used: &BTreeSet<u32>) -> Option<Ipv4Addr> {
-        let mut cur = self.start;
-        loop {
-            if cur > self.end {
-                return None;
-            }
-            if !self.fixed.contains(&cur) && !used.contains(&cur) {
-                return Some(Ipv4Addr::from(cur));
-            }
-            cur = cur.checked_add(1)?;
-        }
+    /// Shared IPAM handle. Sessions and flow checks use this same allocation
+    /// state (fixed/dynamic reservations, generations, release/reuse).
+    pub fn ipam(&self) -> Arc<Ipam> {
+        Arc::clone(&self.ipam)
+    }
+
+    /// Allocate for `user`; `fixed = true` requires the user's own fixed address
+    /// as `preferred`, dynamic allocation excludes fixed/reserved/owned addresses.
+    pub fn allocate(
+        &self,
+        user: &str,
+        preferred: Option<Ipv4Addr>,
+        fixed: bool,
+    ) -> Result<Allocation, IpamError> {
+        self.ipam.allocate(user, preferred, fixed)
     }
 }
 
@@ -173,6 +162,7 @@ pub struct Reservation {
     alive: Arc<AtomicBool>,
     pub username: String,
     pub ip: Ipv4Addr,
+    pub generation: u64,
 }
 
 impl Reservation {
@@ -194,73 +184,90 @@ impl Drop for Reservation {
 #[derive(Default)]
 struct RegistryInner {
     next_id: u64,
-    by_user: HashMap<String, u64>,
-    by_ip: HashMap<Ipv4Addr, u64>,
     live: HashMap<u64, (String, Ipv4Addr)>,
 }
 
-/// Atomically manages session ids, per-user uniqueness, and per-IP uniqueness.
+/// Atomically manages session ids and the live session→IP mapping. IP
+/// ownership/fixed/dynamic reservations and generations live in the shared
+/// `Ipam` (P3); this registry keeps the id→(user,IP) handle used for teardown.
 pub struct SessionRegistry {
     inner: Mutex<RegistryInner>,
+    allocator: Arc<IpAllocator>,
 }
 
 impl SessionRegistry {
-    pub fn new() -> Arc<Self> {
+    pub fn new(allocator: Arc<IpAllocator>) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(RegistryInner::default()),
+            allocator,
         })
     }
 
-    /// Reserve an IP for `username` (fixed or first free dynamic). Errors on
-    /// duplicate user, duplicate IP, or exhausted pool.
+    /// Reserve an IP for `username` (fixed or first free dynamic). The shared
+    /// IPAM is the single source of ownership/uniqueness/generation. Errors on
+    /// duplicate user, duplicate IP, fixed mismatch, or exhausted pool.
     pub fn reserve(
         self: &Arc<Self>,
         username: &str,
         fixed_ip: Option<Ipv4Addr>,
-        allocator: &IpAllocator,
     ) -> Result<Reservation, String> {
+        let allocation = self
+            .allocator
+            .allocate(username, fixed_ip, fixed_ip.is_some())
+            .map_err(|e| e.to_string())?;
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.by_user.contains_key(username) {
+        // Ipam already rejects duplicate users, but install the id mapping under
+        // the same short lock so a reservation handle is never inconsistent.
+        if g.live.values().any(|(u, _)| u == username) {
             return Err(format!("user '{username}' already connected"));
         }
-        let used: BTreeSet<u32> = g.by_ip.keys().map(|ip| u32::from(*ip)).collect();
-        let ip = match fixed_ip {
-            Some(ip) => {
-                if g.by_ip.contains_key(&ip) {
-                    return Err(format!("ip {ip} already in use"));
-                }
-                ip
-            }
-            None => allocator
-                .allocate_dynamic(&used)
-                .ok_or_else(|| "dynamic pool exhausted".to_string())?,
-        };
         let id = g.next_id;
         g.next_id = g.next_id.checked_add(1).ok_or("session id overflow")?;
-        g.by_user.insert(username.to_string(), id);
-        g.by_ip.insert(ip, id);
-        g.live.insert(id, (username.to_string(), ip));
+        g.live.insert(id, (username.to_string(), allocation.ip));
         Ok(Reservation {
             registry: Arc::clone(self),
             id,
             alive: Arc::new(AtomicBool::new(true)),
             username: username.to_string(),
-            ip,
+            ip: allocation.ip,
+            generation: allocation.generation,
         })
     }
 
     fn release(&self, id: u64) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((user, ip)) = g.live.remove(&id) {
-            g.by_user.remove(&user);
-            g.by_ip.remove(&ip);
+        let removed = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.live.remove(&id)
+        };
+        if let Some((user, _ip)) = removed {
+            if let Err(e) = self.allocator.ipam().release(&user) {
+                // Invariant: a live reservation always has an IPAM session. If
+                // this ever fails, the IP is leaked rather than handed out
+                // twice; log loudly and keep the session unregistered.
+                tracing::error!(user = %user, error = %e, "IPAM release failed");
+            }
         }
+    }
+
+    /// Check that a flow still belongs to the current session generation and
+    /// (optionally) peer address. Used by future U3/U4 ingress/egress dispatch;
+    /// the SSTP router keys delivery by session id and removes stale entries.
+    pub fn deliver_if_current(
+        &self,
+        user: &str,
+        flow_generation: u64,
+        peer_ip: Option<Ipv4Addr>,
+    ) -> Result<(), IpamError> {
+        self.allocator
+            .ipam()
+            .deliver_if_current(user, flow_generation, peer_ip)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     fn cfg(pool_end: &str) -> ResolvedConfig {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -308,10 +315,10 @@ nt_hash = "44ebba8d5312b8d611474411f56989ae"
 nt_hash = "44ebba8d5312b8d611474411f56989ae"
 "#,
         );
-        let alloc = IpAllocator::new(&cfg, &users).unwrap();
-        let reg = SessionRegistry::new();
-        let a = reg.reserve("alice", None, &alloc).unwrap();
-        let b = reg.reserve("bob", None, &alloc).unwrap();
+        let alloc = Arc::new(IpAllocator::new(&cfg, &users).unwrap());
+        let reg = SessionRegistry::new(Arc::clone(&alloc));
+        let a = reg.reserve("alice", None).unwrap();
+        let b = reg.reserve("bob", None).unwrap();
         assert_ne!(a.ip, b.ip);
     }
 
@@ -324,10 +331,10 @@ nt_hash = "44ebba8d5312b8d611474411f56989ae"
 nt_hash = "44ebba8d5312b8d611474411f56989ae"
 "#,
         );
-        let alloc = IpAllocator::new(&cfg, &users).unwrap();
-        let reg = SessionRegistry::new();
-        let _a = reg.reserve("alice", None, &alloc).unwrap();
-        assert!(reg.reserve("alice", None, &alloc).is_err());
+        let alloc = Arc::new(IpAllocator::new(&cfg, &users).unwrap());
+        let reg = SessionRegistry::new(Arc::clone(&alloc));
+        let _a = reg.reserve("alice", None).unwrap();
+        assert!(reg.reserve("alice", None).is_err());
     }
 
     #[test]
@@ -340,45 +347,106 @@ nt_hash = "44ebba8d5312b8d611474411f56989ae"
 ip = "10.100.0.100"
 "#,
         );
-        let alloc = IpAllocator::new(&cfg, &users).unwrap();
-        assert_eq!(
-            alloc.allocate_dynamic(&BTreeSet::new()),
-            Some(Ipv4Addr::new(10, 100, 0, 101))
-        );
+        let alloc = Arc::new(IpAllocator::new(&cfg, &users).unwrap());
+        let carol = alloc
+            .allocate(
+                "carol",
+                Some("10.100.0.100".parse::<Ipv4Addr>().unwrap()),
+                true,
+            )
+            .unwrap();
+        assert_eq!(carol.ip, "10.100.0.100".parse::<Ipv4Addr>().unwrap());
+        let dave = alloc.allocate("dave", None, false).unwrap();
+        assert_eq!(dave.ip, "10.100.0.101".parse::<Ipv4Addr>().unwrap());
     }
 
     #[test]
     fn pool_exhaustion_rejected() {
         let cfg = cfg("10.100.0.102");
         let users = users("");
-        let alloc = IpAllocator::new(&cfg, &users).unwrap();
-        let reg = SessionRegistry::new();
-        let _a = reg.reserve("u1", None, &alloc).unwrap();
-        let _b = reg.reserve("u2", None, &alloc).unwrap();
-        let _c = reg.reserve("u3", None, &alloc).unwrap();
-        assert!(reg.reserve("u4", None, &alloc).is_err());
+        let alloc = Arc::new(IpAllocator::new(&cfg, &users).unwrap());
+        let reg = SessionRegistry::new(Arc::clone(&alloc));
+        let _a = reg.reserve("u1", None).unwrap();
+        let _b = reg.reserve("u2", None).unwrap();
+        let _c = reg.reserve("u3", None).unwrap();
+        assert!(reg.reserve("u4", None).is_err());
     }
 
     #[test]
     fn release_allows_ip_reuse() {
         let cfg = cfg("10.100.0.102");
         let users = users("");
-        let alloc = IpAllocator::new(&cfg, &users).unwrap();
-        let reg = SessionRegistry::new();
-        let a = reg.reserve("u1", None, &alloc).unwrap();
+        let alloc = Arc::new(IpAllocator::new(&cfg, &users).unwrap());
+        let reg = SessionRegistry::new(Arc::clone(&alloc));
+        let a = reg.reserve("u1", None).unwrap();
         let ip = a.ip;
         drop(a);
-        let b = reg.reserve("u2", None, &alloc).unwrap();
+        let b = reg.reserve("u2", None).unwrap();
         assert_eq!(b.ip, ip);
+    }
+
+    #[test]
+    fn reservation_reuse_has_new_generation_and_old_flow_rejected() {
+        let cfg = cfg("10.100.0.102");
+        let users = users("");
+        let alloc = Arc::new(IpAllocator::new(&cfg, &users).unwrap());
+        let reg = SessionRegistry::new(Arc::clone(&alloc));
+        let a = reg.reserve("u1", None).unwrap();
+        let old_gen = a.generation;
+        let ip = a.ip;
+        drop(a);
+        let b = reg.reserve("u2", None).unwrap();
+        assert_eq!(b.ip, ip, "IP may be reused");
+        assert_ne!(b.generation, old_gen, "reuse must get a new generation");
+        assert!(
+            reg.deliver_if_current("u2", old_gen, Some(ip)).is_err(),
+            "old flow generation must be rejected"
+        );
+        assert!(reg.deliver_if_current("u2", b.generation, Some(ip)).is_ok());
+        assert!(matches!(
+            reg.deliver_if_current(
+                "u2",
+                b.generation,
+                Some("10.100.0.103".parse::<Ipv4Addr>().unwrap())
+            ),
+            Err(IpamError::PeerMismatch)
+        ));
+    }
+
+    #[test]
+    fn fixed_reservation_via_registry_skips_fixed_in_dynamic() {
+        let cfg = cfg("10.100.0.102");
+        let users = users(
+            r#"
+[users.carol]
+nt_hash = "44ebba8d5312b8d611474411f56989ae"
+ip = "10.100.0.100"
+[users.bob]
+nt_hash = "44ebba8d5312b8d611474411f56989ae"
+"#,
+        );
+        let alloc = Arc::new(IpAllocator::new(&cfg, &users).unwrap());
+        let reg = SessionRegistry::new(Arc::clone(&alloc));
+        let carol = reg
+            .reserve("carol", Some("10.100.0.100".parse::<Ipv4Addr>().unwrap()))
+            .unwrap();
+        assert_eq!(carol.ip, "10.100.0.100".parse::<Ipv4Addr>().unwrap());
+        let bob = reg.reserve("bob", None).unwrap();
+        assert_eq!(bob.ip, "10.100.0.101".parse::<Ipv4Addr>().unwrap());
+        assert!(
+            reg.reserve("bob", Some("10.100.0.100".parse::<Ipv4Addr>().unwrap()))
+                .is_err(),
+            "fixed address belongs to carol"
+        );
     }
 
     #[test]
     fn gate_requires_live_reservation() {
         let cfg = cfg("10.100.0.102");
         let users = users("");
-        let alloc = IpAllocator::new(&cfg, &users).unwrap();
-        let reg = SessionRegistry::new();
-        let res = reg.reserve("u1", None, &alloc).unwrap();
+        let alloc = Arc::new(IpAllocator::new(&cfg, &users).unwrap());
+        let reg = SessionRegistry::new(Arc::clone(&alloc));
+        let res = reg.reserve("u1", None).unwrap();
         let gate = SessionGate::new()
             .with_authenticated()
             .with_crypto_binding_verified()
@@ -395,9 +463,9 @@ ip = "10.100.0.100"
         // R07b2: closing is shared across clones.
         let cfg = cfg("10.100.0.102");
         let users = users("");
-        let alloc = IpAllocator::new(&cfg, &users).unwrap();
-        let reg = SessionRegistry::new();
-        let res = reg.reserve("u1", None, &alloc).unwrap();
+        let alloc = Arc::new(IpAllocator::new(&cfg, &users).unwrap());
+        let reg = SessionRegistry::new(Arc::clone(&alloc));
+        let res = reg.reserve("u1", None).unwrap();
         let gate = SessionGate::new()
             .with_authenticated()
             .with_crypto_binding_verified()
@@ -418,13 +486,12 @@ ip = "10.100.0.100"
         let cfg = cfg("10.100.0.102");
         let users = users("");
         let alloc = A::new(IpAllocator::new(&cfg, &users).unwrap());
-        let reg = SessionRegistry::new();
+        let reg = SessionRegistry::new(Arc::clone(&alloc));
         let mut hs = Vec::new();
         for i in 0..3 {
             let reg = reg.clone();
-            let alloc = alloc.clone();
             hs.push(std::thread::spawn(move || {
-                reg.reserve(&format!("u{i}"), None, &alloc).unwrap()
+                reg.reserve(&format!("u{i}"), None).unwrap()
             }));
         }
         let reservations: Vec<Reservation> = hs.into_iter().map(|h| h.join().unwrap()).collect();
@@ -462,11 +529,9 @@ pool_end = "10.255.255.254"
         .unwrap();
         let cfg = ResolvedConfig::load(&p).unwrap();
         let users = users("");
-        let alloc = IpAllocator::new(&cfg, &users).unwrap();
-        assert_eq!(
-            alloc.allocate_dynamic(&BTreeSet::new()),
-            Some(Ipv4Addr::new(10, 0, 0, 100))
-        );
+        let alloc = Arc::new(IpAllocator::new(&cfg, &users).unwrap());
+        let first = alloc.allocate("u1", None, false).unwrap();
+        assert_eq!(first.ip, "10.0.0.100".parse::<Ipv4Addr>().unwrap());
     }
 
     #[test]
