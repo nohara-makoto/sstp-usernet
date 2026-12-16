@@ -13,11 +13,14 @@ PRIVLOG=privilege.log
     echo "date=$(date -Is)"
     echo "whoami=$(whoami 2>&1)"
     if [ "$IS_WINDOWS" = "1" ]; then
-        echo "groups:"; whoami /groups 2>&1 || true
-        if whoami /groups 2>/dev/null | grep -q 'S-1-16-12288'; then
+        # MSYS2 path conversion rewrites bare /switches (e.g. /FI) as
+        # Windows paths; disable it for the native commands below.
+        echo "groups:"
+        MSYS_NO_PATHCONV=1 cmd /c whoami /groups 2>&1 || true
+        if MSYS_NO_PATHCONV=1 cmd /c whoami /groups 2>/dev/null | grep -q 'S-1-16-12288'; then
             echo "INTEGRITY=high"
         fi
-        if net session >/dev/null 2>&1; then
+        if MSYS_NO_PATHCONV=1 cmd /c net session >/dev/null 2>&1; then
             echo "PRIVILEGE=admin"
             echo "STANDARD_USER_EXECUTION=not-verified (runner has admin rights)"
         else
@@ -80,7 +83,7 @@ process_check() {
         echo "PROCESS_CHECK_COMMAND_FAILED tasklist"
         return 2
     fi
-    if ! out="$(tasklist /FI "IMAGENAME eq $image" /NH 2>&1)"; then
+    if ! out="$(MSYS_NO_PATHCONV=1 tasklist /FI "IMAGENAME eq $image" /NH 2>&1)"; then
         echo "PROCESS_CHECK_COMMAND_FAILED tasklist $image: $out"
         return 2
     fi
