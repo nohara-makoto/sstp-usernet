@@ -1,0 +1,60 @@
+# U-NET 夜間自律開発ステータス（2026-12-17）
+
+- 基準: `feature/unified-usernet` @ `748c5ea`（開始時にリモート最新を確認。以後、このファイルを継続更新）
+- 開始: 2026-12-17（責任者就寝前の夜間自律開発委任）
+- 状態: 夜間自律開発を開始。U1 Gateway 実装を第一優先。製品コード/既存仕様の変更は承認範囲内のみ。凍結Soakは不変。master/タグ/Release/本番配備は禁止。
+- 関連: `docs/u0/U0_REPORT.md`、`docs/UNIFIED_USERNET_PLAN.md`、`REVIEW`、`DEV_PLAN`、`U0_FEASIBILITY`、`TRACEABILITY`、`ADDENDUMS`、`client-commonization-policy.md`、Issue #9
+
+## 0. 責任者判断（2026-12-17）
+
+- U0 の調査/成立性評価/書面報告を承認。判定: PoC-1 PASS、PoC-2 能動 PASS/受動 BLOCKED、PoC-3 BLOCKED、PoC-4 論理検証 PASS、PoC-5 BLOCKED。未成立部分を PASS 扱いにしない。U0 未解決事項を保持したまま、依存関係のない U1/U2 の開発開始を承認。U3/U4 は研究/隔離PoC/比較評価を承認。プロトコルの正式採用は別途レビュー。
+- 開発の正本は Git 文書。開始時にリモート最新と以下を再読: AGENTS.md、AGENDA.md、EXPERIMENTAL_WSTP_SPEC.md、`docs/UNIFIED_USERNET_PLAN.md`、`REVIEW`、`DEV_PLAN`、`U0_FEASIBILITY`、`TRACEABILITY`、`ADDENDUMS`、`docs/u0/U0_REPORT.md`、`client-commonization-policy.md`、Issue #9。
+- 夜間自律: 通常の実装判断（関数名/ファイル構成/試験方法/小規模設計）で責任者確認待ちにより停止しない。BLOCKED は 原因調査→制約内代替→可能な部分完了→理由/解除条件記録→独立した次作業へ。無意味な再試行/待機/水増しをしない。実装後は回帰/追加試験/自己レビュー/修正/再検証/文書へ。報告のみで終了しない。全実行可能作業が完了、または残作業が承認/設備不足依存なら最終報告。
+- 優先順位: P0 既存24h Soak 保全、P1 U1 Gateway、P2 U2 内部発信/既存外部中継統合、P3 共通IP管理基盤、P4 U3 TUN 双方向研究、P5 U4 VXLAN 統合研究、P6 回帰/品質/CI、P7 文書/レビュー/翌朝引継ぎ。各段階完了後は自動的に次へ。
+- U1 承認: `feature/unified-usernet` で製品実装。SSTP/WSTP 双方から共通 Gateway（例 10.100.0.1、固定値の乱打ハードコード禁止、既存設定整合）。確認: Gateway 宛先の共通判定、明示許可サーバーサービス、TCP/UDP 範囲、共通ACL×WSTP ACL、deny 優先、既定無効、拒否時の外部中継フォールバック禁止、DNS 解決後の実宛先、切断時資源回収、既存 SSTP/WSTP 動作維持。既存コード最大再利用、U1 単独試験を作成/実施。
+- U2: U1 の必要部分が成立したら開始。SOCKS5/HTTP CONNECT の宛先を共通処理へ統合（Gateway、接続中内部端末、許可 VXLAN LAN、従来外部）。外部は従来ソケット再生成を維持。内部不成立時に外部へ誤フォールバックしない。既存動作/設定互換/認証/認可維持。U3/U4 依存機能はインターフェース設計/単体/隔離ハーネスまで。疑似成功禁止。
+- 共通IP: PoC-4 を再評価し、U1/U2/将来の U3/U4 で共有可能な IP 管理基盤を設計。既存仕様内で独立実装可能な部分は実装/単体試験まで（固定/動的、Gateway/broker 予約、重複防止、所有権、世代、切断解放、再利用、旧セッション分離、同時競合、資源上限）。SSTP アドレス割当との互換性を重視。
+- U3: 研究用独立ブランチ/worktree。現行 WSTP 受動着信未実装を前提に、U0 候補方式の比較評価（再利用率/実装規模/保守性/TCP-UDP/送信元 IP/MTU-MRU/half-close/回収/メモリ/同時接続/バックプレッシャ/プロトコル互換/Linux-Windows 共通化への影響）。隔離環境の最小 PoC を承認。`unshare -Urn` で可能な範囲を確認し、設備不足でも API 調査/設計/単体ハーネス/模擬通信/試験コードを継続。目標 Alice SSTP1 / Bob SSTP2 / Charlie WSTP TUN の全6方向 TCP/UDP の独立した新規通信（既存接続の応答を新規着信成功に数えない）。新規プロトコル/任意 IP 搬送/破壊的変更の正式採用は未承認。
+- U4: U3 に依存しない調査/試験準備。既存 VXLAN 再利用前提、Dave を VXLAN 側試験端末に追加し ABCD 12 方向の試験ハーネスを準備。対向設備が無ければ隔離模擬/単体/試験仕様/再現手順を整備。実対向と模擬を明確に区別。
+- クライアント共通化: 既存方針を遵守（Linux/Windows 共通 Rust ソース/CLI/通信コア、OS 依存のみ分離、TUN は Linux クライアント向けオプション/既定 OFF、Windows TUN は将来、サーバーへの TUN 依存/特権混入禁止、musl 静的/Windows native 維持）。将来の共通化に必要な小規模リファクタは承認、大規模全面書き換えは禁止。
+- 試験: fmt/check/clippy/test、単体/統合/既存回帰、TCP-UDP データ一致、接続/切断反復、タイムアウト、資源回収、メモリ/FD/スレッド、依存、musl 静的、Windows native CI、ライセンス/SBOM 影響。対象コミット/バイナリ識別/環境/コマンド/終了コードを残し、PASS/FAIL/BLOCKED/NOT RUN を厳密に区別。
+- Soak 絶対保全: worktree 07bfb0d、binary af7083ba…、Cargo.lock、Soak プロセス/証跡/自動収集設定を一切変更しない。Soak ホストでは完遂・集計までビルド/負荷試験を行わない。別環境/CI/隔離専用開発環境を優先。不可でもソース読解/設計/コード/試験作成/静的レビュー/文書整備は継続。新候補 24h Soak 開始は今回の承認対象外。
+- 実行環境: 利用可能メモリ約 952MiB を考慮（`CARGO_BUILD_JOBS=1` 基本、余裕確認時のみ 2、同時重量ビルド禁止、メモリ/ディスク随時確認、ハングする Podman の無制限再試行禁止、長時間コマンドに timeout、sudo/ホスト設定変更を前提にしない、未承認外部ホスト不使用、自分が始めた試験プロセスのみ回収）。失敗手段に固執せず別手段を検討。
+- Git: 製品は `feature/unified-usernet`、研究は `research/unified-usernet-*` または適切な独立ブランチ。小さな論理単位で commit/push（実装/試験/修正/設計判断/検証/再開情報）。定期的にリモート一致確認。他者変更を破棄しない、force push/ブランチ削除禁止。Issue #9 に今回の承認範囲と重要到達点を記録。
+- 禁止: master マージ、正式タグ、GitHub Release、本番配備、凍結Soak 介入、サーバー TUN/TAP 依存/追加特権、ホスト routing/FW/sysctl 変更、認証/認可の弱体化、未承認プロトコル正式採用、自作 TCP/IP/暗号、upstream 恒久 fork、無断 unsafe、秘密の Git 登録、試験未実施の PASS、要件の独断削除。
+
+## 1. U0 結果/未解決（継続保持）
+
+- PASS: PoC-1 受動 TCP accept（netstack-smoltcp 0.2.5 + TUN-rs、エコー内容一致）、PoC-2 能動外向き（WSTP client SOCKS5 → server relay → ローカル HTTP）、PoC-4 共通 IP 論理 14/14（論理ハーネス）。
+- BLOCKED/NOT RUN: PoC-2 受動（サーバー→クライアント）配送（現行 L4/CLI に経路なし）、PoC-3 TUN ストリーム↔IP パケット ブリッジ/能動方向、PoC-5 VXLAN 双方向（対向/underlay/WSTP TUN 端末/戻り経路）。
+- 未解決: 受動配送の許容方式、TUN ブリッジのセマンティクス、共通 IP 実装/所有権/世代の実トラフィック、VXLAN ingress/戻り/送信元、資源/同時着信/キュー初期値。詳細 `docs/u0/U0_REPORT.md`。要件削除なし。
+
+## 2. 開始時ステータス（2026-12-17 02:28 JST 目安）
+
+- Soak: 実行中/凍結対象（worktree 07bfb0d、binary af7083ba…、Cargo.lock/プロセス/証跡/自動収集は不変）。最新 162299 WSTP/16229 SSTP、fail=0、RSS 8052 kB、FD 11、threads 9。終了予定 2026-12-17 19:25 JST、収集自動化 19:35 JST。
+- Git: `feature/unified-usernet` @ `748c5ea`（U0 報告/証跡/ハーネス、U0 設計/レビュー/計画/対応表/追補案）。リモート一致確認済み。U1 の製品実装は未着手（本ステータス作成後）。
+- 環境: ローカルは Soak ホストのため、完遂/集計までビルド/負荷試験をしない（/tmp tmpfs 592M 空き、/ 857M 空きと逼迫）。リモート `rd.aristowork.com` は別ホストだが 952Mi/空き 341Mi、podman/docker あり・cargo なし。CI（GitHub Actions）は別環境でビルド/試験に優先使用。remote への未承認外部ホスト使用なし。sudo/ホスト設定変更なし。
+- 実行方針: まず U1 のコード/試験を準備し、CI（または別環境/隔離）で検証。ビルドは Soak ホストで行わない。メモリ/ディスク/ハングに注意し、失敗手段に固執しない。
+
+## 3. 次の作業（優先順）
+
+1. P1 U1 Gateway: 既存 Gateway/ACL/usernet/router/config の再利用範囲を確認し、SSTP/WSTP 共通 Gateway（例 10.100.0.1、設定可能/既定 OFF、共通ACL×WSTP ACL、deny 優先、拒否時フォールバック禁止、DNS 実宛先、回収、既存動作維持）を実装。U1 単独の単体/統合試験（許可/拒否/TCP-UDP/DNS/回収/既存 SSTP-WSTP 回帰）を作成。CI/別環境で検証し、小さな単位で commit/push。
+2. P2 U2: U1 の必要部分成立後、SOCKS5/HTTP CONNECT の宛先を共通処理へ（Gateway/内部端末/許可 VXLAN/従来外部）。外部はソケット再生成、内部不成立時の外部フォールバック禁止、既存動作/認証/認可維持。U3/U4 依存機能は interface/unit/隔離ハーネスまで。U2 試験。
+3. P3 共通 IP: PoC-4 再評価、共有 IP 管理基盤の設計（固定/動的、Gateway/broker 予約、重複/所有権/世代/解放/再利用/旧セッション分離/競合/上限、SSTP 互換）。独立実装可能部分を実装/単体試験。SSTP 割当互換。
+4. P4 U3 研究: 独立ブランチ/worktree。U0 候補方式の比較（評価軸）、`unshare -Urn` での可能な最小 PoC、設備不足時は API 調査/設計/単体ハーネス/模擬/試験コード。Alice/Bob/Charlie 6 方向 TCP/UDP の独立新規通信目標、既存接続の流用禁止。新プロトコル/IP 搬送/破壊的変更の正式採用なし。
+5. P5 U4 研究: U3 非依存。既存 VXLAN 再利用、Dave 追加、ABCD 12 方向ハーネス準備。設備不足時は模擬/単体/仕様/再現手順。実対向と模擬を区別。
+6. P6 回帰/品質/CI: 既存回帰、fmt/check/clippy/test、資源/依存/musl/Windows/license/SBOM。CI で検証。修正/再検証。
+7. P7 文書/レビュー/引継ぎ: このステータスを継続更新、Issue #9 更新、`docs/UNIFIED_USERNET_NIGHTLY_REPORT_20261217.md`（13 項目）を作成、再開情報を残す。
+
+## 4. BLOCKED/代替/自律の扱い
+
+- BLOCKED 時は 原因調査→制約内代替→可能部分完了→理由/解除条件記録→独立した次作業へ。同一原因の無意味再試行禁止。設備/承認依存の残作業は記録し、実行可能な別作業へ。
+- ビルド/試験は CI/別環境/隔離を優先。Soak ホストでは完遂/集計までビルド/負荷しない。別環境不可ならコード/試験/設計/静的レビュー/文書で前進。
+- 実行可能な作業が残る限り継続。すべて完了または残作業が承認/設備不足依存なら、夜間報告（13 項目）を保存して最終報告。無意味な待機/水増しをしない。
+
+## 5. 再開情報
+
+- リモート: `git fetch origin && git checkout feature/unified-usernet`（または `research/unified-usernet-*`）。このファイルの「現在」を確認。
+- 検証: `cargo fmt --check`、`cargo check/clippy/test`（CI/別環境。Soak ホストでは不可）、U1/U2 の試験、コミット/リモート一致。
+- 次アクション: U1 Gateway の実装/試験から。U1 成立後に U2、並行して P3 設計/実装可能部分、P4/P5 研究（別ブランチ）。U3/U4 の正式採用は別レビュー。
+- 記録: 変更/検証/BLOCKED/再開は `docs/UNIFIED_USERNET_NIGHTLY_STATUS.md` と Issue #9 に追記。夜間最終報告は `docs/UNIFIED_USERNET_NIGHTLY_REPORT_20261217.md`。
