@@ -81,3 +81,10 @@
 - U2: 内部TCP/VXLAN実配線、rootへのresolver実配線、UDP内部はU4依存。WSTP端末へのIP割当はU3依存（IPAM成立とは別）。Windows標準SSTP実クライアント/K8s/SNI/T27-T31実機は未完了/NOT RUN。
 - U3: WSTP TUNクライアント/受動受付/ABC 6方向は研究/隔離PoC段階。U4: 対向/underlay/ABCD 24セルは NOT RUN/BLOCKED。VXLAN核は既存実装/試験済み。
 - 旧Soak INTERRUPTED（再開不要）。master/merge/tag/Release/本番/U3-U4正式採用は別承認。
+
+## 5. U3隔離PoC実装とCI修正（2026-12-17）
+
+- U3隔離PoC（研究 `e9e28a8`）: `harnesses/u3_isolated_poc.py` を追加。`unshare -Urn`内で TUN UDPメカニクス（1/1400/2048、資源上限拒否、アイドル回収）、IPライフサイクル（別サブネット/旧世代拒否/新ポート成立）、モックトランスポート（TCP half-close/世代不一致拒否/現行サービス/フロー上限）を確認し 3/3グループ合格。`docs/U3_ISOLATED_POC_20261217.md` に非主張（実WSTPコア/ABC 12セル/正式採用ではない、mock≠real）を明記。既存 `u3_tun_smoke.py`（TUN単体 3/3）は維持。
+- U3残BLOCKED: 受動accept（server→client新規フロー→TUNブリッジ）のClient Core APIが未実装のため実ABC 6方向は NOT RUN/BLOCKED。解除条件はAPI確認→候補1-4の1つ決定→隔離/実対向で12セル実測（`u3u4_matrix.py --check-evidence`）。
+- CI修正（`59ae790`）: audit失敗の原因は (a) `webpki-roots(-certs)` の `CDLA-Permissive-2.0` がdeny allow外、(b) path依存 `wstp-experimental` のversion未指定でcargo-deny wildcard判定、(c) 未使用allow（Zlib/MPL-2.0/OpenSSL/Unicode-DFS-2016）の警告。Cargo.tomlにpath version追加、deny.tomlにCDLA追加・未使用allow削除。ローカル `cargo deny check` は advisories/bans/licenses/sources ok・警告なし、`cargo metadata --locked` OK。Audit 49929170691 / CI 49929175816 を再実行、Windows 49929234937 はloopback socks5 fetch失敗（49923556676）の再現確認として再実行中（ユニットテストは合格、loopback e2eは要調査）。
+- 環境/容量: /home 24G/255G空き、/ 18G/78G、/tmp 30M/3.9G（R1時以降ほぼ不変）。旧Soak INTERRUPTED/証跡保持、再開なし。
