@@ -506,6 +506,7 @@ fn build_wstp_config(
         reload_sec: w.reload_sec,
         base_policy,
         gateway,
+        internal_resolver: None,
         max_sessions: w.max_sessions,
         queue_capacity: wstp_experimental::adapter::DEFAULT_QUEUE_CAPACITY,
         max_message: wstp_experimental::adapter::DEFAULT_MAX_MESSAGE,

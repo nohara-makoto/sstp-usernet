@@ -270,6 +270,7 @@ async fn serve(args: &[String]) {
             reload_sec,
             base_policy: policy.clone(),
             gateway: crate::relay::GatewayConfig::default(),
+            internal_resolver: None,
             max_sessions: 64,
             queue_capacity: crate::adapter::DEFAULT_QUEUE_CAPACITY,
             max_message: crate::adapter::DEFAULT_MAX_MESSAGE,

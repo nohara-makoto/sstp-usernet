@@ -27,6 +27,7 @@ pub struct UsersRuntime {
         Arc<std::sync::Mutex<std::collections::HashMap<u64, tokio::sync::watch::Sender<bool>>>>,
     base_policy: crate::relay::EgressPolicy,
     gateway: crate::relay::GatewayConfig,
+    internal_resolver: Option<Arc<dyn crate::relay::InternalResolver>>,
     next_sid: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -100,6 +101,7 @@ pub async fn handle_users_stream(
         sid,
     };
     let gateway = rt.gateway.clone();
+    let internal_resolver = rt.internal_resolver.clone();
 
     // Opcode (bounded), then re-authorize against the LATEST
     // generation before any relay starts.
@@ -162,11 +164,12 @@ pub async fn handle_users_stream(
         };
         let mut eff_policy = rt.base_policy.clone();
         eff_policy.allow_cidrs.extend(user2.allow_cidrs.iter().copied());
-        match crate::relay::connect_egress_with_gateway(
+        match crate::relay::connect_egress_with_internal(
             &addr,
             port,
             &eff_policy,
             Some(&gateway),
+            internal_resolver.as_deref(),
             std::time::Duration::from_secs(10),
         )
         .await {
@@ -217,6 +220,7 @@ pub async fn serve_users(listen: SocketAddr, cfg: UsersServeConfig) -> io::Resul
         registry: Arc::new(Mutex::new(HashMap::new())),
         base_policy: cfg.base_policy.clone(),
         gateway: cfg.gateway.clone(),
+        internal_resolver: cfg.internal_resolver.clone(),
         next_sid: Arc::new(AtomicU64::new(1)),
     };
     if let Some(path) = &cfg.users_path {
@@ -337,6 +341,7 @@ pub struct UsersServeConfig {
     pub reload_sec: u64,
     pub base_policy: EgressPolicy,
     pub gateway: crate::relay::GatewayConfig,
+    pub internal_resolver: Option<Arc<dyn crate::relay::InternalResolver>>,
     pub max_sessions: usize,
     pub queue_capacity: usize,
     pub max_message: usize,

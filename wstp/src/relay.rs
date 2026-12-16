@@ -9,8 +9,10 @@
 //! half-close propagation via `tokio::io::copy_bidirectional`.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -406,6 +408,45 @@ pub async fn connect_egress_with_gateway(
                 .unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no address")))
         }
     }
+}
+
+/// Future returned by [`InternalResolver`].
+pub type ResolveFuture = Pin<Box<dyn Future<Output = io::Result<Option<TcpStream>>> + Send>>;
+
+/// Resolution hook for destinations that may be owned by another VPN endpoint
+/// or a permitted VXLAN leg (U2/U3/U4). The embedding provides this when the
+/// internal path is available; `None` preserves the gateway/external behavior.
+///
+/// Contract (fail closed, no external fallback):
+/// - `Ok(Some(stream))`: the destination is internal and served; the caller
+///   must relay to `stream` and must NOT use the external path.
+/// - `Ok(None)`: the destination is not internal; the caller may use the
+///   normal gateway/external path (still ACL-checked).
+/// - `Err`: an internal/VXLAN destination could not be served; the caller
+///   must return the error and must NOT fall back to external.
+pub trait InternalResolver: Send + Sync {
+    fn resolve(&self, addr: &str, port: u16) -> ResolveFuture;
+}
+
+/// Connect with an optional internal resolver. The resolver is consulted
+/// before DNS/egress; `Ok(None)` falls through to the gateway/external path,
+/// while `Err` is returned without any external fallback.
+pub async fn connect_egress_with_internal(
+    addr: &str,
+    port: u16,
+    policy: &EgressPolicy,
+    gateway: Option<&GatewayConfig>,
+    internal: Option<&dyn InternalResolver>,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
+    if let Some(resolver) = internal {
+        match resolver.resolve(addr, port).await {
+            Ok(Some(stream)) => return Ok(stream),
+            Ok(None) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    connect_egress_with_gateway(addr, port, policy, gateway, timeout).await
 }
 
 async fn copy_idle<R, W>(r: &mut R, w: &mut W, idle: Duration) -> io::Result<()>
@@ -831,5 +872,128 @@ mod tests {
         assert!(plan.gateway_denied);
         assert!(plan.external_allowed.contains(&cands[1]));
         assert_eq!(choose_connect(&plan), ConnectChoice::Denied);
+    }
+
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    struct MockResolver {
+        behavior: &'static str,
+        stream: Arc<std::sync::Mutex<Option<TcpStream>>>,
+    }
+
+    impl InternalResolver for MockResolver {
+        fn resolve(&self, _addr: &str, _port: u16) -> ResolveFuture {
+            let behavior = self.behavior;
+            let stream = self.stream.clone();
+            Box::pin(async move {
+                match behavior {
+                    "some" => {
+                        let s = stream.lock().unwrap().take().expect("mock stream");
+                        Ok(Some(s))
+                    }
+                    "none" => Ok(None),
+                    _ => Err(io::Error::new(io::ErrorKind::Other, "internal unavailable")),
+                }
+            })
+        }
+    }
+
+    async fn tcp_echo_addr() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if stream.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn internal_resolver_some_prevents_external_path() {
+        let echo = tcp_echo_addr().await;
+        let stream = TcpStream::connect(echo).await.unwrap();
+        let resolver = MockResolver {
+            behavior: "some",
+            stream: Arc::new(std::sync::Mutex::new(Some(stream))),
+        };
+        // The destination is not allowed externally; only the internal
+        // resolver can serve it.
+        let policy = policy(&[(Ipv4Addr::new(127, 0, 0, 1), 32)], &[], false);
+        let mut s = connect_egress_with_internal(
+            "10.100.0.10",
+            8080,
+            &policy,
+            None,
+            Some(&resolver),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("internal resolver stream");
+        s.write_all(b"internal").await.unwrap();
+        let mut buf = [0u8; 8];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"internal");
+    }
+
+    #[tokio::test]
+    async fn internal_resolver_none_falls_through_to_external() {
+        let echo = tcp_echo_addr().await;
+        let resolver = MockResolver {
+            behavior: "none",
+            stream: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let policy = policy(&[(Ipv4Addr::new(127, 0, 0, 1), 32)], &[], false);
+        let mut s = connect_egress_with_internal(
+            &echo.ip().to_string(),
+            echo.port(),
+            &policy,
+            None,
+            Some(&resolver),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("external path after None");
+        s.write_all(b"external").await.unwrap();
+        let mut buf = [0u8; 8];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"external");
+    }
+
+    #[tokio::test]
+    async fn internal_resolver_err_does_not_fall_back() {
+        let echo = tcp_echo_addr().await;
+        let resolver = MockResolver {
+            behavior: "err",
+            stream: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let policy = policy(&[(Ipv4Addr::new(127, 0, 0, 1), 32)], &[], false);
+        let err = connect_egress_with_internal(
+            &echo.ip().to_string(),
+            echo.port(),
+            &policy,
+            None,
+            Some(&resolver),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("internal error must not fall back to external");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
     }
 }
