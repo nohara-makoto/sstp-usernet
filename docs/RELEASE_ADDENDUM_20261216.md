@@ -24,7 +24,7 @@ Windows standard SSTP client test with the integrated server.
 
 | Item | Value |
 |---|---|
-| Integration HEAD | `fbf8d9b` (Windows harness fix; product code/binaries unchanged from `5ae5120`) |
+| Integration HEAD | `87ac407` (docs; harness fix `fbf8d9b`; product code/binaries unchanged from `5ae5120`) |
 | master (origin) | `6e07ba2` (local master `27817e0` has separate docs commits; do not merge/rewrite without approval) |
 | SSTP feature (frozen) | `ace9889` (product code `8595eb1`) |
 | experimental/wstp | `50c676c` |

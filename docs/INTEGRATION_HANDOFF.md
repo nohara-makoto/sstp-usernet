@@ -129,7 +129,7 @@ gh workflow run windows-client.yml --ref integration/sstp-wstp
 ## 2026-12-16 update (current status; supersedes the 2026-12-15 header for status)
 
 - CI at `390bdb3`: feature-check `49788144588` ALL 5 JOBS PASS; main CI `49788140152` ALL 7 JOBS PASS; feature-check `49788144588` ALL 5 JOBS PASS. Earlier main CI `49523556968` at `75e5cbc` was all 7 PASS.
-- Integration HEAD `fbf8d9b` (Windows harness fix; product
+- Integration HEAD `87ac407` (docs; harness fix `fbf8d9b`; product
   code/binaries unchanged from `5ae5120`);
   master origin `6e07ba2` (local `27817e0` has separate docs commits;
   do not merge/rewrite without approval); feature `ace9889`;
