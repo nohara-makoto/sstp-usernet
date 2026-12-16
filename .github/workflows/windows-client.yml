@@ -54,16 +54,38 @@ jobs:
           CLIENT="$PWD/target/release/wstp-client.exe"
           cd work
           echo hello-windows-client > hello.txt
+          # Do not route loopback through any proxy configured on the runner.
+          unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY no_proxy NO_PROXY || true
           python -m http.server 18090 --bind 127.0.0.1 >http.log 2>&1 &
           HTTP=$!
           "$SERVER" serve --listen 127.0.0.1:18081 --transport ws --mode relay --users users.toml --key server >serve.log 2>&1 &
           SRV=$!
           "$CLIENT" socks5 --listen 127.0.0.1:1080 --url http://127.0.0.1:18081 --transport ws --key alice --peer-spki server.spki.der >socks.log 2>&1 &
           SK=$!
-          sleep 3
-          env -u no_proxy -u NO_PROXY curl -s --max-time 20 --socks5-hostname 127.0.0.1:1080 http://127.0.0.1:18090/hello.txt | tee out.txt
+          # Wait for the socks5 listener (readiness), up to ~20s.
+          ready=0
+          for _ in $(seq 1 40); do
+            if python -c "import socket,sys; s=socket.socket(); s.settimeout(0.5); sys.exit(0 if s.connect_ex(('127.0.0.1',1080))==0 else 1)" 2>/dev/null; then ready=1; break; fi
+            sleep 0.5
+          done
+          ok=0
+          if [ "$ready" = "1" ]; then
+            for _ in $(seq 1 10); do
+              if curl -s --max-time 10 --socks5-hostname 127.0.0.1:1080 http://127.0.0.1:18090/hello.txt > out.txt 2>/dev/null && grep -q hello-windows-client out.txt; then ok=1; break; fi
+              sleep 2
+            done
+          fi
           kill $SK $SRV $HTTP 2>/dev/null || true
-          grep -q hello-windows-client out.txt
+          if [ "$ok" = "1" ]; then
+            echo "PASS loopback socks5 fetch"
+          else
+            echo "FAIL: loopback socks5 fetch did not return expected content (ready=$ready)"
+            echo "=== out.txt ==="; cat out.txt 2>/dev/null || true
+            echo "=== serve.log ==="; cat serve.log 2>/dev/null || true
+            echo "=== socks.log ==="; cat socks.log 2>/dev/null || true
+            echo "=== http.log ==="; cat http.log 2>/dev/null || true
+            exit 1
+          fi
       - name: Upload wstp-e0.exe artifact
         uses: actions/upload-artifact@v4
         with:
