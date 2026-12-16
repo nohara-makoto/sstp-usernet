@@ -43,6 +43,9 @@ pub mod tls;
 /// Interactive initial setup (`init`, AGENTS.md §7.6).
 pub mod init;
 
+/// Shared IPv4 address plan/ownership (P3).
+pub mod ipam;
+
 /// SSTP framing: HTTPS request + control/data packets (MS-SSTP §5.2).
 pub mod sstp;
 
