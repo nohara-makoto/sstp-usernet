@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::config::ResolvedConfig;
+use crate::ipam::{Ipam, IpamConfig};
 use crate::users::UsersFile;
 
 /// Tracks the independent conditions that must all hold before data flows.
@@ -122,6 +123,30 @@ impl IpAllocator {
         if start > end {
             return Err("pool_start > pool_end".into());
         }
+        // Shared IPAM validation (P3): the same address plan (subnet/server/
+        // pool/fixed/reserved) must be consistent. The live SSTP allocation
+        // still uses IpAllocator/SessionRegistry; this rejects clear plan
+        // errors at startup/check-config without changing valid behavior.
+        let ipam_fixed: Vec<(String, Ipv4Addr)> = users
+            .users
+            .iter()
+            .filter_map(|(name, u)| {
+                u.ip.as_ref()
+                    .and_then(|s| s.parse::<Ipv4Addr>().ok())
+                    .map(|ip| (name.clone(), ip))
+            })
+            .collect();
+        let ipam_cfg = IpamConfig {
+            subnet: cfg.subnet,
+            prefix: cfg.subnet_prefix,
+            server_ip: cfg.server_ip,
+            broker_ip: None,
+            pool_start: cfg.pool_start,
+            pool_end: cfg.pool_end,
+            reserved_extra: Vec::new(),
+            max_sessions: cfg.raw.server.max_clients,
+        };
+        Ipam::new(ipam_cfg, &ipam_fixed).map_err(|e| format!("IPAM validation: {e}"))?;
         Ok(Self { start, end, fixed })
     }
 
@@ -442,5 +467,33 @@ pool_end = "10.255.255.254"
             alloc.allocate_dynamic(&BTreeSet::new()),
             Some(Ipv4Addr::new(10, 0, 0, 100))
         );
+    }
+
+    #[test]
+    fn ipam_validation_rejects_fixed_server_ip() {
+        let cfg = cfg("10.100.0.102");
+        let users = users(
+            r#"
+[users.alice]
+nt_hash = "00112233445566778899aabbccddeeff"
+enabled = true
+ip = "10.100.0.1"
+"#,
+        );
+        assert!(IpAllocator::new(&cfg, &users).is_err());
+    }
+
+    #[test]
+    fn ipam_validation_accepts_valid_plan() {
+        let cfg = cfg("10.100.0.102");
+        let users = users(
+            r#"
+[users.alice]
+nt_hash = "00112233445566778899aabbccddeeff"
+enabled = true
+ip = "10.100.0.101"
+"#,
+        );
+        assert!(IpAllocator::new(&cfg, &users).is_ok());
     }
 }

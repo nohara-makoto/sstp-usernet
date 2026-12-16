@@ -114,6 +114,9 @@ impl Ipam {
         if cfg.pool_start > cfg.pool_end {
             return Err(IpamError::InvalidConfig("pool_start > pool_end".into()));
         }
+        if !in_subnet(cfg.pool_start, &cfg) || !in_subnet(cfg.pool_end, &cfg) {
+            return Err(IpamError::InvalidConfig("pool outside subnet".into()));
+        }
         if cfg.max_sessions == 0 {
             return Err(IpamError::InvalidConfig("max_sessions == 0".into()));
         }
