@@ -14,13 +14,14 @@
 | R-03 | VXLAN との双方向（WSTP→VXLAN 発信、VXLAN→WSTP TUN 着信） | §1,§6 | 固定 VTEP/VNI、UdpSocket、内 Ethernet/IPv4、ingress_allow 既定空、既定拒否。WSTP TUN 着信なし | U0-W5、U2/U4 | ABCD 12 方向、戻り/送信元/障害/非フォールバック | 部分（VXLAN 既存）/ギャップ（WSTP 着信） |
 | R-04 | 認証/明示認可、全経路。SSTP SessionGate 弱めない。WSTP TUN は別 readiness | §2,§4 | 既存 SSTP 認証/Binding/PPP/IPCP、WSTP 認証/grant、ACL | U1〜U4、既存 T 回帰 | 認証/Binding/ACL/非 ready 拒否、回帰 | 既存（前提）/統合は計画 |
 | R-05 | 共通 IP 所有権/予約/世代/再利用/切断分離。broker IP は必要時のみ/衝突なし | §4 | SSTP 側の割当/セッション。共有アロケータ/世代なし | U0-W4、U3/U4 | 重複/再利用/旧状態分離/回収、broker 衝突なし | ギャップ（U0） |
-| R-06 | 宛先分類順/非フォールバック/DNS 実宛先/Gateway 積集合/deny 優先/loopback 拒否/積集合/旧構成 OFF | §4 | 既存 ACL/Router/Gateway/relay、DNS 経由の外部接続。統合判定は未実装 | U1/U2、U0-W2 | 分類/拒否/非フォールバック/DNS/積集合/OFF 回帰 | 部分（既存）/統合は計画 |
-| R-07 | 新規接続は global client_to_client+明示許可。WSTP 着信はクライアント許可。VXLAN は ingress_allow+端末許可。失効/無効/変更/切断で終了 | §4 | 既存 ACL/client_to_client/ingress_allow/セッション終了。統合許可の合成は未実装 | U1〜U4 | 許可/否定/失効/変更/切断、旧フロー混入なし | 部分（既存）/統合は計画 |
-| R-09 | 現行 L4/発信型 TUN の事実。TUN だけでは着信しない。API 調査/隔離 PoC。U0 で搬送方式決定。自作/恒久 fork 禁止。BLOCKED/報告、Gateway/発信継続 | §5 | WSTP L4、研究 TUN 発信型、netstack TcpListener API 存在、usernet 外部 TCP 終端/中継 | U0-W1〜W6 | API/搬送/TUN/IP/VXLAN PoC、BLOCKED/責任者レポート | U0（優先） |
+| R-06 | 宛先分類（明示拒否→Gateway→仮想サブネット→VXLAN 制御リンク禁止→明示 VXLAN 経路→通常外部）の整合。未割当/非 ready/拒否/経路障害を外部 OS ソケットへ非フォールバック。DNS 解決後の実宛先を認可 | §4 | 既存 ACL/Router/Gateway/relay、DNS 経由の外部接続。統合判定は未実装 | U1/U2、U0-W2 | 分類/拒否/非フォールバック/DNS 回帰 | 部分（既存）/統合は計画 |
+| R-07 | Gateway は既存ポート許可×ユーザー別許可の積集合。明示 deny は変換前後とも優先。統合時の直接 loopback 中継は拒否し許可 Gateway へ。統合有効時は既存共有 ACL（Draft 1.0 由来は Appendix A に再掲）と WSTP ACL の積集合。旧構成は既定 OFF | §4 | 既存 ACL/Gateway/relay。統合判定/OFF は未実装 | U1/U2、U0-W2 | 積集合/deny/loopback 拒否/OFF 回帰 | 部分（既存）/統合は計画 |
+| R-08 | 端末間新規接続は global client_to_client と主体/宛先/プロトコル/ポートの明示許可。WSTP 着信はクライアント側明示許可。VXLAN 着信は ingress_allow+端末許可。鍵失効/無効化/許可変更/切断で終了 | §4 | 既存 ACL/client_to_client/ingress_allow/セッション終了。統合許可の合成は未実装 | U1〜U4 | 許可/否定/失効/変更/切断、旧フロー混入なし | 部分（既存）/統合は計画 |
+| R-09 | 現行 L4/発信型 TUN の事実。TUN だけでは着信しない。U0 で受動（TCP Listener/accept）と能動（connect/initiate）を分離し、搬送方式/API/成立性を決定。自作/恒久 fork 禁止。BLOCKED/報告、Gateway/発信継続 | §5 | WSTP L4、研究 TUN 発信型、netstack TcpListener API 存在、usernet 外部 TCP 終端/能動中継 | U0-W1〜W6 | 受動/能動の分離 PoC、搬送/TUN/IP/VXLAN、BLOCKED/責任者レポート | U0（優先） |
 | R-10 | root/wstp 循環なし。外部 relay 保持/内部のみ仮想スタック。WSTP-only で Gateway/外部中継維持/統合 backend なしは拒否。共通 source/CLI/workspace、TUN は Linux 任意 | §5,§16 | workspace [".","wstp"]、TUN 依存なし、usernet 外部 relay、共通クライアント/CLI、client commonization 方針 §16 | U1〜U4、CI 依存木/ビルド | 循環なし/TUN 依存木空/WSTP-only 設定拒否/共通ビルド | 既存（方針）/ガードレール追加は計画 |
 | R-11 | VXLAN 固定 VTEP/VNI/経路/静的 MAC/MTU/ACL/逆方向フロー維持。WSTP→VXLAN/VXLAN→WSTP TUN。SOCKS5 は broker 送信元で端末 IP 保証なし。TUN 送信元/戻り PoC。VXLAN 暗号化前提なし | §6 | §15.3 の固定 VTEP/VNI/戻り/ACL/既定拒否。WSTP TUN 統合なし | U0-W5、U2/U4 | 12 方向、戻り/送信元/障害/ACL、SOCKS5 限界の記録 | 部分（VXLAN 既存）/ギャップ（WSTP 着信） |
 | R-12 | ABCD 12 方向 TCP/UDP 新規接続/完全一致。既存接続の流用禁止。Gateway/SOCKS5/HTTP CONNECT 別途。Dave→Gateway 対象外。異常/資源/回収。WS/WSS/Polling 回帰。未実施は NOT RUN/BLOCKED | §7 | 試験ハーネス/既存回帰あり。ABCD/新規着信は未実施 | U3/U4、U5 | 12 方向 TCP/UDP、否定/障害/資源/回収、回帰 | 計画（U0/U3/U4） |
-| R-13 | U-T01〜15 継承+追加（共通 IP/ABC/ABCD/VXLAN 逆/非フォールバック/同時負荷）。性能/資源/終了記録。旧 Soak 流用禁止 | §8 | 既存 U-T/Soak 証跡（凍結 Soak は別）。追加試験は未実施 | U1〜U5 | 追加試験/性能/資源/正常・異常終了/別証跡 | 計画 |
+| R-13 | Appendix A の継承要件（U-T01〜15 の認可/回帰/資源回収を、Draft 1.0 原文の代わりに範囲/受け入れを再定義しリポジトリ内試験/証跡に対応）+追加（共通 IP/ABC/ABCD/VXLAN 逆/非フォールバック/同時負荷）。性能/資源/終了記録。旧 Soak 流用禁止 | §8/App. A | 既存 U-T/Soak 証跡（凍結 Soak は別）。追加試験は未実施 | U1〜U5 | 追加試験/性能/資源/正常・異常終了/別証跡 | 計画 |
 | R-14 | U0〜U5 段階/合格条件。凍結 Soak/worktree/バイナリ/Cargo.lock/プロセス/証跡不変。専用 worktree/target/隔離網。追補案。master/merge/tag/release は別承認。Issue 親子管理 | §9 | 凍結 Soak 07bfb0d/af7083ba/Cargo.lock/実行中。文書/追補は本計画 | 全フェーズ/Soak 保全 | 凍結不変/別 worktree/証跡/承認記録 | 計画（Soak は実行中/不変） |
 | R-15 | 未確定（着信搬送/能動・着信 API/共通 IP 実装/TUN 送信元/VXLAN 戻り/資源上限）は実装前検証。SOCKS5 単独/Windows TUN/汎用 L3/L2 は対象外 | §9 | 設計 §9 の未確定一覧。実装前 | U0-W1〜W6 | 検証/BLOCKED/責任者レビュー | U0（未確定） |
 
@@ -51,10 +52,10 @@
 - 着信搬送: 既存 L4 拡張/クライアント accept ブリッジ/IP パケット搬送の要否と許容範囲（R-09/R-15、U0-W2）。プロトコル/セキュリティ/保守影響。
 - 共通 IP の範囲（SSTP/WSTP TUN/VXLAN）と broker/Gateway の定義/優先、固定/動的の扱い（R-05、U0-W4）。
 - VXLAN ingress_allow/戻りルートと WSTP TUN 着信のマッピング、SOCKS5 起点の送信元保証の扱い（R-03/R-11、U0-W5）。
-- Draft 1.0 の保存/参照（ブランチに無し）。資源上限の初期値、WSTP-only の統合 backend なし判定、root/wstp 依存方向の具体（R-10/R-15）。
+- Draft 1.0 の原文はブランチに無い。`UNIFIED_USERNET_PLAN.md` Appendix A で継承挙動/U-T01〜15 の範囲/受け入れを再定義し、リポジトリ内の試験/証跡に対応付け済み（Draft 2.0 単独で追跡可能）。差異/未対応が判明した場合は責任者レビュー。資源上限の初期値、WSTP-only の統合 backend なし判定、root/wstp 依存方向の具体（R-10/R-15）。
 - U0 で不成立の場合: 要件は削除せず BLOCKED/報告。U1/U2 継続可（R-09）。
 
 ## 5. 注記
 
-- 本表は設計レビュー/計画の対応表であり、実装完了/合格の主張ではない。状態は U0/レビュー/試験で更新する。
+- 本表は設計レビュー/計画の対応表であり、実装完了/合格の主張ではない。状態は U0/レビュー/試験で更新する。Draft 1.0 はブランチに無く、`UNIFIED_USERNET_PLAN.md` Appendix A と本表で自己完結化している（R-06〜R-08 は正本の§4の記述に対応）。
 - 凍結 Soak（07bfb0d/af7083ba/Cargo.lock/実行/証跡）は不変。24h Soak は実行中で、本計画の候補/証跡と別。master 統合/タグ/正式リリース/本番配備は別承認。

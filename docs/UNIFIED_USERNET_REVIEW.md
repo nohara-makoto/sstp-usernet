@@ -27,13 +27,13 @@
 | R-06 | 宛先分類（明示拒否→Gateway→仮想サブネット→VXLAN 制御リンク禁止→明示 VXLAN 経路→通常外部）を整合し、未割当/非 ready/拒否/経路障害を外部 OS ソケットへフォールバックしない。DNS 解決後の実宛先を認可 | §4 |
 | R-07 | Gateway は既存ポート許可とユーザー別許可の積集合。明示 deny は変換前後とも優先。統合時の直接 loopback 中継は拒否し許可 Gateway へ。統合有効時は Draft 1.0 共有 ACL と WSTP ACL の積集合。旧構成は既定 OFF | §4 |
 | R-08 | 端末間新規接続は global client_to_client と主体/宛先/プロトコル/ポートの明示許可。WSTP 着信はクライアント側明示許可も必要。VXLAN 着信は既存 ingress_allow と端末許可。鍵失効/無効化/許可変更/切断で通信を終了 | §4 |
-| R-09 | 現行 WSTP は L4 中継、TUN PoC は発信型 tun2socks であり、着信/共通 IP は未実装。TUN の存在だけでは着信は成立しない。公開 API を調査し、隔離 PoC で双方向/IP 所有権/着信/切断/MTU を確認する。搬送方式/プロトコル変更は U0 で決定。任意 IP パケット搬送を自動承認しない。自作 TCP/IP/暗号/恒久 fork 禁止。不成立は BLOCKED/報告し Gateway/発信は継続 | §5 |
+| R-09 | 現行 L4/発信型 TUN の事実。TUN だけでは着信しない。U0 で受動（TCP Listener/accept）と能動（connect/initiate）を分離し、搬送方式/API/成立性を決定。自作/恒久 fork 禁止。BLOCKED/報告、Gateway/発信継続 | §5 | WSTP L4、研究 TUN 発信型、netstack 受動 listener API 存在、usernet 受動 accept/能動 OS connect | U0-W1〜W6（受動/能動を分離） | 受動/能動の分離 PoC、搬送/TUN/IP/VXLAN、BLOCKED/責任者レポート | U0（優先） |
 | R-10 | root/wstp の循環依存を作らない。外部 relay を保持し、内部接続だけ仮想スタックを使う。WSTP-only では Gateway/外部中継を維持し、統合 backend がない設定は拒否。Linux/Windows 共通ソース/CLI/workspace、TUN は Linux クライアント限定の任意機能 | §5, §16 |
 | R-11 | VXLAN の固定 VTEP/VNI/明示経路/静的 MAC/MTU/送受信 ACL/逆方向フローを維持。WSTP→VXLAN 許可、VXLAN→WSTP TUN 新規着信を追加。SOCKS5 起点は broker 送信元になり得て端末 IP を保証しない。TUN 送信元/戻りは PoC。VXLAN 戻りは管理者設定。VXLAN 暗号化は前提としない | §6 |
 | R-12 | ABCD 隔離試験で Alice/Bob/Charlie/Dave の全 12 方向 TCP/UDP の新規接続と応答データ完全一致。既存接続上の応答を逆方向新規着信の成功に数えない。Gateway/SOCKS5/HTTP CONNECT の別途確認。Dave→Gateway は対象外。許可外/非 ready/IP 重複/再割当/鍵失効/VXLAN 経路障害/MTU/半閉塞/タイムアウト/キュー上限/切断後回収も確認。WS/WSS/Polling 回帰を保持。未実施は NOT RUN/BLOCKED | §7 |
-| R-13 | 既存 U-T01〜15 の認可/回帰/資源回収を引き継ぎ、共通 IP 所有権、ABC/ABCD 新規着信、VXLAN 逆方向、経路障害時非フォールバック、同時負荷を追加。性能/RSS/FD/タスク/正常・異常終了を記録。旧 Soak 証跡を新候補に流用しない | §8 |
+| R-13 | Appendix A の継承要件（U-T01〜15 の認可/回帰/資源回収を、Draft 1.0 原文の代わりに範囲/受け入れを再定義しリポジトリ内試験/証跡に対応）+追加（共通 IP 所有権、ABC/ABCD 新規着信、VXLAN 逆方向、経路障害時非フォールバック、同時負荷）。性能/RSS/FD/タスク/正常・異常終了を記録。旧 Soak 証跡を新候補に流用しない | §8/App. A | 既存 U-T/Soak 証跡（凍結 Soak は別）。追加試験は未実施 | U1〜U5 | 追加試験/性能/資源/正常・異常終了/別証跡 | 計画 |
 | R-14 | U0〜U5 の段階、U0 ゲート、各フェーズの合格条件。既存凍結 Soak/worktree/バイナリ/Cargo.lock/プロセス/証跡を変更しない。専用 worktree/target/隔離ネットワーク。AGENDA/AGENTS/EXPERIMENTAL_WSTP_SPEC の追補案。master 統合/タグ/リリース/配備は別承認。Issue は親子管理 | §9 |
-| R-15 | 設計上の未確定（着信搬送、ライブラリの能動/着信 API、共通 IP 予約実装、TUN 送信元保持、VXLAN 戻り、資源上限）は実装前に検証。SOCKS5 単独着信/Windows TUN/汎用 L3/L2 は対象外 | §9 |
+| R-15 | 設計上の未確定（着信搬送、受動 listener/accept と能動 connect/initiate の API、共通 IP 予約実装、TUN 送信元保持、VXLAN 戻り、資源上限）は実装前に検証。SOCKS5 単独着信/Windows TUN/汎用 L3/L2 は対象外 | §9 |
 
 ### 1.3 禁止事項（設計書/既存不変条件）
 
@@ -93,8 +93,8 @@
 
 - 既存: `netstack-smoltcp` 0.2.5 は `StackBuilder::build()` で `TcpListener`（Stream of `(TcpStream, local, remote)`）と `UdpSocket` を提供し、現行 usernet は外部 TCP の終端/新規 OS ソケット中継に利用している。すなわち TCP 終端/中継のプリミティブは存在する。
 - 未実装: WSTP トランスポート越しのサーバー起点接続の受け渡し、クライアント TUN へのブリッジ、共通 IP 所有権、VXLAN→WSTP TUN 着信。TUN PoC は発信型。
-- 評価: スタック/ライブラリの基本プリミティブは成立見込み。エンドツーエンドの着信/共通 IP/VXLAN 双方向は PoC 前の主張不可。U0 で PoC-1〜5（U0 設計書）を実施し、成立/BLOCKED を判定。不成立でも要件は削除せず、Gateway/発信は継続。
-- 詳細: `docs/UNIFIED_USERNET_U0_FEASIBILITY.md`。
+- 評価: スタック/ライブラリの基本プリミティブは成立見込み。エンドツーエンドの受動着信/共通 IP/VXLAN 双方向は PoC 前の主張不可。U0 で PoC-1〜5（U0 設計書）を実施し、成立/BLOCKED を判定。受動（TcpListener/accept、WSTP越しのサーバー起点配送、TUNブリッジ、VXLAN戻り）と能動（OS connect、WSTP外向き、VXLAN発信）は別試験/別合格条件で評価し、片方の成功を他方に流用しない。不成立でも要件は削除せず、Gateway/発信は継続。
+- 詳細: `docs/UNIFIED_USERNET_U0_FEASIBILITY.md`（2.5に受動/能動の区別、PoC表にも明記）。
 
 ## 6. 責任者レビュー事項（要件削除ではなく判断依頼）
 

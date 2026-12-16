@@ -8,7 +8,7 @@
 
 ## 1. 目的と範囲
 
-SSTP、WSTP、VXLAN を共通のユーザーモード IPv4 ネットワーク基盤として扱う。Draft 1.0 の Gateway・内部発信・外部ソケット中継を維持し、Linux WSTP TUN 端末への共通 IP 割当と許可された TCP/UDP 新規着信、VXLAN 先との双方向通信を追加目標とする。SOCKS5/HTTP CONNECT 単独での新規着信は将来課題。Windows TUN は当面対象外。汎用 L2、TAP、任意 IP プロトコル、IPv6、動的 VTEP 学習は対象外。
+SSTP、WSTP、VXLAN を共通のユーザーモード IPv4 ネットワーク基盤として扱う。Draft 1.0 の Gateway・内部発信・外部ソケット中継（Appendix A に再掲）を維持し、Linux WSTP TUN 端末への共通 IP 割当と許可された TCP/UDP 新規着信、VXLAN 先との双方向通信を追加目標とする。SOCKS5/HTTP CONNECT 単独での新規着信は将来課題。Windows TUN は当面対象外。汎用 L2、TAP、任意 IP プロトコル、IPv6、動的 VTEP 学習は対象外。
 
 サーバー非 root、cap-drop ALL、read-only rootfs、musl static、TUN/TAP・raw/packet socket・カーネル PPP/NAT/forwarding 不要、自作 unsafe 禁止、Upstream First を維持する。管理者承認済みの隔離試験と許可されたネットワークだけを対象とする。
 
@@ -48,7 +48,7 @@ flowchart TB
 
 既存 Router、IpAllocator、SessionRegistry、Gateway、ACL、VXLAN の責務を再利用する。SSTP の SessionGate は一切弱めず、WSTP TUN の認証済み endpoint は別の readiness 条件を持つ設計とする。共通 IP 所有権は認証主体と生存中の予約・世代に結び付け、重複・再利用・切断時の旧通信混入を防ぐ。SOCKS5 専用 broker IP は必要な場合のみ予約し、動的/固定 IP と衝突させない。
 
-宛先分類は明示拒否、Gateway、仮想サブネット、VXLAN 制御リンク禁止、明示 VXLAN 経路、通常外部経路の順で整合させる。未割当、非 ready、拒否、経路障害を外部 OS ソケットへフォールバックしない。DNS 解決後の実宛先を認可する。Gateway は既存ポート許可とユーザー別許可の積集合。明示 deny は変換前後とも優先。統合時の直接 loopback 中継は拒否し、許可 Gateway に移行する。統合有効時の外部 ACL は Draft 1.0 の共有 ACL と WSTP ACL の積集合を維持する。旧構成は既定 OFF で互換維持。
+宛先分類は明示拒否、Gateway、仮想サブネット、VXLAN 制御リンク禁止、明示 VXLAN 経路、通常外部経路の順で整合させる。未割当、非 ready、拒否、経路障害を外部 OS ソケットへフォールバックしない。DNS 解決後の実宛先を認可する。Gateway は既存ポート許可とユーザー別許可の積集合。明示 deny は変換前後とも優先。統合時の直接 loopback 中継は拒否し、許可 Gateway に移行する。統合有効時の外部 ACL は既存の共有 ACL（Draft 1.0 由来は Appendix A に再掲）と WSTP ACL の積集合を維持する。旧構成は既定 OFF で互換維持。
 
 端末間の新規接続は global client_to_client と主体・宛先・プロトコル・ポートの明示許可を満たすこと。WSTP 着信はクライアント側の明示許可も必要。VXLAN からの新規着信は既存 ingress_allow と対象端末の許可を満たすこと。既存の SSTP 認証、Crypto Binding、PPP、IPCP、外部認証、VXLAN の検証を弱めない。鍵失効、ユーザー無効化、許可変更、切断時に対象通信を終了する。
 
@@ -88,10 +88,29 @@ root crate と wstp crate の循環依存を作らない。既存の外部 relay
 | U4 | VXLAN 双方向統合 | ABCD 全12方向 TCP/UDP |
 | U5 | 回帰・性能・耐久 | 非特権 OCI、musl、Windows native、24h 混在 Soak |
 
-既存 Draft 1.0 の U-T01〜15 の認可・回帰・資源回収条件を引き継ぐ。追加試験として共通 IP 所有権、ABC/ABCD 新規着信、VXLAN 逆方向、経路障害時の非フォールバック、同時負荷を必須とする。外部 relay の性能比較、RSS/FD/タスク数、正常/異常終了の記録を残す。旧 Soak の証跡を新候補の合格に転用しない。
+Appendix A に明示する継承要件（Draft 1.0 の U-T01〜15 の認可・回帰・資源回収条件を、ブランチに無い原文の代わりに範囲/受け入れを再定義し、リポジトリ内の試験/証跡に対応付ける）を引き継ぐ。追加試験として共通 IP 所有権、ABC/ABCD 新規着信、VXLAN 逆方向、経路障害時の非フォールバック、同時負荷を必須とする。外部 relay の性能比較、RSS/FD/タスク数、正常/異常終了の記録を残す。旧 Soak の証跡を新候補の合格に転用しない。
 
 ## 9. 開発管理・責任者レビュー
 
 既存の凍結 worktree 07bfb0d、バイナリ af7083ba…、Cargo.lock、実行プロセス、証跡を変更しない。専用 worktree/target/隔離ネットワークで実施。AGENDA.md、AGENTS.md、EXPERIMENTAL_WSTP_SPEC.md の追補案を作り、従来の L4 限定仕様との整合をレビューする。master merge、正式タグ、リリース、配備は別承認。GitHub Issue は重複を避けて親子管理する。
 
 設計上の未確定事項: 着信搬送方式、既存ライブラリの能動接続/着信 API、共通 IP 予約の具体的実装、TUN の送信元保持、VXLAN 戻り経路、資源上限。実装前に検証する。SOCKS5 単独の着信、Windows TUN、汎用 L3/L2 は今回の対象外。
+
+Draft 1.0 は本ブランチに存在しない。本計画（Draft 2.0）と以下の Appendix A で、継承する挙動/要求と試験を自己完結させる。Draft 1.0 の原文に依存する追跡は行わない。対応付けが不明な項目は責任者レビュー事項とし、要件を削除しない。
+
+## Appendix A. Draft 1.0 由来の継承要件/試験（Draft 2.0 自己完結）
+
+### A.1 継承する挙動/要求
+
+| 継承項目 | Draft 2.0 での再掲/受け入れ | リポジトリ内の根拠/対応 | 状態 |
+|---|---|---|---|
+| Gateway/内部発信/外部ソケット中継 | 維持。Gateway は既存ポート許可×ユーザー別許可、deny 優先、loopback 拒否、OFF 既定。外部は新規 OS ソケット生成（TCP/UDP）、ICMP Echo は Ping Socket 可時。SSTP SessionGate は弱めない | AGENTS §5/§6/§10.3/§15.3、src/router.rs, src/usernet.rs, src/vxlan.rs、既存 soak/CI | 既存/維持 |
+| U-T01〜15（認可/回帰/資源回収） | 認証/認可、Crypto Binding/PPP/IPCP、ACL/非 ready 拒否、資源上限/回収、既存回帰。原文はブランチに無いため、本表で範囲/受け入れを再定義 | AGENTS T01〜T45、tests/*、CI（feature-check/main）、既存 Soak 証跡（凍結 Soak は別） | 継承（自己完結化） |
+| VXLAN/Phase A〜H 関連 | 固定 VTEP/VNI/経路/ACL/戻り、既定拒否/ingress_allow、既存試験の回帰 | AGENTS §15.3/§15.4（T40〜T42/Phase 10） | 既存/維持 |
+| 追加試験（Draft 2.0） | 共通 IP 所有権/世代、ABC/ABCD 新規着信、VXLAN 逆方向/戻り、経路障害時非フォールバック、同時負荷、ABCD 12 方向 TCP/UDP | 本計画 §7/§8、`UNIFIED_USERNET_TRACEABILITY.md` | 計画 |
+
+### A.2 追跡ルール
+
+- R-01〜R-15/P-01〜P-05/A-01〜A-07 は、本計画の節と本 Appendix A、または `UNIFIED_USERNET_TRACEABILITY.md` に対応付ける。Draft 1.0 の原文を必要としない。
+- U-T01〜15 の個別原文が無いため、A.1 の範囲/受け入れを正本とする。原文と差異が判明した場合は要件を削除せず、責任者レビューで差分/追加を判断する。
+- 既存 Soak（07bfb0d/af7083ba/Cargo.lock/実行/証跡）は継承の証跡として参照するが、新候補の合格には流用しない。

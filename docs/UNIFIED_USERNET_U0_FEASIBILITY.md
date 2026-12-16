@@ -44,10 +44,19 @@ U0の目的は、WSTP Linux TUN 端末への共通 IP 割当と許可された T
 
 - SSTP 側に `IpAllocator`/`SessionRegistry`/Router/Gateway/ACL がある。WSTP TUN/VXLAN と共有する共通アロケータ/所有権/世代は未実装。計画は共通 IP 所有権を認証主体・生存予約・世代に結び付けることを要求。
 
+### 2.5 受動（TCP Listener/accept）と能動（connect/initiate）の区別
+
+U0では「受動接続」と「能動接続」を分離して評価し、片方の成功を他方の成立に数えない。
+
+| 種別 | 意味 | 既存の事実/API | U0での扱い/試験 |
+|---|---|---|---|
+| 受動（リッスン/accept） | スタック/終端が到着した接続を受け付ける（サーバー→クライアント、VXLAN→TUN の新規着信） | netstack-smoltcp 0.2.5 の `TcpListener`（`Stream<(TcpStream, local, remote)>`、`enable_tcp` 時）。現行 usernet は `tcp_relay` でスタック側の受理を行う | PoC-1（スタックの受動 accept）、PoC-2（WSTP越しにサーバー起点接続をクライアントへ受動配送）、PoC-3（受理→TUNブリッジ）、PoC-5（VXLAN戻り→TUN）。新規フロー/サーバー起点で試験し、既存接続の応答を着信成功に数えない |
+| 能動（connect/initiate） | スタック/クライアントが許可先へ新規接続を開始（発信/VXLAN発信/外部relay） | `tcp_conn` の OS `TcpStream::connect`、WSTPクライアントの SOCKS5/HTTP CONNECT 外向き、WSTP→VXLAN 発信 | 既存の能動外向き回帰（U2/U5）と WSTP→VXLAN 発信の別試験。受動着信の成立根拠に流用しない |
+
 ## 3. 成立性評価（問い別）
 
-- Q1 着信搬送: スタックの着信 TCP API は存在（2.1）。未解決は WSTP トランスポートでサーバー起点の接続をクライアントへ届ける方式。選択肢は (a) 既存 L4 リレーの逆方向/リスナー機能、(b) クライアント側 accept ブリッジ（トランスポートが接続を届け、クライアントが受けて TUN へ）、(c) IP パケット搬送（計画は自動承認しない、より大きなプロトコル変更）。U0 で決定する。UDP はデータグラム/フロー単位で着信受理しやすいが、送信元/戻り/期限の検証が必須。
-- Q2 ライブラリ API: `netstack-smoltcp` 0.2.5 の listener/UDP は確認済み。`smoltcp` 直接の listener/accept API は別途確認し、netstack 経由で足りるかを判断する。pinned バージョン、musl 静的、Windows ネイティブでのビルド/動作を確認する。
+- Q1 着信搬送: 受動（サーバー起点の着信）と能動（発信）を分ける。受動はスタックの `TcpListener`/accept が存在（2.1/2.5）が、WSTP トランスポートでサーバー起点接続をクライアントへ届ける方式が未解決。能動は `tcp_conn` の OS connect/WSTP SOCKS5/HTTP CONNECT 外向きで既存の回帰対象。受動の選択肢は (a) 既存 L4 リレーの逆方向/リスナー機能、(b) クライアント側 accept ブリッジ（トランスポートが接続を届け、クライアントが受けて TUN へ）、(c) IP パケット搬送（計画は自動承認しない、より大きなプロトコル変更）。U0 で受動/能動を分離して決定する。UDP はデータグラム/フロー単位で着信受理しやすいが、送信元/戻り/期限の検証が必須。
+- Q2 ライブラリ API: 受動の listener/accept API（`TcpListener`/UDP）と能動の connect/initiate API（OS `TcpStream::connect`/スタックの initiate）を分けて確認する。`netstack-smoltcp` 0.2.5 の listener/UDP は確認済み。`smoltcp` 直接の listener/accept/connect API は別途確認し、netstack 経由で足りるかを判断する。pinned バージョン、musl 静的、Windows ネイティブでのビルド/動作を確認する。
 - Q3 共通 IP: 設計は可能（認証主体・生存予約・世代・重複/再利用/切断分離）。実装/ハーネス PoC が必要。SOCKS5 専用 broker IP は必要な場合のみ予約し、動的/固定と衝突させない。
 - Q4 TUN 送信元/戻り: クライアント側で local/remote とフロー/世代を保持し、戻り経路を整合する。SOCKS5 起点は broker 送信元になり得るため端末 IP を保証しない（設計どおり）。TUN は TCP/UDP フロー変換であり、任意 IP パケット全般ではない（計画の範囲と整合）。
 - Q5 VXLAN 戻り: 固定 VTEP/VNI/ルート/MAC/ACL は既存。WSTP TUN 端末への戻りは Q1 の着信搬送に依存。設備が無い場合は BLOCKED（欠落点を明記）。
@@ -55,15 +64,15 @@ U0の目的は、WSTP Linux TUN 端末への共通 IP 割当と許可された T
 
 ## 4. U0 PoC 計画（隔離・製品変更なし）
 
-| PoC | 目的 | 方法（概要） | 合格条件 | 失敗時 |
+| PoC | 目的（受動/能動の別） | 方法（概要） | 合格条件 | 失敗時 |
 |---|---|---|---|---|
-| PoC-1 | netstack 着信 TCP の実証 | 隔離ハーネスで `StackBuilder`（enable_tcp）の `TcpListener` を受理し、接続/データ/切断/半閉塞/上限を確認 | API/挙動/資源/回収が想定どおり。pinned バージョン/musl で再現 | ライブラリ/API の制約を記録し、代替（smoltcp 直接等）を U0 で比較。独断の自作スタックは禁止 |
-| PoC-2 | WSTP トランスポート着信搬送 | 既存 L4 でサーバー起点接続をクライアントへ届けられるか、最小拡張が要るかを試験。届いた接続をクライアント側 listener/TUN ブリッジへ渡す | 既存で可能なら実装方針を確定。不可なら必要プロトコル/搬送変更の規模と案を文書化し BLOCKED/責任者報告 | 任意 IP パケット搬送への変更は自動承認しない。Gateway/発信は継続 |
-| PoC-3 | Linux TUN ↔ 受理接続ブリッジ | クライアント側で受理した TCP/UDP を TUN へ変換（MRU/MTU、half-close、回収）。特権/経路はクライアント側/オペレータ管理 | TCP/UDP 内容一致、切断/再利用/回収、ACL/特権の否定 | TUN 不可は fail closed。サーバー側 TUN/特権は追加しない |
-| PoC-4 | 共通 IP 予約/所有/世代 | 2 端末相当（SSTP/WSTP TUN のハーネス）で予約/重複/再割当/切断/旧通信混入を試験 | 重複拒否、再利用時の旧状態分離、所有権/世代の整合 | 設計/実装を BLOCKED/報告。要件は削除しない |
-| PoC-5 | VXLAN 固定戻り → WSTP TUN | 固定 VTEP/VNI/ルート/MAC の隔離環境で、WSTP TUN 端末への戻り/送信元保持を確認（設備あたり） | 戻り/送信元/ACL/障害時非フォールバックが成立 | 設備不足は BLOCKED（欠落点明記）。VXLAN 発信は別途 |
+| PoC-1 | netstack 受動 TCP accept の実証（能動は別回帰） | 隔離ハーネスで `StackBuilder`（enable_tcp）の `TcpListener` を受理し、接続/データ/切断/半閉塞/上限を確認。能動の connect/initiate は別試験 | 受動 accept の API/挙動/資源/回収が想定どおり。pinned バージョン/musl で再現 | ライブラリ/API の制約を記録し、代替（smoltcp 直接等）を U0 で比較。独断の自作スタックは禁止 |
+| PoC-2 | WSTP トランスポートの受動配送（サーバー起点）。能動外向きは別回帰 | 既存 L4 でサーバー起点接続をクライアントへ受動配送できるか、最小拡張が要るかを試験。届いた接続をクライアント側 listener/TUN ブリッジへ渡す。能動（WSTP→VXLAN/外部relay）は別回帰 | 受動配送の成立/不成立を実証。可能なら実装方針を確定、不可なら必要プロトコル/搬送変更の規模と案を文書化し BLOCKED/責任者報告。能動は既存回帰で確認 | 任意 IP パケット搬送への変更は自動承認しない。Gateway/発信は継続 |
+| PoC-3 | Linux TUN ↔ 受動受理接続ブリッジ（能動は別） | クライアント側で受理した（受動）TCP/UDP を TUN へ変換（MRU/MTU、half-close、回収）。能動の TUN 発信は別。特権/経路はクライアント側/オペレータ管理 | 受動ブリッジの TCP/UDP 内容一致、切断/再利用/回収、ACL/特権の否定。能動は別試験 | TUN 不可は fail closed。サーバー側 TUN/特権は追加しない |
+| PoC-4 | 共通 IP 予約/所有/世代（受動着信/能動発信を分離） | 2 端末相当（SSTP/WSTP TUN のハーネス）で、受動着信と能動発信のそれぞれについて予約/重複/再割当/切断/旧通信混入を試験 | 双方向で重複拒否、再利用時の旧状態分離、所有権/世代の整合。片方の成功を他方に流用しない | 設計/実装を BLOCKED/報告。要件は削除しない |
+| PoC-5 | VXLAN 固定戻り（受動→TUN）と WSTP→VXLAN 発信（能動）の分離 | 固定 VTEP/VNI/ルート/MAC の隔離環境で、受動の戻り/送信元保持（TUN着信）と能動の発信を別々に確認（設備あたり） | 受動戻り/能動発信それぞれの成立、ACL/障害時非フォールバック。設備不足は BLOCKED（欠落点明記） | 設備不足は BLOCKED（欠落点明記）。VXLAN 発信は別途 |
 
-共通: 専用 worktree/target/隔離ネットワーク/ポート/証跡、dummy 資格情報、Soak ホストでは Soak 完遂・集計までビルド/負荷試験をしない（別ホストなら並行可）、既存 Soak 証跡を新候補の合格に流用しない。各 PoC は PASS/BLOCKED/NOT RUN と根拠を残す。
+共通: 専用 worktree/target/隔離ネットワーク/ポート/証跡、dummy 資格情報、Soak ホストでは Soak 完遂・集計までビルド/負荷試験をしない（別ホスト/別承認の隔離環境なら並行可）、既存 Soak 証跡を新候補の合格に流用しない。各 PoC は受動/能動を分けて PASS/BLOCKED/NOT RUN と根拠を残し、能動の成功を受動の成立に流用しない。
 
 ## 5. U0 完了/判定ゲート
 
