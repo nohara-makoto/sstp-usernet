@@ -11,6 +11,9 @@ name = "wstp_experimental"
 path = "src/lib.rs"
 
 [features]
+# Separate client-only binary (SOCKS5/HTTP CONNECT/key management).
+# Not enabled by default and not built by the server/integrated targets.
+client-bin = []
 # Real Engine.IO client transport (rust_engineio). Off by default so the
 # RPK/adapter core stays free of native-tls/openssl-sys dependencies.
 engineio-client = ["dep:socketio-next", "dep:url"]
@@ -42,6 +45,11 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 hex = "0.4"
 sha2 = "0.10"
+
+[[bin]]
+name = "wstp-client"
+path = "src/bin/wstp-client.rs"
+required-features = ["client-bin", "engineio-client"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "test-util"] }

@@ -873,3 +873,7 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
     }
     Some(out)
 }
+
+#[cfg(feature = "client-bin")]
+#[path = "client_cli.rs"]
+pub mod client_cli;
