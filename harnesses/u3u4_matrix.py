@@ -11,7 +11,8 @@ connections.
 Usage:
   u3u4_matrix.py                 # print the matrix/plan
   u3u4_matrix.py --json          # JSON plan
-  u3u4_matrix.py --check-evidence FILE   # validate an evidence manifest (real cells)
+  u3u4_matrix.py --check-evidence FILE   # validate a real/isolated_real evidence manifest
+  u3u4_matrix.py --selftest      # self-test coverage/duplicate/simulated rejection
 """
 import argparse
 import json
@@ -42,29 +43,106 @@ def matrix():
     }
 
 
+def expected_cells(phase):
+    return {(c["src"], c["dst"], c["transport"]) for c in matrix()[phase]["cells"]}
+
+
 def evidence_ok(manifest):
-    """Minimal evidence schema check. Real PASS requires per-cell evidence."""
-    required = {"commit", "binary_sha256", "environment", "command", "exit_code",
-                "data_equal", "recovery", "mode"}
+    """Validate a real/isolated_real evidence manifest with full coverage.
+
+    PASS requires every cell of the requested phase exactly once, exit 0,
+    data equal, recovery true, and a new connection. Simulated/plan manifests
+    and partial/duplicate manifests are rejected.
+    """
+    manifest_required = {"phase", "commit", "binary_sha256", "environment",
+                        "command", "mode"}
+    cell_required = {"commit", "binary_sha256", "environment", "command",
+                     "exit_code", "data_equal", "recovery",
+                     "new_connection_required"}
     if not isinstance(manifest, dict):
         return False, "manifest must be an object"
+    phase = manifest.get("phase")
+    if phase not in ("U3", "U4"):
+        return False, "phase must be U3 or U4"
+    if not manifest_required.issubset(manifest):
+        return False, f"manifest missing keys: {manifest_required - set(manifest)}"
     if manifest.get("mode") not in ("real", "isolated_real"):
         return False, "mode must be real or isolated_real for PASS"
     cells = manifest.get("cells")
     if not isinstance(cells, list) or not cells:
         return False, "cells must be a non-empty list"
+    seen = set()
     for c in cells:
-        if not required.issubset(c):
-            return False, f"cell missing keys: {required - set(c)}"
+        if not cell_required.issubset(c):
+            return False, f"cell missing keys: {cell_required - set(c)}"
+        key = (c.get("src"), c.get("dst"), c.get("transport"))
+        if key in seen:
+            return False, f"duplicate cell {key}"
+        seen.add(key)
         if c["exit_code"] != 0:
-            return False, f"cell {c.get('src')}->{c.get('dst')}/{c.get('transport')} exit != 0"
+            return False, f"cell {key} exit != 0"
         if c["data_equal"] is not True:
-            return False, f"cell {c.get('src')}->{c.get('dst')}/{c.get('transport')} data not equal"
+            return False, f"cell {key} data not equal"
         if c["recovery"] is not True:
-            return False, f"cell {c.get('src')}->{c.get('dst')}/{c.get('transport')} not recovered"
+            return False, f"cell {key} not recovered"
         if c.get("new_connection_required") is not True:
-            return False, f"cell {c.get('src')}->{c.get('dst')}/{c.get('transport')} not a new connection"
+            return False, f"cell {key} not a new connection"
+    missing = expected_cells(phase) - seen
+    extra = seen - expected_cells(phase)
+    if missing:
+        return False, f"missing cells: {sorted(missing)}"
+    if extra:
+        return False, f"unexpected cells: {sorted(extra)}"
     return True, "ok"
+
+
+def _manifest(phase, mode="real", drop=None, duplicate=False):
+    cells = []
+    for c in matrix()[phase]["cells"]:
+        key = (c["src"], c["dst"], c["transport"])
+        if drop is not None and key == drop:
+            continue
+        cells.append({
+            **c,
+            "commit": "0" * 40,
+            "binary_sha256": "0" * 64,
+            "environment": "selftest",
+            "command": "selftest",
+            "exit_code": 0,
+            "data_equal": True,
+            "recovery": True,
+            "new_connection_required": True,
+        })
+    if duplicate and cells:
+        cells.append(dict(cells[0]))
+    return {
+        "phase": phase,
+        "mode": mode,
+        "commit": "0" * 40,
+        "binary_sha256": "0" * 64,
+        "environment": "selftest",
+        "command": "selftest",
+        "cells": cells,
+    }
+
+
+def selftest():
+    drop = next(iter(expected_cells("U3")))
+    cases = [
+        ("U3 real full coverage", _manifest("U3"), True),
+        ("U3 simulated/plan rejected", _manifest("U3", mode="simulated"), False),
+        ("U3 partial coverage rejected", _manifest("U3", drop=drop), False),
+        ("U3 duplicate rejected", _manifest("U3", duplicate=True), False),
+        ("U4 real full coverage", _manifest("U4"), True),
+    ]
+    ok = True
+    for name, manifest, expected in cases:
+        actual, detail = evidence_ok(manifest)
+        passed = actual is expected
+        ok = ok and passed
+        print(f"{'PASS' if passed else 'FAIL'}: {name} "
+              f"(expected={expected}, got={actual}: {detail})")
+    return 0 if ok else 1
 
 
 def main():
@@ -73,7 +151,12 @@ def main():
     ap.add_argument("--simulate", action="store_true",
                     help="explicit simulated/plan mode; never a real PASS")
     ap.add_argument("--check-evidence", metavar="FILE")
+    ap.add_argument("--selftest", action="store_true",
+                    help="self-test evidence coverage/duplicate/simulated rejection")
     args = ap.parse_args()
+
+    if args.selftest:
+        return selftest()
 
     if args.check_evidence:
         try:
