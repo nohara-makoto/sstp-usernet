@@ -86,3 +86,4 @@
 
 - `src/ipam.rs` + `pub mod ipam`: fixed/dynamic allocation、server/broker/extra予約、per-user single session、generation、release/reuse、pool/max_sessions上限、`deliver_if_current`、snapshot。9 unit tests pass（fixed/dynamic、duplicate、reuse/old-generation rejection、reserved server/broker、pool exhaustion、max_sessions、invalid configs、8-way concurrency + same-user race）。SSTPデータパスは未変更（SessionRegistry/IpAllocator）。ライブregistry/routerへの統合は次の工程。commit `c989b1f`。
 - 次: P3 integration/validation（SSTP互換維持）、U3/U4 research branch/harnesses。
+- U3/U4 research: branch `research/unified-usernet-u3u4` @ `8717b36`（`docs/U3_U4_RESEARCH_20261217.md`、`harnesses/u3u4_matrix.py`。計画/模擬のみ、実機PASSなし）。P3/U2/IPAM後の full workspace 再実行をバックグラウンドで開始（CIもpushで実行）。
