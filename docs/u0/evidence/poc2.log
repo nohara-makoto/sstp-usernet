@@ -1,0 +1,18 @@
+=== U0 PoC-2 active outbound / passive inbound evaluation 2026-12-17T01:06:43+09:00 ===
+--- binaries ---
+7616030d072fdb9550ba80c28c2366d22a0c4ad781267dd5b514de391f1837d9  /home/makoto/sstp-integration/target/x86_64-unknown-linux-musl/release/wstp-e0
+8da1cb7cbc70ac9814610020600eb4511d48328d9ed990c05fd2a92c17d09b9e  /home/makoto/sstp-integration/target/x86_64-unknown-linux-musl/release/wstp-client
+--- wstp-e0 serve help (no server-initiated accept expected) ---
+
+thread 'main' (2932515) panicked at wstp/src/cli.rs:154:40:
+--listen
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+--- setup ---
+--- active outbound: client SOCKS5 -> server relay -> local HTTP ---
+curl_rc=0 body=poc2-hello curl_err=
+--- passive inbound (server-initiated to client): no CLI/path in current L4 ---
+wstp-e0 subcommands:
+usage: wstp-e0 genkey --out PREFIX | serve --listen ADDR --transport ws|polling|both [--mode echo|relay] [--allow-cidr NET/PREFIX] --key PREFIX --peer-spki FILE | connect --url URL --transport ws|polling --key PREFIX --peer-spki FILE | socks5 --listen 127.0.0.1:1080 --url URL --transport ws|polling --key PREFIX --peer-spki FILE
+Note: the current WSTP model is client-initiated/outbound; there is no server-side listener/control path to initiate a connection to the client. A protocol/transport extension would be required (proposal only, owner review).
+POC2_ACTIVE_PASS
+POC2_PASSIVE_INBOUND=NOT_RUN/BLOCKED (no server-initiated path in current L4/CLI; proposal only)

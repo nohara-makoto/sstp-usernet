@@ -1,0 +1,17 @@
+PASS fixed/dynamic allocation (10.100.0.101/10.100.0.100)
+PASS passive inbound delivered
+PASS active outbound delivered
+PASS passive/active tracked separately
+PASS duplicate active allocation rejected
+PASS old generation rejected after teardown (no active session)
+PASS ip reuse with new generation (gen 1->3)
+PASS old flow still rejected after reuse
+PASS new flow delivered after reuse
+PASS broker address reservation
+PASS dynamic pool avoids broker/server/fixed (10.100.0.102)
+PASS revoked session flows rejected
+PASS new session after revocation delivered
+PASS passive flow independent of active state
+
+SUMMARY PASS (14/14)
+{"poc": "PoC-4 common IP logic harness", "verdict": "PASS", "checks": 14, "passed": 14, "note": "logic harness only; not the production implementation"}

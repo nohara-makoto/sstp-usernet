@@ -1,0 +1,10 @@
+[package]
+name = "u0-poc1"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+netstack-smoltcp = "0.2.5"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+futures-util = "0.3"
+tun-rs = { version = "2", features = ["async", "async_framed"] }

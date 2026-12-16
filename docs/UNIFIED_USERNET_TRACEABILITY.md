@@ -58,4 +58,5 @@
 ## 5. 注記
 
 - 本表は設計レビュー/計画の対応表であり、実装完了/合格の主張ではない。状態は U0/レビュー/試験で更新する。Draft 1.0 はブランチに無く、`UNIFIED_USERNET_PLAN.md` Appendix A と本表で自己完結化している（R-06〜R-08 は正本の§4の記述に対応）。
+- U0 実行結果（2026-12-17）: PoC-1 受動 accept **PASS**、PoC-2 能動外向き **PASS**/受動着信 **NOT_RUN/BLOCKED**、PoC-3 **BLOCKED/NOT RUN**、PoC-4 共通 IP 論理 **PASS 14/14**、PoC-5 **BLOCKED/NOT RUN**。`docs/u0/U0_REPORT.md` と `docs/u0/evidence/` を参照。
 - 凍結 Soak（07bfb0d/af7083ba/Cargo.lock/実行/証跡）は不変。24h Soak は実行中で、本計画の候補/証跡と別。master 統合/タグ/正式リリース/本番配備は別承認。

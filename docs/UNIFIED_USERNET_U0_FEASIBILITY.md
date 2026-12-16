@@ -3,7 +3,7 @@
 - 正本: `docs/UNIFIED_USERNET_PLAN.md` Draft 2.0（`eb53834`）
 - 基準: `integration/sstp-wstp @ 9c3c4a1`
 - 日付: 2026-12-17
-- 状態: 設計レビュー/調査（実装・PoC未実施）。U0の作業計画と既存根拠のみ。製品コード変更なし。凍結Soak対象は変更しない。
+- 状態: 2026-12-17 U0 実行（PoC-1/2/4 実施、PoC-3/5 BLOCKED/NOT RUN）。詳細は `docs/u0/U0_REPORT.md`。製品コード/仕様変更なし。凍結Soakは不変。
 - 位置づけ: U-NET計画 §5 の U0（API・着信・IP管理・VXLAN 成立性調査）を、実装着手前の判断材料として具体化したもの。U0は実装の承認ではない。
 
 ## 1. U0の目的と問い
@@ -73,6 +73,15 @@ U0では「受動接続」と「能動接続」を分離して評価し、片方
 | PoC-5 | VXLAN 固定戻り（受動→TUN）と WSTP→VXLAN 発信（能動）の分離 | 固定 VTEP/VNI/ルート/MAC の隔離環境で、受動の戻り/送信元保持（TUN着信）と能動の発信を別々に確認（設備あたり） | 受動戻り/能動発信それぞれの成立、ACL/障害時非フォールバック。設備不足は BLOCKED（欠落点明記） | 設備不足は BLOCKED（欠落点明記）。VXLAN 発信は別途 |
 
 共通: 専用 worktree/target/隔離ネットワーク/ポート/証跡、dummy 資格情報、Soak ホストでは Soak 完遂・集計までビルド/負荷試験をしない（別ホスト/別承認の隔離環境なら並行可）、既存 Soak 証跡を新候補の合格に流用しない。各 PoC は受動/能動を分けて PASS/BLOCKED/NOT RUN と根拠を残し、能動の成功を受動の成立に流用しない。
+
+### 4.1 U0 実行結果（2026-12-17）
+
+- PoC-1 受動 TCP accept（netstack-smoltcp 0.2.5 + TUN-rs、TUN 10.10.10.2/24、クライアント 10.10.10.9→10.10.10.1:8080、エコー）: **PASS**（`PASS1`/`ECHO_DONE`/`CLIENT_OK`）。受動（listener/accept）の実証。能動は別。
+- PoC-2 WSTP: 能動外向き（クライアント SOCKS5 → server relay → ローカル HTTP、`poc2-hello`）**PASS**。受動（サーバー→クライアント）は現行 L4/CLI に経路なしで **NOT_RUN/BLOCKED**（プロトコル/搬送拡張は提案のみ）。
+- PoC-3 TUN ↔ 受理接続ブリッジ: **BLOCKED/NOT RUN**（ストリーム↔IP パケット変換/能動方向の設計・プロトタイプ未了。PoC-1 は受動 accept/TUN 輸送を実証）。
+- PoC-4 共通 IP 論理ハーネス: **PASS 14/14**（受動/能動分離、重複/世代/再利用/旧フロー拒否、broker/失効/新規セッション）。
+- PoC-5 VXLAN 戻り → WSTP TUN: **BLOCKED/NOT RUN**（VXLAN 対向/underlay/WSTP TUN 端末/戻り経路が未整備/未実装）。
+- 詳細/証跡: `docs/u0/U0_REPORT.md`、`docs/u0/evidence/`、`docs/u0/harnesses/`。Soak は不変（01:06 JST 時点 130589/13058、失敗0、RSS 8056 kB、FD 11、threads 9）。製品コード/仕様変更なし。プロトコル変更は提案のみ、採用は責任者レビュー後。
 
 ## 5. U0 完了/判定ゲート
 

@@ -94,6 +94,7 @@
 - 既存: `netstack-smoltcp` 0.2.5 は `StackBuilder::build()` で `TcpListener`（Stream of `(TcpStream, local, remote)`）と `UdpSocket` を提供し、現行 usernet は外部 TCP の終端/新規 OS ソケット中継に利用している。すなわち TCP 終端/中継のプリミティブは存在する。
 - 未実装: WSTP トランスポート越しのサーバー起点接続の受け渡し、クライアント TUN へのブリッジ、共通 IP 所有権、VXLAN→WSTP TUN 着信。TUN PoC は発信型。
 - 評価: スタック/ライブラリの基本プリミティブは成立見込み。エンドツーエンドの受動着信/共通 IP/VXLAN 双方向は PoC 前の主張不可。U0 で PoC-1〜5（U0 設計書）を実施し、成立/BLOCKED を判定。受動（TcpListener/accept、WSTP越しのサーバー起点配送、TUNブリッジ、VXLAN戻り）と能動（OS connect、WSTP外向き、VXLAN発信）は別試験/別合格条件で評価し、片方の成功を他方に流用しない。不成立でも要件は削除せず、Gateway/発信は継続。
+- U0 実行（2026-12-17）: PoC-1 受動 accept **PASS**、PoC-2 能動外向き **PASS**/受動着信 **NOT_RUN/BLOCKED**、PoC-3 **BLOCKED/NOT RUN**、PoC-4 共通 IP 論理 **PASS 14/14**、PoC-5 **BLOCKED/NOT RUN**。詳細/証跡: `docs/u0/U0_REPORT.md` と `docs/u0/evidence/`。
 - 詳細: `docs/UNIFIED_USERNET_U0_FEASIBILITY.md`（2.5に受動/能動の区別、PoC表にも明記）。
 
 ## 6. 責任者レビュー事項（要件削除ではなく判断依頼）
