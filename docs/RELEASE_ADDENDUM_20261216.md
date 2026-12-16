@@ -194,8 +194,11 @@ Branch `research/tun-udp` at `a2d899b`, doc
   run 49815672218 (a77179d) failed only in the cleanup process check
   because Git Bash/MSYS rewrote `/FI` to a path for native `tasklist`;
   the functional matrix had passed. Commit `fbf8d9b` fixes the
-  invocation (`MSYS_NO_PATHCONV=1` for `tasklist`/`cmd /c`); the
-  re-run is recorded below when it completes.
+  invocation (`MSYS_NO_PATHCONV=1` for `tasklist`/`cmd /c`); final
+  re-runs `49817380934`/`49817382476` at `fbf8d9b` are ALL-jobs
+  success (`TRANSPORT_MATRIX_FAIL=0`). Privilege: `PRIVILEGE=admin`,
+  `STANDARD_USER_EXECUTION=not-verified` — standard-user execution
+  remains NOT VERIFIED (admin runner), not claimed.
 
 ## Windows harness improvements and re-run (a77179d, fbf8d9b)
 
@@ -215,9 +218,26 @@ in the cleanup process check with
 `/FI` switch to a Windows path. This is a harness invocation bug, not a
 product failure. Commit `fbf8d9b` prefixes the native commands with
 `MSYS_NO_PATHCONV=1` (and uses `cmd /c` for `whoami`/`net session`).
-The re-run at `fbf8d9b` (run `49817380934`) is the harness-validity
-evidence; the original matrix PASS at `5ae5120` remains the product
-transport evidence.
+
+Final re-run at `fbf8d9b`: runs `49817380934` and `49817382476`
+(both triggered after the fix) completed with ALL jobs success —
+`windows-client` and `windows-transport-matrix`; the matrix job ends
+with `TRANSPORT_MATRIX_FAIL=0` and the cleanup process check passes.
+Raw log: run `49817382476`, job `windows-transport-matrix`.
+
+Privilege limitation (maintained, not claimed): the runner records
+`PRIVILEGE=admin` and `STANDARD_USER_EXECUTION=not-verified` (the
+GitHub-hosted runner is an administrator). Standard-user execution is
+therefore NOT VERIFIED; a dedicated standard-user runner/job would be
+required. The captured privilege log also shows a cosmetic
+`whoami /groups` line from the logging block; the admin determination
+uses `net session` and is unaffected, and the matrix PASS does not
+depend on that line.
+
+The original matrix PASS at `5ae5120` remains the product transport
+evidence; the re-run validates the harness fixes. The Windows standard
+SSTP real client remains NOT RUN (no Windows machine; sstpc blocked by
+`/dev/ppp` permissions on the Linux host); this is not that test.
 
 ## Next-candidate harness designs (#5/#6/#7) and TUN client design branch
 

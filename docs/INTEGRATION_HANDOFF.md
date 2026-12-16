@@ -159,10 +159,16 @@ gh workflow run windows-client.yml --ref integration/sstp-wstp
   run 49815672218 failed only in cleanup because Git Bash/MSYS rewrote
   `/FI` to a path for native `tasklist`; all functional matrix checks
   had passed. Commit `fbf8d9b` uses `MSYS_NO_PATHCONV=1` (and
-  `cmd /c` for whoami/net session); re-run 49817380934 is recorded
-  when it completes. The original matrix PASS at 5ae5120 remains the
-  product transport evidence; this is not the Windows standard SSTP
-  real-client test.
+  `cmd /c` for whoami/net session). Final re-runs `49817380934` and
+  `49817382476` are ALL-JOBS SUCCESS (matrix job
+  `TRANSPORT_MATRIX_FAIL=0`, cleanup process check passes); raw log:
+  run 49817382476, job windows-transport-matrix. Privilege:
+  `PRIVILEGE=admin`, `STANDARD_USER_EXECUTION=not-verified` (admin
+  runner) — standard-user execution remains NOT VERIFIED and is not
+  claimed; the log's cosmetic `whoami /groups` line does not affect the
+  admin determination (net session) or the matrix PASS. The original
+  matrix PASS at 5ae5120 remains the product transport evidence; this
+  is not the Windows standard SSTP real-client test (still NOT RUN).
 - Research TUN PoC musl/UDP PASS (`research/tun-udp` a2d899b,
   `docs/tun-udp-verification.md`, `tests/tun-udp-poc.sh`):
   `tun_poc` `0a8de67c…`, WSTP `wstp-e0` `7616030d…`; TCP+UDP content
