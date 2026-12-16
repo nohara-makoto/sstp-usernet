@@ -219,6 +219,16 @@ gh workflow run windows-client.yml --ref integration/sstp-wstp
   only credential-like string; SBOM/audit valid; master worktree
   untracked `deploy/stage/`/`.deb` are not part of the integration
   release.
+- Client commonization policy (next cycle, 2026-12-16): Linux/Windows
+  WSTP clients keep common source/CLI/Cargo workspace; OS-specific code
+  only via cfg; Linux TUN is a client-only optional feature; Windows TUN
+  disabled for now but future-proof; some unused code/deps tolerated for
+  maintainability; **server-side TUN dependency/privilege forbidden**;
+  Linux musl static and Windows native maintained. Current 24 h soak
+  unchanged; applies next cycle. Recorded in
+  `docs/client-commonization-policy.md` and `AGENTS.md` §16; no
+  implementation/build/soak change yet. Next step: design review/small
+  PR on a dedicated branch with dependency-tree/build guardrails.
 - Merge candidate: two-step reviewable merge (feature `ace9889` →
   master, then integration `5ae5120` → master), no squash; no master
   merge/tag/release/deployment. TUN UDP is on `research/tun-udp`,
