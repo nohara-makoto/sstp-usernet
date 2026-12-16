@@ -70,4 +70,5 @@
 - コード: `/tmp/opencode/unified`（`feature/unified-usernet`、`99c9606` + docs 追記、最新 `7c4b141`）。研究: `/tmp/opencode/research-u3u4`（`@ bc93165`）。
 - 主要コマンド: `cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked --workspace --lib`、`cargo test --locked --test <name>`、`unshare -Urn -- python3 harnesses/u3_tun_smoke.py`、`gh workflow run CI --ref feature/unified-usernet` / `gh run view 49900927378`。
 - CI: run `49900927378`（headSha 99c9606, conclusion **success**, 2026-12-16T21:30:19Z 完了、全ジョブ success）。旧 run は cancel。証跡/ログは results dir と CI run に保存。
+- Issue #9: 2026-12-17 夜間更新をコメント（https://github.com/nohara-makoto/sstp-usernet/issues/9#issuecomment-7786467346）。CI success/P3/U3-U4/NOT RUN/承認境界を記録。
 - 秘密（パスワード/NTハッシュ/秘密鍵/ペイロード）は本レポート/ログに出さない。
