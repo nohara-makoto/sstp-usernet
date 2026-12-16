@@ -40,8 +40,8 @@
 ## 5. U5 回帰/品質（実施分）
 
 - 上記の targeted 回帰（lib 200/0/2 ignored、session/teardown/serve/router/flow limit/MRU/keepalive/ratelimit/gateway/usernet/phase0-2/ppp_neg/tls_generation）は PASS。
-- 全自動試験の完全な local 再実行は NOT RUN（tool timeout）。CI run 49900927378 が full workspace（host/musl/fault-injection/release）を検証中。
-- 静的リンク/musl release のCI検証、Windows標準SSTP実機、Kubernetes/scratch rootless 全Capability剥奪、依存監査/SBOM は未完了/NOT RUN。Windows実機は自動試験と区別して記録する。疑似成功・検証無効化での合格はしない。
+- 全自動試験の完全な local 再実行は NOT RUN（tool timeout）。CI run 49900927378 が full workspace の host/musl `cargo test` を検証中。release musl static build/verify、fault-injection、non-privileged scratch container (real TLS) のジョブは success。
+- 静的リンク/musl release のCI検証（release job success）、scratch non-root/all caps dropped/read-only real TLS handshake（CI job success）は確認。Windows標準SSTP実機、Kubernetes、依存監査/SBOM は未完了/NOT RUN。Windows実機は自動試験と区別して記録する。疑似成功・検証無効化での合格はしない。
 
 ## 6. 容量/ビルド領域
 
@@ -53,7 +53,7 @@
 - U3: WSTP TUN クライアント/フロー変換、ABC 6方向の新規 TCP/UDP、受動着信/能動発信の分離、IP再利用/旧世代混入なしの対向試験。TUN mechanics smoke は harness のみ。
 - U4: VXLAN 対向/underlay/WSTP TUN 端末/戻り経路、ABCD 12方向の24セル。userspace VXLAN 再利用の設計/ハーネスは準備。
 - U2: UDP 内部/VXLAN 実配線（U4 依存）、root への `InternalResolver` 実配線（内部スタック整備後）。TCP フックの unit は PASS。
-- 実機/環境: Windows標準SSTPクライアント（MS-CHAPv2/Crypto Binding/IPCP/内部・外部通信/ping/再接続）、Kubernetes/scratch rootless 全Capability剥奪、実WAN直接TCP（クラウド遮断）、`sstpc` の `/dev/ppp` 依存、SNIプロキシ実機、証明書ホットリロードのT27-T31は CI/別環境/実機で未完了。
+- 実機/環境: Windows標準SSTPクライアント（MS-CHAPv2/Crypto Binding/IPCP/内部・外部通信/ping/再接続）、Kubernetes、実WAN直接TCP（クラウド遮断）、`sstpc` の `/dev/ppp` 依存、SNIプロキシ実機、証明書ホットリロードのT27-T31は CI/別環境/実機で未完了。scratch non-root/all caps dropped/read-only real TLS handshake は CI job success、Kubernetes は NOT RUN。
 - full workspace の local 再実行は NOT RUN（tool timeout）。CI run 49900927378 の結果待ち。FAILと誤記しない。
 - 旧Soakは INTERRUPTED（24h完走/試験失敗ではない）。再開不要。
 
