@@ -32,7 +32,7 @@
 
 ## 4. U3/U4 研究（正式採用は別レビュー）
 
-- 研究ブランチ `research/unified-usernet-u3u4` @ `bc93165`: `docs/U3_U4_RESEARCH_20261217.md`（候補比較、ABC 6方向/ABCD 12方向、隔離/資源/記録、正式採用は別レビュー）、`docs/U3_WSTP_TUN_INTERFACE_DESIGN_20261217.md`（設計/インターフェースのみ）、`harnesses/u3u4_matrix.py`（独立新規接続必須、既存応答を数えない、模擬/計画と実機PASSを分離、phase ごとの全セル/重複/実機モードを要求、`--selftest` 5/5）、`harnesses/u3_tun_smoke.py`（TUN mechanics smoke 3/3）、`docs/U3_WSTP_CLIENT_CORE_API_20261217.md`（既存client coreの能動/受動/フローキー調査、受動受付は未実装）。
+- 研究ブランチ `research/unified-usernet-u3u4` @ `bc93165`: `docs/U3_U4_RESEARCH_20261217.md`（候補比較、ABC 6方向/ABCD 12方向、隔離/資源/記録、正式採用は別レビュー）、`docs/U3_WSTP_TUN_INTERFACE_DESIGN_20261217.md`（設計/インターフェースのみ）、`harnesses/u3u4_matrix.py`（独立新規接続必須、既存応答を数えない、模擬/計画と実機PASSを分離、phase ごとの全セル/重複/実機モードを要求、`--selftest` 5/5）、`harnesses/u3_tun_smoke.py`（TUN mechanics smoke 3/3）、`docs/U3_WSTP_CLIENT_CORE_API_20261217.md`（既存client coreの能動/受動/フローキー調査、受動受付は未実装）、`docs/U4_VXLAN_API_20261217.md`（既存userspace VXLANのAPI/制約/試験、ABCDはNOT RUN）。
 - TUN mechanics smoke: `harnesses/u3_tun_smoke.py` を `unshare -Urn` 内で 3/3 PASS（TUN 作成 10.200.0.1/30、ユーザースペース bridge 経由で 10.200.0.2 へ UDP 1 往復）。TUN read/write と隔離 netns の routing は確認。**WSTP TUN クライアント/フロー変換/ABC 6方向の新規 TCP/UDP は未実装のため U3 の実機 PASS ではない（NOT RUN/BLOCKED）。** `ip`/`python3` は開発時ハーネス専用で、サーバーの実行依存ではない。
 - U4: VXLAN は製品では userspace（`src/vxlan.rs`）再利用前提、カーネル module/ホスト routing/FW/sysctl 変更はしない。対向/underlay/WSTP TUN 端末/戻り経路が無いため ABCD 12方向の24セルは NOT RUN/BLOCKED。ハーネス/試験仕様/再現手順の準備を継続。モックの成功だけを実機互換/正式採用にしない。
 - `/dev/net/tun` 0666＋`unshare -Urn`（uid 0/フルcaps/TUNアクセス）でU3のTUN層は隔離実行可能。`vxlan` kernel module は未ロードだが製品VXLANはuserspace。
@@ -71,4 +71,11 @@
 - 主要コマンド: `cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked --workspace --lib`、`cargo test --locked --test <name>`、`unshare -Urn -- python3 harnesses/u3_tun_smoke.py`、`gh workflow run CI --ref feature/unified-usernet` / `gh run view 49900927378`。
 - CI: run `49900927378`（headSha 99c9606, conclusion **success**, 2026-12-16T21:30:19Z 完了、全ジョブ success）。旧 run は cancel。証跡/ログは results dir と CI run に保存。
 - Issue #9: 2026-12-17 夜間更新をコメント（https://github.com/nohara-makoto/sstp-usernet/issues/9#issuecomment-7786467346）。CI success/P3/U3-U4/NOT RUN/承認境界を記録。
+## 10. 2026-12-17 夜間の実行可能スコープ/引継ぎ
+
+- 完了: P3 live IPAM integration（`99c9606`）、CI `49900927378` success（headSha 99c9606、全ジョブ）、U3/U4 研究/設計/API調査/TUN smoke 3/3/matrix selftest 5/5、U5 `cargo audit` exit 0/dependency tree/metadata-derived SBOM/Issue #9 更新。
+- 実行可能/承認待ち: U3 WSTP TUN クライアント/受動受付の実装（API/設計/単体/隔離の次）、U4 遠隔Dave/underlay/WSTP TUN/ABCD 24セル、U5 Windows/K8s/SNI/T27-T31 実機、正式ハッシュSBOM/license policy の tooling。
+- ブロック/NOT RUN: U3/U4 実対向/端末/underlay が無いため ABC/ABCD の実機PASSなし。full local 再実行は tool timeout で NOT RUN（CI full PASS）。旧Soakは INTERRUPTED（再開不要）。
+- 引継ぎ: master/タグ/Release/本番/新規24h Soak/U3-U4正式採用は別承認。Issue #9 と status/report に記録。秘密は記載しない。
+
 - 秘密（パスワード/NTハッシュ/秘密鍵/ペイロード）は本レポート/ログに出さない。
