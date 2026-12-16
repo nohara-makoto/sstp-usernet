@@ -1,6 +1,7 @@
 # U-NET 夜間自律開発ステータス（2026-12-17）
 
-- 基準: `feature/unified-usernet` @ `748c5ea`（開始時にリモート最新を確認。以後、このファイルを継続更新）
+- 基準: `feature/unified-usernet` コード `99c9606` + docs 追記（docs コミットは継続更新）。研究 `research/unified-usernet-u3u4` @ `bc93165`。以後、このファイルを継続更新。
+- 現在: U1 Gateway/U2 interface/P3 live IPAM integration 完了（commits `d3ae288`/`2aa9764`/`c989b1f`/`6c059fd`/`99c9606`）。U3/U4 は研究ブランチで計画/設計/TUN mechanics smoke 3/3/matrix selftest 5/5（実機PASSなし）。CI run `49900927378` は release/fault-injection/scratch container success、host/musl test ジョブは mandatory 30-min idle を含み in_progress。旧Soakは INTERRUPTED（再開不要）。master/タグ/Release/本番/新規Soak/U3/U4正式採用は別承認。
 - 開始: 2026-12-17（責任者就寝前の夜間自律開発委任）
 - 状態: 夜間自律開発を開始。U1 Gateway 実装を第一優先。製品コード/既存仕様の変更は承認範囲内のみ。凍結Soakは不変。master/タグ/Release/本番配備は禁止。
 - 関連: `docs/u0/U0_REPORT.md`、`docs/UNIFIED_USERNET_PLAN.md`、`REVIEW`、`DEV_PLAN`、`U0_FEASIBILITY`、`TRACEABILITY`、`ADDENDUMS`、`client-commonization-policy.md`、Issue #9
@@ -55,8 +56,8 @@
 ## 5. 再開情報
 
 - リモート: `git fetch origin && git checkout feature/unified-usernet`（または `research/unified-usernet-*`）。このファイルの「現在」を確認。
-- 検証: `cargo fmt --check`、`cargo check/clippy/test`（CI/別環境。Soak ホストでは不可）、U1/U2 の試験、コミット/リモート一致。
-- 次アクション: U1 Gateway の実装/試験から。U1 成立後に U2、並行して P3 設計/実装可能部分、P4/P5 研究（別ブランチ）。U3/U4 の正式採用は別レビュー。
+- 検証: `cargo fmt --check`、`cargo check/clippy/test`（CI/別環境。Soak ホストでは不可）、P3 live 統合の targeted 回帰（session 13/13、IPAM 9/9、lib 200/0/2、teardown/handshake/router/flow/MRU/keepalive/ratelimit/gateway/usernet/phase/ppp/sstp_ppp_control 40/40/ppp_auth 1/1/tls_generation 8/8）、CI run `49900927378`（release/fault/scratch success、host/musl test は30分idle込みでin_progress）、コミット/リモート一致。full local 再実行はNOT RUN（tool timeout）でFAILではない。
+- 次アクション: CI run `49900927378` の host/musl test 完了/結果確認（30-min idle 含む）。P3 live 統合の追加回帰と、必要なら router への generation 導入方針（既存 sid 基準を壊さない）。U3: WSTP TUN クライアント/フロー変換の設計（`docs/U3_WSTP_TUN_INTERFACE_DESIGN_20261217.md`）→単体/隔離ハーネス→ABC 6方向（実対向/模擬区別）。U4: VXLAN 対向/underlay 可用性確認→ABCD 24セル/NOT RUN 記録。U5: CI/品質（musl static、Windows/依存/license/SBOM、scratch/rootless/K8s）の実行/記録、Issue #9 更新、最終レポート確定。master/タグ/Release/本番/新規Soak/U3/U4正式採用は別承認。
 - 記録: 変更/検証/BLOCKED/再開は `docs/UNIFIED_USERNET_NIGHTLY_STATUS.md` と Issue #9 に追記。夜間最終報告は `docs/UNIFIED_USERNET_NIGHTLY_REPORT_20261217.md`。
 
 ## 6. 2026-12-17 追記：停止解除/Soak INTERRUPTED/移行/整理/再開
