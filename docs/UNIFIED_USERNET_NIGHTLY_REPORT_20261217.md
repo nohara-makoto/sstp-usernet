@@ -22,7 +22,7 @@
 - commit: `c989b1f`（IPAM）、`6c059fd`（起動時IPAM検証/test）、`99c9606`（ライブ統合）。docs 追記（`4e76e4b`〜`7c4b141`、最新 `7c4b141`）。
 - 検証: IPAM 9/9、session 13/13、lib 200/0/2 ignored、session_teardown 10/10、serve_handshake 3/3、router_integration 1/1、tcp_flow_limit 2/2、udp_flow_limit 5/5、tcp_close 5/5、teardown_cancel 2/2、mru_mtu 6/6、mru_session 1/1、keepalive 9/9、ratelimit 10/10、gateway_relay 9/9、usernet_integration 4/4、phase0/1/2、ppp_neg 5/5、sstp_ppp_control 40/40、ppp_auth 1/1、tls_generation 8/8、fuzz_smoke 7/7。fmt/check/clippy `--locked --all-targets -- -D warnings` clean。
 - ライブrouterのIP再利用は session id 登録解除で旧フローを拒否。`deliver_if_current` は将来の U3/U4 ingress/egress 用に公開（SSTPは従来 sid 基準）。
-- CI: `gh workflow run CI --ref feature/unified-usernet`（run `49900927378`, 99c9606）が in_progress。本レポート作成時点の結果は未確定。host/musl の test ジョブは mandatory な `idle_30min_tcp_still_works`（`IDLE_SECONDS_OVERRIDE` 既定 1800 秒、約30分）を含むため、in_progress は想定内（hangではない）。旧 run `49899066273`/`49892153278`/`49899213679` は重複/旧commitのため cancel。ローカル full workspace の再実行は以前 1800s tool timeout で SIGTERM（出力0バイト）であり、**NOT RUN/未完了**（FAILではない）。CI/分割実行で確認する。
+- CI: `gh workflow run CI --ref feature/unified-usernet`（run `49900927378`, headSha `99c9606`, conclusion **success**）。全ジョブ success: host/gnu 43m42s、musl 43m28s（mandatory `idle_30min_tcp_still_works` 既定1800秒を含む）、fault-injection 1m37s、release musl static 3m15s、fmt/clippy、scratch container 9s。旧 run `49899066273`/`49892153278`/`49899213679` は重複/旧commitのため cancel。ローカル full workspace の再実行は 1800s tool timeout で SIGTERM（出力0バイト）→ **NOT RUN/未完了**（FAILではない）が、CI の full host/musl test が PASS。
 
 ## 3. U1/U2（既存実装の維持）
 
@@ -40,7 +40,7 @@
 ## 5. U5 回帰/品質（実施分）
 
 - 上記の targeted 回帰（lib 200/0/2 ignored、session/teardown/serve/router/flow limit/MRU/keepalive/ratelimit/gateway/usernet/phase0-2/ppp_neg/tls_generation）は PASS。
-- 全自動試験の完全な local 再実行は NOT RUN（tool timeout）。CI run 49900927378 が full workspace の host/musl `cargo test` を検証中。release musl static build/verify、fault-injection、non-privileged scratch container (real TLS) のジョブは success。
+- 全自動試験の完全な local 再実行は NOT RUN（tool timeout）。CI run 49900927378（headSha 99c9606）は host/gnu 43m42s / musl 43m28s の full `cargo test` を含む全ジョブ **success**（release/fault/scratch/fmt/clippy も success）。
 - 静的リンク/musl release のCI検証（release job success）、scratch non-root/all caps dropped/read-only real TLS handshake（CI job success）は確認。Windows標準SSTP実機、Kubernetes、依存監査/SBOM は未完了/NOT RUN。Windows実機は自動試験と区別して記録する。疑似成功・検証無効化での合格はしない。
 
 ## 6. 容量/ビルド領域
@@ -54,12 +54,12 @@
 - U4: VXLAN 対向/underlay/WSTP TUN 端末/戻り経路、ABCD 12方向の24セル。userspace VXLAN 再利用の設計/ハーネスは準備。
 - U2: UDP 内部/VXLAN 実配線（U4 依存）、root への `InternalResolver` 実配線（内部スタック整備後）。TCP フックの unit は PASS。
 - 実機/環境: Windows標準SSTPクライアント（MS-CHAPv2/Crypto Binding/IPCP/内部・外部通信/ping/再接続）、Kubernetes、実WAN直接TCP（クラウド遮断）、`sstpc` の `/dev/ppp` 依存、SNIプロキシ実機、証明書ホットリロードのT27-T31は CI/別環境/実機で未完了。scratch non-root/all caps dropped/read-only real TLS handshake は CI job success、Kubernetes は NOT RUN。
-- full workspace の local 再実行は NOT RUN（tool timeout）。CI run 49900927378 の結果待ち。FAILと誤記しない。
+- full workspace の local 再実行は NOT RUN（tool timeout）が、CI run 49900927378（headSha 99c9606）で host/musl full test を含む全ジョブ **success**。FAILと誤記しない。
 - 旧Soakは INTERRUPTED（24h完走/試験失敗ではない）。再開不要。
 
 ## 8. 次のアクション（承認範囲内）
 
-1. CI run 49900927378 の結果確認（PASS/FAIL/ジョブ別）と、失敗があれば原因修正/再実行。full workspace の local 分割実行も必要なら実施。
+1. CI run 49900927378 は **success**（headSha 99c9606、全ジョブ）で確認済み。次に P3 live 統合の追加回帰と、必要なら router への generation 導入方針（既存 sid 基準を壊さない）。full workspace の local 分割実行は必要なら実施（NOT RUNの補完）。
 2. P3 のライブ統合の追加回帰（SSTPハンドシェイク/再接続/IP再利用/固定IP/上限）と、必要なら router への generation 導入方針の設計（既存 sid 基準を壊さない）。
 3. U3: WSTP TUN クライアント/フロー変換の設計・単体/隔離ハーネス、ABC 6方向の実対向/模擬の区別。U4: 対向/underlay 可用性確認と ABCD 24セルのハーネス/NOT RUN 記録。
 4. U5: CI/品質（musl static、Windows/依存/ライセンス/SBOM、scratch/rootless/K8s）の実行/記録、Issue #9 更新、夜間最終レポート確定。
@@ -69,5 +69,5 @@
 
 - コード: `/tmp/opencode/unified`（`feature/unified-usernet`、`99c9606` + docs 追記、最新 `7c4b141`）。研究: `/tmp/opencode/research-u3u4`（`@ bc93165`）。
 - 主要コマンド: `cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked --workspace --lib`、`cargo test --locked --test <name>`、`unshare -Urn -- python3 harnesses/u3_tun_smoke.py`、`gh workflow run CI --ref feature/unified-usernet` / `gh run view 49900927378`。
-- CI: run `49900927378`（in_progress at report time）。旧 run は cancel。証跡/ログは results dir と CI run に保存。
+- CI: run `49900927378`（headSha 99c9606, conclusion **success**, 2026-12-16T21:30:19Z 完了、全ジョブ success）。旧 run は cancel。証跡/ログは results dir と CI run に保存。
 - 秘密（パスワード/NTハッシュ/秘密鍵/ペイロード）は本レポート/ログに出さない。
