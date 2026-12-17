@@ -131,4 +131,4 @@ SSTP側だけで成立/検証可能な項目（先行・実施/計画）と、U3
 | 4. netstack-smoltcp直接IP（TUNなし生IP）をTUNに接続 | 中（netstackは生IP/TCP-UDP、TUN接続は明示） | netstack-smoltcp無改変可 | TCP/UDP（netstack） | TUN/生IP接続/フローキー/世代 | 中〜大 | 高（netstack準拠） | 中 | 標準スタック、既存WSTPとの橋渡し統合 |
 
 - 現時点の選択判断（研究）: 受動acceptの公開APIが既存WSTP L4に最も自然に載るか（候補3）と、smoltcpで受動/能動を明示分離できるか（候補2）を実測/API確認で比較。候補1/4は上流の受動accept API有無を確認後に評価。正式採用はPoCレビュー後（別承認）。
-- 実行状況: 隔離PoC（TUN単体3/3 + モック3/3）は成立。受動着信の**公開API成立性**は、Client Coreに受動accept/フローキー/世代のAPIが未公開のため実配線はBLOCKED。API調査で止めず、候補比較（本節）と隔離ハーネスでライフサイクル/資源/回収の性質は確認済み（mock/isolated、非主張）。可能範囲のcompile/unit/lifecycle試験は、受動accept APIの公開/確認後に実施（現状はモック/隔離で性質確認、実WSTP受動はNOT RUN/BLOCKED）。
+- 実行状況: 隔離PoC（能動/TUN 3/3 + 受動モック 5/5、`u3_passive_accept_mock.py`: 新フロー/generation bump/旧世代拒否/上限/回収）は成立（mock/isolated、NON-CLAIM）。受動着信の**公開API成立性**は、Client Coreに受動accept/フローキー/世代のAPIが未公開のため実配線はBLOCKED。API調査で止めず、候補比較（§6）とモック・インターフェース/ライフサイクル試験で性質を確認（`docs/U3_PASSIVE_ACCEPT_FEASIBILITY_20261217.md`, 研究 `bb32800`）。compile/unit/lifecycleは受動accept API公開/候補決定後に実施（現状はモック/隔離で性質確認、実WSTP受動はNOT RUN/BLOCKED）。
