@@ -167,6 +167,13 @@ SSTP側だけで成立/検証可能な項目（先行・実施/計画）と、U3
 - フレームログの `server_fin=0` は E/F/G のピア TIME-WAIT/CLOSE-WAIT と不整合。ピア状態と shutdown 戻り値を主証拠にし、ログ/解析ギャップとして記録（機能の成功主張には使わない）。
 - 解釈: 0.2.5 の shutdown は SHUT_WR 要求と waker 登録ではあるが、完了/FIN はソケット状態依存で B/C/F/G は 10s 内に戻らない。Drop-only は閉じない。**server-side の即時キャンセル/確実な FIN を shutdown/Drop に依存しない**。新規ポートの受付/確立は全ケースで成功（スタック継続）。旧ソケットの資源回収量/リーク量は定量していない（NON-CLAIM）。
 - API調査: inherent な close/shutdown は無いが `AsyncWriteExt::shutdown` は存在（inherent不在＝API不在ではない）。上流 `tcp.rs` の `poll_shutdown` は `send_state=Close`（SHUT_WR）＋`send_waker` 登録＋notify で `Pending`、ソケット `Closed` で完了。ハンドラは `send_state=Close` かつ send_buffer 空で `socket.close()`（FIN）。`Drop` は recv/send 両方を Close にして notify するが send 完了/FIN は観測上保証されない。feature flags/Cargo.lock/upstream source/最小コンパイル試験で確認。0.2.5 維持、fork/更新は実測後・無改変原則の範囲。
+### 2026-12-17 研究ハーネス独立レビュー記録（P0-P4、研究のみ）
+
+- 責任者レビューで、研究試験ハーネスの P0-1（TCPフラグoffset/パーサー）、P0-2（current_threadでの同期recv/join）、P0-3（peer 8s vs shutdown 10s）、P0-4（default fallback/誤PASS）、P1（A-G再試験とFIN送信/shutdown完了の分離）、P2（クリーンTIME-WAIT/同一4-tuple、資源回収/ログ分離）、P3（0.2.5維持）、P4（旧報告の有効範囲）が指摘された。
+- 研究ブランチで修正/再試験/commit/push。lib 7 + lifecycle 11 + passive_accept 3 = 21テスト green（serial: lifecycle 70.89s/passive 9.02s、parallel: 14.01s/4.01s）、clippy/fmt clean。DはDrop前後でserver_fin 0→1（Drop cleanupがFIN/RST）、E/F/GはFIN送信済みでEのみshutdown完了、B/CはFINなし/pending、クリーン再接続3反復はTIME-WAIT 5〜7ms・同一/新ポートとも成功、資源回収は43接続/FD 4安定/frames 90→0/RSS記録（RSSは高水位でリーク証明にしない）。
+- 製品コード/依存/ビルドは未変更。0.2.5維持、fork/更新/独自スタックなし。正式採用はPoCレビュー後（別承認）。master/タグ/Release/本番/新規Soakは別承認。
+- 旧§4b-2のFIN/RST 0はoffsetパーサー由来で無効。旧parallel failureは固定port/フロー検証不足のハーネス不具合で、ライブラリ結論ではない。詳細/before-afterは研究doc `docs/U3_CANDIDATE4_PROTOTYPE_20261217.md` §5.2/§5.4を参照。
+
 - 試験のassertは0.2.5の観測挙動を固定するもので、依存変更時は意図的に更新し候補4を再評価する。
 - 最初のコミットはtarget/（337M）を巻き込んだため amend で除去し、`4af13e1` は6ファイル（doc/Cargo/.gitignore/src/test）のみ。`dd2fbc0` で `tests/lifecycle.rs` 追加（A〜G/2 controls/再接続）と docs 訂正（4ファイル）。push済み。
 
