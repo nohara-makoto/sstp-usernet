@@ -173,6 +173,16 @@ SSTP側だけで成立/検証可能な項目（先行・実施/計画）と、U3
 - 研究ブランチで修正/再試験/commit/push。lib 7 + lifecycle 11 + passive_accept 3 = 21テスト green（serial: lifecycle 70.89s/passive 9.02s、parallel: 14.01s/4.01s）、clippy/fmt clean。DはDrop前後でserver_fin 0→1（Drop cleanupがFIN/RST）、E/F/GはFIN送信済みでEのみshutdown完了、B/CはFINなし/pending、クリーン再接続3反復はTIME-WAIT 5〜7ms・同一/新ポートとも成功、資源回収は43接続/FD 4安定/frames 90→0/RSS記録（RSSは高水位でリーク証明にしない）。
 - 製品コード/依存/ビルドは未変更。0.2.5維持、fork/更新/独自スタックなし。正式採用はPoCレビュー後（別承認）。master/タグ/Release/本番/新規Soakは別承認。
 - 旧§4b-2のFIN/RST 0はoffsetパーサー由来で無効。旧parallel failureは固定port/フロー検証不足のハーネス不具合で、ライブラリ結論ではない。詳細/before-afterは研究doc `docs/U3_CANDIDATE4_PROTOTYPE_20261217.md` §5.2/§5.4を参照。
+### 2026-12-17 第2次 研究ハーネスレビュー記録（P0-P4、研究のみ）
+
+- P0: `is_active()`（SynSentでもtrue）を成功条件にしないよう修正。`ESTABLISHED` + 対向の新規accept seq + 固有データの双方向一致 + FINハンドシェイクを要求する検証済みマトリクスを追加。結果: 新ポートTIME-WAIT/後CLOSEDはverified（accept seq 4/8、9→9/13→13、TIME-WAIT）、同一4-tupleのTIME-WAIT中/後CLOSEDはNOT ESTABLISHED（SYN-SENT、3s、acceptなし）。旧Some(true)は証明ではない。`reconnect_matrix_verified` はafter-CLOSED同一4-tupleのverifiedを必須にして意図的に赤。サーバー側0.2.5のDrop/shutdownギャップ/4-tuple未解放が混同要因になり得るが仮定せず記録。要件は緩和しない。
+- P1: accept/yield/short-wait/read-wait/small/largeの6シナリオ独立harness比較。short-wait/read/small/largeはFIN 1・CLOSE-WAIT・shutdown pending、小/大はデータ全量到達、followup true、parse 0。no_write_fin 2/6、data_fin 2/6、shutdown_done 0/6。FIN送信とshutdown Future完了を分離し、待機追加を製品修正にしない。
+- P2: `PEER_OBSERVE` 15s（B/C/F/G/control）、matrix 11s、reconnect peer 25s/await 30s、after_close_wait 12s > smoltcp 10s TIME-WAIT。Gのread 1s + shutdown 10sの余裕を確保。
+- P3: staged 5×10 + follow-up（56 accepted）でFD 4/OS tasks 3安定、RSS 5504→9852KB（高水位、リーク証明にしない）、frames clear前後、内部ソケット数は0.2.5非公開でNOT_EXPOSED、43接続の基準試験を保持。ログメモリはclearで分離。
+- P4: 0.2.5維持、上流無改変/unsafe追加なし、製品コード/依存未変更、fork/更新/独自スタックなし。same-4-tuple NOT ESTABLISHEDは要件緩和せず記録。master/タグ/Release/本番/新規Soakは別承認、容量管理/Maildir/Git証跡を維持。
+- clippy/fmt clean。full parallel 82.44s / serial 185.49s（lifecycle 12/13 green + 1 intentional red、lib 7/passive 3 green）。詳細は研究doc `docs/U3_CANDIDATE4_PROTOTYPE_20261217.md` §7を参照。
+
+
 
 - 試験のassertは0.2.5の観測挙動を固定するもので、依存変更時は意図的に更新し候補4を再評価する。
 - 最初のコミットはtarget/（337M）を巻き込んだため amend で除去し、`4af13e1` は6ファイル（doc/Cargo/.gitignore/src/test）のみ。`dd2fbc0` で `tests/lifecycle.rs` 追加（A〜G/2 controls/再接続）と docs 訂正（4ファイル）。push済み。
