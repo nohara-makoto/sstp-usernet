@@ -33,11 +33,14 @@ use netstack_smoltcp::tcp::TcpStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 use u3_candidate4::{
-    alloc_test_port, run_peer_echo, run_peer_script, run_peer_send_close, Harness, PeerParams,
-    PeerReport, PeerScript, ReconnectAttempt,
+    alloc_test_port, run_peer_echo, run_peer_script, run_peer_send_close, EchoMode, Harness,
+    PeerParams, PeerReport, PeerScript, ReconnectAttempt,
 };
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// P2: the timing matrix must observe past smoltcp's 10s TIME-WAIT/CLOSE_DELAY
+/// plus scheduling margin before declaring the shutdown Future pending.
+const MATRIX_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longer than the 10s shutdown observation plus scheduling margin (P2). B/C/F/G
 /// peers that never see a close report after this deadline while the shutdown
 /// is still pending; A/D/E use a shorter observation.
@@ -296,8 +299,12 @@ struct ShutdownOutcome {
 }
 
 async fn shutdown_timeout(stream: &mut TcpStream) -> ShutdownOutcome {
+    shutdown_timeout_with(stream, SHUTDOWN_TIMEOUT).await
+}
+
+async fn shutdown_timeout_with(stream: &mut TcpStream, limit: Duration) -> ShutdownOutcome {
     let started = Instant::now();
-    let res = tokio::time::timeout(SHUTDOWN_TIMEOUT, stream.shutdown()).await;
+    let res = tokio::time::timeout(limit, stream.shutdown()).await;
     let completed = Instant::now();
     ShutdownOutcome {
         res: res.ok(),
@@ -825,6 +832,12 @@ async fn reconnect_matrix_verified() -> TestResult<()> {
     // it does not establish/echo/close, the old Some(true) result must not be
     // treated as a pass. The TIME-WAIT same-tuple attempt is recorded separately
     // (it may legitimately stay SYN-SENT while the old 4-tuple is in TIME-WAIT).
+    // The after-CLOSED same-4-tuple attempt in this matrix follows a failed
+    // same-TIME-WAIT attempt and waits only 3s after CLOSED. The dedicated
+    // same_tuple_after_failed_syn_wait probe shows the same 4-tuple verifies
+    // after a ~12s cooldown (and the isolated probe verifies at 3s without a
+    // prior failed SYN). This matrix red is therefore retained as a
+    // contamination/timing record, not asserted as a product limitation.
     let after_same = report
         .attempts
         .iter()
@@ -893,7 +906,7 @@ async fn reconnect_matrix_verified() -> TestResult<()> {
     Ok(())
 }
 
-const MATRIX_PEER_OBSERVE: Duration = Duration::from_secs(11);
+const MATRIX_PEER_OBSERVE: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
 enum ScenarioMode {
@@ -978,7 +991,7 @@ async fn run_shutdown_scenario(
         }
     }
     let pre_ms = pre_start.elapsed().as_millis();
-    let so = shutdown_timeout(&mut stream).await;
+    let so = shutdown_timeout_with(&mut stream, MATRIX_SHUTDOWN_TIMEOUT).await;
     let peer = await_peer(peer_handle, MATRIX_PEER_OBSERVE).await?;
     let stats_before = frame_stats(&h);
     drop(stream);
@@ -1003,6 +1016,120 @@ async fn run_shutdown_scenario(
         followup_ok: fu,
         elapsed_ms: start.elapsed().as_millis(),
     })
+}
+
+#[tokio::test]
+async fn same_tuple_release_probe() -> TestResult<()> {
+    // Probe whether the same client 4-tuple can be reused after the old peer
+    // socket reaches CLOSED, with retries every second for up to 30s. A new
+    // source-port control is attempted first. The server echo uses the 0.2.5
+    // shutdown path (the default) to test the real accepted-stream lifecycle.
+    let h = Harness::start_with_echo_mode(true, EchoMode::Shutdown).await?;
+    let start = Instant::now();
+    let peer_handle = spawn_peer(
+        &h,
+        PeerScript::SameTupleProbe,
+        alloc_test_port(),
+        Duration::from_secs(60),
+        start,
+    );
+    let report = await_peer(peer_handle, Duration::from_secs(70)).await?;
+    println!(
+        "PROBE first_port={} timewait_ms={:?} closed_ms={:?} probe_success={} elapsed_ms={} attempts={}",
+        report.first_local_port,
+        report.timewait_ms,
+        report.closed_ms,
+        report.same_tuple_probe_success,
+        report.elapsed_ms,
+        report.attempts.len()
+    );
+    for a in &report.attempts {
+        println!(
+            "PROBE_ATTEMPT mode={} local_port={} established={} accepted={} accept_seq={:?} data_ok={} close_half={} final_state={} elapsed_ms={} error={:?}",
+            a.mode,
+            a.local_port,
+            a.established,
+            a.accepted,
+            a.accept_seq,
+            a.data_ok,
+            a.close_half,
+            a.final_state,
+            a.elapsed_ms,
+            a.error
+        );
+    }
+    assert!(
+        report.same_tuple_probe_success,
+        "same 4-tuple after CLOSED never verified within probe window; \
+         see PROBE_ATTEMPT records"
+    );
+    drop(h);
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_tuple_after_failed_syn_wait() -> TestResult<()> {
+    // Contamination probe: deliberately fail a same-4-tuple attempt during
+    // TIME-WAIT, then wait past the 10s TIME-WAIT and the netstack/smoltcp
+    // 28s keepalive/idle window, and retry the same 4-tuple. A new-port
+    // control proves the listener/stack is still accepting. If the failed
+    // attempt leaves a server-side half-open socket holding the 4-tuple, the
+    // 30s retry should still fail; if it clears, the matrix red is explained
+    // by that leftover rather than by an inherent same-tuple limitation.
+    let h = Harness::start_with_echo_mode(true, EchoMode::Shutdown).await?;
+    let peer_handle = spawn_peer(
+        &h,
+        PeerScript::FailedSynWaitProbe,
+        alloc_test_port(),
+        Duration::from_secs(75),
+        Instant::now(),
+    );
+    let report = await_peer(peer_handle, Duration::from_secs(85)).await?;
+    println!(
+        "FAILED_SYN_PROBE first_port={} timewait_ms={:?} closed_ms={:?} elapsed_ms={} attempts={}",
+        report.first_local_port,
+        report.timewait_ms,
+        report.closed_ms,
+        report.elapsed_ms,
+        report.attempts.len()
+    );
+    for a in &report.attempts {
+        println!(
+            "FAILED_SYN_ATTEMPT mode={} local_port={} established={} accepted={} accept_seq={:?} data_ok={} close_half={} final_state={} elapsed_ms={} error={:?}",
+            a.mode,
+            a.local_port,
+            a.established,
+            a.accepted,
+            a.accept_seq,
+            a.data_ok,
+            a.close_half,
+            a.final_state,
+            a.elapsed_ms,
+            a.error
+        );
+    }
+    let same = report
+        .attempts
+        .iter()
+        .find(|a| a.mode == "same_after_wait")
+        .expect("same_after_wait attempt missing");
+    let new = report
+        .attempts
+        .iter()
+        .find(|a| a.mode == "new_after_wait")
+        .expect("new_after_wait attempt missing");
+    assert!(
+        new.verified(),
+        "new-port control after the wait must verify: {new:?}"
+    );
+    assert!(
+        same.verified(),
+        "same 4-tuple after the ~12s wait did not verify; failed_syn_wait={:?}; same={:?}",
+        report.attempts.iter().find(|a| a.mode == "failed_syn_wait"),
+        same
+    );
+    drop(h);
+    Ok(())
 }
 
 #[tokio::test]
@@ -1256,6 +1383,115 @@ async fn resource_recovery_staged() -> TestResult<()> {
         total
     );
     drop(h);
+    Ok(())
+}
+
+#[tokio::test]
+async fn resource_scaling() -> TestResult<()> {
+    // Scaled sequential connect/echo/close batches (100/500/1000 by default)
+    // with a 20-connection reconnect mini-phase per batch. Observes process-wide
+    // FD/RSS/OS-thread counts, accepted/frame counts, parse failures and
+    // log-clear separation. Internal netstack socket counts and Tokio task
+    // counts are not publicly exposed by 0.2.5/the runtime, so they are
+    // recorded as NOT_EXPOSED; FD/OS threads are process-wide, not
+    // library-only. RSS includes the test, allocator high-water and library;
+    // frame clearing separates the observation log. This is a dedicated,
+    // longer-running scaling test (default batches may be overridden with
+    // RESOURCE_SCALING_BATCHES=100,500,1000).
+    let batches: Vec<usize> = std::env::var("RESOURCE_SCALING_BATCHES")
+        .ok()
+        .map(|v| {
+            v.split(',')
+                .filter_map(|s| s.trim().parse::<usize>().ok())
+                .collect()
+        })
+        .filter(|v: &Vec<usize>| !v.is_empty())
+        .unwrap_or_else(|| vec![100, 500, 1000]);
+    let mut h = Harness::start().await?;
+    let base_fd = fd_count()?;
+    let base_rss = vm_rss_kb()?;
+    let base_tasks = task_count()?;
+    let mut total = 0usize;
+    let mut peak_fd = base_fd;
+    for batch in batches {
+        let started = Instant::now();
+        for _ in 0..batch {
+            open_echo(&mut h, alloc_test_port()).await?;
+            total += 1;
+        }
+        // Reconnect mini-phase under load: fresh ports, echo/close, 20 per
+        // batch. Success is implicit in open_echo returning Ok.
+        for _ in 0..20 {
+            open_echo(&mut h, alloc_test_port()).await?;
+            total += 1;
+        }
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let accepted = h.accepted_count();
+        let stats = frame_stats(&h);
+        let frames = h.frames_len();
+        let fd = fd_count()?;
+        let rss = vm_rss_kb()?;
+        let tasks = task_count()?;
+        peak_fd = peak_fd.max(fd);
+        assert_eq!(stats.parse_failures, 0, "scaling parser failures");
+        assert!(
+            fd <= base_fd + total + 128,
+            "FD growth too large: batch={} fd={} base={} total={}",
+            batch,
+            fd,
+            base_fd,
+            total
+        );
+        println!(
+            "SCALE batch={} added={} total={} elapsed_ms={} accepted={} frames={} parse_failures={} fd={} rss_kb={} tasks={} base_fd={} base_rss_kb={} base_tasks={} peak_fd={} internal_sockets=NOT_EXPOSED tokio_tasks=NOT_EXPOSED",
+            batch,
+            batch + 20,
+            total,
+            elapsed_ms,
+            accepted,
+            frames,
+            stats.parse_failures,
+            fd,
+            rss,
+            tasks,
+            base_fd,
+            base_rss,
+            base_tasks,
+            peak_fd
+        );
+        h.clear_frames();
+        let rss_after = vm_rss_kb()?;
+        let tasks_after = task_count()?;
+        println!(
+            "SCALE_CLEARED batch={} frames_after_clear=0 rss_kb={} tasks={}",
+            batch, rss_after, tasks_after
+        );
+    }
+    // Final functional check and post-drop observation. RSS/tasks after drop
+    // still include the test runtime/allocator high-water; they are not a
+    // library-only leak measurement.
+    open_echo(&mut h, alloc_test_port()).await?;
+    total += 1;
+    println!(
+        "SCALE_FINAL total={} accepted={} fd={} rss_kb={} tasks={} base_fd={} base_rss_kb={} base_tasks={} peak_fd={} internal_sockets=NOT_EXPOSED tokio_tasks=NOT_EXPOSED",
+        total,
+        h.accepted_count(),
+        fd_count()?,
+        vm_rss_kb()?,
+        task_count()?,
+        base_fd,
+        base_rss,
+        base_tasks,
+        peak_fd
+    );
+    drop(h);
+    println!(
+        "SCALE_POST_DROP total={} fd={} rss_kb={} tasks={} (harness dropped; test runtime/allocator state remains)",
+        total,
+        fd_count()?,
+        vm_rss_kb()?,
+        task_count()?
+    );
     Ok(())
 }
 

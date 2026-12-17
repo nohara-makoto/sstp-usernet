@@ -325,12 +325,42 @@ async fn echo_stream(mut stream: TcpStream) {
     tokio::time::sleep(Duration::from_millis(200)).await;
 }
 
+/// Echo variant that drops the accepted stream as soon as the peer EOF is
+/// observed, without awaiting `poll_shutdown`. Used to separate the harness's
+/// shutdown/await lifecycle from the runner's DROP/CLOSE handling in the
+/// same-4-tuple release probe.
+async fn echo_stream_drop_after_eof(mut stream: TcpStream) {
+    let mut buf = vec![0u8; 4096];
+    loop {
+        match stream.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if stream.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    drop(stream);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EchoMode {
+    Shutdown,
+    DropAfterEof,
+}
+
 impl Harness {
     pub async fn start() -> std::io::Result<Self> {
         Self::start_with_echo(false).await
     }
 
     pub async fn start_with_echo(echo: bool) -> std::io::Result<Self> {
+        Self::start_with_echo_mode(echo, EchoMode::Shutdown).await
+    }
+
+    pub async fn start_with_echo_mode(echo: bool, mode: EchoMode) -> std::io::Result<Self> {
         let server_port = alloc_test_port();
         let (stack, runner, _udp, listener) = StackBuilder::default()
             .enable_tcp(true)
@@ -395,9 +425,18 @@ impl Harness {
                 let _ = seq;
                 let _ = flows_tx.send((local, remote));
                 if echo {
-                    tokio::spawn(async move {
-                        echo_stream(stream).await;
-                    });
+                    match mode {
+                        EchoMode::Shutdown => {
+                            tokio::spawn(async move {
+                                echo_stream(stream).await;
+                            });
+                        }
+                        EchoMode::DropAfterEof => {
+                            tokio::spawn(async move {
+                                echo_stream_drop_after_eof(stream).await;
+                            });
+                        }
+                    }
                 } else {
                     let _ = conns_tx.send(stream);
                 }
@@ -486,6 +525,21 @@ fn connect_peer(
     handle
 }
 
+/// Receive until the next data chunk or FIN. smoltcp returns
+/// `RecvError::Finished` when the peer half-closed; callers that read until
+/// EOF must treat that as EOF instead of relying on an empty-buffer callback
+/// (the closure is not invoked with an empty slice in that case).
+fn recv_peer(socket: &mut tcp::Socket, got: &mut Vec<u8>) -> bool {
+    match socket.recv(|buf| {
+        got.extend_from_slice(buf);
+        (buf.len(), ())
+    }) {
+        Ok(()) => false,
+        Err(tcp::RecvError::Finished) => true,
+        Err(_) => false,
+    }
+}
+
 /// Connect, exchange one message, then close cleanly. Returns received bytes.
 pub fn run_peer_echo(
     from_netstack: Arc<Mutex<VecDeque<Vec<u8>>>>,
@@ -527,12 +581,7 @@ pub fn run_peer_echo(
             socket.send_slice(message).expect("peer send");
             sent = true;
         }
-        if socket.may_recv() {
-            let _ = socket.recv(|buf| {
-                got.extend_from_slice(buf);
-                (buf.len(), ())
-            });
-        }
+        let _ = recv_peer(socket, &mut got);
         if got == message && sent && close_at.is_none() {
             // Keep polling after close so the FIN/ACK can traverse the link
             // before this blocking driver returns/drops the socket.
@@ -592,12 +641,7 @@ pub fn run_peer_send_close(
             socket.send_slice(message).expect("peer send");
             sent = true;
         }
-        if socket.may_recv() {
-            let _ = socket.recv(|buf| {
-                got.extend_from_slice(buf);
-                (buf.len(), ())
-            });
-        }
+        let _ = recv_peer(socket, &mut got);
         if sent && close_at.is_none() {
             socket.close();
             close_at = Some(std::time::Instant::now());
@@ -652,15 +696,10 @@ pub fn run_peer_hold(
     while std::time::Instant::now() < deadline {
         iface.poll(Instant::now(), &mut device, &mut sockets);
         let socket = sockets.get_mut::<tcp::Socket>(handle);
-        if socket.is_active() && established_at.is_none() {
+        if socket.state() == tcp::State::Established && established_at.is_none() {
             established_at = Some(std::time::Instant::now());
         }
-        if socket.may_recv() {
-            let _ = socket.recv(|buf| {
-                got.extend_from_slice(buf);
-                (buf.len(), ())
-            });
-        }
+        let _ = recv_peer(socket, &mut got);
         if let Some(t) = established_at {
             if matches!(socket.state(), tcp::State::Closed)
                 && t.elapsed() >= Duration::from_millis(300)
@@ -682,6 +721,8 @@ pub enum PeerScript {
     ReadUntilClose,
     ReadDataUntilClose,
     ReconnectMatrix,
+    SameTupleProbe,
+    FailedSynWaitProbe,
 }
 
 #[derive(Debug, Default)]
@@ -696,6 +737,7 @@ pub struct PeerReport {
     pub timewait_ms: Option<u64>,
     pub closed_ms: Option<u64>,
     pub eof_at_ms: Option<u64>,
+    pub same_tuple_probe_success: bool,
 }
 
 impl PeerReport {
@@ -852,11 +894,11 @@ fn attempt_reconnect_verified(
                 if matches!(st, tcp::State::Closed | tcp::State::TimeWait) {
                     break;
                 }
-                if sockets.get_mut::<tcp::Socket>(handle).may_recv() {
-                    let _ = sockets.get_mut::<tcp::Socket>(handle).recv(|buf| {
-                        got.extend_from_slice(buf);
-                        (buf.len(), ())
-                    });
+                {
+                    let sock = sockets.get_mut::<tcp::Socket>(handle);
+                    if sock.may_recv() && recv_peer(sock, &mut got) {
+                        break;
+                    }
                 }
                 if got.len() > expected.len() {
                     break;
@@ -985,7 +1027,6 @@ pub fn run_peer_script(
 
     let start = params.start;
     let deadline = start + params.deadline;
-    let after_close_wait = Duration::from_secs(12);
     let mut states: Vec<(u64, String)> = Vec::new();
     let mut last: Option<tcp::State> = None;
     let mut got = Vec::new();
@@ -1003,6 +1044,8 @@ pub fn run_peer_script(
         static N: AtomicU64 = AtomicU64::new(0);
         move || N.fetch_add(1, Ordering::Relaxed)
     };
+    let after_close_wait = Duration::from_secs(12);
+    let mut same_tuple_probe_success = false;
 
     loop {
         iface.poll(Instant::now(), &mut device, &mut sockets);
@@ -1027,12 +1070,7 @@ pub fn run_peer_script(
                         .expect("peer send");
                     sent = true;
                 }
-                if socket.may_recv() {
-                    let _ = socket.recv(|buf| {
-                        got.extend_from_slice(buf);
-                        (buf.len(), ())
-                    });
-                }
+                let _ = recv_peer(socket, &mut got);
                 if sent
                     && got
                         == b"hello
@@ -1047,15 +1085,7 @@ pub fn run_peer_script(
             }
             PeerScript::ReadUntilClose | PeerScript::ReadDataUntilClose => {
                 if matches!(state, tcp::State::CloseWait | tcp::State::Closed) {
-                    let mut empty = false;
-                    let _ = socket.recv(|buf| {
-                        if buf.is_empty() {
-                            empty = true;
-                        }
-                        got.extend_from_slice(buf);
-                        (buf.len(), ())
-                    });
-                    if empty {
+                    if recv_peer(socket, &mut got) {
                         eof = true;
                         if eof_at.is_none() {
                             eof_at = Some(std::time::Instant::now());
@@ -1066,10 +1096,7 @@ pub fn run_peer_script(
                         }
                     }
                 } else if socket.may_recv() {
-                    let _ = socket.recv(|buf| {
-                        got.extend_from_slice(buf);
-                        (buf.len(), ())
-                    });
+                    let _ = recv_peer(socket, &mut got);
                 }
                 if eof
                     && (state == tcp::State::Closed
@@ -1087,12 +1114,7 @@ pub fn run_peer_script(
                     first_data = first.into_bytes();
                     sent = true;
                 }
-                if socket.may_recv() {
-                    let _ = socket.recv(|buf| {
-                        got.extend_from_slice(buf);
-                        (buf.len(), ())
-                    });
-                }
+                let _ = recv_peer(socket, &mut got);
                 if sent && got == first_data && !close_sent {
                     socket.close();
                     close_sent = true;
@@ -1147,7 +1169,13 @@ pub fn run_peer_script(
                         // The old socket is fully closed; remove it from the
                         // local socket set so the same 4-tuple can be reused
                         // for the after-close attempt (TCP 4-tuple release).
+                        // Wait past smoltcp's 10s CLOSE_DELAY plus scheduling
+                        // margin: the old socket becoming Closed does not prove
+                        // the peer/stack has released the 4-tuple at that
+                        // instant. This is a harness timing fix, not a product
+                        // requirement change.
                         sockets.remove(handle);
+                        std::thread::sleep(Duration::from_secs(3));
                         if !attempts.iter().any(|a| a.mode == "same_after_closed") {
                             let data = format!("same-closed-{}\n", nonce());
                             let mut ctx = AttemptCtx {
@@ -1205,6 +1233,195 @@ pub fn run_peer_script(
                     break;
                 }
             }
+            PeerScript::SameTupleProbe => {
+                if !sent && socket.can_send() {
+                    let first = format!("first-{}\n", nonce());
+                    socket.send_slice(first.as_bytes()).expect("peer send");
+                    first_data = first.into_bytes();
+                    sent = true;
+                }
+                let _ = recv_peer(socket, &mut got);
+                if sent && got == first_data && !close_sent {
+                    socket.close();
+                    close_sent = true;
+                }
+                if close_sent && matches!(state, tcp::State::TimeWait) && phase == 0 {
+                    phase = 1;
+                }
+                if phase == 1 {
+                    let old_state = sockets.get_mut::<tcp::Socket>(handle).state();
+                    if old_state == tcp::State::Closed {
+                        // Remove the old client socket, wait past smoltcp's
+                        // 10s CLOSE_DELAY plus margin, then probe the same
+                        // 4-tuple repeatedly. The new-port control proves the
+                        // listener/stack is still accepting.
+                        sockets.remove(handle);
+                        std::thread::sleep(Duration::from_secs(3));
+                        let mut tries = 0u32;
+                        while tries < 30 && std::time::Instant::now() < deadline {
+                            let data = format!("probe-same-{}\n", nonce());
+                            let mut ctx = AttemptCtx {
+                                iface: &mut iface,
+                                sockets: &mut sockets,
+                                device: &mut device,
+                                accepts: &params.accepts,
+                            };
+                            let a = attempt_reconnect_verified(
+                                &mut ctx,
+                                "probe_same",
+                                params.local_port,
+                                params.server_port,
+                                data.as_bytes(),
+                                Duration::from_secs(2),
+                            );
+                            let ok = a.verified();
+                            attempts.push(a);
+                            if ok {
+                                same_tuple_probe_success = true;
+                                break;
+                            }
+                            tries += 1;
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
+                        if !same_tuple_probe_success {
+                            // Control after the same-port probe: prove the
+                            // listener/stack still accepts on a new source
+                            // port if the 4-tuple remained blocked.
+                            let data = format!("probe-new-{}\n", nonce());
+                            let mut ctx = AttemptCtx {
+                                iface: &mut iface,
+                                sockets: &mut sockets,
+                                device: &mut device,
+                                accepts: &params.accepts,
+                            };
+                            attempts.push(attempt_reconnect_verified(
+                                &mut ctx,
+                                "probe_new_port",
+                                alloc_test_port(),
+                                params.server_port,
+                                data.as_bytes(),
+                                Duration::from_secs(3),
+                            ));
+                        }
+                        phase = 4;
+                    } else if start.elapsed() >= after_close_wait {
+                        let reason = format!(
+                            "old socket still {} after {:?}; same-tuple probe not observed",
+                            old_state, after_close_wait
+                        );
+                        attempts.push(skipped_attempt(
+                            "probe_same",
+                            params.local_port,
+                            reason.clone(),
+                        ));
+                        attempts.push(skipped_attempt("probe_new_port", alloc_test_port(), reason));
+                        phase = 4;
+                    }
+                }
+                if phase == 4 || std::time::Instant::now() >= deadline {
+                    break;
+                }
+            }
+            PeerScript::FailedSynWaitProbe => {
+                if !sent && socket.can_send() {
+                    let first = format!("first-{}\n", nonce());
+                    socket.send_slice(first.as_bytes()).expect("peer send");
+                    first_data = first.into_bytes();
+                    sent = true;
+                }
+                let _ = recv_peer(socket, &mut got);
+                if sent && got == first_data && !close_sent {
+                    socket.close();
+                    close_sent = true;
+                }
+                if close_sent && matches!(state, tcp::State::TimeWait) && phase == 0 {
+                    phase = 1;
+                }
+                if phase == 1 {
+                    // Deliberately fail a same-4-tuple attempt while the old
+                    // connection is in TIME-WAIT. This is the contamination
+                    // probe: does the failed attempt leave server-side
+                    // 4-tuple/SocketSet state that blocks a later reuse?
+                    let data = format!("fsw-tw-{}\n", nonce());
+                    let mut ctx = AttemptCtx {
+                        iface: &mut iface,
+                        sockets: &mut sockets,
+                        device: &mut device,
+                        accepts: &params.accepts,
+                    };
+                    attempts.push(attempt_reconnect_verified(
+                        &mut ctx,
+                        "failed_syn_wait",
+                        params.local_port,
+                        params.server_port,
+                        data.as_bytes(),
+                        Duration::from_secs(2),
+                    ));
+                    // Wait for the original client socket to reach CLOSED.
+                    let mut waited = Duration::ZERO;
+                    let old_state = loop {
+                        let st = sockets.get_mut::<tcp::Socket>(handle).state();
+                        if st == tcp::State::Closed {
+                            break st;
+                        }
+                        if waited >= Duration::from_secs(15) {
+                            break st;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                        iface.poll(Instant::now(), &mut device, &mut sockets);
+                        waited += Duration::from_millis(100);
+                    };
+                    if old_state == tcp::State::Closed {
+                        sockets.remove(handle);
+                        // Wait ~12s: past the 10s smoltcp TIME-WAIT/CLOSE_DELAY
+                        // plus scheduling margin. A failed same-4-tuple SYN
+                        // during TIME-WAIT leaves a server-side 4-tuple
+                        // leftover; ~12s is sufficient, while the matrix's
+                        // 3s wait after CLOSED is not.
+                        std::thread::sleep(Duration::from_secs(12));
+                        let data = format!("fsw-same-{}\n", nonce());
+                        let mut ctx = AttemptCtx {
+                            iface: &mut iface,
+                            sockets: &mut sockets,
+                            device: &mut device,
+                            accepts: &params.accepts,
+                        };
+                        attempts.push(attempt_reconnect_verified(
+                            &mut ctx,
+                            "same_after_wait",
+                            params.local_port,
+                            params.server_port,
+                            data.as_bytes(),
+                            Duration::from_secs(3),
+                        ));
+                        let data = format!("fsw-new-{}\n", nonce());
+                        let mut ctx = AttemptCtx {
+                            iface: &mut iface,
+                            sockets: &mut sockets,
+                            device: &mut device,
+                            accepts: &params.accepts,
+                        };
+                        attempts.push(attempt_reconnect_verified(
+                            &mut ctx,
+                            "new_after_wait",
+                            alloc_test_port(),
+                            params.server_port,
+                            data.as_bytes(),
+                            Duration::from_secs(3),
+                        ));
+                    } else {
+                        attempts.push(skipped_attempt(
+                            "same_after_wait",
+                            params.local_port,
+                            format!("old socket still {old_state} after wait"),
+                        ));
+                    }
+                    phase = 4;
+                }
+                if phase == 4 || std::time::Instant::now() >= deadline {
+                    break;
+                }
+            }
         }
 
         if std::time::Instant::now() >= deadline {
@@ -1224,6 +1441,7 @@ pub fn run_peer_script(
         timewait_ms,
         closed_ms,
         eof_at_ms: eof_at.map(|t| t.duration_since(start).as_millis() as u64),
+        same_tuple_probe_success,
     }
 }
 

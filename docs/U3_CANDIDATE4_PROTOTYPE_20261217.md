@@ -1,7 +1,7 @@
 # U3 candidate 4 Rust prototype（netstack-smoltcp passive accept）
 
 - 日付: 2026-12-17
-- 状態: 研究ブランチ `research/u3-candidate4`、スタンドアロン crate `research/u3-candidate4`。23テスト（lib 7、lifecycle 13、passive_accept 3）。lifecycle は 12/13 green で、`reconnect_matrix_verified` の1件は意図的な赤（same-4-tuple after CLOSED NOT ESTABLISHED、P0の修正結果）。serial lifecycle 185.49s、parallel 82.44s（passive 3 green、9.02s/4.01s）。clippy `-D warnings` clean、fmt clean。0.2.5維持。
+- 状態: 研究ブランチ `research/u3-candidate4`、スタンドアロン crate `research/u3-candidate4`。26テスト（lib 7、lifecycle 16、passive_accept 3）。lifecycle は 15/16 green で、`reconnect_matrix_verified` の1件は意図的な赤（failed same-TIME-WAIT 後の 3s 待ち same-4-tuple NOT ESTABLISHED、P0/コールドダウン記録）。`--skip reconnect_matrix_verified` の serial は 25 passed / 548.31s、parallel（matrix/scaling 除外）は 24 passed / 86.80s。scaling 100/500/1000 は 339.46s で green（FD 4 / OS tasks 3 / RSS 高水位 5692→9192KB / frames clear 0 / parse 0）。timing matrix は 15s 期限で 71.59s、FIN 送信時のみ shutdown ~10.0-10.1s（TIME-WAIT）。同一4-tuple は clean CLOSED+3s で VERIFIED、failed SYN 後は ~12s で VERIFIED（30s も VERIFIED）。peer EOF を `RecvError::Finished` で検出するハーネス修正、`run_peer_hold` の ESTABLISHED 化、probe/scaling 追加。clippy `-D warnings` clean、fmt clean。0.2.5維持。
 - 位置づけ: 受動着信の公開API実現性の**隔離プロトタイプ**。WSTP 統合、実 TUN/特権、製品 ACL/資源上限、ABC 実測ではない（NON-CLAIM）。
 
 ## 1. P3 4区分の確定（U3 受動着信）
@@ -167,3 +167,61 @@ cargo fmt --all -- --check                 → clean
 
 - 0.2.5維持、上流無改変、unsafe追加なし、fork/更新/独自スタックなし。製品コード/依存/ビルド未変更。same-4-tuple NOT ESTABLISHEDは要件緩和せず記録。master/タグ/Release/本番/新規Soakは別承認、容量管理/Maildir/Git証跡を維持。
 - clippy/fmt clean。full parallel 82.44s（lib 7 + lifecycle 12/13 + passive 3 green）、full serial 185.49s（同一の意図的赤）。この赤はsame-4-tuple未成立の修正結果で、フレークではない。
+
+## 8. 第三次測定（2026-12-18）: peer EOF 修正、15s timing、同一4-tuple probe、100/500/1000 scaling、評価
+
+- **ハーネス修正（製品/ライブラリ変更ではない）**: peer の EOF 検出を
+  `socket.recv` の空バッファコールバックから smoltcp の
+  `RecvError::Finished` に変更。旧実装は FIN 後に EOF を観測できず、
+  timing matrix の `peer_eof=false` の原因だった。`run_peer_hold` の
+  確立判定を `is_active()`（SYN-SENT でも true）から
+  `State::Established` に変更。echo の Drop-only 対策（明示 shutdown +
+  200ms linger）はハーネス側のまま。`attempt` の読み取りも Finished で
+  打ち切り、不完全データを mismatch として記録。
+- **P2 timing 15s 再測定**: `MATRIX_SHUTDOWN_TIMEOUT`/`MATRIX_PEER_OBSERVE`
+  を 15s に。accept_only/accept_yield は FIN 0/shutdown pending 15s、
+  accept_short_wait(50ms)/read_wait(200ms)/small_data(256B)/large_data
+  (256KiB) は FIN 1、shutdown 完了 ~10.0-10.1s（smoltcp TIME-WAIT/CLOSE_DELAY）、
+  peer EOF true、データ全量到達、followup true、parse 0。FIN 送信と
+  shutdown Future 完了は別。待機追加は測定のみで製品修正にしない。
+  71.59s。旧 11s/10s の「pending」は、FIN 送信時の大半が 10s TIME-WAIT
+  による Future 完了待ち、および peer EOF 未検出の混在だったことを分離。
+- **P1 同一4-tuple probe**:
+  - `same_tuple_release_probe`（clean harness、prior failed SYN なし）:
+    old CLOSED ~10007ms 後に same 4-tuple +3s で VERIFIED（accept seq 1、
+    データ echo、TIME-WAIT）、16.01s。
+  - `same_tuple_after_failed_syn_wait`（TIME-WAIT 中に same 4-tuple を
+    2s 試行して NOT ESTABLISHED を記録 → old CLOSED 待ち → 12s 待ち →
+    same 4-tuple 再試行）: `failed_syn_wait` NOT ESTABLISHED（期待値）、
+    `same_after_wait` VERIFIED（accept seq 3、データ echo、TIME-WAIT）、
+    new-port control VERIFIED、28.02s。30s 待ちも VERIFIED（先行測定）。
+  - `reconnect_matrix_verified` は failed same-TIME-WAIT 後に 3s しか
+    待たないため same_after_closed が NOT ESTABLISHED のまま意図的な赤。
+    コメントに 12s probe との関係を記録。赤は contamination/cooldown の
+    記録であり、製品要件の緩和ではない。exact な server-side leftover
+    （SYN-RECEIVED/TIME-WAIT 等）は非公開で完全分離できていない。
+  - 結論: TIME-WAIT 中の即時同一4-tuple 再利用は NOT ESTABLISHED（標準的/
+    保証外）。clean CLOSED + 3s で VERIFIED、failed SYN 後は ~12s で
+    VERIFIED。要件は緩和せず、mandatory/desirable の分類案を評価docへ。
+- **P3 scaling 100/500/1000**: `resource_scaling` を追加（各 batch 後に
+  20 回の reconnect mini-phase、frames clear 前後、post-drop 記録）。
+  100: 120 added/24.52s、500: 520 added/cumulative 640/106.27s、
+  1000: 1020 added/cumulative 1660/208.46s、total 1660、最終 1661。
+  FD 4（base/peak 4）、OS tasks 3（base 2）、RSS 5692→9192KB（clear後
+  8832、post-drop 8832; アロケータ/ランタイム高水位でリーク証明にしない）、
+  frames 1078/4680/9180 → clear 0、parse 0。internal netstack sockets と
+  Tokio tasks は非公開で NOT_EXPOSED。full test 339.46s。FD 上限は
+  base+total+128 の gross assert、RSS は記録。
+- **実行/品質**: `--skip reconnect_matrix_verified` の serial は
+  lib 7 + lifecycle 15 + passive 3 green、548.31s（scaling 339.46s と
+  timing 71.59s を含む）。matrix 単体は 15/16 green + 1 意図的赤、19.01s。
+  parallel（matrix/scaling 除外）は lib 7 + lifecycle 14 + passive 3 green、
+  86.80s。fmt/clippy `-D warnings` clean。0.2.5 維持、上流無改変、
+  unsafe 追加なし、fork/更新/独自スタックなし。製品コード/依存/ビルド未変更。
+- **統合評価**: `docs/U3_CANDIDATE4_ASSESSMENT_20261218.md` に
+  成立/未成立、実測、ハーネス/依存制約、性能/資源、残存リスク、upstream
+  更新の必要性、fork-free 範囲、候補3/4 再比較、製品採用条件、
+  GO/CONDITIONAL GO/BLOCKED を記載。CONDITIONAL GO（研究プロトタイプ）、
+  製品採用は条件付き、同一4-tuple TIME-WAIT 即時再利用や 10s 未満の
+  shutdown 完了が必須なら BLOCKED 条件。実WSTP/TUN/ABC/製品統合は
+  NOT RUN/未主張。
