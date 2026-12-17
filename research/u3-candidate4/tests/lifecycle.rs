@@ -33,14 +33,15 @@ use netstack_smoltcp::tcp::TcpStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 use u3_candidate4::{
-    alloc_test_port, run_peer_echo, run_peer_script, Harness, PeerParams, PeerReport, PeerScript,
+    alloc_test_port, run_peer_echo, run_peer_script, run_peer_send_close, Harness, PeerParams,
+    PeerReport, PeerScript, ReconnectAttempt,
 };
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
-/// Longer than the 10s shutdown observation, but finite. B/C/G peers that never
-/// see a close therefore report after this deadline while the shutdown is still
-/// pending; E/D/A use a shorter observation.
-const PEER_OBSERVE: Duration = Duration::from_secs(11);
+/// Longer than the 10s shutdown observation plus scheduling margin (P2). B/C/F/G
+/// peers that never see a close report after this deadline while the shutdown
+/// is still pending; A/D/E use a shorter observation.
+const PEER_OBSERVE: Duration = Duration::from_secs(15);
 const PEER_QUICK: Duration = Duration::from_secs(5);
 const AWAIT: Duration = Duration::from_secs(5);
 const JOIN_MARGIN: Duration = Duration::from_secs(5);
@@ -66,6 +67,7 @@ fn spawn_peer(
         start,
         deadline,
         new_local_port: alloc_test_port(),
+        accepts: peer.accepts.clone(),
         close_linger: Duration::from_secs(2),
     };
     tokio::task::spawn_blocking(move || {
@@ -102,6 +104,7 @@ fn spawn_echo_peer(
         start: Instant::now(),
         deadline,
         new_local_port: local_port,
+        accepts: peer.accepts.clone(),
         close_linger: Duration::from_millis(200),
     };
     tokio::task::spawn_blocking(move || {
@@ -308,18 +311,12 @@ fn rel(start: Instant, t: Instant) -> u128 {
     t.duration_since(start).as_millis()
 }
 
-type ReconnectRow = (
-    usize,
-    u16,
-    Option<u64>,
-    Option<bool>,
-    Option<bool>,
-    Option<u64>,
-    Option<u64>,
-);
-
 fn states(peer: &PeerReport) -> String {
-    peer.states
+    states_list(&peer.states)
+}
+
+fn states_list(states: &[(u64, String)]) -> String {
+    states
         .iter()
         .map(|(_, s)| s.as_str())
         .collect::<Vec<_>>()
@@ -340,7 +337,7 @@ fn print_case(
 ) {
     let s = stats_before.or(stats_after).cloned().unwrap_or_default();
     println!(
-        "CASE {name} shutdown={:?} shutdown_ms={} shutdown_start_rel={} shutdown_end_rel={} peer_eof={} peer_states=[{}] timewait_ms={:?} closed_ms={:?} eof_at_ms={:?} reconnect_same={:?}@{:?} reconnect_new={:?}@{:?} stats_before={stats_before:?} stats_after={stats_after:?} parse_failures={} followup_ok={} note={note}",
+        "CASE {name} shutdown={:?} shutdown_ms={} shutdown_start_rel={} shutdown_end_rel={} peer_eof={} peer_states=[{}] timewait_ms={:?} closed_ms={:?} eof_at_ms={:?} stats_before={stats_before:?} stats_after={stats_after:?} parse_failures={} followup_ok={} note={note}",
         shutdown.map(|o| o.res.as_ref()),
         shutdown.map(|o| o.elapsed_ms).unwrap_or(0),
         shutdown.map(|o| rel(start, o.started)).unwrap_or(0),
@@ -350,10 +347,6 @@ fn print_case(
         peer.timewait_ms,
         peer.closed_ms,
         peer.eof_at_ms,
-        peer.reconnect_same,
-        peer.reconnect_same_at_ms,
-        peer.reconnect_new,
-        peer.reconnect_new_at_ms,
         s.parse_failures,
         followup_ok
     );
@@ -744,64 +737,525 @@ async fn control_shutdown_then_fresh_harness() -> TestResult<()> {
 }
 
 #[tokio::test]
-async fn reconnect_timewait_same_stack() -> TestResult<()> {
-    // Clean same-stack test: the harness echoes automatically, the peer echoes
-    // back and closes first, observes TIME-WAIT, then attempts the same 4-tuple
-    // and a new source port. Repeated three times on one harness.
+async fn reconnect_matrix_verified() -> TestResult<()> {
+    // Verified reconnect matrix: first connection, then same 4-tuple while
+    // TIME-WAIT, new source port while TIME-WAIT, wait for the old socket to
+    // reach CLOSED (smoltcp 10s TIME-WAIT), then same 4-tuple after CLOSED and
+    // a new port. Every attempt must reach ESTABLISHED (not is_active), confirm
+    // a new server accept entry, exchange unique data both ways, and complete
+    // a FIN handshake. Failures record states/error; same-tuple failures are
+    // not treated as passes, while new-port attempts must verify.
     let h = Harness::start_with_echo(true).await?;
-    let mut rows: Vec<ReconnectRow> = Vec::new();
-    for i in 0..3 {
-        let start = Instant::now();
-        let local_port = alloc_test_port();
-        let peer_handle = spawn_peer(
-            &h,
-            PeerScript::ReconnectTimeWait,
-            local_port,
-            Duration::from_secs(10),
-            start,
-        );
-        let report = await_peer(peer_handle, Duration::from_secs(10)).await?;
-        assert!(
-            report.saw("TIME-WAIT") || report.saw("CLOSED"),
-            "iteration {i}: expected TIME-WAIT/CLOSED; states={:?}",
-            report.states
-        );
-        assert!(
-            report.timewait_ms.is_some() || report.closed_ms.is_some(),
-            "iteration {i}: expected a TIME-WAIT/CLOSED timestamp"
-        );
-        assert_eq!(
-            report.reconnect_new,
-            Some(true),
-            "iteration {i}: new source port must succeed after close"
-        );
-        rows.push((
-            i,
-            local_port,
-            report.timewait_ms,
-            report.reconnect_same,
-            report.reconnect_new,
-            report.reconnect_same_at_ms,
-            report.reconnect_new_at_ms,
-        ));
+    let baseline_len = h.accepts_len();
+    let baseline = baseline_len as u64;
+    let start = Instant::now();
+    let peer_handle = spawn_peer(
+        &h,
+        PeerScript::ReconnectMatrix,
+        alloc_test_port(),
+        Duration::from_secs(25),
+        start,
+    );
+    let report = await_peer(peer_handle, Duration::from_secs(30)).await?;
+    println!(
+        "RECONNECT_MATRIX first_port={} timewait_ms={:?} closed_ms={:?} attempts={} states=[{}]",
+        report.first_local_port,
+        report.timewait_ms,
+        report.closed_ms,
+        report.attempts.len(),
+        states(&report)
+    );
+    for a in &report.attempts {
         println!(
-            "RECONNECT_ROW iteration={} local_port={} timewait_ms={:?} closed_ms={:?} reconnect_same={:?}@{:?} reconnect_new={:?}@{:?} states=[{}]",
-            i,
-            local_port,
-            report.timewait_ms,
-            report.closed_ms,
-            report.reconnect_same,
-            report.reconnect_same_at_ms,
-            report.reconnect_new,
-            report.reconnect_new_at_ms,
-            states(&report)
+            "RECONNECT_ATTEMPT mode={} local_port={} established={} accepted={} accept_seq={:?} data_ok={} expected={} echoed={} close_half={} fully_closed={} final_state={} elapsed_ms={} error={:?} states=[{}]",
+            a.mode,
+            a.local_port,
+            a.established,
+            a.accepted,
+            a.accept_seq,
+            a.data_ok,
+            a.expected_len,
+            a.echoed_len,
+            a.close_half,
+            a.fully_closed,
+            a.final_state,
+            a.elapsed_ms,
+            a.error,
+            states_list(&a.states)
+        );
+        if a.verified() {
+            assert_eq!(
+                a.expected_data, a.echoed_data,
+                "verified attempt data mismatch: {a:?}"
+            );
+            assert_eq!(a.expected_len, a.expected_data.len());
+            assert_eq!(a.echoed_len, a.echoed_data.len());
+        }
+    }
+
+    // Unique data per connection, including the first connection.
+    let mut all: Vec<Vec<u8>> = report
+        .attempts
+        .iter()
+        .filter(|a| !(a.error.is_some() && !a.established))
+        .map(|a| a.expected_data.clone())
+        .collect();
+    all.push(report.first_data.clone());
+    let mut sorted = all.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(
+        sorted.len(),
+        all.len(),
+        "reconnect data must be unique per connection"
+    );
+
+    // New-port attempts (TIME-WAIT and after CLOSED) must fully verify.
+    let new_attempts: Vec<&ReconnectAttempt> = report
+        .attempts
+        .iter()
+        .filter(|a| a.mode == "new_port_timewait" || a.mode == "new_after_closed")
+        .collect();
+    assert!(!new_attempts.is_empty(), "missing new-port attempts");
+    for a in new_attempts {
+        assert!(a.verified(), "new-port attempt must verify: {a:?}");
+    }
+
+    // The after-CLOSED same-4-tuple attempt is a required pass condition: if
+    // it does not establish/echo/close, the old Some(true) result must not be
+    // treated as a pass. The TIME-WAIT same-tuple attempt is recorded separately
+    // (it may legitimately stay SYN-SENT while the old 4-tuple is in TIME-WAIT).
+    let after_same = report
+        .attempts
+        .iter()
+        .find(|a| a.mode == "same_after_closed")
+        .expect("same_after_closed attempt missing");
+    let same_tw = report
+        .attempts
+        .iter()
+        .find(|a| a.mode == "same_timewait")
+        .expect("same_timewait attempt missing");
+    println!(
+        "RECONNECT_SAME_TIMEWAIT established={} accepted={} data_ok={} close_half={} final_state={} error={:?} states=[{}]",
+        same_tw.established,
+        same_tw.accepted,
+        same_tw.data_ok,
+        same_tw.close_half,
+        same_tw.final_state,
+        same_tw.error,
+        states_list(&same_tw.states)
+    );
+    assert!(
+        after_same.verified(),
+        "same 4-tuple after CLOSED did not verify (candidate4 same-tuple reuse NOT ESTABLISHED): {after_same:?}"
+    );
+
+    // Any established attempt must be fully verified; this is the false-PASS
+    // guard. Failures to establish are recorded, not treated as success.
+    for a in &report.attempts {
+        if a.established {
+            assert!(
+                a.accepted && a.data_ok && a.close_half,
+                "established attempt must verify accept/data/close: {a:?}"
+            );
+        }
+    }
+
+    // Accept log: the first connection plus each established attempt must have
+    // a new accept entry. The log may also contain SYN retransmissions, so an
+    // exact count is not asserted; the per-attempt accept_seq/flag is the
+    // direct new-accept evidence.
+    assert!(h.accepts_len() > baseline_len, "accept log did not grow");
+    for a in report.attempts.iter().filter(|a| a.established) {
+        assert!(a.accepted, "established attempt missing new accept: {a:?}");
+        assert!(
+            a.accept_seq.map(|s| s > baseline).unwrap_or(false),
+            "accept seq must be new: {a:?}"
         );
     }
-    // The same-port result is recorded (it may be false while the old
-    // TIME-WAIT/4-tuple is held); it is not asserted, so a future dependency
-    // change stays visible in the printed metrics.
+
+    let skipped: Vec<&ReconnectAttempt> = report
+        .attempts
+        .iter()
+        .filter(|a| a.error.is_some() && !a.established)
+        .collect();
+    if !skipped.is_empty() {
+        println!(
+            "RECONNECT_SKIPPED={} {:?}",
+            skipped.len(),
+            skipped
+                .iter()
+                .map(|a| (a.mode.as_str(), a.error.as_deref()))
+                .collect::<Vec<_>>()
+        );
+    }
     drop(h);
-    let _ = rows;
+    Ok(())
+}
+
+const MATRIX_PEER_OBSERVE: Duration = Duration::from_secs(11);
+
+#[derive(Debug, Clone, Copy)]
+enum ScenarioMode {
+    AcceptOnly,
+    AcceptYield,
+    AcceptShortWait,
+    ReadWait,
+    SmallData,
+    LargeData,
+}
+
+#[derive(Debug)]
+struct ScenarioResult {
+    name: &'static str,
+    mode: ScenarioMode,
+    read_wait: bool,
+    write_bytes: usize,
+    pre_ms: u128,
+    shutdown_completed: bool,
+    shutdown_ms: u128,
+    shutdown_start_rel: u128,
+    shutdown_end_rel: u128,
+    peer_data_len: usize,
+    peer_eof: bool,
+    peer_states: String,
+    server_fin_before: usize,
+    server_fin_after: usize,
+    parse_failures: usize,
+    followup_ok: bool,
+    elapsed_ms: u128,
+}
+
+fn mode_name(m: ScenarioMode) -> &'static str {
+    match m {
+        ScenarioMode::AcceptOnly => "accept_only",
+        ScenarioMode::AcceptYield => "accept_yield",
+        ScenarioMode::AcceptShortWait => "accept_short_wait",
+        ScenarioMode::ReadWait => "read_wait",
+        ScenarioMode::SmallData => "small_data",
+        ScenarioMode::LargeData => "large_data",
+    }
+}
+
+async fn run_shutdown_scenario(
+    name: &'static str,
+    mode: ScenarioMode,
+) -> Result<ScenarioResult, Box<dyn Error>> {
+    let mut h = Harness::start().await?;
+    let start = Instant::now();
+    let peer_handle = spawn_peer(
+        &h,
+        PeerScript::ReadUntilClose,
+        alloc_test_port(),
+        MATRIX_PEER_OBSERVE,
+        start,
+    );
+    let (_local, _remote, mut stream) = await_conn(&mut h).await?;
+    let read_wait = matches!(mode, ScenarioMode::ReadWait);
+    let write_bytes = match mode {
+        ScenarioMode::SmallData => 256,
+        ScenarioMode::LargeData => 256 * 1024,
+        _ => 0,
+    };
+    let pre_start = Instant::now();
+    match mode {
+        ScenarioMode::AcceptOnly => {}
+        ScenarioMode::AcceptYield => tokio::task::yield_now().await,
+        ScenarioMode::AcceptShortWait => tokio::time::sleep(Duration::from_millis(50)).await,
+        ScenarioMode::ReadWait => {
+            let buf = &mut [0u8; 64];
+            let _ = tokio::time::timeout(Duration::from_millis(200), stream.read(buf)).await;
+        }
+        ScenarioMode::SmallData | ScenarioMode::LargeData => {
+            let payload = vec![0x5au8; write_bytes];
+            stream
+                .write_all(&payload)
+                .await
+                .map_err(|_| err("scenario write"))?;
+            if matches!(mode, ScenarioMode::SmallData) {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+    let pre_ms = pre_start.elapsed().as_millis();
+    let so = shutdown_timeout(&mut stream).await;
+    let peer = await_peer(peer_handle, MATRIX_PEER_OBSERVE).await?;
+    let stats_before = frame_stats(&h);
+    drop(stream);
+    let stats_after = frame_stats(&h);
+    let fu = followup(&mut h, alloc_test_port()).await?;
+    Ok(ScenarioResult {
+        name,
+        mode,
+        read_wait,
+        write_bytes,
+        pre_ms,
+        shutdown_completed: so.res.is_some(),
+        shutdown_ms: so.elapsed_ms,
+        shutdown_start_rel: rel(start, so.started),
+        shutdown_end_rel: rel(start, so.completed),
+        peer_data_len: peer.data.len(),
+        peer_eof: peer.eof,
+        peer_states: states(&peer),
+        server_fin_before: stats_before.server_fin,
+        server_fin_after: stats_after.server_fin,
+        parse_failures: stats_before.parse_failures,
+        followup_ok: fu,
+        elapsed_ms: start.elapsed().as_millis(),
+    })
+}
+
+#[tokio::test]
+async fn shutdown_timing_matrix() -> TestResult<()> {
+    // Independent isolated harnesses for accept/yield/short-wait/read-wait/
+    // small-data/large-data before shutdown. The matrix compares B/C-like
+    // (no write) with F/G-like (write) and records shutdown completion, FIN,
+    // peer EOF/data, parse failures and follow-up/resource recovery separately.
+    // It is measurement only; it does not turn extra waiting into a product fix.
+    let scenarios = [
+        ("accept_only", ScenarioMode::AcceptOnly),
+        ("accept_yield", ScenarioMode::AcceptYield),
+        ("accept_short_wait", ScenarioMode::AcceptShortWait),
+        ("read_wait", ScenarioMode::ReadWait),
+        ("small_data", ScenarioMode::SmallData),
+        ("large_data", ScenarioMode::LargeData),
+    ];
+    let mut results = Vec::new();
+    for (name, mode) in scenarios {
+        results.push(run_shutdown_scenario(name, mode).await?);
+    }
+    results.sort_by_key(|r| r.name);
+    println!("TIMING name mode read_wait write_bytes pre_ms shutdown_completed shutdown_ms start_rel end_rel peer_data peer_eof server_fin_before server_fin_after parse_failures followup elapsed_ms peer_states");
+    for r in &results {
+        println!(
+            "TIMING {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+            r.name,
+            mode_name(r.mode),
+            r.read_wait,
+            r.write_bytes,
+            r.pre_ms,
+            r.shutdown_completed,
+            r.shutdown_ms,
+            r.shutdown_start_rel,
+            r.shutdown_end_rel,
+            r.peer_data_len,
+            r.peer_eof,
+            r.server_fin_before,
+            r.server_fin_after,
+            r.parse_failures,
+            r.followup_ok,
+            r.elapsed_ms,
+            r.peer_states
+        );
+        assert_eq!(r.parse_failures, 0, "timing matrix parser failures: {r:?}");
+        assert!(r.followup_ok, "timing matrix follow-up must recover: {r:?}");
+        if r.write_bytes > 0 {
+            assert_eq!(
+                r.peer_data_len, r.write_bytes,
+                "data scenario must deliver the written payload: {r:?}"
+            );
+        } else {
+            assert_eq!(
+                r.peer_data_len, 0,
+                "no-write scenario must not receive data: {r:?}"
+            );
+        }
+    }
+    let no_write_fin = results
+        .iter()
+        .filter(|r| r.write_bytes == 0)
+        .filter(|r| r.server_fin_before > 0 || r.server_fin_after > 0)
+        .count();
+    let data_fin = results
+        .iter()
+        .filter(|r| r.write_bytes > 0)
+        .filter(|r| r.server_fin_before > 0 || r.server_fin_after > 0)
+        .count();
+    let no_write_done = results
+        .iter()
+        .filter(|r| r.write_bytes == 0)
+        .filter(|r| r.shutdown_completed)
+        .count();
+    let data_done = results
+        .iter()
+        .filter(|r| r.write_bytes > 0)
+        .filter(|r| r.shutdown_completed)
+        .count();
+    let total = results.len();
+    println!(
+        "TIMING_SUMMARY no_write_fin={no_write_fin}/{total} data_fin={data_fin}/{total} no_write_shutdown_done={no_write_done}/{total} data_shutdown_done={data_done}/{total}"
+    );
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TeardownMode {
+    Normal,
+    Drop,
+    Timeout,
+    Cancel,
+    Reconnect,
+}
+
+fn teardown_name(m: TeardownMode) -> &'static str {
+    match m {
+        TeardownMode::Normal => "normal",
+        TeardownMode::Drop => "drop",
+        TeardownMode::Timeout => "timeout",
+        TeardownMode::Cancel => "cancel",
+        TeardownMode::Reconnect => "reconnect",
+    }
+}
+
+fn spawn_send_close_peer(
+    h: &Harness,
+    local_port: u16,
+    deadline: Duration,
+) -> tokio::task::JoinHandle<Vec<u8>> {
+    let peer = h.peer.clone();
+    let params = PeerParams {
+        local_port,
+        server_port: h.server_port,
+        start: Instant::now(),
+        deadline,
+        new_local_port: local_port,
+        accepts: peer.accepts.clone(),
+        close_linger: Duration::from_millis(200),
+    };
+    tokio::task::spawn_blocking(move || {
+        run_peer_send_close(
+            peer.from_netstack,
+            peer.to_netstack,
+            params,
+            peer.frames.clone(),
+        )
+    })
+}
+
+async fn open_and_teardown(
+    h: &mut Harness,
+    mode: TeardownMode,
+    port: u16,
+) -> Result<(), Box<dyn Error>> {
+    let peer_task = spawn_send_close_peer(h, port, PEER_QUICK);
+    let (_local, _remote, mut stream) = timeout(AWAIT, await_conn_for(h, port))
+        .await
+        .map_err(|_| err("teardown flow/conn receipt timed out"))??;
+    match mode {
+        TeardownMode::Drop => {
+            // Drop without shutdown: the 0.2.5 accepted-stream Drop gap is the
+            // condition under test; no FIN/shutdown is requested here.
+            drop(stream);
+        }
+        TeardownMode::Timeout => {
+            let buf = &mut [0u8; 64];
+            let _ = tokio::time::timeout(Duration::from_millis(200), stream.read(buf)).await;
+            drop(stream);
+        }
+        TeardownMode::Cancel => {
+            let buf = &mut [0u8; 64];
+            let mut read = Box::pin(stream.read(buf));
+            tokio::select! {
+                _ = &mut read => {}
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+            drop(read); // cancel the read future
+            drop(stream);
+        }
+        TeardownMode::Normal | TeardownMode::Reconnect => {
+            echo(&mut stream).await?;
+        }
+    }
+    let _ = timeout(PEER_QUICK + JOIN_MARGIN, peer_task).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn resource_recovery_staged() -> TestResult<()> {
+    // Staged teardown/resource recovery: normal, Drop, timeout, cancel and
+    // reconnect iterations, with FD/RSS/OS-task/accepted/frames observations.
+    // Internal netstack TCP socket count is not publicly exposed by 0.2.5, so
+    // it is recorded as NOT_EXPOSED; accepted/frames are the harness proxies.
+    let mut h = Harness::start().await?;
+    let base_fd = fd_count()?;
+    let base_rss = vm_rss_kb()?;
+    let base_tasks = task_count()?;
+    let per_stage = 10usize;
+    let stages = [
+        TeardownMode::Normal,
+        TeardownMode::Drop,
+        TeardownMode::Timeout,
+        TeardownMode::Cancel,
+        TeardownMode::Reconnect,
+    ];
+    let mut total = 0usize;
+    for stage in stages {
+        for _ in 0..per_stage {
+            match stage {
+                TeardownMode::Normal | TeardownMode::Reconnect => {
+                    open_echo(&mut h, alloc_test_port()).await?;
+                }
+                TeardownMode::Drop | TeardownMode::Timeout | TeardownMode::Cancel => {
+                    open_and_teardown(&mut h, stage, alloc_test_port()).await?;
+                }
+            }
+            total += 1;
+        }
+        let accepted = h.accepted_count();
+        let stats = frame_stats(&h);
+        let frames = h.frames_len();
+        let fd = fd_count()?;
+        let rss = vm_rss_kb()?;
+        let tasks = task_count()?;
+        assert_eq!(stats.parse_failures, 0, "staged parser failures");
+        println!(
+            "STAGE stage={} iterations={} accepted={} frames={} parse_failures={} fd={} rss_kb={} tasks={} base_fd={} base_rss_kb={} base_tasks={} internal_sockets=NOT_EXPOSED",
+            teardown_name(stage),
+            per_stage,
+            accepted,
+            frames,
+            stats.parse_failures,
+            fd,
+            rss,
+            tasks,
+            base_fd,
+            base_rss,
+            base_tasks
+        );
+        h.clear_frames();
+        let rss_after = vm_rss_kb()?;
+        let tasks_after = task_count()?;
+        println!(
+            "STAGE_CLEARED stage={} frames_after_clear=0 rss_kb={} tasks={}",
+            teardown_name(stage),
+            rss_after,
+            tasks_after
+        );
+        // Functional recovery after each stage, plus a generous gross-FD bound.
+        open_echo(&mut h, alloc_test_port()).await?;
+        total += 1;
+        assert!(
+            fd <= base_fd + total * 4 + 128,
+            "FD growth too large: stage={} fd={} base={} total={}",
+            teardown_name(stage),
+            fd,
+            base_fd,
+            total
+        );
+    }
+    open_echo(&mut h, alloc_test_port()).await?;
+    println!(
+        "STAGE_FINAL accepted={} fd={} rss_kb={} tasks={} base_fd={} base_rss_kb={} base_tasks={} total_connections={}",
+        h.accepted_count(),
+        fd_count()?,
+        vm_rss_kb()?,
+        task_count()?,
+        base_fd,
+        base_rss,
+        base_tasks,
+        total
+    );
+    drop(h);
     Ok(())
 }
 
@@ -885,6 +1339,10 @@ async fn open_echo(h: &mut Harness, port: u16) -> Result<(), Box<dyn Error>> {
 
 fn fd_count() -> Result<usize, Box<dyn Error>> {
     Ok(std::fs::read_dir("/proc/self/fd")?.count())
+}
+
+fn task_count() -> Result<usize, Box<dyn Error>> {
+    Ok(std::fs::read_dir("/proc/self/task")?.count())
 }
 
 fn vm_rss_kb() -> Result<u64, Box<dyn Error>> {

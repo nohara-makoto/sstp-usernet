@@ -1,7 +1,7 @@
 # U3 candidate 4 Rust prototype（netstack-smoltcp passive accept）
 
 - 日付: 2026-12-17
-- 状態: 研究ブランチ `research/u3-candidate4`、スタンドアロン crate `research/u3-candidate4`。21テスト green（lib 7、lifecycle 11、passive_accept 3）。serial: lifecycle 70.89s + passive 9.02s（full workspace 約79.91s）、parallel: lifecycle 14.01s + passive 4.01s。clippy `-D warnings` clean、fmt clean。0.2.5維持。
+- 状態: 研究ブランチ `research/u3-candidate4`、スタンドアロン crate `research/u3-candidate4`。23テスト（lib 7、lifecycle 13、passive_accept 3）。lifecycle は 12/13 green で、`reconnect_matrix_verified` の1件は意図的な赤（same-4-tuple after CLOSED NOT ESTABLISHED、P0の修正結果）。serial lifecycle 185.49s、parallel 82.44s（passive 3 green、9.02s/4.01s）。clippy `-D warnings` clean、fmt clean。0.2.5維持。
 - 位置づけ: 受動着信の公開API実現性の**隔離プロトタイプ**。WSTP 統合、実 TUN/特権、製品 ACL/資源上限、ABC 実測ではない（NON-CLAIM）。
 
 ## 1. P3 4区分の確定（U3 受動着信）
@@ -87,7 +87,7 @@ cargo fmt --all -- --check                 → clean
 - **P0-3 試験期限の整合**: peer deadline 8s 対 shutdown 10s を、B/C/G は `PEER_OBSERVE=11s`（shutdown 10sより長い）、A/D/E は 5s に統一。peer/shutdown/フレームは同一プロセスの `Instant` 基準。peer の TIME-WAIT/CLOSED/EOF/再接続時刻と shutdown start/end の rel time を記録。E の shutdown は ~2ms、D の Drop 後は ~6ms で TIME-WAIT。
 - **P0-4 誤PASS防止**: `PeerReport::default()` へのフォールバックを廃止し、report/timeout/panic を区別。followup/open_echo は flow key（peer port/server port）を検証し、stale/duplicate の flow/conn ペアは破棄して再取得（E の古いペアで誤PASSしない）。parse failure は失敗。D は Drop 前後の stats を分離し、E は fresh harness 制御を追加。異常挙動の再現（Drop-only/shutdown pending）と製品要求の合格を区別して記載。
 - **P1 A〜G全再試験**: 11テスト（A〜G + 2 controls + クリーン再接続 + 資源回収）を serial/parallel で再実行。B/C/F/G は「FIN送信（フレーム/ピア状態）」と「shutdown Future完了」を別項目で記録。F/G は FIN送信済み・shutdown pending、E は両方成立、B/C は FINなし・pending、A/D は Drop-only。旧FIN/RSTカウントはoffsetバグで無効のため、比較は「旧=無効」と明記。
-- **P2 再接続/資源回収**: 測定系修正後、echo harness で peer 先行 close → TIME-WAIT → 同一4-tuple/新ポート再接続を3反復。同一/新とも `Some(true)`、TIME-WAIT 5〜7ms。旧 `ReconnectOnly` の初回SYN-SENT/未drainは不確定として履歴に残し、クリーン試験で置換。資源回収は43接続の反復、FD 4で安定（base/peak 4）、frames 90→clear後0、parse 0、RSS 8160/8476KB（clear後同じ。アロケータ高水位でRSSはリーク証明にしない）を記録。ログメモリは clear 前後の frames/RSS で分離。
+- **P2 再接続/資源回収（第1次）**: 測定系修正後、echo harness で peer 先行 close → TIME-WAIT → 同一4-tuple/新ポート再接続を3反復。同一/新とも `Some(true)`、TIME-WAIT 5〜7ms。ただしこの第1次試験は `is_active`/データ未確認で、`Some(true)` は接続確立の証明ではない（第2次§7で検証済みマトリクスに置換）。旧 `ReconnectOnly` の初回SYN-SENT/未drainは不確定として履歴に残す。資源回収は43接続の反復、FD 4で安定（base/peak 4）、frames 90→clear後0、parse 0、RSS 8160/8476KB（clear後同じ。アロケータ高水位でRSSはリーク証明にしない）を記録。ログメモリは clear 前後の frames/RSS で分離。
 - **P3 依存**: netstack-smoltcp 0.2.5 を維持。fork/更新/独自スタックは未実施。修正は研究crateのテスト/測定系と、研究crate内のパースヘルパーに限定（製品へ組込みなし）。smoltcpのwire APIはupstream無改変。
 - **P4 報告**: 旧レポートの該当箇所を訂正し、旧測定値の有効範囲を明記（§5.5）。研究ブランチで commit/push、製品ブランチにはレビュー記録のみ。master/タグ/Release/本番/新規Soakの承認範囲は維持。
 
@@ -106,9 +106,9 @@ cargo fmt --all -- --check                 → clean
 | G read 1s取消→shutdown | None/10000ms（start rel 1002/end 11003） | CLOSE-WAIT/false | 1→1（旧0は無効） | 0/2/2/0 | 0 | true |
 
 - 制御: fresh followup true、shutdown後のfresh harness followup true（peer ESTABLISHED、parse 0）。
-- クリーン再接続: 3反復とも TIME-WAIT 5〜7ms、同一4-tuple/新ポートとも `Some(true)`（5〜6ms）、状態 `[SYN-SENT,ESTABLISHED,FIN-WAIT-1,TIME-WAIT]`。旧ReconnectOnlyの初回SYN-SENT/未drainは不確定として履歴化。
+- クリーン再接続（第1次・参考）: 3反復とも TIME-WAIT 5〜7ms、同一4-tuple/新ポートとも `Some(true)`（5〜6ms）、状態 `[SYN-SENT,ESTABLISHED,FIN-WAIT-1,TIME-WAIT]`。**このSome(true)はis_active/データ未確認の旧試験で証明ではない**。第2次の検証済みマトリクス（§7）で、新ポートはverified、同一4-tupleはNOT ESTABLISHEDとして置換。
 - 資源回収: 20×2 + final 2 = 43 accepted、FD 4（base/peak 4）、frames 90→clear後0、parse 0、RSS 8160/8476KB（clear後も同じ; 高水位/アロケータ）。FDの粗いリーク上限は合格、RSSはリーク証明にしない。
-- 旧 suite: lifecycle 9テスト 112.04s + passive 3 18.01s（serial）、full 130.05s。新: 21テスト、serial lifecycle 70.89s + passive 9.02s（約79.91s）、parallel lifecycle 14.01s + passive 4.01s。test数増加と並列/測定修正で総時間が変化。
+- 旧 suite: lifecycle 9テスト 112.04s + passive 3 18.01s（serial）、full 130.05s。第1次: 21テスト、serial lifecycle 70.89s + passive 9.02s（約79.91s）、parallel lifecycle 14.01s + passive 4.01s。第2次: 23テスト（lifecycle 13）、serial lifecycle 185.49s / parallel 82.44s、lifecycle 12/13 green + 1 intentional red（same-4-tuple NOT ESTABLISHED）、lib 7/passive 3 green。
 
 ### 5.3 API/async/ロック監査（P0-2/P0-4）
 
@@ -132,3 +132,38 @@ cargo fmt --all -- --check                 → clean
 
 - 研究: `docs/U3_PASSIVE_ACCEPT_FEASIBILITY_20261217.md`, `docs/U3_WSTP_CLIENT_CORE_API_20261217.md`（既存のモック5/5・API調査）。
 - 製品側: U3 受動着信/明示closeは BLOCKED/NOT RUN のまま。P0/P1のACL/CIとは独立。
+
+## 7. 第2次測定系レビュー対応（P0-P4、2026-12-17）
+
+第2次レビュー指摘に対応。`reconnect_matrix_verified` は旧 `Some(true)` を接続確立の証明として扱わないよう修正し、同一4-tupleの未成立を意図的な赤として記録する。P1/P2/P3の測定を追加。製品コード/依存は未変更。
+
+### 7.1 P0: 再接続の検証済みマトリクス（is_active誤PASSの修正）
+
+- `is_active()`はSynSentでもtrueのため、成功条件を `ESTABLISHED` + 対向の新規accept（accept logのseq）+ 固有データの双方向一致 + FINハンドシェイク（TIME-WAIT/CLOSED）に変更。`ReconnectAttempt`にmode/local_port/established/accepted/accept_seq/data_ok/expected/echoed/close_half/fully_closed/final_state/states/elapsed/errorを保持。失敗時は状態遷移とerrorを記録。attempt socketは結果記録後にSocketSetから除去し、old socketはCLOSED後に除去して同一4-tuple再利用を試行。
+- マトリクス結果（echo harness、peer先行close、TIME-WAIT 6ms、old CLOSED 10006ms）:
+  - `same_timewait`（local 40001, TIME-WAIT中）: **NOT ESTABLISHED**（SYN-SENT、3000ms、acceptなし）。
+  - `new_port_timewait`（local 40002）: **verified**（ESTABLISHED/accept seq 4/9→9/TIME-WAIT）。
+  - `same_after_closed`（local 40001, old CLOSED後）: **NOT ESTABLISHED**（SYN-SENT、3001ms、acceptなし）。
+  - `new_after_closed`（local 40003）: **verified**（ESTABLISHED/accept seq 8/13→13/TIME-WAIT）。
+- 旧 `Some(true)` は証明ではない。テストは `same_after_closed.verified()` を必須にして意図的に失敗（line 848）。同一4-tupleの再利用はこのハーネスではNOT ESTABLISHED。サーバー側accepted streamのDrop/shutdownギャップ/4-tuple未解放が混同要因になり得るが、仮定せず記録。新ポート経路は確立。要件は緩和しない。
+- 受容ログ: SYN再送を含むため件数の完全一致はassertせず、established attemptごとの `accept_seq > baseline` と `accepted` を直接確認。stale/duplicate flowはフローkey検証で破棄。
+
+### 7.2 P1: shutdownタイミングのマトリクス（B/C vs F/G）
+
+6シナリオを独立harnessで比較（serial、各11s peer観測）:
+`accept_only`/`accept_yield`: FIN 0、shutdown pending、ESTABLISHED、followup true、~11.2s。
+`accept_short_wait`(50ms)/`read_wait`(200ms)/`small_data`(256B)/`large_data`(256KiB): FIN 1、CLOSE-WAIT、shutdown pending、小/大はデータ全量到達、followup true、parse 0。
+サマリ: no_write_fin 2/6（short_wait/read_wait）、data_fin 2/6（small/large）、shutdown_done 0/6。**FIN送信とshutdown Future完了は別**で、待機追加だけでなくaccept後yield/短待機/read/データでFIN送信が変わる。測定のみで、製品修正として待機時間追加は採用しない。
+
+### 7.3 P2: 非同期期限の再確認
+
+- `PEER_OBSERVE` を11s→**15s**（B/C/F/G/control、10s shutdown + スケジューリング余裕）。P1 matrixは11s（10s shutdown + 1s）、reconnect matrixはpeer 25s/await 30s、`after_close_wait` 12s > smoltcp 10s TIME-WAIT。Gのread 1s + shutdown 10s + peer 15sで余裕を確保。開始時刻/各期限/rel timeを記録。
+
+### 7.4 P3: 段階的資源回収
+
+- 5 stage（normal/drop/timeout/cancel/reconnect）×10 + follow-up、計56 accepted。FD 4（base/peak 4）、OS tasks 3（base 2）、RSS 5504→9852KB（clear後も同じ; アロケータ高水位でRSSはリーク証明にしない）、frames 90前後→clear後0、parse 0。内部netstackソケット数は0.2.5の公開APIで非公開のため `NOT_EXPOSED`（accepted/framesを代理）。Drop/timeout/cancelでFD増は無いがRSS増を記録。ログメモリはclear前後で分離。43接続の既存試験は基準として保持。gross FD上限/follow-up回復はassert、RSSは記録。
+
+### 7.5 P4/実行結果/制約
+
+- 0.2.5維持、上流無改変、unsafe追加なし、fork/更新/独自スタックなし。製品コード/依存/ビルド未変更。same-4-tuple NOT ESTABLISHEDは要件緩和せず記録。master/タグ/Release/本番/新規Soakは別承認、容量管理/Maildir/Git証跡を維持。
+- clippy/fmt clean。full parallel 82.44s（lib 7 + lifecycle 12/13 + passive 3 green）、full serial 185.49s（同一の意図的赤）。この赤はsame-4-tuple未成立の修正結果で、フレークではない。
