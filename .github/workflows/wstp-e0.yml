@@ -9,6 +9,10 @@ permissions:
 jobs:
   wstp-e0:
     runs-on: ubuntu-latest
+    # The repository is a Cargo workspace; building from wstp/ would otherwise
+    # put artifacts in the root target/ while the steps check wstp/target/.
+    env:
+      CARGO_TARGET_DIR: target
     defaults:
       run:
         working-directory: wstp
