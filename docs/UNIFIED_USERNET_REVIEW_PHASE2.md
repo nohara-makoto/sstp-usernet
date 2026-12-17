@@ -179,4 +179,4 @@ SSTP側だけで成立/検証可能な項目（先行・実施/計画）と、U3
 
 - P0完了: `AllowList`（Unset/Explicit、Explicit(empty)）を導入し、`intersect_layers`/`restrict_by_user`で上位明示空の再拡張を防止。`acl_allow_list_state_matrix`（8ケース）追加、既存テストを`AllowList::Explicit`へ更新、`src/serve.rs`/`wstp/src/cli.rs`構築更新。`wstp` lib 15/15、root `wstp_policy` 5/5、clippy/fmt clean。コミット `9a3c6d0`。
 - P1完了: フルCI `49959758021` success（P0前・tests含む全job）。P0後のLinux/Windows回帰: full `50024949221` success、Windows client `50024943828` success、`wstp-e0` `50026256240` success（workflow target-pathバグを `09f449f` で修正; 初回 `50024937750` は当該バグでfailure）。P0コードのfull/windowsは `9a3c6d0`、workflow修正は `09f449f`、docs追記は別commit。
-- P2: 上記再評価。P3: 上記§4b/§4b-2（`dd2fbc0`、9テスト green 112.04s、shutdown/ライフサイクル実測とdoc訂正）。P4: 自律継続。master/タグ/Release/本番/新規24h Soakは別承認。旧Soak INTERRUPTED/凍結、新規Soakなし。
+- P2: 上記再評価。P3: 上記§4b/§4b-2（`dd2fbc0`、9テスト green 112.04s、shutdown/ライフサイクル実測とdoc訂正）。docs commit `5302c41` 後の回帰（コード変更なし）: `cargo test --workspace --lib` 204+15 pass、`wstp_policy` 5/5、`session_teardown` 10/10、`teardown_cancel` 2/2、`udp_flow_limit` 5/5。P4: 自律継続。master/タグ/Release/本番/新規24h Soakは別承認。旧Soak INTERRUPTED/凍結、新規Soakなし。
