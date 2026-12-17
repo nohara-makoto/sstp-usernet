@@ -19,6 +19,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,7 +32,8 @@ use smoltcp::phy::{
 };
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant;
-use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpProtocol, Ipv4Packet, TcpPacket};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const SERVER_IP: IpAddress = IpAddress::v4(10, 0, 0, 1);
 pub const PEER_IP: IpAddress = IpAddress::v4(10, 0, 0, 2);
@@ -45,26 +47,122 @@ pub struct FrameEvt {
     pub from_peer: bool,
     pub tcp_flags: u8,
     pub len: usize,
+    /// True when the frame was parsed as IPv4/TCP with valid header lengths.
+    pub parse_ok: bool,
+    pub data_offset: u8,
+    pub payload_len: usize,
+    pub parse_error: Option<u8>,
 }
 
-fn tcp_flags(frame: &[u8]) -> Option<u8> {
-    if frame.len() < 40 || frame.get(9) != Some(&6) {
-        return None;
+/// Parse an IPv4/TCP frame without silently coercing failures to zero.
+///
+/// Uses smoltcp's checked wire parsers so IPv4 version/IHL/total length,
+/// protocol, TCP header length and frame bounds are validated by the existing
+/// API. TCP options are included in the header length; payload length is
+/// derived from the IP total length and TCP data offset, not from a 40-byte
+/// assumption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameParseError {
+    TooShort,
+    NotIpv4,
+    BadIhl,
+    BadTotalLength,
+    NotTcp,
+    TcpTooShort,
+    BadDataOffset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpInfo {
+    pub flags: u8,
+    pub data_offset: u8,
+    pub payload_len: usize,
+}
+
+fn flag_bits(tcp: &TcpPacket<&[u8]>) -> u8 {
+    let mut f = 0u8;
+    if tcp.fin() {
+        f |= 0x01;
     }
-    let ihl = usize::from(frame[0] & 0x0f) * 4;
-    let off = ihl.checked_add(20)?;
-    let flags = *frame.get(off + 13)? & 0x3f;
-    Some(flags)
+    if tcp.syn() {
+        f |= 0x02;
+    }
+    if tcp.rst() {
+        f |= 0x04;
+    }
+    if tcp.psh() {
+        f |= 0x08;
+    }
+    if tcp.ack() {
+        f |= 0x10;
+    }
+    if tcp.urg() {
+        f |= 0x20;
+    }
+    if tcp.ece() {
+        f |= 0x40;
+    }
+    if tcp.cwr() {
+        f |= 0x80;
+    }
+    f
+}
+
+pub fn parse_tcp_frame(frame: &[u8]) -> Result<TcpInfo, FrameParseError> {
+    let first = *frame.first().ok_or(FrameParseError::TooShort)?;
+    if first >> 4 != 4 {
+        return Err(FrameParseError::NotIpv4);
+    }
+    let ihl = usize::from(first & 0x0f) * 4;
+    if ihl < 20 {
+        return Err(FrameParseError::BadIhl);
+    }
+    if frame.len() < ihl {
+        return Err(FrameParseError::TooShort);
+    }
+    let total = usize::from(u16::from_be_bytes([frame[2], frame[3]]));
+    if total < ihl || total > frame.len() {
+        return Err(FrameParseError::BadTotalLength);
+    }
+    if frame[9] != u8::from(IpProtocol::Tcp) {
+        return Err(FrameParseError::NotTcp);
+    }
+    let tcp_bytes = &frame[ihl..total];
+    if tcp_bytes.len() < 20 {
+        return Err(FrameParseError::TcpTooShort);
+    }
+    let data_offset = usize::from(tcp_bytes[12] >> 4) * 4;
+    if data_offset < 20 || data_offset > tcp_bytes.len() {
+        return Err(FrameParseError::BadDataOffset);
+    }
+    let ip = Ipv4Packet::new_checked(frame).map_err(|_| FrameParseError::TooShort)?;
+    let tcp = TcpPacket::new_checked(tcp_bytes).map_err(|_| FrameParseError::TcpTooShort)?;
+    debug_assert_eq!(usize::from(ip.header_len()), ihl);
+    debug_assert_eq!(usize::from(tcp.header_len()), data_offset);
+    Ok(TcpInfo {
+        flags: flag_bits(&tcp),
+        data_offset: u8::try_from(data_offset).map_err(|_| FrameParseError::BadDataOffset)?,
+        payload_len: tcp_bytes.len() - data_offset,
+    })
 }
 
 fn record_frame(log: &Arc<Mutex<Vec<FrameEvt>>>, from_peer: bool, frame: &[u8]) {
+    let parsed = parse_tcp_frame(frame);
+    let (tcp_flags, data_offset, payload_len, parse_ok, parse_error) = match &parsed {
+        Ok(info) => (info.flags, info.data_offset, info.payload_len, true, None),
+        Err(err) => (0, 0, 0, false, Some(*err as u8)),
+    };
     log.lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .push(FrameEvt {
             t: std::time::Instant::now(),
             from_peer,
-            tcp_flags: tcp_flags(frame).unwrap_or(0),
+            tcp_flags,
             len: frame.len(),
+            parse_ok,
+            data_offset,
+            payload_len,
+            parse_error,
         });
 }
 
@@ -176,16 +274,49 @@ pub struct PeerChannels {
     pub frames: Arc<Mutex<Vec<FrameEvt>>>,
 }
 
+/// Test-only allocator for isolated server/peer ports. The prototype's
+/// netstack listener accepts the destination port carried by the SYN, so each
+/// harness can use a different server port without touching product binding
+/// logic. Parallel tests must not share fixed ports.
+static NEXT_TEST_PORT: AtomicU32 = AtomicU32::new(20000);
+
+pub fn alloc_test_port() -> u16 {
+    let n = NEXT_TEST_PORT.fetch_add(1, Ordering::Relaxed);
+    20000 + (n % 40000) as u16
+}
+
 pub struct Harness {
     pub server: Server,
+    pub server_port: u16,
+    pub accepted: Arc<AtomicUsize>,
     pub flows: tokio::sync::mpsc::UnboundedReceiver<(SocketAddr, SocketAddr)>,
     pub conns: tokio::sync::mpsc::UnboundedReceiver<TcpStream>,
     pub peer: PeerChannels,
     pub frames: Arc<Mutex<Vec<FrameEvt>>>,
 }
 
+async fn echo_stream(mut stream: TcpStream) {
+    let mut buf = vec![0u8; 4096];
+    loop {
+        match stream.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if stream.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 impl Harness {
     pub async fn start() -> std::io::Result<Self> {
+        Self::start_with_echo(false).await
+    }
+
+    pub async fn start_with_echo(echo: bool) -> std::io::Result<Self> {
+        let server_port = alloc_test_port();
         let (stack, runner, _udp, listener) = StackBuilder::default()
             .enable_tcp(true)
             .enable_udp(false)
@@ -227,11 +358,20 @@ impl Harness {
 
         let (flows_tx, flows) = tokio::sync::mpsc::unbounded_channel();
         let (conns_tx, conns) = tokio::sync::mpsc::unbounded_channel();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_accept = accepted.clone();
         let accept = tokio::spawn(async move {
             let mut listener = listener.expect("tcp listener");
             while let Some((stream, local, remote)) = listener.next().await {
+                accepted_accept.fetch_add(1, Ordering::Relaxed);
                 let _ = flows_tx.send((local, remote));
-                let _ = conns_tx.send(stream);
+                if echo {
+                    tokio::spawn(async move {
+                        echo_stream(stream).await;
+                    });
+                } else {
+                    let _ = conns_tx.send(stream);
+                }
             }
         });
 
@@ -242,6 +382,8 @@ impl Harness {
                 egress,
                 ingress,
             },
+            server_port,
+            accepted: accepted.clone(),
             flows,
             conns,
             peer: PeerChannels {
@@ -252,12 +394,42 @@ impl Harness {
             frames,
         })
     }
+
+    /// Drop the observation log and its capacity so resource measurements can
+    /// separate log growth from socket/connection recovery.
+    pub fn clear_frames(&self) {
+        let mut guard = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard);
+    }
+
+    pub fn accepted_count(&self) -> usize {
+        self.accepted.load(Ordering::Relaxed)
+    }
+
+    pub fn frames_len(&self) -> usize {
+        self.frames.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+/// Parameters shared by peer-side drivers. `start`/`deadline` use the test's
+/// monotonic clock so peer states and frame timestamps can be compared.
+#[derive(Clone, Copy)]
+pub struct PeerParams {
+    pub local_port: u16,
+    pub server_port: u16,
+    pub start: std::time::Instant,
+    pub deadline: Duration,
+    pub new_local_port: u16,
+    /// How long to keep polling after an active close so the FIN/ACK can
+    /// traverse the link before this driver returns/drops the socket.
+    pub close_linger: Duration,
 }
 
 fn connect_peer(
     iface: &mut Interface,
     sockets: &mut SocketSet<'static>,
     local_port: u16,
+    server_port: u16,
 ) -> SocketHandle {
     let socket = tcp::Socket::new(
         tcp::SocketBuffer::new(vec![0u8; 8192]),
@@ -266,7 +438,7 @@ fn connect_peer(
     let handle = sockets.add(socket);
     sockets
         .get_mut::<tcp::Socket>(handle)
-        .connect(iface.context(), (SERVER_IP, SERVER_PORT), local_port)
+        .connect(iface.context(), (SERVER_IP, server_port), local_port)
         .expect("peer connect");
     handle
 }
@@ -275,7 +447,7 @@ fn connect_peer(
 pub fn run_peer_echo(
     from_netstack: Arc<Mutex<VecDeque<Vec<u8>>>>,
     to_netstack: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
-    local_port: u16,
+    params: PeerParams,
     frames: Arc<Mutex<Vec<FrameEvt>>>,
 ) -> Vec<u8> {
     let mut device = Bridge {
@@ -293,13 +465,18 @@ pub fn run_peer_echo(
         addrs.push(IpCidr::new(iface_addr, 24)).expect("peer ip");
     });
     let mut sockets = SocketSet::new(vec![]);
-    let handle = connect_peer(&mut iface, &mut sockets, local_port);
+    let handle = connect_peer(
+        &mut iface,
+        &mut sockets,
+        params.local_port,
+        params.server_port,
+    );
 
     let message = b"hello\n";
     let mut got = Vec::new();
     let mut sent = false;
-    let mut close_sent = false;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut close_at: Option<std::time::Instant> = None;
+    let deadline = params.start + params.deadline;
     while std::time::Instant::now() < deadline {
         iface.poll(Instant::now(), &mut device, &mut sockets);
         let socket = sockets.get_mut::<tcp::Socket>(handle);
@@ -313,11 +490,17 @@ pub fn run_peer_echo(
                 (buf.len(), ())
             });
         }
-        if got == message && sent && !close_sent {
+        if got == message && sent && close_at.is_none() {
+            // Keep polling after close so the FIN/ACK can traverse the link
+            // before this blocking driver returns/drops the socket.
             socket.close();
-            close_sent = true;
+            close_at = Some(std::time::Instant::now());
         }
-        if matches!(socket.state(), tcp::State::Closed) {
+        if let Some(t) = close_at {
+            if matches!(socket.state(), tcp::State::Closed) || t.elapsed() >= params.close_linger {
+                break;
+            }
+        } else if matches!(socket.state(), tcp::State::Closed) {
             break;
         }
         std::thread::sleep(Duration::from_millis(1));
@@ -332,7 +515,7 @@ pub fn run_peer_echo(
 pub fn run_peer_hold(
     from_netstack: Arc<Mutex<VecDeque<Vec<u8>>>>,
     to_netstack: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
-    local_port: u16,
+    params: PeerParams,
     frames: Arc<Mutex<Vec<FrameEvt>>>,
 ) -> (Vec<u8>, bool) {
     let mut device = Bridge {
@@ -350,11 +533,16 @@ pub fn run_peer_hold(
         addrs.push(IpCidr::new(iface_addr, 24)).expect("peer ip");
     });
     let mut sockets = SocketSet::new(vec![]);
-    let handle = connect_peer(&mut iface, &mut sockets, local_port);
+    let handle = connect_peer(
+        &mut iface,
+        &mut sockets,
+        params.local_port,
+        params.server_port,
+    );
 
     let mut got = Vec::new();
     let mut established_at: Option<std::time::Instant> = None;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = params.start + params.deadline;
     while std::time::Instant::now() < deadline {
         iface.poll(Instant::now(), &mut device, &mut sockets);
         let socket = sockets.get_mut::<tcp::Socket>(handle);
@@ -387,6 +575,7 @@ pub enum PeerScript {
     Echo,
     EchoThenReconnect,
     ReconnectOnly,
+    ReconnectTimeWait,
     ReadUntilClose,
     ReadDataUntilClose,
 }
@@ -399,6 +588,11 @@ pub struct PeerReport {
     pub elapsed_ms: u64,
     pub reconnect_same: Option<bool>,
     pub reconnect_new: Option<bool>,
+    pub timewait_ms: Option<u64>,
+    pub closed_ms: Option<u64>,
+    pub eof_at_ms: Option<u64>,
+    pub reconnect_same_at_ms: Option<u64>,
+    pub reconnect_new_at_ms: Option<u64>,
 }
 
 impl PeerReport {
@@ -409,7 +603,7 @@ impl PeerReport {
 
 fn note_state(
     states: &mut Vec<(u64, String)>,
-    started: &std::time::Instant,
+    started: std::time::Instant,
     last: &mut Option<tcp::State>,
     current: tcp::State,
 ) {
@@ -424,6 +618,7 @@ fn attempt_reconnect(
     sockets: &mut SocketSet<'static>,
     device: &mut Bridge,
     local_port: u16,
+    server_port: u16,
 ) -> bool {
     let socket = tcp::Socket::new(
         tcp::SocketBuffer::new(vec![0u8; 8192]),
@@ -432,7 +627,7 @@ fn attempt_reconnect(
     let handle = sockets.add(socket);
     let connected = {
         let sock = sockets.get_mut::<tcp::Socket>(handle);
-        sock.connect(iface.context(), (SERVER_IP, SERVER_PORT), local_port)
+        sock.connect(iface.context(), (SERVER_IP, server_port), local_port)
             .is_ok()
     };
     if !connected {
@@ -459,16 +654,16 @@ fn attempt_reconnect(
     }
 }
 
-/// Peer-side lifecycle driver with state-transition logging. Finite 8s deadline;
+/// Peer-side lifecycle driver with state-transition logging. Finite deadline;
 /// read scripts treat FIN/CloseWait with an empty buffer as EOF and then close
 /// passively, recording the resulting states (no TIME_WAIT for the passive side).
-/// `EchoThenReconnect` additionally tries a same-local-port and a new-port
-/// reconnect from the same peer stack after reaching TIME-WAIT/CLOSED.
+/// Reconnect scripts attempt the same local port and a new port after the old
+/// socket reaches TIME-WAIT/CLOSED, recording when each attempt started.
 pub fn run_peer_script(
     script: PeerScript,
     from_netstack: Arc<Mutex<VecDeque<Vec<u8>>>>,
     to_netstack: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
-    local_port: u16,
+    params: PeerParams,
     frames: Arc<Mutex<Vec<FrameEvt>>>,
 ) -> PeerReport {
     let mut device = Bridge {
@@ -486,9 +681,15 @@ pub fn run_peer_script(
         addrs.push(IpCidr::new(iface_addr, 24)).expect("peer ip");
     });
     let mut sockets = SocketSet::new(vec![]);
-    let handle = connect_peer(&mut iface, &mut sockets, local_port);
+    let handle = connect_peer(
+        &mut iface,
+        &mut sockets,
+        params.local_port,
+        params.server_port,
+    );
 
-    let started = std::time::Instant::now();
+    let start = params.start;
+    let deadline = start + params.deadline;
     let mut states: Vec<(u64, String)> = Vec::new();
     let mut last: Option<tcp::State> = None;
     let mut got = Vec::new();
@@ -496,15 +697,27 @@ pub fn run_peer_script(
     let mut close_sent = false;
     let mut eof = false;
     let mut eof_at: Option<std::time::Instant> = None;
-    let deadline = started + Duration::from_secs(8);
+    let mut timewait_ms: Option<u64> = None;
+    let mut closed_ms: Option<u64> = None;
+    let mut reconnect_same: Option<bool> = None;
+    let mut reconnect_new: Option<bool> = None;
+    let mut reconnect_same_at: Option<u64> = None;
+    let mut reconnect_new_at: Option<u64> = None;
 
     loop {
         iface.poll(Instant::now(), &mut device, &mut sockets);
         let socket = sockets.get_mut::<tcp::Socket>(handle);
-        note_state(&mut states, &started, &mut last, socket.state());
+        let state = socket.state();
+        note_state(&mut states, start, &mut last, state);
+        if timewait_ms.is_none() && matches!(state, tcp::State::TimeWait) {
+            timewait_ms = Some(start.elapsed().as_millis() as u64);
+        }
+        if closed_ms.is_none() && matches!(state, tcp::State::Closed) {
+            closed_ms = Some(start.elapsed().as_millis() as u64);
+        }
 
         match script {
-            PeerScript::Echo | PeerScript::EchoThenReconnect => {
+            PeerScript::Echo | PeerScript::EchoThenReconnect | PeerScript::ReconnectTimeWait => {
                 if !sent && socket.can_send() {
                     socket.send_slice(b"hello\n").expect("peer send");
                     sent = true;
@@ -519,9 +732,30 @@ pub fn run_peer_script(
                     socket.close();
                     close_sent = true;
                 }
-                if close_sent && matches!(socket.state(), tcp::State::TimeWait | tcp::State::Closed)
-                {
-                    break;
+                if close_sent && matches!(state, tcp::State::TimeWait | tcp::State::Closed) {
+                    if reconnect_same.is_none() && reconnect_same_at.is_none() {
+                        reconnect_same = Some(attempt_reconnect(
+                            &mut iface,
+                            &mut sockets,
+                            &mut device,
+                            params.local_port,
+                            params.server_port,
+                        ));
+                        reconnect_same_at = Some(start.elapsed().as_millis() as u64);
+                    }
+                    if reconnect_new.is_none() && reconnect_new_at.is_none() {
+                        reconnect_new = Some(attempt_reconnect(
+                            &mut iface,
+                            &mut sockets,
+                            &mut device,
+                            params.new_local_port,
+                            params.server_port,
+                        ));
+                        reconnect_new_at = Some(start.elapsed().as_millis() as u64);
+                    }
+                    if reconnect_same.is_some() && reconnect_new.is_some() {
+                        break;
+                    }
                 }
             }
             PeerScript::ReconnectOnly => {
@@ -533,13 +767,34 @@ pub fn run_peer_script(
                     socket.close();
                     close_sent = true;
                 }
-                if close_sent && matches!(socket.state(), tcp::State::TimeWait | tcp::State::Closed)
-                {
-                    break;
+                if close_sent && matches!(state, tcp::State::TimeWait | tcp::State::Closed) {
+                    if reconnect_same.is_none() && reconnect_same_at.is_none() {
+                        reconnect_same = Some(attempt_reconnect(
+                            &mut iface,
+                            &mut sockets,
+                            &mut device,
+                            params.local_port,
+                            params.server_port,
+                        ));
+                        reconnect_same_at = Some(start.elapsed().as_millis() as u64);
+                    }
+                    if reconnect_new.is_none() && reconnect_new_at.is_none() {
+                        reconnect_new = Some(attempt_reconnect(
+                            &mut iface,
+                            &mut sockets,
+                            &mut device,
+                            params.new_local_port,
+                            params.server_port,
+                        ));
+                        reconnect_new_at = Some(start.elapsed().as_millis() as u64);
+                    }
+                    if reconnect_same.is_some() && reconnect_new.is_some() {
+                        break;
+                    }
                 }
             }
             PeerScript::ReadUntilClose | PeerScript::ReadDataUntilClose => {
-                if matches!(socket.state(), tcp::State::CloseWait | tcp::State::Closed) {
+                if matches!(state, tcp::State::CloseWait | tcp::State::Closed) {
                     let mut empty = false;
                     let _ = socket.recv(|buf| {
                         if buf.is_empty() {
@@ -565,9 +820,9 @@ pub fn run_peer_script(
                     });
                 }
                 if eof
-                    && (socket.state() == tcp::State::Closed
+                    && (state == tcp::State::Closed
                         || eof_at
-                            .map(|t| t.elapsed() >= Duration::from_secs(2))
+                            .map(|t| t.duration_since(start) >= Duration::from_secs(2))
                             .unwrap_or(false))
                 {
                     break;
@@ -581,34 +836,134 @@ pub fn run_peer_script(
         std::thread::sleep(Duration::from_millis(1));
     }
 
-    let (reconnect_same, reconnect_new) = if matches!(
-        &script,
-        PeerScript::EchoThenReconnect | PeerScript::ReconnectOnly
-    ) {
-        (
-            Some(attempt_reconnect(
-                &mut iface,
-                &mut sockets,
-                &mut device,
-                local_port,
-            )),
-            Some(attempt_reconnect(
-                &mut iface,
-                &mut sockets,
-                &mut device,
-                local_port.wrapping_add(1000),
-            )),
-        )
-    } else {
-        (None, None)
-    };
-
     PeerReport {
         states,
         data: got,
         eof,
-        elapsed_ms: started.elapsed().as_millis() as u64,
+        elapsed_ms: start.elapsed().as_millis() as u64,
         reconnect_same,
         reconnect_new,
+        timewait_ms,
+        closed_ms,
+        eof_at_ms: eof_at.map(|t| t.duration_since(start).as_millis() as u64),
+        reconnect_same_at_ms: reconnect_same_at,
+        reconnect_new_at_ms: reconnect_new_at,
+    }
+}
+
+#[cfg(test)]
+mod parse_tests {
+    use super::{parse_tcp_frame, FrameParseError};
+
+    fn ipv4_tcp(
+        sport: u16,
+        dport: u16,
+        flags: u8,
+        tcp_opts: &[u8],
+        payload: &[u8],
+        ip_opts: &[u8],
+    ) -> Vec<u8> {
+        let tcp_hdr = 20 + tcp_opts.len();
+        let total = 20 + ip_opts.len() + tcp_hdr + payload.len();
+        let mut v: Vec<u8> = Vec::new();
+        let ihl_words = u8::try_from(20 + ip_opts.len()).expect("IPv4 IHL fits u8") / 4;
+        v.push(0x40 | ihl_words); // version 4, IHL
+        v.push(0); // TOS
+        v.extend_from_slice(&(total as u16).to_be_bytes());
+        v.extend_from_slice(&0u16.to_be_bytes()); // ID
+        v.extend_from_slice(&0u16.to_be_bytes()); // flags/fragment offset
+        v.push(64); // TTL
+        v.push(6); // TCP
+        v.extend_from_slice(&0u16.to_be_bytes()); // checksum (not verified by new_checked)
+        v.extend_from_slice(&[10, 0, 0, 1]);
+        v.extend_from_slice(&[10, 0, 0, 2]);
+        v.extend_from_slice(ip_opts);
+        v.extend_from_slice(&sport.to_be_bytes());
+        v.extend_from_slice(&dport.to_be_bytes());
+        v.extend_from_slice(&0u32.to_be_bytes()); // seq
+        v.extend_from_slice(&0u32.to_be_bytes()); // ack
+        v.push((u8::try_from(tcp_hdr).expect("TCP header fits u8") / 4) << 4);
+        v.push(flags);
+        v.extend_from_slice(&65535u16.to_be_bytes()); // window
+        v.extend_from_slice(&0u16.to_be_bytes()); // checksum
+        v.extend_from_slice(&0u16.to_be_bytes()); // urgent
+        v.extend_from_slice(tcp_opts);
+        v.extend_from_slice(payload);
+        v
+    }
+
+    #[test]
+    fn parses_syn_ack_and_payload() {
+        let frame = ipv4_tcp(12345, 80, 0x12, &[], b"hello", &[]);
+        let info = parse_tcp_frame(&frame).expect("valid frame");
+        assert_eq!(info.flags, 0x12);
+        assert_eq!(info.data_offset, 20);
+        assert_eq!(info.payload_len, 5);
+    }
+
+    #[test]
+    fn parses_all_tcp_flags() {
+        let frame = ipv4_tcp(1, 2, 0xFF, &[], b"x", &[]);
+        let info = parse_tcp_frame(&frame).expect("valid frame");
+        assert_eq!(info.flags, 0xFF);
+    }
+
+    #[test]
+    fn parses_ipv4_options() {
+        let frame = ipv4_tcp(1, 2, 0x10, &[], b"abc", &[1, 1, 1, 1]);
+        let info = parse_tcp_frame(&frame).expect("valid frame with IP options");
+        assert_eq!(info.data_offset, 20);
+        assert_eq!(info.payload_len, 3);
+    }
+
+    #[test]
+    fn parses_tcp_options() {
+        let frame = ipv4_tcp(1, 2, 0x01, &[1, 1, 1, 1], b"xy", &[]);
+        let info = parse_tcp_frame(&frame).expect("valid frame with TCP options");
+        assert_eq!(info.data_offset, 24);
+        assert_eq!(info.payload_len, 2);
+    }
+
+    #[test]
+    fn rejects_truncated_and_wrong_protocol() {
+        let frame = ipv4_tcp(1, 2, 0x10, &[], b"abc", &[]);
+        assert_eq!(parse_tcp_frame(&[]), Err(FrameParseError::TooShort));
+        assert_eq!(
+            parse_tcp_frame(&frame[..20]),
+            Err(FrameParseError::BadTotalLength)
+        );
+        let mut non_tcp = frame.clone();
+        non_tcp[9] = 17; // UDP
+        assert_eq!(parse_tcp_frame(&non_tcp), Err(FrameParseError::NotTcp));
+        let mut tcp_short = frame.clone();
+        tcp_short.truncate(30);
+        tcp_short[2..4].copy_from_slice(&30u16.to_be_bytes());
+        assert_eq!(
+            parse_tcp_frame(&tcp_short),
+            Err(FrameParseError::TcpTooShort)
+        );
+    }
+
+    #[test]
+    fn rejects_bad_ihl_and_total_length() {
+        let frame = ipv4_tcp(1, 2, 0x10, &[], b"abc", &[]);
+        let mut bad_ihl = frame.clone();
+        bad_ihl[0] = 0x44; // version 4, IHL 4
+        assert_eq!(parse_tcp_frame(&bad_ihl), Err(FrameParseError::BadIhl));
+        let mut bad_total = frame;
+        bad_total[2..4].copy_from_slice(&4000u16.to_be_bytes());
+        assert_eq!(
+            parse_tcp_frame(&bad_total),
+            Err(FrameParseError::BadTotalLength)
+        );
+    }
+
+    #[test]
+    fn rejects_bad_tcp_data_offset() {
+        let frame = ipv4_tcp(1, 2, 0x10, &[], b"abc", &[]);
+        let mut bad = frame;
+        let tcp_start = 20;
+        bad[tcp_start + 12] = 0xF0; // data offset 15 words > buffer
+        assert_eq!(parse_tcp_frame(&bad), Err(FrameParseError::BadDataOffset));
     }
 }

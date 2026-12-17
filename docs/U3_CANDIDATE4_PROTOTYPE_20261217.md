@@ -1,14 +1,14 @@
 # U3 candidate 4 Rust prototype（netstack-smoltcp passive accept）
 
 - 日付: 2026-12-17
-- 状態: 研究ブランチ `research/u3-candidate4`、スタンドアロン crate `research/u3-candidate4`。9テスト green（112.04s、`--test-threads=1`）、clippy `-D warnings` clean、fmt clean。
+- 状態: 研究ブランチ `research/u3-candidate4`、スタンドアロン crate `research/u3-candidate4`。21テスト green（lib 7、lifecycle 11、passive_accept 3）。serial: lifecycle 70.89s + passive 9.02s（full workspace 約79.91s）、parallel: lifecycle 14.01s + passive 4.01s。clippy `-D warnings` clean、fmt clean。0.2.5維持。
 - 位置づけ: 受動着信の公開API実現性の**隔離プロトタイプ**。WSTP 統合、実 TUN/特権、製品 ACL/資源上限、ABC 実測ではない（NON-CLAIM）。
 
 ## 1. P3 4区分の確定（U3 受動着信）
 
 | 区分 | 該当 | 対応/記録 |
 |---|---|---|
-| 外部ライブラリにAPI無し | `TcpListener` の受動 accept は公開（`Stream<Item=(TcpStream, local, remote)`）。`TcpStream` に**inherentな close/shutdown メソッドは無い**が、tokio の `AsyncWriteExt::shutdown`（`AsyncWrite::poll_shutdown`）は存在する。0.2.5 の実装は状態依存で、A〜G の実測は §3/§4b-2 を参照。 | 受動 accept は可。shutdown の完了/FIN は状態依存で、Drop-only は閉じない。明示 close/teardown の保証は別課題（§4）。 |
+| 外部ライブラリにAPI無し | `TcpListener` の受動 accept は公開（`Stream<Item=(TcpStream, local, remote)`）。`TcpStream` に**inherentな close/shutdown メソッドは無い**が、tokio の `AsyncWriteExt::shutdown`（`AsyncWrite::poll_shutdown`）は存在する。0.2.5 の実装は状態依存で、A〜G の実測は §3/§5 を参照。 | 受動 accept は可。shutdown の完了/FIN は状態依存で、Drop-only は閉じない。明示 close/teardown の保証は別課題（§4）。 |
 | 自プロジェクト未実装 | WSTP 内側TLS/セッション/世代とフローキー/ACL/資源上限の統合、受動配線、明示 close/teardown、IP再利用時の旧フロー破棄。 | 製品側は未実装（BLOCKED のまま）。本試作はAPI/ライフサイクル性質のみ。 |
 | 試験設備不足 | 実WSTP underlay、ABC 12セル、Windows/実クライアント TUN、本番経路。 | 未実測/NOT RUN。隔離の模擬リンクで代替（mock≠real）。 |
 | 仕様判断 | 受動フローを raw IP で運ぶか WSTP フローで運ぶか、accepted stream の local/remote 順序、close 意味論（FIN/RST/明示close）、クライアント側 TUN の特権/運用。 | §3/§4 に記録。正式採用は別レビュー。 |
@@ -31,12 +31,12 @@
   1. `passive_accept_handshake_and_flow_key`: ハンドシェイク、echo、flow key（サーバ:ポート／peer:ポートの5-tuple集合）。
   2. `peer_close_allows_reconnection`: ピア正常close後に別ソースポートで2本目が成立し、flow keyが新しいこと（資源回収/受付継続）。
   3. `dropping_accepted_stream_does_not_close_connection_on_netstack_0_2_5`: 特性試験。accepted stream の `Drop` では FIN/RST が出ず（drop後にegressフレームなし、ピアは確立継続）、3秒後も確立継続（`terminated=false`）を**現行制限として**アサート。将来の挙動変更時は意図的に更新する。
-- テスト `tests/lifecycle.rs`（A〜G + 2 controls + 再接続、9テスト、112.04s、debug、`--test-threads=1`）:
+- テスト `tests/lifecycle.rs`（A〜G + 2 controls + クリーンTIME-WAIT/同一4-tuple再接続3反復 + 資源回収、11テスト、70.89s serial／14.01s parallel、debug）。**本節のA-Gはレビュー前測定**で、旧FIN/RSTカウントにはパーサーoffsetバグの影響を含む。P0-P4修正後の正は §5.2 の before/after を参照（9テスト/112.04s の記述は履歴）。
   - A `a_drop_only`: Drop のみ。サーバー側 FIN/RST なし、ピアは ESTABLISHED のまま（`FIN-WAIT-2` ではなく A では ESTABLISHED 記録）。新規ポート follow-up は成功。
   - B `b_shutdown`: `AsyncWriteExt::shutdown` のみ（10s を有限 timeout）。10001ms で timeout、`None`。サーバー FIN/RST 0、ピアは ESTABLISHED 継続（データ2フレームは送受信済み）。新規ポート follow-up 成功。
   - C `c_shutdown_then_drop`: shutdown（10s timeout、未完了）→ 即 Drop。B と同じく `None`/FIN 0/ピア ESTABLISHED。follow-up 成功。
   - D `d_peer_normal_end`: ピアが Echo/close 先行、サーバーは echo 後 Drop のみ。ピアは FIN-WAIT-1/2 へ（`FIN-WAIT-2` 観測）、サーバー FIN 0。follow-up 成功。
-  - E `e_both_normal_end`: ピア Echo/close → サーバー echo 完了後に shutdown（~1ms で `Some(Ok(()))`）→ Drop。ピアは TIME-WAIT/CLOSED。follow-up 成功。フレームログの `server_fin=0` はピアの TIME-WAIT と不整合で、ログ/解析のギャップとして扱い、ピア状態と shutdown 戻り値を主証拠にする。
+  - E `e_both_normal_end`: ピア Echo/close → サーバー echo 完了後に shutdown（~1ms で `Some(Ok(()))`）→ Drop。ピアは TIME-WAIT/CLOSED。follow-up 成功。フレームログの `server_fin=0` はレビュー前測定のoffsetパーサー由来（修正後は §5.2 で server_fin=1）。旧記述は履歴とし、ピア状態と shutdown 戻り値に加えて修正後のFINカウントを正とする。
   - F `f_unsent_data_server_side`: サーバーが 256KiB を `write_all` 後に shutdown。全データがピアに届き、ピアは CLOSE-WAIT（FIN 受信/データ flush 済み）だが shutdown は 10s で `None`、サーバー FIN 0。follow-up 成功。**通知と完了の区別**（FIN は送られたが API が Pending 継続）を示す。
   - G `g_timeout_cancellation`: サーバーの read を 1s でキャンセル後 shutdown。shutdown は 10s で `None`、ピアは CLOSE-WAIT、サーバー FIN 0。follow-up 成功。
   - controls: `control_fresh_followup`（fresh harness で helper/スタック健全性）、`control_shutdown_then_fresh_harness`（shutdown 後の fresh harness でも accept/echo 成功）。両方 true。
@@ -61,7 +61,7 @@ cargo fmt --all -- --check                 → clean
   - B shutdown のみ: 10001ms で timeout（`None`）、FIN/RST 0、ピア ESTABLISHED 継続（データ2フレームは送受信済み）。follow-up 成功。
   - C shutdown→Drop: B と同じ（`None`/FIN 0/ピア ESTABLISHED）。follow-up 成功。
   - D ピア先行 close→サーバー echo→Drop: ピアは FIN-WAIT-1/2（FIN-WAIT-2 観測）、サーバー FIN 0。follow-up 成功。
-  - E ピア close→サーバー shutdown→Drop: shutdown ~1ms で `Some(Ok(()))`, ピア TIME-WAIT/CLOSED。follow-up 成功。フレームログの `server_fin=0` はピア TIME-WAIT と不整合（ログ/解析ギャップ；ピア状態と shutdown 戻り値を主証拠）。
+  - E ピア close→サーバー shutdown→Drop: shutdown ~1ms で `Some(Ok(()))`, ピア TIME-WAIT/CLOSED。follow-up 成功。フレームログの `server_fin=0` はレビュー前測定のoffsetパーサー由来（修正後は §5.2 で server_fin=1）。旧記述は履歴。
   - F 256KiB 送信→shutdown: 全データがピアに到達、ピア CLOSE-WAIT（FIN 受信/flush 済み）だが shutdown は 10s で `None`、サーバー FIN 0。follow-up 成功。**通知/データ flush と API 完了の区別**（FIN は出ているが Pending 継続）を示す。
   - G read 1s キャンセル→shutdown: shutdown は 10s で `None`、ピア CLOSE-WAIT、サーバー FIN 0。follow-up 成功。
   - controls: fresh harness follow-up と shutdown 後の fresh harness とも accept/echo 成功（helper/スタック健全性を確認）。
@@ -74,9 +74,61 @@ cargo fmt --all -- --check                 → clean
 - 依存: `netstack-smoltcp =0.2.5`、`smoltcp =0.14.0`、`tokio`（1.x、MIT/Apache-2.0）。いずれも upstream 無改変。`Cargo.lock` をコミット。
 - 本crate: `#![forbid(unsafe_code)]`、unsafe/FFI/独自TCP-IP/暗号なし。netstack/smoltcp のAPI利用のみ。
 - 非主張: WSTP（内側TLS/認証/Crypto Binding/セッション/世代/IPAM/ACL）未統合、TUN/特権なし、実クライアント/ABC未実測、IPv6/ブリッジ/任意プロトコル対象外、製品の上限/バックプレッシャ/タイムアウトは未実装（試験の5秒/3秒は試験用）。
-- 次アクション: (1) 0.2.5 の shutdown は trait 経由で存在するが完了/FIN が状態依存（E のみ即時、B/C/F/G は 10s timeout）であるため、製品で server-side の即時キャンセル/確実な FIN が必要なら、明示 teardown 設計か依存更新/ラッパを別レビューで判断する（fork/改変は原則禁止、0.2.5 維持は実測後）。(2) WSTPフロー/世代/ACL/資源上限の隔離モック拡張。(3) 可能なら実対向/ABC（設備があれば）。(4) 正式採用は別レビュー。代替は候補3→2。
+- 次アクション: (1) P0-P4 の測定系修正とA-G/controls/クリーン再接続/資源回収の再試験は完了（§5）。0.2.5 は維持し、fork/更新/独自スタックは未実施。製品で server-side の即時キャンセル/確実な FIN が必要かは、0.2.5 の観測（Eのみ即時、B/C/F/Gは10s pending、F/GはFIN送信済み）を踏まえ別レビューで判断する。(2) WSTPフロー/世代/ACL/資源上限の隔離モック拡張。(3) 可能なら実対向/ABC（設備があれば）。(4) 正式採用は別レビュー。代替は候補3→2。
 
-## 5. 参考
+## 5. 独立ハーネスレビュー対応（P0-P4、2026-12-17）
+
+責任者側の直接レビュー指摘（P0-1〜P4、P1〜P3）に対応し、研究ブランチで修正・再試験・commit/push した。製品ブランチにはレビュー記録のみを反映し、製品コード/依存は変更していない。
+
+### 5.1 指摘と対応の要約
+
+- **P0-1  TCPフラグ取得位置**: 旧 `tcp_flags` は `ihl + 20 + 13` を読んでおり、IPv4/TCP 20バイトヘッダーではオフセット53（通常はペイロード/範囲外）を参照していた。0に潰すため、FIN/RSTカウントが実態と無関係に0になり得た。smoltcp の checked `Ipv4Packet`/`TcpPacket` に置換し、IPv4 version/IHL/total length、next header、TCP data offset/frame bounds を事前/既存APIで検証。TCPオプションを含む `payload_len` を導出。`FrameEvt` に `parse_ok`/`data_offset`/`payload_len`/`parse_error` を追加し、`frame_stats` は `parse_failures`、`data_frames`（payload_len>0）、`pure_ack`、`syn_frames`、`payload_bytes` を分離。`unwrap_or(0)` による正常値変換を廃止。単体試験7件（SYN/ACK、全フラグ、IPv4オプション、TCPオプション、truncated/protocol、bad IHL/total、bad TCP data offset）。A-G/資源試験は `parse_failures == 0` を必須化。
+- **P0-2 Tokioの同期ブロック/スレッド分類**: 試験の `std::sync::mpsc` + `recv_timeout`/`join` を current_thread ランタイム内で使っていた。peer driver は専用のブロッキングOSスレッド（`spawn_blocking`）に分離し、async 側は `tokio::time::timeout` で待つ。`thread::sleep`/`join` は peer/blocking スレッド内のみ、sync Mutex（frames queue/log）は短時間で await を跨がない。`recv`/`recv_timeout`/`thread::join`/ロック保持/ await跨ぎ/ランタイム占有を点検し、current_thread と parallel の両方で成立することを確認。専用OSスレッド（peer）と Tokioタスク（harness/accept/echo）を区別して記録。
+- **P0-3 試験期限の整合**: peer deadline 8s 対 shutdown 10s を、B/C/G は `PEER_OBSERVE=11s`（shutdown 10sより長い）、A/D/E は 5s に統一。peer/shutdown/フレームは同一プロセスの `Instant` 基準。peer の TIME-WAIT/CLOSED/EOF/再接続時刻と shutdown start/end の rel time を記録。E の shutdown は ~2ms、D の Drop 後は ~6ms で TIME-WAIT。
+- **P0-4 誤PASS防止**: `PeerReport::default()` へのフォールバックを廃止し、report/timeout/panic を区別。followup/open_echo は flow key（peer port/server port）を検証し、stale/duplicate の flow/conn ペアは破棄して再取得（E の古いペアで誤PASSしない）。parse failure は失敗。D は Drop 前後の stats を分離し、E は fresh harness 制御を追加。異常挙動の再現（Drop-only/shutdown pending）と製品要求の合格を区別して記載。
+- **P1 A〜G全再試験**: 11テスト（A〜G + 2 controls + クリーン再接続 + 資源回収）を serial/parallel で再実行。B/C/F/G は「FIN送信（フレーム/ピア状態）」と「shutdown Future完了」を別項目で記録。F/G は FIN送信済み・shutdown pending、E は両方成立、B/C は FINなし・pending、A/D は Drop-only。旧FIN/RSTカウントはoffsetバグで無効のため、比較は「旧=無効」と明記。
+- **P2 再接続/資源回収**: 測定系修正後、echo harness で peer 先行 close → TIME-WAIT → 同一4-tuple/新ポート再接続を3反復。同一/新とも `Some(true)`、TIME-WAIT 5〜7ms。旧 `ReconnectOnly` の初回SYN-SENT/未drainは不確定として履歴に残し、クリーン試験で置換。資源回収は43接続の反復、FD 4で安定（base/peak 4）、frames 90→clear後0、parse 0、RSS 8160/8476KB（clear後同じ。アロケータ高水位でRSSはリーク証明にしない）を記録。ログメモリは clear 前後の frames/RSS で分離。
+- **P3 依存**: netstack-smoltcp 0.2.5 を維持。fork/更新/独自スタックは未実施。修正は研究crateのテスト/測定系と、研究crate内のパースヘルパーに限定（製品へ組込みなし）。smoltcpのwire APIはupstream無改変。
+- **P4 報告**: 旧レポートの該当箇所を訂正し、旧測定値の有効範囲を明記（§5.5）。研究ブランチで commit/push、製品ブランチにはレビュー記録のみ。master/タグ/Release/本番/新規Soakの承認範囲は維持。
+
+### 5.2 A-G/controls の before/after（serial、debug）
+
+旧FIN/RSTは旧offsetパーサーのため**無効**（通常0）。shutdown/peer状態の旧値は単純ケースの方向性として参考。新値が正。
+
+| ケース | shutdown戻り/時間 | ピア状態/EOF | server FIN/RST（before→after Drop） | data/pure_ack/syn/payload | parse failures | follow-up |
+|---|---|---|---|---|---|---|
+| A Drop-only | none/0ms | ESTABLISHED/false | 0→0（旧0は無効） | 0/1/2/0 | 0 | true |
+| B shutdown のみ | None/10000ms | ESTABLISHED/false | 0→0（旧0は無効） | 0/1/2/0 | 0 | true（streamは観測中open、後にDrop） |
+| C shutdown→Drop | None/10001ms | ESTABLISHED/false | 0→0（旧0は無効） | 0/1/2/0 | 0 | true |
+| D ピア先行close | none/0ms | FIN-WAIT-1→TIME-WAIT (6ms)/false | before 0/1/0 → after 1/1/1（旧0は無効） | 2/1/2/12 | 0 | true |
+| E 双方正常close | Some(Ok)/2ms | TIME-WAIT (6ms)/false | 1/1/1（旧0はログギャップ扱い） | 2/3/4/12 | 0 | true（fresh harnessもtrue） |
+| F 256KiB→shutdown | None/10001ms | CLOSE-WAIT/false | 1→1（旧0は無効） | 192/64/2/262144 | 0 | true |
+| G read 1s取消→shutdown | None/10000ms（start rel 1002/end 11003） | CLOSE-WAIT/false | 1→1（旧0は無効） | 0/2/2/0 | 0 | true |
+
+- 制御: fresh followup true、shutdown後のfresh harness followup true（peer ESTABLISHED、parse 0）。
+- クリーン再接続: 3反復とも TIME-WAIT 5〜7ms、同一4-tuple/新ポートとも `Some(true)`（5〜6ms）、状態 `[SYN-SENT,ESTABLISHED,FIN-WAIT-1,TIME-WAIT]`。旧ReconnectOnlyの初回SYN-SENT/未drainは不確定として履歴化。
+- 資源回収: 20×2 + final 2 = 43 accepted、FD 4（base/peak 4）、frames 90→clear後0、parse 0、RSS 8160/8476KB（clear後も同じ; 高水位/アロケータ）。FDの粗いリーク上限は合格、RSSはリーク証明にしない。
+- 旧 suite: lifecycle 9テスト 112.04s + passive 3 18.01s（serial）、full 130.05s。新: 21テスト、serial lifecycle 70.89s + passive 9.02s（約79.91s）、parallel lifecycle 14.01s + passive 4.01s。test数増加と並列/測定修正で総時間が変化。
+
+### 5.3 API/async/ロック監査（P0-2/P0-4）
+
+- `recv`/`recv_timeout`: asyncテストから除去。peer報告は `spawn_blocking` の `JoinHandle` を `tokio::time::timeout` で待つ。タイムアウト/panicは明示エラー。
+- `thread::sleep`: peer driver（`run_peer_script`/`run_peer_echo`/`run_peer_hold`）の専用ブロッキングスレッド内のみ。Tokioタスク内には無い。
+- `thread::join`: 試験の `std::thread` join を廃止（spawn_blocking/JoinHandleへ）。
+- sync Mutex: `Bridge` の peer queue/frame log は `pop_front`/1件push/len/clear の短区間のみ。await跨ぎなし。`frame_stats`/`clear_frames` も短区間。
+- ランタイム占有: peer driverは blocking pool/専用OSスレッド。`#[tokio::test]` は current_thread のまま。parallel でも14.01sで全緑。
+- フロー/観測: flow key検証とstaleペア破棄、`parse_failures` 必須、`PeerReport` defaultなし。Eの古いペアによる誤PASSを排除。DはDrop前後のstats、Eはfresh harness制御。
+- 残るNON-CLAIM: 資源回収の厳密なリーク量（RSS高水位）、実WSTP/ABC/製品配線、0.2.5のserver-side即時キャンセル保証。
+
+### 5.4 旧測定の有効範囲と訂正（P4）
+
+- 旧 `tcp_flags` のoffsetバグにより、旧FIN/RSTカウント（server/peer fin/rst）は20バイトヘッダーで通常0であり、FIN送信の有無の根拠にならない。旧data_framesの `len>40 && !FIN/RST` もTCP/IPv4オプションやpure ACKの分類に注意が必要。旧A-GのFIN/RST数値は無効。peer状態/shutdown戻り/データ到達は単純ケースの参考だが、修正後の新値を正とする。
+- 旧 fixed port（8080/65000等）と `--test-threads=1` 前提の並列実行は、ハーネス分離不良で passive_accept のハンドシェイクが空データ/長時間待ちになることがあった（background `cargo test`）。これはライブラリの結論ではなく、固定port/フロー検証不足のハーネス不具合。修正後は parallel も green（lifecycle 14.01s、passive 4.01s）。
+- 旧 `PeerReport::default()` はtimeout/切断/正常終了を区別しなかった。旧 8s peer vs 10s shutdown は観測期間中にpeerが終了し得た。旧 D/E の「FIN未観測/ログギャップ」は、修正前はパーサー/ログの影響を含み、DはDrop後FIN、E/F/GはFIN送信が修正後に観測された。これらは旧期待値を再評価した結果で、新しいassertは before/after と parse/fresh 制御を含む。
+- 旧値の有効範囲: 20バイトIPv4/TCPヘッダー（オプションなし）、serial/`--test-threads=1`、固定port、フロー検証なし、parser修正前。並列結果、FIN/RSTカウント、オプション付きフレーム、stale flowを含む判定には使わない。新測定（§5.2）が有効。
+- 研究ブランチの修正/試験/commit/push（`research/u3-candidate4`）と、製品ブランチのレビュー記録のみの変更を分離。製品コード/依存/0.2.5は未変更。master/タグ/Release/本番/新規Soakは別承認。
+
+## 6. 参考
 
 - 研究: `docs/U3_PASSIVE_ACCEPT_FEASIBILITY_20261217.md`, `docs/U3_WSTP_CLIENT_CORE_API_20261217.md`（既存のモック5/5・API調査）。
 - 製品側: U3 受動着信/明示closeは BLOCKED/NOT RUN のまま。P0/P1のACL/CIとは独立。
