@@ -6,8 +6,9 @@
 //! smoltcp-based active peer (no TUN, no privileges, no real WSTP).
 //!
 //! This is NOT a WSTP integration and NOT a product implementation. It proves
-//! the public API, flow keys, echo path, peer-close recovery, and the observed
-//! server-side cancellation limitation of netstack-smoltcp 0.2.5 in isolation.
+//! the public API, flow keys, echo path, peer-close recovery, Drop-only and
+//! `AsyncWriteExt::shutdown` lifecycle behaviour, and reconnection/TIME_WAIT
+//! observations in isolation.
 //!
 //! API note observed while building this: netstack-smoltcp 0.2.5's accepted
 //! `TcpStream::local_addr()`/`remote_addr()` report the peer first in this
@@ -36,6 +37,37 @@ pub const SERVER_IP: IpAddress = IpAddress::v4(10, 0, 0, 1);
 pub const PEER_IP: IpAddress = IpAddress::v4(10, 0, 0, 2);
 pub const SERVER_PORT: u16 = 8080;
 
+/// One frame observed on the simulated raw-IP link (peer⇄netstack).
+#[derive(Debug, Clone)]
+pub struct FrameEvt {
+    pub t: std::time::Instant,
+    /// true = peer→netstack (Tx), false = netstack→peer (Rx).
+    pub from_peer: bool,
+    pub tcp_flags: u8,
+    pub len: usize,
+}
+
+fn tcp_flags(frame: &[u8]) -> Option<u8> {
+    if frame.len() < 40 || frame.get(9) != Some(&6) {
+        return None;
+    }
+    let ihl = usize::from(frame[0] & 0x0f) * 4;
+    let off = ihl.checked_add(20)?;
+    let flags = *frame.get(off + 13)? & 0x3f;
+    Some(flags)
+}
+
+fn record_frame(log: &Arc<Mutex<Vec<FrameEvt>>>, from_peer: bool, frame: &[u8]) {
+    log.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(FrameEvt {
+            t: std::time::Instant::now(),
+            from_peer,
+            tcp_flags: tcp_flags(frame).unwrap_or(0),
+            len: frame.len(),
+        });
+}
+
 /// Raw-IP link between the netstack (server) and the smoltcp active peer.
 ///
 /// `peer_rx` carries netstack egress frames to the peer; `netstack_tx` carries
@@ -45,6 +77,7 @@ pub const SERVER_PORT: u16 = 8080;
 pub struct Bridge {
     peer_rx: Arc<Mutex<VecDeque<Vec<u8>>>>,
     netstack_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    frames: Arc<Mutex<Vec<FrameEvt>>>,
 }
 
 impl Device for Bridge {
@@ -58,9 +91,13 @@ impl Device for Bridge {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .pop_front()?;
         Some((
-            RxToken { frame },
+            RxToken {
+                frame,
+                frames: self.frames.clone(),
+            },
             TxToken {
                 netstack_tx: self.netstack_tx.clone(),
+                frames: self.frames.clone(),
             },
         ))
     }
@@ -68,6 +105,7 @@ impl Device for Bridge {
     fn transmit(&mut self, _ts: Instant) -> Option<Self::TxToken<'_>> {
         Some(TxToken {
             netstack_tx: self.netstack_tx.clone(),
+            frames: self.frames.clone(),
         })
     }
 
@@ -81,6 +119,7 @@ impl Device for Bridge {
 
 pub struct RxToken {
     frame: Vec<u8>,
+    frames: Arc<Mutex<Vec<FrameEvt>>>,
 }
 
 impl SmoltcpRxToken for RxToken {
@@ -88,12 +127,14 @@ impl SmoltcpRxToken for RxToken {
     where
         F: FnOnce(&[u8]) -> R,
     {
+        record_frame(&self.frames, false, &self.frame);
         f(&self.frame)
     }
 }
 
 pub struct TxToken {
     netstack_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    frames: Arc<Mutex<Vec<FrameEvt>>>,
 }
 
 impl SmoltcpTxToken for TxToken {
@@ -103,6 +144,7 @@ impl SmoltcpTxToken for TxToken {
     {
         let mut buf = vec![0u8; len];
         let result = f(&mut buf);
+        record_frame(&self.frames, true, &buf);
         let _ = self.netstack_tx.send(buf);
         result
     }
@@ -131,6 +173,7 @@ impl Drop for Server {
 pub struct PeerChannels {
     pub from_netstack: Arc<Mutex<VecDeque<Vec<u8>>>>,
     pub to_netstack: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    pub frames: Arc<Mutex<Vec<FrameEvt>>>,
 }
 
 pub struct Harness {
@@ -138,6 +181,7 @@ pub struct Harness {
     pub flows: tokio::sync::mpsc::UnboundedReceiver<(SocketAddr, SocketAddr)>,
     pub conns: tokio::sync::mpsc::UnboundedReceiver<TcpStream>,
     pub peer: PeerChannels,
+    pub frames: Arc<Mutex<Vec<FrameEvt>>>,
 }
 
 impl Harness {
@@ -155,6 +199,7 @@ impl Harness {
 
         let (ingress_tx, mut ingress_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let peer_queue: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let frames: Arc<Mutex<Vec<FrameEvt>>> = Arc::new(Mutex::new(Vec::new()));
         let egress_queue = peer_queue.clone();
 
         let egress = tokio::spawn(async move {
@@ -202,7 +247,9 @@ impl Harness {
             peer: PeerChannels {
                 from_netstack: peer_queue,
                 to_netstack: ingress_tx,
+                frames: frames.clone(),
             },
+            frames,
         })
     }
 }
@@ -229,10 +276,12 @@ pub fn run_peer_echo(
     from_netstack: Arc<Mutex<VecDeque<Vec<u8>>>>,
     to_netstack: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     local_port: u16,
+    frames: Arc<Mutex<Vec<FrameEvt>>>,
 ) -> Vec<u8> {
     let mut device = Bridge {
         peer_rx: from_netstack,
         netstack_tx: to_netstack.clone(),
+        frames: frames.clone(),
     };
     let iface_addr = PEER_IP;
     let mut iface = Interface::new(
@@ -284,10 +333,12 @@ pub fn run_peer_hold(
     from_netstack: Arc<Mutex<VecDeque<Vec<u8>>>>,
     to_netstack: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     local_port: u16,
+    frames: Arc<Mutex<Vec<FrameEvt>>>,
 ) -> (Vec<u8>, bool) {
     let mut device = Bridge {
         peer_rx: from_netstack,
         netstack_tx: to_netstack.clone(),
+        frames: frames.clone(),
     };
     let iface_addr = PEER_IP;
     let mut iface = Interface::new(
@@ -329,4 +380,235 @@ pub fn run_peer_hold(
         std::thread::sleep(Duration::from_millis(1));
     }
     (got, false)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerScript {
+    Echo,
+    EchoThenReconnect,
+    ReconnectOnly,
+    ReadUntilClose,
+    ReadDataUntilClose,
+}
+
+#[derive(Debug, Default)]
+pub struct PeerReport {
+    pub states: Vec<(u64, String)>,
+    pub data: Vec<u8>,
+    pub eof: bool,
+    pub elapsed_ms: u64,
+    pub reconnect_same: Option<bool>,
+    pub reconnect_new: Option<bool>,
+}
+
+impl PeerReport {
+    pub fn saw(&self, state: &str) -> bool {
+        self.states.iter().any(|(_, s)| s == state)
+    }
+}
+
+fn note_state(
+    states: &mut Vec<(u64, String)>,
+    started: &std::time::Instant,
+    last: &mut Option<tcp::State>,
+    current: tcp::State,
+) {
+    if *last != Some(current) {
+        states.push((started.elapsed().as_millis() as u64, current.to_string()));
+        *last = Some(current);
+    }
+}
+
+fn attempt_reconnect(
+    iface: &mut Interface,
+    sockets: &mut SocketSet<'static>,
+    device: &mut Bridge,
+    local_port: u16,
+) -> bool {
+    let socket = tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0u8; 8192]),
+        tcp::SocketBuffer::new(vec![0u8; 8192]),
+    );
+    let handle = sockets.add(socket);
+    let connected = {
+        let sock = sockets.get_mut::<tcp::Socket>(handle);
+        sock.connect(iface.context(), (SERVER_IP, SERVER_PORT), local_port)
+            .is_ok()
+    };
+    if !connected {
+        return false;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        iface.poll(Instant::now(), device, sockets);
+        let active = {
+            let sock = sockets.get_mut::<tcp::Socket>(handle);
+            let active = sock.is_active();
+            if active {
+                sock.close();
+            }
+            active
+        };
+        if active {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Peer-side lifecycle driver with state-transition logging. Finite 8s deadline;
+/// read scripts treat FIN/CloseWait with an empty buffer as EOF and then close
+/// passively, recording the resulting states (no TIME_WAIT for the passive side).
+/// `EchoThenReconnect` additionally tries a same-local-port and a new-port
+/// reconnect from the same peer stack after reaching TIME-WAIT/CLOSED.
+pub fn run_peer_script(
+    script: PeerScript,
+    from_netstack: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    to_netstack: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    local_port: u16,
+    frames: Arc<Mutex<Vec<FrameEvt>>>,
+) -> PeerReport {
+    let mut device = Bridge {
+        peer_rx: from_netstack,
+        netstack_tx: to_netstack.clone(),
+        frames: frames.clone(),
+    };
+    let iface_addr = PEER_IP;
+    let mut iface = Interface::new(
+        Config::new(HardwareAddress::Ip),
+        &mut device,
+        Instant::now(),
+    );
+    iface.update_ip_addrs(|addrs| {
+        addrs.push(IpCidr::new(iface_addr, 24)).expect("peer ip");
+    });
+    let mut sockets = SocketSet::new(vec![]);
+    let handle = connect_peer(&mut iface, &mut sockets, local_port);
+
+    let started = std::time::Instant::now();
+    let mut states: Vec<(u64, String)> = Vec::new();
+    let mut last: Option<tcp::State> = None;
+    let mut got = Vec::new();
+    let mut sent = false;
+    let mut close_sent = false;
+    let mut eof = false;
+    let mut eof_at: Option<std::time::Instant> = None;
+    let deadline = started + Duration::from_secs(8);
+
+    loop {
+        iface.poll(Instant::now(), &mut device, &mut sockets);
+        let socket = sockets.get_mut::<tcp::Socket>(handle);
+        note_state(&mut states, &started, &mut last, socket.state());
+
+        match script {
+            PeerScript::Echo | PeerScript::EchoThenReconnect => {
+                if !sent && socket.can_send() {
+                    socket.send_slice(b"hello\n").expect("peer send");
+                    sent = true;
+                }
+                if socket.may_recv() {
+                    let _ = socket.recv(|buf| {
+                        got.extend_from_slice(buf);
+                        (buf.len(), ())
+                    });
+                }
+                if sent && got == b"hello\n" && !close_sent {
+                    socket.close();
+                    close_sent = true;
+                }
+                if close_sent && matches!(socket.state(), tcp::State::TimeWait | tcp::State::Closed)
+                {
+                    break;
+                }
+            }
+            PeerScript::ReconnectOnly => {
+                if !sent && socket.can_send() {
+                    socket.send_slice(b"hello\n").expect("peer send");
+                    sent = true;
+                }
+                if !close_sent && socket.is_active() {
+                    socket.close();
+                    close_sent = true;
+                }
+                if close_sent && matches!(socket.state(), tcp::State::TimeWait | tcp::State::Closed)
+                {
+                    break;
+                }
+            }
+            PeerScript::ReadUntilClose | PeerScript::ReadDataUntilClose => {
+                if matches!(socket.state(), tcp::State::CloseWait | tcp::State::Closed) {
+                    let mut empty = false;
+                    let _ = socket.recv(|buf| {
+                        if buf.is_empty() {
+                            empty = true;
+                        }
+                        got.extend_from_slice(buf);
+                        (buf.len(), ())
+                    });
+                    if empty {
+                        eof = true;
+                        if eof_at.is_none() {
+                            eof_at = Some(std::time::Instant::now());
+                        }
+                        if !close_sent {
+                            socket.close();
+                            close_sent = true;
+                        }
+                    }
+                } else if socket.may_recv() {
+                    let _ = socket.recv(|buf| {
+                        got.extend_from_slice(buf);
+                        (buf.len(), ())
+                    });
+                }
+                if eof
+                    && (socket.state() == tcp::State::Closed
+                        || eof_at
+                            .map(|t| t.elapsed() >= Duration::from_secs(2))
+                            .unwrap_or(false))
+                {
+                    break;
+                }
+            }
+        }
+
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let (reconnect_same, reconnect_new) = if matches!(
+        &script,
+        PeerScript::EchoThenReconnect | PeerScript::ReconnectOnly
+    ) {
+        (
+            Some(attempt_reconnect(
+                &mut iface,
+                &mut sockets,
+                &mut device,
+                local_port,
+            )),
+            Some(attempt_reconnect(
+                &mut iface,
+                &mut sockets,
+                &mut device,
+                local_port.wrapping_add(1000),
+            )),
+        )
+    } else {
+        (None, None)
+    };
+
+    PeerReport {
+        states,
+        data: got,
+        eof,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        reconnect_same,
+        reconnect_new,
+    }
 }

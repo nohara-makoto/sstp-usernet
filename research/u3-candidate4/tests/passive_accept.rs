@@ -39,8 +39,14 @@ async fn echo(mut stream: TcpStream) {
 
 async fn exchange(harness: &mut Harness, peer_port: u16) -> (SocketAddr, SocketAddr) {
     let peer = harness.peer.clone();
-    let peer_thread =
-        std::thread::spawn(move || run_peer_echo(peer.from_netstack, peer.to_netstack, peer_port));
+    let peer_thread = std::thread::spawn(move || {
+        run_peer_echo(
+            peer.from_netstack,
+            peer.to_netstack,
+            peer_port,
+            peer.frames.clone(),
+        )
+    });
 
     let (local, remote) = harness.flows.recv().await.expect("flow");
     assert!(
@@ -87,7 +93,12 @@ async fn dropping_accepted_stream_does_not_close_connection_on_netstack_0_2_5() 
     let peer = h.peer.clone();
     let (tx, rx) = std::sync::mpsc::channel::<(Vec<u8>, bool)>();
     let _peer_thread = std::thread::spawn(move || {
-        let result = run_peer_hold(peer.from_netstack, peer.to_netstack, 65002);
+        let result = run_peer_hold(
+            peer.from_netstack,
+            peer.to_netstack,
+            65002,
+            peer.frames.clone(),
+        );
         let _ = tx.send(result);
     });
 
