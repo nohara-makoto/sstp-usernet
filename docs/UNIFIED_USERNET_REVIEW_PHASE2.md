@@ -137,5 +137,25 @@ SSTP側だけで成立/検証可能な項目（先行・実施/計画）と、U3
 | 3. 既存WSTP L4拡張（受動配送/acceptブリッジ、TUNなし） | 高（既存L4に受動accept追加、TUN不要） | 既存crate改修/拡張（無改変原則との整合要） | TCP/UDP（L4準拠） | 受動accept/フローキー/世代のAPI追加 | 中 | 既存L4準拠+上限 | 高（既存近い） | 既存認証/Crypto Binding再利用、TUN特権不要 |
 | 4. netstack-smoltcp直接IP（TUNなし生IP）をTUNに接続 | 中（netstackは生IP/TCP-UDP、TUN接続は明示） | netstack-smoltcp無改変可 | TCP/UDP（netstack） | TUN/生IP接続/フローキー/世代 | 中〜大 | 高（netstack準拠） | 中 | 標準スタック、既存WSTPとの橋渡し統合 |
 
-- 現時点の選択判断（研究）: 受動acceptの公開APIが既存WSTP L4に最も自然に載るか（候補3）と、smoltcpで受動/能動を明示分離できるか（候補2）を実測/API確認で比較。候補1/4は上流の受動accept API有無を確認後に評価。正式採用はPoCレビュー後（別承認）。
+- 現時点の選択判断（研究）: 受動acceptの公開APIが既存WSTP L4に最も自然に載るか（候補3）と、smoltcpで受動/能動を明示分離できるか（候補2）を実測/API確認で比較。候補1/4は上流の受動accept API有無を確認後に評価。P3の決定・試作は §4b（候補4を選択、正式採用はPoCレビュー後/別承認）。
 - 実行状況: 隔離PoC（能動/TUN 3/3 + 受動モック 5/5、`u3_passive_accept_mock.py`: 新フロー/generation bump/旧世代拒否/上限/回収）は成立（mock/isolated、NON-CLAIM）。受動着信の**公開API成立性**は、Client Coreに受動accept/フローキー/世代のAPIが未公開のため実配線はBLOCKED。API調査で止めず、候補比較（§6）とモック・インターフェース/ライフサイクル試験で性質を確認（`docs/U3_PASSIVE_ACCEPT_FEASIBILITY_20261217.md`, 研究 `bb32800`）。compile/unit/lifecycleは受動accept API公開/候補決定後に実施（現状はモック/隔離で性質確認、実WSTP受動はNOT RUN/BLOCKED）。
+
+### §4b P3 決定と試作（2026-12-17、正式採用は別レビュー）
+
+- 4区分: ①外部lib API無し＝受動accept APIは存在（0.2.5の`TcpListener`）、ただし`TcpStream`にclose/shutdownが無い。②自プロジェクト未実装＝WSTP内側TLS/セッション/世代/フローキー/ACL/資源上限/受動配線/明示close/teardown。③試験設備不足＝実WSTP underlay/ABC 12セル/実TUN・クライアント。④仕様判断＝raw IPかWSTPフローか、local/remote順序、close意味論、クライアントTUNの特権/運用。
+- 選択: 候補4（netstack-smoltcp直接IP＋クライアントTUN）。理由: 無改変の公開受動accept/TCP-UDP、smoltcp直接、設定点あり、AGENTS §4の第一候補系統、不成立時は候補3（既存WSTP L4拡張、無改変/フォーク原則との整合を先に確認）→候補2（smoltcp＋TUN明示分離）。
+- 試作（研究 `research/u3-candidate4`、commit `4af13e1`、doc `docs/U3_CANDIDATE4_PROTOTYPE_20261217.md`）: スタンドアロンcrate、模擬raw-IPリンク＋smoltcp能動peer、TUN/特権/WSTPなし。3テスト green（handshake/flow key、ピアclose後の再接続、0.2.5のDropギャップ特性試験）、clippy/fmt clean、18.01s（3秒待ち含む）。
+- 観測: `TcpListener`の`(stream, local, remote)`はこのハーネスでlocal=peer/remote=server（向きは統合前に確定要）。`TcpStream`にclose APIが無く、`Drop`ではFIN/RSTが出ずピアは確立継続（drop後にegressフレームなし）→ サーバー側ストリーム単位のキャンセルは明示close/teardownか依存更新が必須。再接続は4-tuple（ソースポート等）の分離が必要。ピア正常close後の2本目は成立。
+- 非主張: WSTP統合/TUN/実ABC/製品ACL・上限は未実測（NOT RUN/BLOCKED維持）。正式採用はPoCレビュー後。代替候補3→2。
+- 最初のコミットはtarget/（337M）を巻き込んだため amend で除去し、最終 `4af13e1` は6ファイル（doc/Cargo/.gitignore/src/test）のみ。push済み。
+
+### P2 再評価（2026-12-17）
+
+- §3のSSTPのみ項目（認証/IPCP/内部L3/外部TCP-UDP/ICMP/ACL/IPAM/teardownなど）はWSTP TUN未完成に依存せず、既存回帰で緑。SSTPのみで検証可能な項目がWSTP TUNを理由に保留されていないことを確認（新たな隠れ保留は検出せず）。
+- U3/U4依存（内部TCP/VXLAN実配線、root実resolver、UDP内部抽象、WSTP端末IP割当、受動着信）はBLOCKED/NOT RUNのまま。`internal_resolver: None` はU2完了ではない。P3試作は製品挙動/配線を変えない。
+
+## 7. 2026-12-17 ステータス（P0-P3/P1 CI）
+
+- P0完了: `AllowList`（Unset/Explicit、Explicit(empty)）を導入し、`intersect_layers`/`restrict_by_user`で上位明示空の再拡張を防止。`acl_allow_list_state_matrix`（8ケース）追加、既存テストを`AllowList::Explicit`へ更新、`src/serve.rs`/`wstp/src/cli.rs`構築更新。`wstp` lib 15/15、root `wstp_policy` 5/5、clippy/fmt clean。コミット `9a3c6d0`。
+- P1完了: フルCI `49959758021` success（P0前・tests含む全job）。P0後のLinux/Windows回帰: full `50024949221` success、Windows client `50024943828` success、`wstp-e0` `50026256240` success（workflow target-pathバグを `09f449f` で修正; 初回 `50024937750` は当該バグでfailure）。P0コードのfull/windowsは `9a3c6d0`、workflow修正は `09f449f`、docs追記は別commit。
+- P2: 上記再評価。P3: 上記§4b。P4: 自律継続。master/タグ/Release/本番/新規24h Soakは別承認。旧Soak INTERRUPTED/凍結、新規Soakなし。
