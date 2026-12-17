@@ -1,0 +1,17 @@
+[package]
+name = "u3-candidate4"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+publish = false
+
+description = "Research prototype: netstack-smoltcp passive TCP accept over a simulated raw-IP link (U3 candidate 4)"
+
+[dependencies]
+futures-util = "0.3"
+netstack-smoltcp = "=0.2.5"
+smoltcp = "=0.14.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
+
+# Standalone crate: do not pull this prototype into the product workspace.
+[workspace]
