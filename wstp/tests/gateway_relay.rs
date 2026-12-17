@@ -19,7 +19,9 @@ use tokio::sync::mpsc;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use wstp_experimental::adapter::PipeStream;
 use wstp_experimental::keys::generate_identity;
-use wstp_experimental::relay::{handle_stream_with_gateway, EgressPolicy, GatewayConfig};
+use wstp_experimental::relay::{
+    handle_stream_with_gateway, AllowList, EgressPolicy, GatewayConfig,
+};
 use wstp_experimental::rpk::{client_config, server_config, server_name};
 use wstp_experimental::socks5::run_socks5;
 
@@ -36,7 +38,7 @@ fn gateway_policy(allow_gateway: bool) -> EgressPolicy {
         vec![(Ipv4Addr::new(127, 0, 0, 1), 32)]
     };
     EgressPolicy {
-        allow_cidrs,
+        allow: AllowList::Explicit(allow_cidrs),
         deny_cidrs: Vec::new(),
         allow_public: false,
     }
@@ -407,12 +409,12 @@ async fn base_intersection_tcp_udp_allowed_and_wstp_only_denied() {
         (Ipv4Addr::new(127, 0, 0, 3), 32),
     ];
     let common = EgressPolicy {
-        allow_cidrs: common_allow.to_vec(),
+        allow: AllowList::Explicit(common_allow.to_vec()),
         deny_cidrs: Vec::new(),
         allow_public: false,
     };
     let wstp = EgressPolicy {
-        allow_cidrs: wstp_allow.to_vec(),
+        allow: AllowList::Explicit(wstp_allow.to_vec()),
         deny_cidrs: Vec::new(),
         allow_public: false,
     };

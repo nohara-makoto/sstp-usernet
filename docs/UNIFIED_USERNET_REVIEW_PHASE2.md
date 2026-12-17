@@ -34,6 +34,13 @@
 - CI: `49920927457`（b22583d）を dispatch（queued/in_progress）。旧 `49900927378` は 90cc8e2/docs 時点の success（R1前）。R1 のCI結果は別途記録。
 - 制約/影響: WSTP の per-user allow 意味変更（追加→制限）は既存ユーザー設定に影響し得る。WSTP TUN/着信/UDP内部は今回の対象外/未実装のまま。R1はU2統合前のACL修正であり、SSTPの既存ACL/ゲートウェイ動作を変更しない（WSTP base のみ）。
 
+### 1.4 P0: AllowList の状態を型で区別（Unset vs Explicit(empty)）
+
+- 空の `Vec` は「入力では制限なし（Unset）」と「積集合の結果、許可対象なし（Explicit(empty)）」を区別できなかった。`AllowList` enum（`Unset` / `Explicit(Vec<cidr>)`）を導入し、`from_input` は入力空→Unset、`intersect`/`restrict` は Explicit(empty) を Unset に落とさない。上位の明示的空を下位 user ACL が再拡張しないことを型/単体で保証。
+- `EgressPolicy.allow_cidrs` → `allow: AllowList`。`src/serve.rs::build_wstp_base_policy` と `wstp/src/cli.rs`（`--allow-cidr`）は `from_input` で構築。既存の許可/拒否挙動は不変（base 空×user 非空→user allow、base 非空×user 非空→積集合、deny/allow_public は base 維持）。
+- 回帰 `acl_allow_list_state_matrix`（8ケース）: ①Unset/Unset/public off ②Unset/Unset/public on ③Unset+user 明示 ④base 明示+user 未設定 ⑤部分交差（積集合のみ） ⑥非交差→Explicit(empty)（public off で全拒否、user CIDR へ非拡張） ⑦上位 Explicit(empty) に下位非空→Explicit(empty) 維持（public on でも allow list は空） ⑧deny 重複で deny 優先。加えて `intersect_layers` が非交差で Explicit(empty)、Unset 層を伝播することを確認。
+- 既存の外部テスト（acl_deny_over_allow / gateway_relay / udp_relay / udp_engineio / socks5_relay）は `AllowList::Explicit` で構築。検証: wstp lib 15/15（+matrix）、wstp 統合全 green、root `wstp_policy` 5/5、`clippy --all-targets --features wstp -D warnings` clean、fmt clean。CI は push 後に確認。
+
 ## 2. R2〜R6: InternalResolver 再評価/インターフェース改善
 
 ### 2.1 現行設計（`wstp/src/relay.rs`）

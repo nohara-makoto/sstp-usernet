@@ -213,6 +213,7 @@ async fn serve(args: &[String]) {
         std::process::exit(2);
     }
     let mut policy = crate::relay::EgressPolicy::default();
+    let mut allow_cidrs: Vec<(std::net::Ipv4Addr, u8)> = Vec::new();
     if let Some(cidr) = arg(args, "--allow-cidr") {
         let (net_s, prefix_s) = cidr.split_once('/').expect("--allow-cidr NET/PREFIX");
         let net: std::net::Ipv4Addr = net_s.parse().expect("cidr network");
@@ -230,8 +231,9 @@ async fn serve(args: &[String]) {
             eprintln!("serve: --allow-cidr {cidr} is not a network address (host bits set)");
             std::process::exit(2);
         }
-        policy.allow_cidrs.push((net, prefix));
+        allow_cidrs.push((net, prefix));
     }
+    policy.allow = crate::relay::AllowList::from_input(allow_cidrs);
     // Users mode is delegated to the library runtime (shared with
     // the integrated sstp-usernet server).
     if let Some(store) = &users_store {

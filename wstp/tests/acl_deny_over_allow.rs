@@ -11,8 +11,8 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use wstp_experimental::relay::{
-    connect_egress_with_internal, encode_udp_frame, handle_udp_stream_with_gateway, EgressPolicy,
-    ResolverContext,
+    connect_egress_with_internal, encode_udp_frame, handle_udp_stream_with_gateway, AllowList,
+    EgressPolicy, ResolverContext,
 };
 
 fn v4(sa: SocketAddr) -> Ipv4Addr {
@@ -24,7 +24,7 @@ fn v4(sa: SocketAddr) -> Ipv4Addr {
 
 fn policy(target: Ipv4Addr, deny: bool) -> EgressPolicy {
     EgressPolicy {
-        allow_cidrs: vec![(target, 32)],
+        allow: AllowList::Explicit(vec![(target, 32)]),
         deny_cidrs: if deny { vec![(target, 32)] } else { Vec::new() },
         allow_public: false,
     }

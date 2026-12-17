@@ -415,14 +415,17 @@ fn build_wstp_base_policy(
             .map_err(|e| format!("{what}: {e}"))
     };
     let common = wstp_experimental::relay::EgressPolicy {
-        allow_cidrs: parse(egress_allow, "egress.allow_cidrs")?,
+        allow: wstp_experimental::relay::AllowList::from_input(parse(
+            egress_allow,
+            "egress.allow_cidrs",
+        )?),
         deny_cidrs: parse(egress_deny, "egress.deny_cidrs")?,
         allow_public: egress_allow_public,
     };
     // The WSTP schema has no deny/public override; it contributes explicit
     // allow CIDRs. Empty allow means "no explicit restriction", not deny-all.
     let wstp = wstp_experimental::relay::EgressPolicy {
-        allow_cidrs: wstp_allow.to_vec(),
+        allow: wstp_experimental::relay::AllowList::from_input(wstp_allow.to_vec()),
         deny_cidrs: Vec::new(),
         allow_public: egress_allow_public,
     };

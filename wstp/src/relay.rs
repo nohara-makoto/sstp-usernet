@@ -35,18 +35,76 @@ pub const STATUS_FAILED: u8 = 0x03;
 /// Egress policy: deny non-global destinations by default; explicitly
 /// allowlisted CIDRs (e.g. a private LAN) may override for private ranges.
 /// `deny_cidrs` take precedence over every allow, including `allow_public`.
+/// Explicit allow-list state for ACL composition.
+///
+/// Distinguishes three states that a bare `Vec<cidr>` conflated:
+/// * `Unset`        — no explicit allow list: this layer imposes no allow
+///   restriction (the other layer / `allow_public` governs).
+/// * `Explicit(v)`  — an explicit allow set. `v` may be EMPTY, which means the
+///   layers explicitly allow NOTHING in common (an intersection produced no
+///   target). This must NOT be treated as `Unset` and must NOT be re-expanded
+///   by a lower per-user ACL: an upper explicit constraint cannot be widened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AllowList {
+    Unset,
+    Explicit(Vec<(Ipv4Addr, u8)>),
+}
+
+impl AllowList {
+    /// Map an input list (config/CLI) where empty == unset.
+    pub fn from_input(v: Vec<(Ipv4Addr, u8)>) -> Self {
+        if v.is_empty() {
+            AllowList::Unset
+        } else {
+            AllowList::Explicit(v)
+        }
+    }
+    /// The CIDRs, empty for `Unset`.
+    pub fn cidrs(&self) -> &[(Ipv4Addr, u8)] {
+        match self {
+            AllowList::Unset => &[],
+            AllowList::Explicit(v) => v,
+        }
+    }
+    /// Compose two layers: `Unset` = no restriction (other wins);
+    /// `Explicit ∩ Explicit` = intersection (possibly `Explicit(empty)` when
+    /// disjoint — an explicit "no common allow", NOT `Unset`).
+    pub fn intersect(a: &AllowList, b: &AllowList) -> AllowList {
+        match (a, b) {
+            (AllowList::Unset, x) | (x, AllowList::Unset) => x.clone(),
+            (AllowList::Explicit(va), AllowList::Explicit(vb)) => {
+                AllowList::Explicit(dedup_cidrs(&intersect_cidr_lists(va, vb)))
+            }
+        }
+    }
+    /// Per-user restriction on the base allow: `Unset` base → user is the
+    /// effective allow (or `Unset`); `Explicit` base → intersect with user,
+    /// never expanding; `Explicit(empty)` base stays `Explicit(empty)` (a lower
+    /// user ACL cannot re-expand an upper explicit "nothing allowed").
+    pub fn restrict(base: &AllowList, user: &AllowList) -> AllowList {
+        match (base, user) {
+            (AllowList::Unset, u) => u.clone(),
+            (AllowList::Explicit(_), AllowList::Unset) => base.clone(),
+            (AllowList::Explicit(bv), AllowList::Explicit(uv)) => {
+                AllowList::Explicit(dedup_cidrs(&intersect_cidr_lists(bv, uv)))
+            }
+        }
+    }
+}
+
 /// Loopback/link-local/multicast/unspecified/broadcast are always denied.
 #[derive(Debug, Clone)]
 pub struct EgressPolicy {
-    pub allow_cidrs: Vec<(Ipv4Addr, u8)>, // (network, prefix_len)
-    pub deny_cidrs: Vec<(Ipv4Addr, u8)>,  // (network, prefix_len)
+    pub allow: AllowList,                // (network, prefix_len) set, or Unset
+    pub deny_cidrs: Vec<(Ipv4Addr, u8)>, // (network, prefix_len)
     pub allow_public: bool,
 }
 
 impl Default for EgressPolicy {
     fn default() -> Self {
         Self {
-            allow_cidrs: Vec::new(),
+            // No --allow-cidr: no explicit allow (Unset), not an explicit empty.
+            allow: AllowList::Unset,
             deny_cidrs: Vec::new(),
             // Preserve the historical default: global unicast is allowed.
             allow_public: true,
@@ -76,7 +134,8 @@ impl EgressPolicy {
             return false;
         }
         if self
-            .allow_cidrs
+            .allow
+            .cidrs()
             .iter()
             .any(|(net, prefix)| cidr_match(bits, *net, *prefix))
         {
@@ -93,16 +152,6 @@ impl EgressPolicy {
     /// are intersected; deny CIDRs are unioned and win. `allow_public` is
     /// ANDed, so both layers must permit global unicast.
     pub fn intersect_layers(base: &EgressPolicy, restrict: &EgressPolicy) -> EgressPolicy {
-        let allow_cidrs = if base.allow_cidrs.is_empty() {
-            restrict.allow_cidrs.clone()
-        } else if restrict.allow_cidrs.is_empty() {
-            base.allow_cidrs.clone()
-        } else {
-            dedup_cidrs(&intersect_cidr_lists(
-                &base.allow_cidrs,
-                &restrict.allow_cidrs,
-            ))
-        };
         let deny_cidrs = dedup_cidrs(
             &base
                 .deny_cidrs
@@ -112,39 +161,35 @@ impl EgressPolicy {
                 .collect::<Vec<_>>(),
         );
         Self {
-            allow_cidrs,
+            // Unset (no restriction) composes to the other layer; two Explicit
+            // layers intersect to Explicit (possibly Explicit(empty) when
+            // disjoint — an explicit "no common allow", NOT Unset).
+            allow: AllowList::intersect(&base.allow, &restrict.allow),
             deny_cidrs,
             allow_public: base.allow_public && restrict.allow_public,
         }
     }
 
-    /// Per-user allow is a restriction on the base's explicit allow list,
-    /// not an addition: non-empty intersects (no expansion), empty means no
-    /// restriction. Global `allow_public` is preserved and deny always wins.
+    /// Per-user allow is a restriction on the base allow, not an addition:
+    /// empty user allow = no restriction (base as-is); non-empty intersects the
+    /// base explicit allow (no expansion). `allow_public` is preserved and deny
+    /// always wins.
     ///
-    /// Spec (review §1): an empty allow layer means "no explicit restriction",
-    /// not deny-all, and one empty layer yields the other (not an empty
-    /// intersection). When the base has NO explicit allow (empty), the user's
-    /// allow is the effective allow (a restriction of the implicit allow-all),
-    /// not an intersection that would collapse to empty and deny the user's
-    /// explicit CIDR. When the base HAS an explicit allow, the user's allow
-    /// restricts it and must not add coverage outside the base.
+    /// State distinction (P0): `Unset` base (no explicit allow) → the user's
+    /// allow is the effective allow (or `Unset`); `Explicit` base → intersect
+    /// with the user (no expansion); `Explicit(empty)` base (upper layers
+    /// explicitly allow nothing in common) STAYS `Explicit(empty)` — a lower
+    /// user ACL must NOT re-expand an upper explicit constraint. This fixes the
+    /// collapse where an empty Vec shared "unset" and "explicit empty", letting
+    /// a lower ACL re-expand a permission the upper layers had excluded.
     pub fn restrict_by_user(base: &EgressPolicy, user_allow: &[(Ipv4Addr, u8)]) -> EgressPolicy {
-        if user_allow.is_empty() {
-            return base.clone();
-        }
-        let allow_cidrs = if base.allow_cidrs.is_empty() {
-            // Base has no explicit allow (empty = no restriction): the user's
-            // explicit allow is the effective allow. Intersecting with an empty
-            // base would wrongly collapse to empty (deny), discarding the
-            // user's explicit CIDR (regression vs the previous union behavior).
-            dedup_cidrs(user_allow)
+        let user = if user_allow.is_empty() {
+            AllowList::Unset
         } else {
-            // Base has an explicit allow: per-user restricts it (no expansion).
-            dedup_cidrs(&intersect_cidr_lists(&base.allow_cidrs, user_allow))
+            AllowList::Explicit(user_allow.to_vec())
         };
         Self {
-            allow_cidrs,
+            allow: AllowList::restrict(&base.allow, &user),
             deny_cidrs: base.deny_cidrs.clone(),
             allow_public: base.allow_public,
         }
@@ -950,7 +995,7 @@ mod tests {
         allow_public: bool,
     ) -> EgressPolicy {
         EgressPolicy {
-            allow_cidrs: allow.to_vec(),
+            allow: AllowList::from_input(allow.to_vec()),
             deny_cidrs: deny.to_vec(),
             allow_public,
         }
@@ -1040,12 +1085,15 @@ mod tests {
         // deny-all), so the user's explicit allow must be the effective allow,
         // NOT collapsed to empty (which discarded the user's explicit CIDR).
         let base = EgressPolicy {
-            allow_cidrs: Vec::new(),
+            allow: AllowList::Unset,
             deny_cidrs: Vec::new(),
             allow_public: true,
         };
         let eff = EgressPolicy::restrict_by_user(&base, &[(Ipv4Addr::new(192, 168, 110, 0), 24)]);
-        assert_eq!(eff.allow_cidrs, vec![(Ipv4Addr::new(192, 168, 110, 0), 24)]);
+        assert_eq!(
+            eff.allow,
+            AllowList::Explicit(vec![(Ipv4Addr::new(192, 168, 110, 0), 24)])
+        );
         assert!(eff.is_allowed(IpAddr::V4(Ipv4Addr::new(192, 168, 110, 5))));
         // allow_public is base-owned (not widened by per-user): global unicast
         // remains governed by the base allow_public (spec line 24).
@@ -1064,7 +1112,7 @@ mod tests {
         // F: explicit deny in the base wins even when the base allow is empty
         // and the user explicitly allows the same range (deny precedence).
         let base = EgressPolicy {
-            allow_cidrs: Vec::new(),
+            allow: AllowList::Unset,
             deny_cidrs: vec![(Ipv4Addr::new(192, 168, 110, 0), 24)],
             allow_public: true,
         };
@@ -1077,6 +1125,151 @@ mod tests {
         let eff2 = EgressPolicy::restrict_by_user(&base, &[(Ipv4Addr::new(10, 0, 0, 0), 8)]);
         assert!(eff2.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 2, 2, 3))));
         assert!(!eff2.is_allowed(IpAddr::V4(Ipv4Addr::new(192, 168, 110, 5))));
+    }
+
+    #[test]
+    fn acl_allow_list_state_matrix() {
+        // P0: "Unset" (no allow restriction) and "Explicit(empty)" (upper
+        // layers explicitly allow nothing in common) are different states.
+        // The latter must never be re-expanded by a lower user ACL.
+        let a = Ipv4Addr::new(10, 0, 0, 0);
+        let b = Ipv4Addr::new(192, 168, 110, 0);
+        let user_partial = [(Ipv4Addr::new(10, 1, 0, 0), 16)];
+        let user_disjoint = [(Ipv4Addr::new(192, 168, 0, 0), 16)];
+
+        // 1. base Unset + user Unset + allow_public=false: nothing allowed.
+        let eff = EgressPolicy::restrict_by_user(
+            &EgressPolicy {
+                allow: AllowList::Unset,
+                deny_cidrs: Vec::new(),
+                allow_public: false,
+            },
+            &[],
+        );
+        assert_eq!(eff.allow, AllowList::Unset);
+        assert!(!eff.is_allowed(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+
+        // 2. base Unset + user Unset + allow_public=true: global unicast only.
+        let eff = EgressPolicy::restrict_by_user(
+            &EgressPolicy {
+                allow: AllowList::Unset,
+                deny_cidrs: Vec::new(),
+                allow_public: true,
+            },
+            &[],
+        );
+        assert!(eff.is_allowed(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+        assert!(!eff.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))));
+
+        // 3. base Unset + user Explicit: user allow is the effective allow (R1).
+        let eff = EgressPolicy::restrict_by_user(
+            &EgressPolicy {
+                allow: AllowList::Unset,
+                deny_cidrs: Vec::new(),
+                allow_public: true,
+            },
+            &[(b, 24)],
+        );
+        assert_eq!(eff.allow, AllowList::Explicit(vec![(b, 24)]));
+        assert!(eff.is_allowed(IpAddr::V4(Ipv4Addr::new(192, 168, 110, 5))));
+        assert!(!eff.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))));
+
+        // 4. base Explicit + user Unset: base explicit governs.
+        let eff = EgressPolicy::restrict_by_user(
+            &EgressPolicy {
+                allow: AllowList::Explicit(vec![(a, 8)]),
+                deny_cidrs: Vec::new(),
+                allow_public: true,
+            },
+            &[],
+        );
+        assert_eq!(eff.allow, AllowList::Explicit(vec![(a, 8)]));
+        assert!(eff.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))));
+        assert!(!eff.is_allowed(IpAddr::V4(Ipv4Addr::new(192, 168, 110, 5))));
+
+        // 5. base Explicit + user Explicit (partial overlap): intersection only.
+        let eff = EgressPolicy::restrict_by_user(
+            &EgressPolicy {
+                allow: AllowList::Explicit(vec![(a, 8)]),
+                deny_cidrs: Vec::new(),
+                allow_public: true,
+            },
+            &user_partial,
+        );
+        assert_eq!(
+            eff.allow,
+            AllowList::Explicit(vec![(Ipv4Addr::new(10, 1, 0, 0), 16)])
+        );
+        assert!(eff.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))));
+        assert!(!eff.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 2, 2, 3))));
+
+        // 6. base Explicit + user Explicit (disjoint): Explicit(empty), not
+        //    Unset and not the user's set; allow_public=false denies everything.
+        let eff = EgressPolicy::restrict_by_user(
+            &EgressPolicy {
+                allow: AllowList::Explicit(vec![(a, 8)]),
+                deny_cidrs: Vec::new(),
+                allow_public: false,
+            },
+            &user_disjoint,
+        );
+        assert_eq!(eff.allow, AllowList::Explicit(vec![]));
+        assert!(!eff.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))));
+        assert!(!eff.is_allowed(IpAddr::V4(Ipv4Addr::new(192, 168, 110, 5))));
+
+        // 7. upper Explicit(empty) (from a prior disjoint intersection) stays
+        //    Explicit(empty) when the lower user ACL is non-empty: no expansion.
+        let upper_empty = EgressPolicy {
+            allow: AllowList::Explicit(vec![]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let eff = EgressPolicy::restrict_by_user(&upper_empty, &user_disjoint);
+        assert_eq!(eff.allow, AllowList::Explicit(vec![]));
+        assert!(!eff.is_allowed(IpAddr::V4(Ipv4Addr::new(192, 168, 110, 5))));
+        // Even with allow_public=true the allow-list itself is still empty.
+        let upper_empty_public = EgressPolicy {
+            allow: AllowList::Explicit(vec![]),
+            deny_cidrs: Vec::new(),
+            allow_public: true,
+        };
+        let eff = EgressPolicy::restrict_by_user(&upper_empty_public, &user_disjoint);
+        assert_eq!(eff.allow, AllowList::Explicit(vec![]));
+        assert!(eff.is_allowed(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+
+        // 8. deny overlap with the intersection: deny still wins.
+        let base = EgressPolicy {
+            allow: AllowList::Explicit(vec![(a, 8)]),
+            deny_cidrs: vec![(Ipv4Addr::new(10, 1, 2, 0), 24)],
+            allow_public: false,
+        };
+        let eff = EgressPolicy::restrict_by_user(&base, &user_partial);
+        assert_eq!(
+            eff.allow,
+            AllowList::Explicit(vec![(Ipv4Addr::new(10, 1, 0, 0), 16)])
+        );
+        assert!(
+            !eff.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))),
+            "deny wins"
+        );
+        assert!(eff.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 1, 3, 3))));
+
+        // intersect_layers produces Explicit(empty) for disjoint explicit
+        // layers and keeps the other side when one layer is Unset.
+        let common = EgressPolicy {
+            allow: AllowList::Explicit(vec![(a, 8)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let wstp = EgressPolicy {
+            allow: AllowList::Explicit(vec![(b, 16)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let p = EgressPolicy::intersect_layers(&common, &wstp);
+        assert_eq!(p.allow, AllowList::Explicit(vec![]));
+        let p = EgressPolicy::intersect_layers(&common, &EgressPolicy::default());
+        assert_eq!(p.allow, AllowList::Explicit(vec![(a, 8)]));
     }
 
     #[test]
@@ -1172,7 +1365,7 @@ mod tests {
                         Ok(Some(s))
                     }
                     "none" => Ok(None),
-                    _ => Err(io::Error::new(io::ErrorKind::Other, "internal unavailable")),
+                    _ => Err(io::Error::other("internal unavailable")),
                 }
             })
         }

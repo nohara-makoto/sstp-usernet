@@ -9,7 +9,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use wstp_experimental::adapter::PipeStream;
 use wstp_experimental::keys::generate_identity;
-use wstp_experimental::relay::{handle_stream, EgressPolicy};
+use wstp_experimental::relay::{handle_stream, AllowList, EgressPolicy};
 use wstp_experimental::rpk::{client_config, server_config, server_name};
 use wstp_experimental::socks5::run_socks5;
 
@@ -63,7 +63,7 @@ async fn socks5_connect_echo_and_half_close() {
     // Server-half handoff channel.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<PipeStream>(16);
     let policy = EgressPolicy {
-        allow_cidrs: vec![(Ipv4Addr::new(127, 0, 0, 0), 8)],
+        allow: AllowList::Explicit(vec![(Ipv4Addr::new(127, 0, 0, 0), 8)]),
         ..Default::default()
     };
     tokio::spawn(async move {
@@ -216,7 +216,7 @@ async fn abrupt_app_disconnect_reclaims_relay() {
     let connector = TlsConnector::from(ccfg);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<PipeStream>(16);
     let policy = EgressPolicy {
-        allow_cidrs: vec![(Ipv4Addr::new(127, 0, 0, 0), 8)],
+        allow: AllowList::Explicit(vec![(Ipv4Addr::new(127, 0, 0, 0), 8)]),
         ..Default::default()
     };
     tokio::spawn(async move {

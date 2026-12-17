@@ -9,7 +9,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use wstp_experimental::adapter::PipeStream;
 use wstp_experimental::keys::generate_identity;
-use wstp_experimental::relay::{handle_stream, EgressPolicy};
+use wstp_experimental::relay::{handle_stream, AllowList, EgressPolicy};
 use wstp_experimental::rpk::{client_config, server_config, server_name};
 use wstp_experimental::socks5::run_socks5;
 
@@ -41,7 +41,7 @@ async fn setup(allow_loopback: bool) -> Harness {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<PipeStream>(16);
     let policy = if allow_loopback {
         EgressPolicy {
-            allow_cidrs: vec![(Ipv4Addr::new(127, 0, 0, 0), 8)],
+            allow: AllowList::Explicit(vec![(Ipv4Addr::new(127, 0, 0, 0), 8)]),
             ..Default::default()
         }
     } else {
