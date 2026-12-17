@@ -40,12 +40,13 @@
   - F `f_unsent_data_server_side`: サーバーが 256KiB を `write_all` 後に shutdown。全データがピアに届き、ピアは CLOSE-WAIT（FIN 受信/データ flush 済み）だが shutdown は 10s で `None`、サーバー FIN 0。follow-up 成功。**通知と完了の区別**（FIN は送られたが API が Pending 継続）を示す。
   - G `g_timeout_cancellation`: サーバーの read を 1s でキャンセル後 shutdown。shutdown は 10s で `None`、ピアは CLOSE-WAIT、サーバー FIN 0。follow-up 成功。
   - controls: `control_fresh_followup`（fresh harness で helper/スタック健全性）、`control_shutdown_then_fresh_harness`（shutdown 後の fresh harness でも accept/echo 成功）。両方 true。
-  - `reconnect_same_vs_new_port_timewait`: `PeerScript::ReconnectOnly` で peer が send/close し、同一スタックで同ポート再接続と新ポート再接続を試行。新ポートは `Some(true)`。同一4-tuple は本試験では最初の接続がサーバー未drainで SYN-SENT のままだったため TIME-WAIT 依存の同ポート結果は不確定（値は print、assert しない）。ピア先行 close の TIME-WAIT は E で観測済み。
+  - `reconnect_same_vs_new_port_timewait`: `PeerScript::ReconnectOnly` で peer が send/close し、同一スタックで同ポート再接続と新ポート再接続を試行。このRunでは同ポート/新ポートとも `Some(true)` だが、初回接続がサーバー未drainで SYN-SENT のままだったため TIME-WAIT 依存の同ポート判定には使えない（値は print、assert しない）。ピア先行 close の TIME-WAIT は E で観測済み。
 - 実行結果（2026-12-17、debug、`--test-threads=1`）:
 
 ```text
 lifecycle: 9 passed; 0 failed（112.04s）
-passive_accept: 3 passed（18.01s を含む旧実行; 3テスト）
+passive_accept: 3 passed（18.01s）
+cargo test --workspace: 9+3 pass（130.05s、lifecycle 112.04s + passive 18.01s）
 cargo clippy --all-targets -- -D warnings  → clean（lifecycle の unused-mut 修正後）
 cargo fmt --all -- --check                 → clean
 ```
