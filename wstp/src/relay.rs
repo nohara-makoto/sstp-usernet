@@ -121,13 +121,30 @@ impl EgressPolicy {
     /// Per-user allow is a restriction on the base's explicit allow list,
     /// not an addition: non-empty intersects (no expansion), empty means no
     /// restriction. Global `allow_public` is preserved and deny always wins.
-    /// This keeps per-user config from widening the shared/WSTP ACL.
+    ///
+    /// Spec (review §1): an empty allow layer means "no explicit restriction",
+    /// not deny-all, and one empty layer yields the other (not an empty
+    /// intersection). When the base has NO explicit allow (empty), the user's
+    /// allow is the effective allow (a restriction of the implicit allow-all),
+    /// not an intersection that would collapse to empty and deny the user's
+    /// explicit CIDR. When the base HAS an explicit allow, the user's allow
+    /// restricts it and must not add coverage outside the base.
     pub fn restrict_by_user(base: &EgressPolicy, user_allow: &[(Ipv4Addr, u8)]) -> EgressPolicy {
         if user_allow.is_empty() {
             return base.clone();
         }
+        let allow_cidrs = if base.allow_cidrs.is_empty() {
+            // Base has no explicit allow (empty = no restriction): the user's
+            // explicit allow is the effective allow. Intersecting with an empty
+            // base would wrongly collapse to empty (deny), discarding the
+            // user's explicit CIDR (regression vs the previous union behavior).
+            dedup_cidrs(user_allow)
+        } else {
+            // Base has an explicit allow: per-user restricts it (no expansion).
+            dedup_cidrs(&intersect_cidr_lists(&base.allow_cidrs, user_allow))
+        };
         Self {
-            allow_cidrs: dedup_cidrs(&intersect_cidr_lists(&base.allow_cidrs, user_allow)),
+            allow_cidrs,
             deny_cidrs: base.deny_cidrs.clone(),
             allow_public: base.allow_public,
         }
@@ -1015,6 +1032,51 @@ mod tests {
             EgressPolicy::restrict_by_user(&base, &[(Ipv4Addr::new(172, 16, 0, 0), 12)]);
         assert!(!no_expansion.is_allowed(IpAddr::V4(Ipv4Addr::new(172, 16, 1, 1))));
         assert!(no_expansion.is_allowed(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+    }
+
+    #[test]
+    fn restrict_by_user_base_empty_user_nonempty_uses_user_allow() {
+        // Regression: base has NO explicit allow (empty = no restriction, not
+        // deny-all), so the user's explicit allow must be the effective allow,
+        // NOT collapsed to empty (which discarded the user's explicit CIDR).
+        let base = EgressPolicy {
+            allow_cidrs: Vec::new(),
+            deny_cidrs: Vec::new(),
+            allow_public: true,
+        };
+        let eff = EgressPolicy::restrict_by_user(&base, &[(Ipv4Addr::new(192, 168, 110, 0), 24)]);
+        assert_eq!(eff.allow_cidrs, vec![(Ipv4Addr::new(192, 168, 110, 0), 24)]);
+        assert!(eff.is_allowed(IpAddr::V4(Ipv4Addr::new(192, 168, 110, 5))));
+        // allow_public is base-owned (not widened by per-user): global unicast
+        // remains governed by the base allow_public (spec line 24).
+        assert!(eff.is_allowed(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+        // The Windows CI case: base empty, user allows loopback -> loopback allowed.
+        let eff_loop = EgressPolicy::restrict_by_user(&base, &[(Ipv4Addr::new(127, 0, 0, 0), 8)]);
+        assert!(eff_loop.is_allowed(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+        // A CIDR outside the user allow is still denied for the allow_cidrs layer
+        // (per-user allow does not add coverage beyond it).
+        let eff2 = EgressPolicy::restrict_by_user(&base, &[(Ipv4Addr::new(10, 0, 0, 0), 8)]);
+        assert!(!eff2.is_allowed(IpAddr::V4(Ipv4Addr::new(192, 168, 110, 5))));
+    }
+
+    #[test]
+    fn restrict_by_user_base_empty_deny_wins() {
+        // F: explicit deny in the base wins even when the base allow is empty
+        // and the user explicitly allows the same range (deny precedence).
+        let base = EgressPolicy {
+            allow_cidrs: Vec::new(),
+            deny_cidrs: vec![(Ipv4Addr::new(192, 168, 110, 0), 24)],
+            allow_public: true,
+        };
+        let eff = EgressPolicy::restrict_by_user(&base, &[(Ipv4Addr::new(192, 168, 110, 0), 24)]);
+        assert!(
+            !eff.is_allowed(IpAddr::V4(Ipv4Addr::new(192, 168, 110, 5))),
+            "deny wins"
+        );
+        // A different allowed range still works; the denied range stays denied.
+        let eff2 = EgressPolicy::restrict_by_user(&base, &[(Ipv4Addr::new(10, 0, 0, 0), 8)]);
+        assert!(eff2.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 2, 2, 3))));
+        assert!(!eff2.is_allowed(IpAddr::V4(Ipv4Addr::new(192, 168, 110, 5))));
     }
 
     #[test]
