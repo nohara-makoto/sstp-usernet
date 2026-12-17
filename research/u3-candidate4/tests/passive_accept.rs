@@ -52,6 +52,7 @@ async fn exchange(harness: &mut Harness, peer_port: u16) -> TestResult<(SocketAd
         start: Instant::now(),
         deadline: PEER_DEADLINE,
         new_local_port: peer_port,
+        accepts: peer.accepts.clone(),
         close_linger: Duration::from_secs(2),
     };
     // The peer driver is blocking (smoltcp poll loop); run it on the blocking
@@ -129,8 +130,10 @@ async fn dropping_accepted_stream_characterization_0_2_5() -> TestResult<()> {
         start: Instant::now(),
         deadline: Duration::from_secs(5),
         new_local_port: 0, // unused by run_peer_hold
+        accepts: peer.accepts.clone(),
         close_linger: Duration::from_secs(2),
     };
+    let expected_local_port = params.local_port;
     let peer_task = tokio::task::spawn_blocking(move || {
         run_peer_hold(
             peer.from_netstack,
@@ -144,7 +147,7 @@ async fn dropping_accepted_stream_characterization_0_2_5() -> TestResult<()> {
         .await
         .map_err(|_| err("flow receipt timed out"))?
         .ok_or_else(|| err("flow channel closed"))?;
-    assert!(flow_is(local, remote, params.local_port, h.server_port));
+    assert!(flow_is(local, remote, expected_local_port, h.server_port));
     let stream = tokio::time::timeout(PEER_DEADLINE, h.conns.recv())
         .await
         .map_err(|_| err("accepted-stream receipt timed out"))?
