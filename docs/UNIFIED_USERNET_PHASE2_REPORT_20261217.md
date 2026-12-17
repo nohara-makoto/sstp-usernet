@@ -14,7 +14,7 @@
 5. **U3 Linux TUN隔離PoC** — ハーネス実装/合格（mock/isolated）、受動acceptはBLOCKED。`harnesses/u3_isolated_poc.py`（`unshare -Urn`）3/3グループ: TUN UDPメカニクス（1/1400/2048、MTU3000、資源上限拒否、アイドル回収）、IPライフサイクル（別サブネット/旧世代拒否/新ポート成立/旧世代混入なし）、モックTCP/UDP（half-close/世代不一致拒否/現行サービス/フロー上限）。`docs/U3_ISOLATED_POC_20261217.md`、研究 `a91efd1`。既存 `u3_tun_smoke.py`（TUN単体3/3）維持。**受動accept（server→client新規フロー→TUNブリッジ）のClient Core API未実装のため実ABC 6方向は NOT RUN/BLOCKED**（解除条件: API確認→候補1-4の1つ決定→隔離/実対向で12セル実測）。
 6. **ABCマトリクス/ハーネス** — 準備完了、実測NOT RUN。`harnesses/u3u4_matrix.py`（U3 6方向×TCP/UDP=12、U4 12方向×TCP/UDP=24、`--check-evidence`/`--selftest` 5/5）。実対向/underlay/WSTP TUN端末/戻り経路未整備のためABC 12/U4 24セル実測は NOT RUN/BLOCKED。既存応答/モック/selftestを成功に数えない。
 7. **U4 VXLAN試験準備** — 準備完了、実測NOT RUN/BLOCKED。`docs/U4_VXLAN_API_20261217.md`（VXLAN核はuserspace実装/試験済み: ingress/戻り/flow/generation/ACL/MTU/purge、unit/integration/real/external）と matrix 24セル。不足は遠隔Dave/underlay/WSTP TUN端末/戻り経路/ABCD 24セル実測。VXLANコア作り直しではない。
-8. **U5品質/依存監査/CI** — ほぼ完了（Windowsデータrelayのみ既存失敗）。`cargo deny check` 全ok・警告なし（`59ae790`/`b04810f`: CDLA allow/path version/未使用allow削除）、`cargo metadata --locked` OK、fmt/clippy root+wstp clean。Audit 49929170691 **success**。Linux CI 49929887757（b04810f, final HEADとコード同一: diffはdocs/.githubのみ）**success — tests(host/musl)含む全緑**。49931364220（final HEAD dispatch）はredundantでcancel（コードは49929887757で緑確認済み）。非特権scratch container実TLS success。Windows: matrix/loopbackデータ経路失敗は**既存・非導入**（hardened 49930759563で再現確定: ready=1/inner TLS 10回確立するがout空/target http.log 0/UDP timeout、negative合格）。原因はWindows実行/追加ログで確定、PASS未宣言。loopbackステップはff2af4cでproxy解除/readiness/retry/診断に強化。cargo audit exit 0（316 deps、CVE/RUSTSECなし）。正式SBOMハッシュはtooling pending（cargo-deny/cyclonedx未導入→今回cargo-deny導入でcheck green、SBOM生成は別）。
+8. **U5品質/依存監査/CI** — 完了（Windows R1回帰を修正・green化）。`cargo deny check` 全ok・警告なし（`59ae790`/`b04810f`）、metadata `--locked` OK、fmt/clippy clean。Audit 49929170691 success。Linux CI 49929887757 success（tests含む全緑、b04810f=finalとコード同一）。非特権scratch container実TLS success。**Windows R1回帰**: `restrict_by_user` の base 空×user非空 collapse をLinux再現（非ループバック私設、buggy A' TCP FAIL/UDP TIMEOUT → fixed A' PASS/PASS、E' FAIL=弱体化なし、B' PASS）で確定し `d79e0d3` で修正、F deny-over-allow TCP/UDP e2e追加（2/2）。**Windows CI 49959754019 success（loopback+matrix、以前失敗）**→ R1回帰が原因と確定（Windows固有/既存でない）。フルCI 49959758021: 非テストjob green、tests(host/musl)実行中（ローカル包括緑・deny test含む）。cargo audit exit 0。
 9. **容量（AGENTS §17）** — 監視。/home 24G/255G空き、/ 18G/78G、/tmp 30M/3.9G（しきい値内）。専用build area/TMPDIR使用、target増殖防止、旧Soak証跡保持。mail/Maildir保護。
 10. **自律/終了条件** — 承認範囲の通常判断で停止せず、実装/試験/修正/再試験/commit-pushを反復。BLOCKEDは独立課題化（U3受動accept API、U4対向、Windowsデータrelay調査）。設備/仕様判断依存のみ残す。
 11. **Soak** — 旧Soak INTERRUPTED（27096/86400s、SUMMARY `wstp_ok=172960 sstp_ok=17295 fail=1`、直近fail=0、binary/console SHA保全、自動収集paused）。再開/新規24h Soakなし。統合開発後の次回耐久で別途。
@@ -32,7 +32,7 @@
 | U4準備/ABC matrix | selftest 5/5 | — | 準備完了/実測 NOT RUN |
 | U5 deny/audit | deny ok/audit exit0 | Audit 49929170691 success | 完了 |
 | U5 Linux CI | — | 49929887757 **success**（b04810f, final HEADとコード同一・tests含む全緑）; 49931364220 cancelled(redundant) | 完了(green) |
-| U5 Windows | — | hardened 49930759563 failure（既存・非導入） | 未検証/BLOCKED（調査） |
+| U5 Windows | — | 49959754019 **success**（R1回帰修正後: loopback+matrix）; 修正前 failure | 完了（R1回帰修正） |
 | U3受動accept/U4対向/ABC実測 | — | — | NOT RUN/BLOCKED |
 
 ## 次工程/解除条件

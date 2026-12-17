@@ -89,4 +89,46 @@
 - CI修正（`59ae790`）: audit失敗の原因は (a) `webpki-roots(-certs)` の `CDLA-Permissive-2.0` がdeny allow外、(b) path依存 `wstp-experimental` のversion未指定でcargo-deny wildcard判定、(c) 未使用allow（Zlib/MPL-2.0/OpenSSL/Unicode-DFS-2016）の警告。Cargo.tomlにpath version追加、deny.tomlにCDLA追加・未使用allow削除。ローカル `cargo deny check` は advisories/bans/licenses/sources ok・警告なし、`cargo metadata --locked` OK。Audit 49929170691 / CI 49929175816 を再実行、Windows 49929234937 はloopback socks5 fetch失敗（49923556676）の再現確認として再実行中（ユニットテストは合格、loopback e2eは要調査）。
 - 環境/容量: /home 24G/255G空き、/ 18G/78G、/tmp 30M/3.9G（R1時以降ほぼ不変）。旧Soak INTERRUPTED/証跡保持、再開なし。
 - IPAM追加回帰（`108142e`/`e65c5d6`/`b04810f`）: `reserved_extra`が動的プールから除外（preferredで拒否）かつ固定IP衝突をnew/allocateで拒否する試験を追加。ipam 12/12（既存11+新規1、同時/重複/固定/枯渇/切断/再利用/旧世代/Gateway-broker/上限含む）。fmt/clippy root+wstp clean。CI 49929887757（b04810f, final code）/ Audit 49929170691（deny fix, success）/ Windows 49930759563（ff2af4c, hardened loopback）実行中。
-- Windows U5（既存失敗、非導入、hardenedで再現確定）: `windows-transport-matrix` のデータ経路（ws/wss/polling/https_polling/http_connect/udp_associate）とloopback socks5 fetchがWindows runnerで失敗するが、negative（拒否）は合格。hardened loopback 49930759563の診断で ready=1（socks5待受）、client↔serverのinner TLS 1.3を10回確立するが、out.txtは空・target python http.serverのhttp.logは0バイト（要求未到達）・UDPは`UDP_ASSOCIATE_TIMEOUT`。TLS/認証/拒否は動くが、Windows runnerでclient→WSTP→server→targetのデータrelayが不達。本セッションの変更（R1/R2-R5/IPAM/ハーネス）によるものではない。loopbackステップはff2af4cでプロキシ全解除/readiness/リトライ/診断出力に強化（再実行で確定）。原因（Windows固有のWS/relay転送かrunner環境か）はWindows実行/追加ログでのみ確定可能で、現時点PASSを宣言しない。Linux CI（49931364220/49929887757）は別途greenを確認。
+- Windows U5（**R1回帰**、原因特定/修正済み）: 当初「既存/非導入」としていたが、Linux再現で**R1 `restrict_by_user` の base 空×user 非空 collapse**が原因と確定（reviewer指摘どおり）。再現（非ループバック私設 192.168.110.200、ACL対象、ループバックバイパス回避）: buggy A'（サーバーallowなし/ユーザー allow 192.168.110.0/24）TCP=FAIL/UDP=TIMEOUT、B'（双方allow）PASS、E'（許可なし）FAIL（弱体化なし）。修正 `d79e0d3`: base allow空×user非空→user allowを実効allowに（base非空は積集合のまま、allow_public/denyはbase維持）。固定後 A' TCP+UDP PASS、B' PASS、E' FAIL（弱体化なし）。F(deny-over-allow) TCP/UDP e2e追加（`acl_deny_over_allow` 2/2: TCP拒否/UDP未到達、allow-only通る）。unit relay 14/14、gateway/socks5/udp/users/root green。**Windows CI 49959754019 success（windows-client loopback + transport-matrix、以前失敗）→ R1回帰が原因と確定（Windows固有/既存ではない）**。フルCI 49959758021: 非テストjob green、tests(host/musl)実行中（ローカル包括緑・deny test含む）。
+
+## 6. 追加レビュー対応（§2 ACL真理値表 / §3 U2機能単位分解 / §4 U3候補比較）
+
+### §2 ACL意味論の真理値表（R1 `restrict_by_user` 含む、2026-12-17 修正後）
+
+記号: base allow = 共有/WSTP の明示 allow（空=明示制限なし）、user allow = ユーザー登録の allow（空=制限なし）、allow_public = base のグローバル許可（base所有、per-userで変えない）、deny = base deny（union/優先、per-user denyは現行スキーマに無し）、Gateway = ゲートウェイ宛（別経路、loopback直接は拒否し許可Gatewayへ）。「許可/拒否」は最終 effective policy の `is_allowed`。
+
+| base allow | user allow | allow_public | deny | 結果（effective allow_cidrs / 判定） |
+|---|---|---|---|---|
+| 空（制限なし） | 空 | true | なし | base.clone() → グローバル許可（public可、loopback/私設はdeny） |
+| 空 | 非空 | true | なし | **user allowを実効allow**（今回の修正）。user CIDR許可 + publicはallow_public。base外CIDRは追加されない（allow_cidrs層） |
+| 空 | 非空 | true | target含む | allow=user allow だが **deny優先** → target拒否（F） |
+| 空 | 非空 | false | なし | allow=user allow のみ（public拒否）。private/user CIDRのみ許可 |
+| 非空 | 空 | - | - | base.clone()（baseの明示allowを維持） |
+| 非空 | 非空（base内/部分） | - | - | **積集合**（baseにないCIDRは追加されない、拡大なし） |
+| 非空 | 非空（base外のみ） | - | - | 積集合=空 → allow_cidrs層で拒否（publicはallow_public次第）。拡大なし |
+| 任意 | 任意 | AND | 優先 | allow_public は両層AND（base維持）。denyはallow/allow_publicより常に優先 |
+
+- `restrict_by_user` の `allow_public: base.allow_public` は**per-user制限を拡大しない**（allow_publicはbase所有でper-userが変更しない、review §1 line 24「グローバルはbase任せ」）。per-user allow_cidrsはallow_publicを制限しない（publicのper-user制限はbaseのallow_public/allow_cidrsで制御）。今回のバグはallow_publicではなく**allow_cidrsのbase空collapse**だった。
+- 既存互換: base非空×user非空はR1通り積集合（拡大なし、狭くなる既存設定はbaseへ明示追加）。base空×user非空は今回修正で「user allowが実効」（旧fbf8d9bのunion結果と整合、意図仕様 line 21/24）。統合有効時の外部ACLは base(common∩WSTP)×per-user の合成を維持。Gatewayは別経路（ポート許可×user許可の積集合、deny優先、loopback直接拒否→許可Gateway）。旧構成OFFで互換維持。
+
+### §3 U2継続：U3/U4依存の機能単位分解（`internal_resolver: None` はU2完了ではない）
+
+SSTP側だけで成立/検証可能な項目（先行・実施/計画）と、U3/U4依存（BLOCKED）を機能単位で分離:
+
+- SSTPのみで成立（既存/回帰・先行）: 認証/MS-CHAPv2/Crypto Binding/IPCP、仮想IP割当（共通IPAM、SSTP互換）、内部L3転送（仮想端末間、外部ソケット不使用）、外部TCP/UDPソケット中継（ACL/フロー/idle/上限/回収）、非ready/未割当/詐称/フラグメント拒否、失効/切断/回収（session_teardown 10/10、teardown_cancel等）、外部ICMP Echo（Ping Socket可時）、ACL（base∩WSTP積集合/per-user制限/allow_public/deny優先）/IPAM回帰（reserved_extra追加）。→ 本セッションで回帰緑（socks5/udp/users/gateway/session_teardown/ipam/root lib 204）。
+- インターフェース/資源/認可回帰（U2製品実装の土台、U3/U4非依存で先行）: `InternalResolver` コンテキスト（principal/session/generation/deadline/cancel）とfail-closed（Some/None/Err/期限/cancel）のunit（relay 14/14）、汎用ストリーム（OS TcpStream非依存）、サーキット/資源上限/タスク回収の設計と回帰。rootへの実resolver配線は内部スタック整備後（None維持、U2完了と扱わない）。
+- U3/U4依存（BLOCKED/NOT RUN）: 内部TCP/VXLAN実配線（TUN/underlay/WSTP端末/戻り）、root実resolver配線、UDP内部フロー抽象（U4）、WSTP端末へのIP割当（U3）、受動着信/新規フロー（U3）。→ 機能単位でBLOCKED明記、SSTP側の成立項目と混在させない。
+
+### §4 U3 受動着信 公開API 候補1-4 比較研究（研究ブランチ、正式採用は別レビュー）
+
+受動着信（server→client新規フロー→TUN/IPブリッジ）の公開API実現性を、候補1-4で8基準比較（現状: 既存Client Coreは能動外向き/ server UDP処理が中心で受動accept API未実装＝BLOCKED）:
+
+| 候補 | 公開API実現性 | 既存lib互換 | TCP/UDP | 必要仕様変更 | 実装規模 | 資源管理 | 保守性 | セキュリティ影響 |
+|---|---|---|---|---|---|---|---|---|
+| 1. tun2socks系上流再利用＋WSTP Core | 中（TUN→L4変換の上流API依存、受動acceptは上流実装次第） | 要評価（upstream無改変可か） | TCP/UDP（上流準拠） | 受動accept/フローキー/世代の橋渡し仕様 | 中 | 上流準拠+自作は最小 | 中（上流依存） | 既存WSTP認証/Crypto Binding再利用、ACL/回収は自作統合 |
+| 2. クライアントTUN＋smoltcp（受動/能動明示分離）＋WSTPフロー変換 | 高（smoltcpは生IP/TCP-UDP、受動acceptはsmoltcp/自作ブリッジ） | smoltcp無改変可 | TCP/UDP（smoltcp） | フローキー/世代/ACL/回収の統合 | 大（smoltcp+TUN+変換） | 高（明示/上限） | 中（自作ブリッジ分） | 標準スタック、ACL/認証は既存再利用、fail closed設計 |
+| 3. 既存WSTP L4拡張（受動配送/acceptブリッジ、TUNなし） | 高（既存L4に受動accept追加、TUN不要） | 既存crate改修/拡張（無改変原則との整合要） | TCP/UDP（L4準拠） | 受動accept/フローキー/世代のAPI追加 | 中 | 既存L4準拠+上限 | 高（既存近い） | 既存認証/Crypto Binding再利用、TUN特権不要 |
+| 4. netstack-smoltcp直接IP（TUNなし生IP）をTUNに接続 | 中（netstackは生IP/TCP-UDP、TUN接続は明示） | netstack-smoltcp無改変可 | TCP/UDP（netstack） | TUN/生IP接続/フローキー/世代 | 中〜大 | 高（netstack準拠） | 中 | 標準スタック、既存WSTPとの橋渡し統合 |
+
+- 現時点の選択判断（研究）: 受動acceptの公開APIが既存WSTP L4に最も自然に載るか（候補3）と、smoltcpで受動/能動を明示分離できるか（候補2）を実測/API確認で比較。候補1/4は上流の受動accept API有無を確認後に評価。正式採用はPoCレビュー後（別承認）。
+- 実行状況: 隔離PoC（TUN単体3/3 + モック3/3）は成立。受動着信の**公開API成立性**は、Client Coreに受動accept/フローキー/世代のAPIが未公開のため実配線はBLOCKED。API調査で止めず、候補比較（本節）と隔離ハーネスでライフサイクル/資源/回収の性質は確認済み（mock/isolated、非主張）。可能範囲のcompile/unit/lifecycle試験は、受動accept APIの公開/確認後に実施（現状はモック/隔離で性質確認、実WSTP受動はNOT RUN/BLOCKED）。
