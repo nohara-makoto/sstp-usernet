@@ -138,16 +138,37 @@ SSTP側だけで成立/検証可能な項目（先行・実施/計画）と、U3
 | 4. netstack-smoltcp直接IP（TUNなし生IP）をTUNに接続 | 中（netstackは生IP/TCP-UDP、TUN接続は明示） | netstack-smoltcp無改変可 | TCP/UDP（netstack） | TUN/生IP接続/フローキー/世代 | 中〜大 | 高（netstack準拠） | 中 | 標準スタック、既存WSTPとの橋渡し統合 |
 
 - 現時点の選択判断（研究）: 受動acceptの公開APIが既存WSTP L4に最も自然に載るか（候補3）と、smoltcpで受動/能動を明示分離できるか（候補2）を実測/API確認で比較。候補1/4は上流の受動accept API有無を確認後に評価。P3の決定・試作は §4b（候補4を選択、正式採用はPoCレビュー後/別承認）。
-- 実行状況: 隔離PoC（能動/TUN 3/3 + 受動モック 5/5、`u3_passive_accept_mock.py`: 新フロー/generation bump/旧世代拒否/上限/回収）は成立（mock/isolated、NON-CLAIM）。受動着信の**公開API成立性**は、Client Coreに受動accept/フローキー/世代のAPIが未公開のため実配線はBLOCKED。API調査で止めず、候補比較（§6）とモック・インターフェース/ライフサイクル試験で性質を確認（`docs/U3_PASSIVE_ACCEPT_FEASIBILITY_20261217.md`, 研究 `bb32800`）。compile/unit/lifecycleは受動accept API公開/候補決定後に実施（現状はモック/隔離で性質確認、実WSTP受動はNOT RUN/BLOCKED）。
+- 実行状況: 隔離PoC（能動/TUN 3/3 + 受動モック 5/5、`u3_passive_accept_mock.py`: 新フロー/generation bump/旧世代拒否/上限/回収）は成立（mock/isolated、NON-CLAIM）。受動着信の**公開API成立性**は、Client Coreに受動accept/フローキー/世代のAPIが未公開のため実配線はBLOCKED。API調査で止めず、候補比較（§6）とモック・インターフェース/ライフサイクル試験で性質を確認（`docs/U3_PASSIVE_ACCEPT_FEASIBILITY_20261217.md`, 研究 `bb32800`）。compile/隔離unit/受動accept/ライフサイクル特性試験は研究で実施（9 tests/112.04s）。実WSTP受動/製品配線はNOT RUN/BLOCKED。
 
 ### §4b P3 決定と試作（2026-12-17、正式採用は別レビュー）
 
-- 4区分: ①外部lib API無し＝受動accept APIは存在（0.2.5の`TcpListener`）、ただし`TcpStream`にclose/shutdownが無い。②自プロジェクト未実装＝WSTP内側TLS/セッション/世代/フローキー/ACL/資源上限/受動配線/明示close/teardown。③試験設備不足＝実WSTP underlay/ABC 12セル/実TUN・クライアント。④仕様判断＝raw IPかWSTPフローか、local/remote順序、close意味論、クライアントTUNの特権/運用。
+- 4区分: ①外部lib API無し＝受動accept APIは存在（0.2.5の`TcpListener`）。`TcpStream`にinherentなclose/shutdownメソッドは無いが、tokioの`AsyncWriteExt::shutdown`（`AsyncWrite::poll_shutdown`）は存在し、0.2.5の実装は状態依存（§4b-2）。②自プロジェクト未実装＝WSTP内側TLS/セッション/世代/フローキー/ACL/資源上限/受動配線/明示close/teardown。③試験設備不足＝実WSTP underlay/ABC 12セル/実TUN・クライアント。④仕様判断＝raw IPかWSTPフローか、local/remote順序、close意味論、クライアントTUNの特権/運用。
 - 選択: 候補4（netstack-smoltcp直接IP＋クライアントTUN）。理由: 無改変の公開受動accept/TCP-UDP、smoltcp直接、設定点あり、AGENTS §4の第一候補系統、不成立時は候補3（既存WSTP L4拡張、無改変/フォーク原則との整合を先に確認）→候補2（smoltcp＋TUN明示分離）。
-- 試作（研究 `research/u3-candidate4`、commit `4af13e1`、doc `docs/U3_CANDIDATE4_PROTOTYPE_20261217.md`）: スタンドアロンcrate、模擬raw-IPリンク＋smoltcp能動peer、TUN/特権/WSTPなし。3テスト green（handshake/flow key、ピアclose後の再接続、0.2.5のDropギャップ特性試験）、clippy/fmt clean、18.01s（3秒待ち含む）。
-- 観測: `TcpListener`の`(stream, local, remote)`はこのハーネスでlocal=peer/remote=server（向きは統合前に確定要）。`TcpStream`にclose APIが無く、`Drop`ではFIN/RSTが出ずピアは確立継続（drop後にegressフレームなし）→ サーバー側ストリーム単位のキャンセルは明示close/teardownか依存更新が必須。再接続は4-tuple（ソースポート等）の分離が必要。ピア正常close後の2本目は成立。
-- 非主張: WSTP統合/TUN/実ABC/製品ACL・上限は未実測（NOT RUN/BLOCKED維持）。正式採用はPoCレビュー後。代替候補3→2。
-- 最初のコミットはtarget/（337M）を巻き込んだため amend で除去し、最終 `4af13e1` は6ファイル（doc/Cargo/.gitignore/src/test）のみ。push済み。
+- 試作（研究 `research/u3-candidate4`、commit `dd2fbc0`、doc `docs/U3_CANDIDATE4_PROTOTYPE_20261217.md`）: スタンドアロンcrate、模擬raw-IPリンク＋smoltcp能動peer、TUN/特権/WSTPなし。9テスト green（A〜Gライフサイクル、2 controls、再接続/TIME-WAIT；112.04s、`--test-threads=1`）、clippy `-D warnings`/fmt clean。受動accept/handshake/flow key/ピアclose再接続の既存3テストも green。
+- 観測: `TcpListener`の`(stream, local, remote)`はこのハーネスでlocal=peer/remote=server（向きは統合前に確定要）。`TcpStream`にinherentなclose/shutdownは無いが、`AsyncWriteExt::shutdown`は存在する。`Drop`はFIN/RSTを出さずピアはESTABLISHED/FIN-WAIT-2で継続（drop後にegressフレームなし）→ server-sideの即時キャンセル/確実なFINをshutdown/Dropに依存して設計しない。shutdownは状態依存で、E（双方正常close）は~1msで`Some(Ok(()))`・ピアTIME-WAIT、B/C/F/Gは10s timeoutで`None`（F/GはピアCLOSE-WAIT、データflush済み、フレームログのFIN 0はログ/解析ギャップ）。新規ソースポートの再接続はTIME-WAIT/CLOSED後に成功（`Some(true)`）、同一4-tupleは本試験では不確定（`ReconnectOnly`の初回接続がサーバー未drainでSYN-SENTのまま。Eのピア先行closeでTIME-WAITを確認）。fresh harness後のfollow-upは両controlでtrue。資源回収量/リーク量の定量と製品配線は未実測（NON-CLAIM）。
+- 非主張: WSTP統合/TUN/実ABC/製品ACL・上限、資源回収の定量、正式採用はPoCレビュー後（別承認）。代替候補3→2。0.2.5維持、fork/更新は実測後・無改変原則の範囲。API調査（inherent/trait/feature/Cargo.lock/upstream source/最小コンパイル）は§4b-2に記録。
+
+### §4b-2 0.2.5 shutdown/ライフサイクル実測（2026-12-17、研究 `dd2fbc0`）
+
+`tests/lifecycle.rs`（debug、`--test-threads=1`、shutdown は有限 10s timeout、G は read 1s キャンセル、F は 256KiB）。`server_fin/rst` はフレームログ、ピア状態は peer 側 smoltcp の観測。
+
+| ケース | 操作 | shutdown 戻り/時間 | サーバー FIN/RST | ピア | 新規ポート follow-up |
+|---|---|---|---|---|---|
+| A Drop-only | Drop のみ | – / 0ms | 0/0 | ESTABLISHED 継続 | true |
+| B shutdown のみ | `AsyncWriteExt::shutdown` | None / 10001ms（timeout） | 0/0 | ESTABLISHED 継続（データ2フレーム送受信済） | true |
+| C shutdown→Drop | shutdown→即 Drop | None / 10001ms | 0/0 | ESTABLISHED 継続 | true |
+| D ピア先行 close | peer Echo/close→server echo→Drop | – / 4ms | 0/0 | FIN-WAIT-1/2（FIN-WAIT-2 観測） | true |
+| E 双方正常 close | peer close→server echo→shutdown→Drop | Some(Ok(())) / ~1ms | 0/0（ログ/解析ギャップ） | TIME-WAIT/CLOSED | true |
+| F 未送信データ | server 256KiB write_all→shutdown | None / 10000ms | 0/0 | CLOSE-WAIT（FIN 受信/flush 済） | true |
+| G read キャンセル | server read 1s timeout→shutdown | None / 10000ms | 0/0 | CLOSE-WAIT | true |
+
+- controls: `control_fresh_followup` と `control_shutdown_then_fresh_harness` は両方 true（helper/スタック健全性、shutdown 後の fresh harness でも accept/echo 成功）。
+- 再接続: `RECONNECT` は新規ソースポートで `Some(true)`（TIME-WAIT/CLOSED 後）。同一4-tuple は `ReconnectOnly` の初回接続がサーバー未drainで SYN-SENT のままのため不確定（printのみ、assertしない）。E でピア先行 close の TIME-WAIT を確認。
+- フレームログの `server_fin=0` は E/F/G のピア TIME-WAIT/CLOSE-WAIT と不整合。ピア状態と shutdown 戻り値を主証拠にし、ログ/解析ギャップとして記録（機能の成功主張には使わない）。
+- 解釈: 0.2.5 の shutdown は SHUT_WR 要求と waker 登録ではあるが、完了/FIN はソケット状態依存で B/C/F/G は 10s 内に戻らない。Drop-only は閉じない。**server-side の即時キャンセル/確実な FIN を shutdown/Drop に依存しない**。新規ポートの受付/確立は全ケースで成功（スタック継続）。旧ソケットの資源回収量/リーク量は定量していない（NON-CLAIM）。
+- API調査: inherent な close/shutdown は無いが `AsyncWriteExt::shutdown` は存在（inherent不在＝API不在ではない）。上流 `tcp.rs` の `poll_shutdown` は `send_state=Close`（SHUT_WR）＋`send_waker` 登録＋notify で `Pending`、ソケット `Closed` で完了。ハンドラは `send_state=Close` かつ send_buffer 空で `socket.close()`（FIN）。`Drop` は recv/send 両方を Close にして notify するが send 完了/FIN は観測上保証されない。feature flags/Cargo.lock/upstream source/最小コンパイル試験で確認。0.2.5 維持、fork/更新は実測後・無改変原則の範囲。
+- 試験のassertは0.2.5の観測挙動を固定するもので、依存変更時は意図的に更新し候補4を再評価する。
+- 最初のコミットはtarget/（337M）を巻き込んだため amend で除去し、`4af13e1` は6ファイル（doc/Cargo/.gitignore/src/test）のみ。`dd2fbc0` で `tests/lifecycle.rs` 追加（A〜G/2 controls/再接続）と docs 訂正（4ファイル）。push済み。
 
 ### P2 再評価（2026-12-17）
 
@@ -158,4 +179,4 @@ SSTP側だけで成立/検証可能な項目（先行・実施/計画）と、U3
 
 - P0完了: `AllowList`（Unset/Explicit、Explicit(empty)）を導入し、`intersect_layers`/`restrict_by_user`で上位明示空の再拡張を防止。`acl_allow_list_state_matrix`（8ケース）追加、既存テストを`AllowList::Explicit`へ更新、`src/serve.rs`/`wstp/src/cli.rs`構築更新。`wstp` lib 15/15、root `wstp_policy` 5/5、clippy/fmt clean。コミット `9a3c6d0`。
 - P1完了: フルCI `49959758021` success（P0前・tests含む全job）。P0後のLinux/Windows回帰: full `50024949221` success、Windows client `50024943828` success、`wstp-e0` `50026256240` success（workflow target-pathバグを `09f449f` で修正; 初回 `50024937750` は当該バグでfailure）。P0コードのfull/windowsは `9a3c6d0`、workflow修正は `09f449f`、docs追記は別commit。
-- P2: 上記再評価。P3: 上記§4b。P4: 自律継続。master/タグ/Release/本番/新規24h Soakは別承認。旧Soak INTERRUPTED/凍結、新規Soakなし。
+- P2: 上記再評価。P3: 上記§4b/§4b-2（`dd2fbc0`、9テスト green 112.04s、shutdown/ライフサイクル実測とdoc訂正）。P4: 自律継続。master/タグ/Release/本番/新規24h Soakは別承認。旧Soak INTERRUPTED/凍結、新規Soakなし。
