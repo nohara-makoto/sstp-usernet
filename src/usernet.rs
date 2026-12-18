@@ -30,6 +30,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -96,6 +97,104 @@ pub struct FaultFlags {
 impl FaultFlags {
     pub fn none() -> Self {
         Self::default()
+    }
+}
+
+/// Diagnostic counters for the per-session inject/NAT path (measurement only;
+/// periodic/shutdown logging is enabled via SSTP_USERNET_INJECT_STATS). Counts
+/// are aggregate and contain no packet contents; updates never block the data
+/// path. Distinguishes IPv4 vs ICMP inject enqueue outcomes, malformed-packet
+/// drops in the stack pump, stack sink errors, and the observed inject queue
+/// high-water mark.
+#[derive(Default)]
+pub struct InjectStats {
+    ipv4_attempts: AtomicU64,
+    ipv4_success: AtomicU64,
+    ipv4_full: AtomicU64,
+    ipv4_closed: AtomicU64,
+    icmp_attempts: AtomicU64,
+    icmp_success: AtomicU64,
+    icmp_full: AtomicU64,
+    icmp_closed: AtomicU64,
+    malformed_drop: AtomicU64,
+    stack_sink_error: AtomicU64,
+    queue_high_water: AtomicU64,
+}
+
+/// Copyable snapshot of [`InjectStats`] for logging/tests.
+#[derive(Debug, Clone, Copy)]
+pub struct InjectStatsSnapshot {
+    pub ipv4_attempts: u64,
+    pub ipv4_success: u64,
+    pub ipv4_full: u64,
+    pub ipv4_closed: u64,
+    pub icmp_attempts: u64,
+    pub icmp_success: u64,
+    pub icmp_full: u64,
+    pub icmp_closed: u64,
+    pub malformed_drop: u64,
+    pub stack_sink_error: u64,
+    pub queue_high_water: u64,
+}
+
+impl InjectStats {
+    fn note_ipv4(&self, r: &Result<(), mpsc::error::TrySendError<Vec<u8>>>) {
+        self.ipv4_attempts.fetch_add(1, Ordering::Relaxed);
+        match r {
+            Ok(()) => {
+                self.ipv4_success.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.ipv4_full.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.ipv4_closed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn note_icmp(&self, r: &Result<(), mpsc::error::TrySendError<IcmpEchoRequest>>) {
+        self.icmp_attempts.fetch_add(1, Ordering::Relaxed);
+        match r {
+            Ok(()) => {
+                self.icmp_success.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.icmp_full.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.icmp_closed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn note_malformed_drop(&self) {
+        self.malformed_drop.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn note_stack_sink_error(&self) {
+        self.stack_sink_error.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn note_queue_high_water(&self, queued: usize) {
+        self.queue_high_water
+            .fetch_max(queued as u64, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> InjectStatsSnapshot {
+        InjectStatsSnapshot {
+            ipv4_attempts: self.ipv4_attempts.load(Ordering::Relaxed),
+            ipv4_success: self.ipv4_success.load(Ordering::Relaxed),
+            ipv4_full: self.ipv4_full.load(Ordering::Relaxed),
+            ipv4_closed: self.ipv4_closed.load(Ordering::Relaxed),
+            icmp_attempts: self.icmp_attempts.load(Ordering::Relaxed),
+            icmp_success: self.icmp_success.load(Ordering::Relaxed),
+            icmp_full: self.icmp_full.load(Ordering::Relaxed),
+            icmp_closed: self.icmp_closed.load(Ordering::Relaxed),
+            malformed_drop: self.malformed_drop.load(Ordering::Relaxed),
+            stack_sink_error: self.stack_sink_error.load(Ordering::Relaxed),
+            queue_high_water: self.queue_high_water.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -268,6 +367,10 @@ pub struct Usernet {
     /// The session gate. Input and response delivery refuse new work once the
     /// session is no longer ready.
     gate: SessionGate,
+    /// Diagnostic inject/NAT counters and whether periodic/shutdown logging is
+    /// enabled (SSTP_USERNET_INJECT_STATS). No packet contents are stored.
+    inject_stats: Arc<InjectStats>,
+    stats_logging: bool,
 }
 
 /// An external ICMP Echo request relayed from a VPN client (AGENTS.md §6.4).
@@ -389,6 +492,10 @@ pub fn spawn(
     }
     let (mut stack_sink, mut stack_stream) = stack.split();
     let (inject_tx, mut inject_rx) = mpsc::channel::<Vec<u8>>(64);
+    let inject_stats = Arc::new(InjectStats::default());
+    let stats_logging = std::env::var_os("SSTP_USERNET_INJECT_STATS").is_some();
+    let inject_stats_task = Arc::clone(&inject_stats);
+    let inject_tx_probe = inject_tx.clone();
     // Clone for the ICMP echo relay (the original `tx` is moved into the
     // stack-output task below).
     let icmp_ppp_tx = tx.clone();
@@ -448,15 +555,29 @@ pub fn spawn(
         let mut rx = stop_rx.clone();
         let gate2 = gate.clone();
         let mtu2 = mtu;
+        let stats_logging_task = stats_logging;
         spawn_base(
             &mut managers,
             fatal_tx.clone(),
             "stack-inject",
             async move {
+                let inject_stats = inject_stats_task;
+                let stats_logging = stats_logging_task;
+                let inject_tx_probe = inject_tx_probe;
                 let mut dropped: u64 = 0;
+                let mut stats_ticker = tokio::time::interval(Duration::from_secs(10));
+                stats_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
+                    let queued = inject_tx_probe
+                        .max_capacity()
+                        .saturating_sub(inject_rx.capacity());
+                    inject_stats.note_queue_high_water(queued);
                     tokio::select! {
                         _ = rx.changed() => return Ok(()),
+                        _ = stats_ticker.tick(), if stats_logging => {
+                            let s = inject_stats.snapshot();
+                            tracing::info!(target = "usernet-stats", ?s, "usernet inject stats");
+                        }
                         pkt = inject_rx.recv() => match pkt {
                             Some(pkt) => {
                                 // Input boundary: do not feed the stack once the
@@ -475,6 +596,7 @@ pub fn spawn(
                                         // clean (sink_buf unset) by start_send, so
                                         // it is reused for the next packet.
                                         dropped += 1;
+                                        inject_stats.note_malformed_drop();
                                         if dropped <= 5 || dropped.is_multiple_of(60) {
                                             log_pkt_invalid(
                                                 "stack-inject", mtu2, pkt_len,
@@ -594,6 +716,8 @@ pub fn spawn(
         icmp_req: icmp_req_tx,
         icmp_on: icmp.enabled,
         gate,
+        inject_stats,
+        stats_logging,
     })
 }
 
@@ -605,9 +729,13 @@ impl Usernet {
         if !self.gate.network_ready() {
             return Err("session not ready".into());
         }
-        self.inject
-            .try_send(ipv4)
-            .map_err(|_| "nat closed/full".to_string())
+        let res = self.inject.try_send(ipv4);
+        self.inject_stats.note_ipv4(&res);
+        match res {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => Err("nat full".into()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err("nat closed".into()),
+        }
     }
 
     /// A receiver that resolves when a base NAT task ends unexpectedly (fatal).
@@ -631,9 +759,13 @@ impl Usernet {
         if !self.gate.network_ready() {
             return Err("session not ready".into());
         }
-        self.icmp_req
-            .try_send(req)
-            .map_err(|_| "icmp closed/full".to_string())
+        let res = self.icmp_req.try_send(req);
+        self.inject_stats.note_icmp(&res);
+        match res {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => Err("icmp full".into()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err("icmp closed".into()),
+        }
     }
 
     /// Stop the NAT: signal cooperative stop, await every manager (each drains
@@ -650,6 +782,14 @@ impl Usernet {
         // masking an unconfirmed reclamation as success.
         if let Some(r) = self.shutdown_result {
             return r;
+        }
+        if self.stats_logging {
+            let s = self.inject_stats.snapshot();
+            tracing::info!(
+                target = "usernet-stats",
+                ?s,
+                "usernet inject stats at shutdown"
+            );
         }
         let _ = self.stop.send(true);
         // Cooperative drain phase (resumable). The accumulated outcome lives on
