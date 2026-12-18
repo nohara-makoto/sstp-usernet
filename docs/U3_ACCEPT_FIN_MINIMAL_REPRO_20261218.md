@@ -74,6 +74,32 @@ run). This is a characterization, not a proof of the exact socket leftover.
   an extra poll of the stream after shutdown or a newer upstream version
   changes it. Do not encode a fixed sleep as a product fix.
 
+### 3.1 Static path vs observed gap (follow-up, 2026-12-18)
+
+Static reading shows the worker can process the Close state and emit FIN:
+
+- netstack-smoltcp 0.2.5 `handle_socket` (around lines 242–250) checks
+  `send_state == Close && send_buffer.is_empty()` and then calls smoltcp
+  `socket.close()` (setting `send_state = Closing`). So `poll_shutdown` alone
+  is not the whole story; the worker has a Close→`socket.close` path.
+- smoltcp 0.14.0 `TcpSocket` transition to FIN-WAIT-1/`want_fin` and FIN
+  emission when the transmit buffer drains (`want_fin` around line 2351;
+  `TcpControl::Fin` when the buffer is drained around line 2727).
+
+Therefore the empirical accept-only/yield no-FIN is **not fully explained** by
+"`poll_shutdown` does not enqueue a FIN." Candidate runtime causes include the
+worker not being woken/polling that socket, socket removal/control association,
+the shutdown future/stream/control mapping, or the harness observation. Whether
+`socket.close()`/FIN emission is actually reached, and the exact smoltcp socket
+state/leftover, remain partially isolated (partial gap). No 0.2.5/fork/unsafe
+change.
+
+Next: instrument/log the worker (whether `socket.close()` is reached, smoltcp
+state, socket-map membership), test an extra stream poll after shutdown, and
+verify the accepted-stream/control association in the worker map; file an
+upstream issue/report with the minimal reproduction if the gap persists. Keep
+the test as characterization and do not encode a fixed sleep as a product fix.
+
 ## 4. Relation to formal product acceptance
 
 - Formal criteria remain the existing required cases (normal teardown/reuse,

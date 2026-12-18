@@ -313,3 +313,9 @@ path, which accept-only/yield do not progress in the window. The exact smoltcp
 socket leftover is not fully isolated (partial gap). This is characterization,
 not a product gate; formal criteria and intentional reds/history are unchanged.
 No fork/unsafe/0.2.5 change.
+
+Follow-up (2026-12-18): static reading shows the worker handles
+`send_state==Close`/empty buffer via smoltcp `socket.close()` and smoltcp can
+emit FIN from FIN-WAIT-1, so the observed no-FIN is not fully explained by
+`poll_shutdown` alone; runtime wakeup/association/observation remains a
+partial gap. See the follow-up §3.1 in the minimal-repro doc.
