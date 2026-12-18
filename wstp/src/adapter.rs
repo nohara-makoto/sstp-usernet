@@ -371,6 +371,66 @@ mod tests {
         assert_eq!(got, b"onetwo");
     }
 
+    #[test]
+    fn pipe_shutdown_flushes_pending_write_before_eof() {
+        let (mut a, mut b) = PipeStream::pair(2, 1024);
+        let mut cx = cx();
+        let mut buf = [0u8; 16];
+
+        // Fill the queue, then start a write that must wait for space.
+        assert!(matches!(
+            Pin::new(&mut a).poll_write(&mut cx, b"one"),
+            Poll::Ready(Ok(3))
+        ));
+        assert!(matches!(
+            Pin::new(&mut a).poll_write(&mut cx, b"two"),
+            Poll::Ready(Ok(3))
+        ));
+        assert!(matches!(
+            Pin::new(&mut a).poll_write(&mut cx, b"three"),
+            Poll::Pending
+        ));
+
+        // Shutdown must not complete/drop the sender while a write is pending.
+        assert!(matches!(
+            Pin::new(&mut a).poll_shutdown(&mut cx),
+            Poll::Pending
+        ));
+
+        // Drain the two queued messages, then retry shutdown; the pending
+        // write must be flushed before the peer observes EOF.
+        let mut rb = ReadBuf::new(&mut buf);
+        assert!(matches!(
+            Pin::new(&mut b).poll_read(&mut cx, &mut rb),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(rb.filled(), b"one");
+        rb.clear();
+        assert!(matches!(
+            Pin::new(&mut b).poll_read(&mut cx, &mut rb),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(rb.filled(), b"two");
+
+        assert!(matches!(
+            Pin::new(&mut a).poll_shutdown(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        // Pending data ("three") arrives before the clean EOF.
+        rb.clear();
+        assert!(matches!(
+            Pin::new(&mut b).poll_read(&mut cx, &mut rb),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(rb.filled(), b"three");
+        rb.clear();
+        assert!(matches!(
+            Pin::new(&mut b).poll_read(&mut cx, &mut rb),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(rb.filled(), b"");
+    }
+
     #[tokio::test]
     async fn pipe_drop_notifies_shutdown() {
         let (a, _b) = PipeStream::pair(1, 100);
