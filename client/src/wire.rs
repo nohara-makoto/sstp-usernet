@@ -14,8 +14,11 @@
 
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+use smoltcp::wire::{IpAddress, IpCidr};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -37,7 +40,9 @@ use sstp_usernet::sstp::{
 };
 use sstp_usernet::tls::sha256;
 
-use crate::session::{Phase, Session};
+use crate::datapath::{DataConfig, DataPath};
+use crate::session::Session;
+use crate::tcp_buffer::Flow;
 
 type Tls = TlsStream<TcpStream>;
 
@@ -82,6 +87,13 @@ pub struct WireConfig {
     pub username: String,
     pub password: Zeroizing<String>,
     pub timeout: Duration,
+    /// C1.3 data-path network parameters. Defaults match the v0.1 server
+    /// (10.100.0.0/24, gateway 10.100.0.1, MRU 1400, 64 flows, 300 s idle).
+    pub subnet: IpCidr,
+    pub gateway: Ipv4Addr,
+    pub mtu: u16,
+    pub max_flows: usize,
+    pub idle_timeout: Duration,
     /// Test-only; must be `None` outside negative tests.
     pub cb_corruption: Option<CbCorruption>,
 }
@@ -102,13 +114,18 @@ impl WireConfig {
             username: username.into(),
             password: Zeroizing::new(password.into()),
             timeout,
+            subnet: IpCidr::new(IpAddress::v4(10, 100, 0, 0), 24),
+            gateway: Ipv4Addr::new(10, 100, 0, 1),
+            mtu: 1400,
+            max_flows: 64,
+            idle_timeout: Duration::from_secs(300),
             cb_corruption: None,
         }
     }
 }
 
 pub struct WireSession {
-    tls: Tls,
+    data: Arc<DataPath>,
     session: Session,
     assigned_ip: Option<Ipv4Addr>,
 }
@@ -126,26 +143,39 @@ impl WireSession {
         self.session.allow_ip()
     }
 
-    /// Best-effort orderly close: send Call Disconnect, flush, then mark the
-    /// shared session closed. The TCP/TLS socket closes when this `WireSession`
-    /// is dropped. Abnormal termination is covered by `Drop`.
+    /// Open an active flow through this session (C1.3). The caller must
+    /// authorize the target; this method does not infer policy. The flow is
+    /// returned only after the TCP handshake completes.
+    pub async fn connect_flow(
+        &self,
+        target: SocketAddr,
+        timeout: Duration,
+    ) -> Result<Flow, String> {
+        self.data
+            .connect(target, timeout)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Orderly-ish close: send Call Disconnect, stop the pumps/stack, and mark
+    /// the shared session gate closed. The stack teardown is confirmed; the
+    /// reader/writer tasks are bounded and forcibly aborted if they do not
+    /// exit in time (the TCP/TLS socket is then closed by the drop).
     pub async fn close(&mut self) -> Result<(), WireError> {
-        if self.session.phase() == Phase::Closed {
-            return Ok(());
-        }
-        let cc = build_control(MessageType::CallDisconnect, &[])
-            .map_err(|e| WireError::new(format!("Call Disconnect build: {e}")))?;
-        let _ = self.tls.write_all(&cc).await;
-        let _ = self.tls.flush().await;
+        let ok = self.data.close().await;
         self.session.close_complete();
-        Ok(())
+        if ok {
+            Ok(())
+        } else {
+            Err(WireError::new("session data teardown incomplete"))
+        }
     }
 }
 
 impl Drop for WireSession {
     fn drop(&mut self) {
-        // No async teardown in Drop: the TCP/TLS socket closes and the shared
-        // session gate is cleared. `close()` is the orderly path.
+        // Best-effort synchronous cleanup; the async close path is preferred.
+        self.data.abort_sync();
         self.session.close_complete();
     }
 }
@@ -209,7 +239,7 @@ where
     Ok(())
 }
 
-async fn read_sstp_frame<R>(r: &mut R) -> Result<Frame, WireError>
+pub(crate) async fn read_sstp_frame<R>(r: &mut R) -> Result<Frame, WireError>
 where
     R: AsyncRead + Unpin,
 {
@@ -273,7 +303,7 @@ where
     }
 }
 
-async fn write_ppp<R>(r: &mut R, proto: u16, payload: &[u8]) -> Result<(), WireError>
+pub(crate) async fn write_ppp<R>(r: &mut R, proto: u16, payload: &[u8]) -> Result<(), WireError>
 where
     R: AsyncWrite + Unpin,
 {
@@ -287,7 +317,7 @@ where
     Ok(())
 }
 
-async fn write_raw<R>(r: &mut R, bytes: &[u8]) -> Result<(), WireError>
+pub(crate) async fn write_raw<R>(r: &mut R, bytes: &[u8]) -> Result<(), WireError>
 where
     R: AsyncWrite + Unpin,
 {
@@ -626,8 +656,23 @@ pub async fn connect(cfg: WireConfig) -> Result<WireSession, WireError> {
     match tokio::time::timeout(cfg.timeout, fut).await {
         Ok(Ok((tls, ip))) => {
             let session = guard.disarm();
+            let data_cfg = DataConfig {
+                subnet: cfg.subnet,
+                gateway: cfg.gateway,
+                mtu: cfg.mtu,
+                max_flows: cfg.max_flows,
+                idle_timeout: cfg.idle_timeout,
+            };
+            let data = match DataPath::new(tls, session.clone(), ip, data_cfg, next_epoch()) {
+                Ok(data) => data,
+                Err(e) => {
+                    // Fail closed: no data path, no Ready session.
+                    session.close_complete();
+                    return Err(WireError::new(format!("data path setup: {e}")));
+                }
+            };
             Ok(WireSession {
-                tls,
+                data,
                 session,
                 assigned_ip: Some(ip),
             })
@@ -635,4 +680,14 @@ pub async fn connect(cfg: WireConfig) -> Result<WireSession, WireError> {
         Ok(Err(e)) => Err(e),
         Err(_) => Err(WireError::new("handshake timed out")),
     }
+}
+
+fn next_epoch() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    n ^ nanos
 }

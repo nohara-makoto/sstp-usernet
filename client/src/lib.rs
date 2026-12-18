@@ -21,11 +21,15 @@
 //! use is implemented or claimed here.
 
 pub mod config;
+pub mod datapath;
 pub mod proxy;
 pub mod self_test;
 pub mod session;
+pub mod tcp_buffer;
+pub mod tcp_stack;
 pub mod wire;
 
+pub use crate::tcp_buffer::Flow;
 pub use config::{load_profile, Profile};
 pub use proxy::{ensure_proxy_ready, ProxyError, ProxyFront};
 pub use session::{CloseOnDrop, Phase, Session};
