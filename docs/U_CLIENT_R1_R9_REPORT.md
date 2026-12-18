@@ -2,8 +2,9 @@
 
 Status: the R1–R9 code/harness/docs changes are implemented, committed, and
 verified. The **50-cell standard-cap matrix is not fully clean**: heavy
-par=16 10 MiB 0-byte stalls remain (7/288 in the high-cap diagnostic; 8×10 MiB
-and 16×10 MiB stall in-process). A high-cap diagnostic classifies the rest as
+par=16 10 MiB 0-byte stalls remain (7/288 in the high-cap diagnostic).
+  The earlier in-process 8×10/16×10 MiB A-mode stall was the test-side
+  circular wait (R10), not product evidence. A high-cap diagnostic classifies the rest as
 the 5 s connect-timeout artifact and the 60 s cap/throughput, with **no
 integrity mismatches, partial bodies, or corruption** in any run. The R1–R9
 specific defects are fixed and verified; the heavy 10 MiB par=16 stall is a
@@ -228,8 +229,10 @@ ownership/partial-send, half-close/clean-shutdown, proxy relay logging, QA
 matrix, DNS documentation, regressions/builds, and evidence/constraints
 findings are addressed. The 50-cell standard-cap matrix is **not** a clean
 PASS for heavy par=16 10 MiB: the high-cap diagnostic isolates 7 real
-0-byte stalls (10 MiB par16 SOCKS5) plus the in-process 8×10 MiB/16×10 MiB
-stall, while the 5 s rc97 and most 60 s failures are timeout/cap artifacts.
+0-byte stalls (10 MiB par16 SOCKS5), while the earlier in-process
+8×10/16×10 MiB A-mode stall was the test-side circular wait (R10), not
+product; the independent high-cap 7/288 remains the product/load finding.
+The 5 s rc97 and most 60 s failures are timeout/cap artifacts.
 No integrity mismatches/partial bodies/corruption occurred, and the prior
 large/parallel corruption is resolved. The heavy 10 MiB par16 stall remains
 an open constraint with evidence and follow-ups (client runner vs root
