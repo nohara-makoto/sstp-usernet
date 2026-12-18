@@ -49,8 +49,9 @@ projects. Formal product adoption/release is separately approved.
 Effort is a planning range with wide uncertainty, not a commitment. Assumptions:
 one experienced Rust engineer per phase, part-time security/protocol review,
 lab servers/clients, and reuse of existing WSTP/server primitives where
-upstream-first. Sequential phases total roughly 27-52 engineer-weeks plus review;
-parallelization/reuse may reduce wall-clock, not the review/security gates. C1
+upstream-first. Sequential phases total roughly 27-54 engineer-weeks plus
+review; (the per-phase ranges sum to 27-54; the earlier 27-52 figure was a
+typo). Parallelization/reuse may reduce wall-clock, not the review/security gates. C1
 is the critical path and a gate for C2+.
 
 Dependency/critical path: SSTP/PPP client + Crypto Binding → shared-session

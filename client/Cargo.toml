@@ -1,0 +1,26 @@
+[package]
+name = "sstp-client"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+description = "C1 isolated research PoC: standard SSTP client profile/protocol/crypto self-test"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "sstp_client"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sstp-client"
+path = "src/bin/sstp-client.rs"
+
+[dependencies]
+# Temporary research coupling: use the already-tested server protocol/crypto
+# primitives. The server/integrated package never depends on this client crate.
+# The next increment will extract a shared `common` crate and remove this
+# reverse dependency. `default-features = false` keeps the WSTP sidecar out.
+sstp-usernet = { path = "..", default-features = false }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[workspace]
