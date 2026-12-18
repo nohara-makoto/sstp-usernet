@@ -243,3 +243,148 @@ impl Drop for PipeStream {
         self.shutdown_notify.notify_waiters();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+    use tokio::io::ReadBuf;
+
+    fn cx() -> Context<'static> {
+        Context::from_waker(Waker::noop())
+    }
+
+    #[test]
+    fn pipe_queue_full_backpressure_then_retry_preserves_order() {
+        let (mut a, mut b) = PipeStream::pair(2, 1024);
+        let mut cx = cx();
+        let mut buf = [0u8; 16];
+
+        // Fill the bounded queue (capacity 2).
+        assert!(matches!(
+            Pin::new(&mut a).poll_write(&mut cx, b"one"),
+            Poll::Ready(Ok(3))
+        ));
+        assert!(matches!(
+            Pin::new(&mut a).poll_write(&mut cx, b"two"),
+            Poll::Ready(Ok(3))
+        ));
+        // Full: must Pending (backpressure), not drop or allocate unboundedly.
+        assert!(matches!(
+            Pin::new(&mut a).poll_write(&mut cx, b"three"),
+            Poll::Pending
+        ));
+
+        // Drain two from the peer.
+        let mut rb = ReadBuf::new(&mut buf);
+        assert!(matches!(
+            Pin::new(&mut b).poll_read(&mut cx, &mut rb),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(rb.filled(), b"one");
+        rb.clear();
+        assert!(matches!(
+            Pin::new(&mut b).poll_read(&mut cx, &mut rb),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(rb.filled(), b"two");
+
+        // The retained third write completes after space, in order.
+        // The retained third write ("three", 5 bytes) completes after space.
+        match Pin::new(&mut a).poll_write(&mut cx, b"three") {
+            Poll::Ready(Ok(n)) => assert_eq!(n, 5),
+            other => panic!("third write retry = {other:?}"),
+        }
+        rb.clear();
+        assert!(matches!(
+            Pin::new(&mut b).poll_read(&mut cx, &mut rb),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(rb.filled(), b"three");
+    }
+
+    #[test]
+    fn pipe_oversized_write_fails_before_queueing() {
+        let (mut a, mut b) = PipeStream::pair(4, 8);
+        let mut cx = cx();
+        let err = match Pin::new(&mut a).poll_write(&mut cx, &[0u8; 9]) {
+            Poll::Ready(Err(e)) => e,
+            _ => panic!("oversized write must fail before queueing"),
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // The queue remains usable and ordered after the rejected write.
+        assert!(matches!(
+            Pin::new(&mut a).poll_write(&mut cx, b"12345678"),
+            Poll::Ready(Ok(8))
+        ));
+        let mut buf = [0u8; 16];
+        let mut rb = ReadBuf::new(&mut buf);
+        assert!(matches!(
+            Pin::new(&mut b).poll_read(&mut cx, &mut rb),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(rb.filled(), b"12345678");
+    }
+
+    #[test]
+    fn pipe_shutdown_drains_then_eof_and_write_fails() {
+        let (mut a, mut b) = PipeStream::pair(4, 1024);
+        let mut cx = cx();
+        let mut buf = [0u8; 16];
+
+        assert!(matches!(
+            Pin::new(&mut a).poll_write(&mut cx, b"one"),
+            Poll::Ready(Ok(3))
+        ));
+        assert!(matches!(
+            Pin::new(&mut a).poll_write(&mut cx, b"two"),
+            Poll::Ready(Ok(3))
+        ));
+        assert!(matches!(
+            Pin::new(&mut a).poll_shutdown(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        // Write-after-shutdown is a clean error, not a lost send.
+        assert!(matches!(
+            Pin::new(&mut a).poll_write(&mut cx, b"x"),
+            Poll::Ready(Err(_))
+        ));
+
+        // Peer drains queued messages, then observes a clean EOF.
+        let mut got = Vec::new();
+        loop {
+            let mut rb = ReadBuf::new(&mut buf);
+            match Pin::new(&mut b).poll_read(&mut cx, &mut rb) {
+                Poll::Ready(Ok(())) => {
+                    if rb.filled().is_empty() {
+                        break;
+                    }
+                    got.extend_from_slice(rb.filled());
+                }
+                Poll::Ready(Err(e)) => panic!("read error: {e}"),
+                Poll::Pending => panic!("unexpected pending while draining"),
+            }
+        }
+        assert_eq!(got, b"onetwo");
+    }
+
+    #[tokio::test]
+    async fn pipe_drop_notifies_shutdown() {
+        let (a, _b) = PipeStream::pair(1, 100);
+        let notify = a.shutdown_notify();
+        let notify2 = notify.clone();
+        let task = tokio::spawn(async move { notify2.notified().await });
+        // Ensure the waiter is registered before Drop calls notify_waiters
+        // (notify_waiters does not store a permit for future waiters).
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(a);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("drop must notify shutdown")
+            .ok()
+            .expect("notified task");
+    }
+}
