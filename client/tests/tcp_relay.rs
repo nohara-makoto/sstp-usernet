@@ -374,3 +374,55 @@ async fn tcp_flow_limit_enforced() {
     s.close().await.expect("close");
     server.shutdown().await;
 }
+
+// Heavy in-process stress diagnostic (ignored by default). The default 16x1 MiB
+// passes reliably. The known remaining constraint is 8x10 MiB / 16x10 MiB,
+// which stall at the 120 s per-flow bound in the combined client +
+// root-server-library path; reproduce with STRESS_N=8 STRESS_SIZE=10485760 or
+// STRESS_N=16 STRESS_SIZE=10485760 (documented in
+// docs/U_CLIENT_R1_R9_REPORT.md). This test is ignored so the default suite
+// stays green; it is not evidence that the heavy config passes.
+#[tokio::test]
+#[ignore]
+async fn tcp_par16_large_stress() {
+    let echo = EchoServer::start().await;
+    let server = TestServer::start(echo.port()).await;
+    let s = connect_ok(&server).await;
+    let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 100, 0, 1)), echo.port());
+    let n: usize = std::env::var("STRESS_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    let size: usize = std::env::var("STRESS_SIZE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1024 * 1024);
+
+    let mut flows = Vec::new();
+    for _ in 0..n {
+        flows.push(
+            s.connect_flow(target, Duration::from_secs(10))
+                .await
+                .expect("open stress flow"),
+        );
+    }
+    let mut handles = Vec::new();
+    for (i, mut flow) in flows.into_iter().enumerate() {
+        let payload = vec![i as u8; size];
+        handles.push(tokio::spawn(async move {
+            let out = tokio::time::timeout(
+                Duration::from_secs(120),
+                echo_roundtrip(&mut flow, &payload),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("stress roundtrip timeout flow {i}"));
+            assert_eq!(out, vec![i as u8; size], "stress flow {i} mismatch");
+            eprintln!("STRESS ok flow {i} size={size}");
+        }));
+    }
+    for h in handles {
+        h.await.expect("task");
+    }
+    s.close().await.expect("close");
+    server.shutdown().await;
+}
