@@ -1019,7 +1019,9 @@ mod tests {
     use super::*;
     use std::pin::Pin;
     use std::task::{Context, Poll};
-    use tokio::io::{AsyncRead, AsyncWrite};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+    use crate::adapter::PipeStream;
 
     fn policy(
         allow: &[(Ipv4Addr, u8)],
@@ -1551,6 +1553,48 @@ mod tests {
         .await
         .expect_err("internal error must not fall back to external");
         assert_eq!(err.kind(), io::ErrorKind::Other);
+    }
+
+    #[tokio::test]
+    async fn relay_bidirectional_one_way_half_close_keeps_reverse_open() {
+        let (ab, ba) = PipeStream::pair(16, 1024);
+        let (cd, dc) = PipeStream::pair(16, 1024);
+        // The peers are split so the test can half-close only their write
+        // sides, which is what produces EOF on the relay's read side.
+        let (mut ba_read, mut ba_write) = tokio::io::split(ba);
+        let (mut dc_read, mut dc_write) = tokio::io::split(dc);
+
+        let relay =
+            tokio::spawn(async move { relay_bidirectional(ab, cd, Duration::from_secs(5)).await });
+
+        // a -> b: write on the peer, read on the other side of the pair.
+        ba_write.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        dc_read.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+
+        // b -> a before the half-close.
+        dc_write.write_all(b"pong").await.unwrap();
+        let mut buf2 = [0u8; 4];
+        ba_read.read_exact(&mut buf2).await.unwrap();
+        assert_eq!(&buf2, b"pong");
+
+        // Half-close the a -> b direction after its data was delivered.
+        ba_write.shutdown().await.unwrap();
+
+        // The reverse b -> a direction must still work after the forward EOF.
+        dc_write.write_all(b"after").await.unwrap();
+        let mut buf3 = [0u8; 5];
+        ba_read.read_exact(&mut buf3).await.unwrap();
+        assert_eq!(&buf3, b"after");
+
+        // Half-close b -> a; both directions should settle cleanly.
+        dc_write.shutdown().await.unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .expect("relay did not finish")
+            .expect("relay task join");
+        res.expect("relay should return Ok after clean half-closes");
     }
 
     #[tokio::test]
