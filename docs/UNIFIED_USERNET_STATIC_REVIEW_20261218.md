@@ -1,6 +1,6 @@
 # U-NET 既存製品 静的レビュー（2026-12-18）
 
-- 対象: `feature/unified-usernet`（`/tmp/opencode/unified`）、HEAD `bd80f06`。
+- 対象: `feature/unified-usernet`（`/tmp/opencode/unified`）、HEAD `6b6c726`。
   製品コードは `99c9606` 系の統合サーバー/WSPTサイドカー。
 - 種別: **読み取り専用の静的レビュー**。製品コード・設定・CI・稼働環境の
   変更なし。指摘と修正提案のみを本Git文書に記録する。新しい試験/ビルドは
@@ -248,6 +248,11 @@
     1..=1024）だが大きくなり得る。ハードなグローバルcap/warn/assertや
     運用maxの引き下げは製品変更/別承認とする。TCP/UDPの集約は本試験で
     明示的に確認済み。
+  - ICMPグローバル上限は設計/分析のみ（未実装）:
+    `docs/UNIFIED_USERNET_ICMP_GLOBAL_LIMIT_DESIGN_20261218.md` に必要性、
+    現行/実効の集約上限（チャネル32の効果を含む）、FD/タスク/メモリの
+    定性的コスト、互換性、試験方法、`#[ignore]` 7件の実施条件/理由を記載。
+    実装は製品変更/別承認。
 - 未解決（R-TEST-1）: `#[ignore]` の件数/理由のCI可視化と、セキュリティ/
   資源/回収のassertに default/0/タイムアウト成功を使わないチェックリストは
   未実施（CI/テスト整備）。
@@ -374,7 +379,7 @@ tests are not ignored.
 | 高 | R-RES-2 FD/RSSヘルパー | テスト誤PASS | 対応済み 30729d2: Result化/fail-closed、Linux明示、ヘルパunit test | なし（テスト） |
 | 高 | R-U2-1/U2-U3U4 | ステータス/統合 | unit/e2e分離、依存/順序、NOT RUN明記 | なし（文書/計画） |
 | 中 | R-LIC-1 | ライセンス/SBOM | 対応済み 079266d: cargo-deny OK、hash付きSBOM（282/281）、r-efiはtarget/build-only・非リンク | なし（手続き/SBOM） |
-| 中 | R-RES-1 | 資源上限 | TCP/UDP集約試験を追加（30729d2）; ICMPのグローバルcap/warn/assertは別承認 | 仕様変更は別承認 |
+| 中 | R-RES-1 | 資源上限 | TCP/UDP集約試験（30729d2）＋ICMP設計/分析（20261218、未実装/別承認） | 仕様変更は別承認 |
 | 中 | R-DNS-1 | 未実装/文書 | 対応済み 079266d: 範囲明記＋UDP許可/拒否e2e。DNS-aware policyは将来 | 実装は別承認 |
 | 低 | R-ACL-1/3, R-GW-1, R-IPAM-1, R-STALE-1 | 記録/追加試験 | 等価性/デフォルト/Gateway e2e/e2e stale | なし（試験/文書） |
 | 低 | R-PLAT-1, R-FEAT-1, R-TUN-1 | CI/ガード | feature/TUN依存/release guard/--no-default | なし（CI） |
