@@ -1,9 +1,9 @@
 # U-CLIENT P2 — QA curl/echo records and failure classification (2026-12-19)
 
 Status: harness logging/classification updated and smoke-tested. The focused
-5 s vs 15 s connect-timeout investigation is in progress; this document records
-the new evidence channels and the classifier limits, and does not treat a
-timeout extension as a product fix.
+5 s vs 15 s connect-timeout investigation is recorded below with focused
+results; the 15 s run is diagnostic only and the standard 5 s remains the
+official baseline.
 
 ## What changed
 
@@ -57,7 +57,7 @@ MATRIX_REPEAT=1 ./qa_suite.sh matrix`
   this small smoke (not a load measurement).
 - `bash -n qa_suite.sh` passes; the existing basic/authorization checks pass.
 
-## 5 s vs 15 s connect-timeout investigation (in progress)
+## 5 s vs 15 s connect-timeout investigation — results (2026-12-19)
 
 Prior evidence: standard-cap runs used the harness client
 `connect_timeout_ms=5000`; a 16-run par=16 failure cluster was rc97
@@ -65,29 +65,35 @@ Prior evidence: standard-cap runs used the harness client
 client's 5 s connect timeout. A high-cap diagnostic with 15 s classified those
 as timeout artifacts, but extending the timeout is not by itself a root fix.
 
-New records allow separating:
+Focused runs (10 MiB, par16, both fronts unless noted; fresh processes):
 
-1. `rc97`/`rc28` at ~5.004 s with 0 B and `time_connect == 0` or tiny →
-   the client tunnel/front connect phase was still waiting at the 5 s limit;
-2. `rc=0` with a large `time_total` but early `time_connect` and late
-   `time_starttransfer` → the connection established but the first response
-   / transfer was delayed (data path or scheduling);
-3. `RECV_FULL` present but no `RESP_DONE` → the upload reached the echo server
-   and the response phase stalled;
-4. no `RECV_FULL` and 0 B → the upload/connect phase stalled before the echo
-   saw the full request.
+- 6 reps, 5000, old server: 190 PASS / 2 MISSING_RESULT. The two missing were
+  the outer `timeout 1100` killing in-flight cells (harness artifact), not
+  rc97/timeouts. All 190 had early `time_connect` (~0.0004 s) and early
+  `time_start` (~0.05–0.1 s) with long totals (~33–48 s); no 5.004 s rc97.
+- 2 reps, 5000, stats server: 63 PASS / 1 MISSING_RESULT (http 10 MiB par16
+  i=11 rep1, no TSV/curl error). Final inject counters: attempts 595,051,
+  success 580,739, Full 14,312, Closed 0, malformed_drop 0,
+  stack_sink_error 0, queue_high_water 64. The Full drops are pre-stack IPv4
+  enqueue drops; all 63 completed cells passed SHA256/size and echo staged-event
+  checks; the missing cell has no result to attribute. P3 S1 doc records this.
+- 2 reps, 15000, same matrix: 64 PASS / 0 fail. The 5000 run's one missing
+  cell (http i=11 rep1) is not reproduced as a 5 s rc97; the http-only
+  10 MiB par16 rerun was 16/16 at both 5000 and 15000.
 
-Planned focused run: 10 MiB par=16, both fronts, 3 reps, first with
-`CONNECT_TIMEOUT_MS=5000`, then 15000, comparing per-cell rc, timings, and
-echo events; repeat in a fresh process to separate warm-up from cumulative
-load. The standard 5 s official result remains the acceptance baseline; the
-15 s run is diagnostic classification only. If the 5 s failures are client
-connect-setup under par16 load, that is a separate product/load constraint
-(not a data-path PASS claim). If 15 s successes show late
-`time_starttransfer` with full RECV_FULL, the delay is in the response/data
-phase and needs its own attribution. No result from this investigation will be
-recorded as a clean PASS unless it uses the standard caps and passes integrity/
-observation checks.
+Interpretation: the 5 s client connect timeout did not bind in the focused
+screens; the earlier 16/846 rc97 cluster was not reproduced. The single
+5000 missing-result is a harness/transient artifact (no TSV/curl error) and
+the same wave passed at 15000 and in the http-only 5000 rerun. The 15 s run
+is diagnostic only; the standard 5 s remains the official baseline. There is
+no evidence that raising the timeout fixed a deterministic product stall, and
+no result is recorded as a clean PASS outside the standard caps/integrity
+checks. The missing-result class is distinct from rc97/rc28 timeouts.
+
+Remaining: per-cell inject correlation (P3 S1 gap) and the full 846-run
+cumulative conditions that produced the original rc97 cluster were not
+re-executed; if needed, rerun the full matrix with standard caps and the new
+per-cell records rather than extending timeouts.
 
 ## Reproduce
 
