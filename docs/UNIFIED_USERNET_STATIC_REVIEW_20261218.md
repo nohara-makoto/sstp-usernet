@@ -337,6 +337,18 @@
   成功を使わないチェックリスト、④unitとe2e/実機を分けたPASS表記。
   製品コード変更なし（テスト/CI）。
 
+### R-TEST-1 ignored inventory（2026-12-18, grep count=7）
+
+- `tests/phase7_measure.rs:213,260,313,384` — manual Phase 7a-3c measurement (4).
+- `tests/vxlan_integration.rs:302` — long: waits past the 60s UDP flow TTL (1).
+- `src/vxlan.rs:1608,1668` — perf bench, run explicitly with `--ignored` (2).
+No authentication/ACL/Crypto Binding/resource-reclamation test is ignored.
+CI/tooling for an ignored-count report and a check that security/resource
+tests are not ignored is NOT RUN (not claimed as PASS). `#[ignore]` here is
+manual/bench/long-running only; the default suite remains green for these
+categories. The R-RES-2 helper fail-closed fix and the new aggregate/DNS e2e
+tests are not ignored.
+
 ### R-U2-1 U2未完成/依存 — 指摘（ステータス/統合）
 
 - U2はinterface/unit段階: `InternalResolver` hook（Some/None/Err）3/3、
