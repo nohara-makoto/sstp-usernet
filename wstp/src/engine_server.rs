@@ -71,6 +71,14 @@ impl WstpHandler {
 
     /// Cap simultaneous Engine.IO sessions (applied at on_connect, the
     /// earliest server-side point). Excess sessions are closed at once.
+    ///
+    /// Bound resource notes (W4): the inbound adapter queue is bounded by
+    /// `queue_capacity`; `on_binary` uses `try_send` and closes the socket with
+    /// `DisconnectReason::TransportError` on Full/closed rather than dropping
+    /// bytes or growing without bound. The outbound pump retries a full
+    /// engineioxide internal queue while the socket is open (2 ms cadence,
+    /// bounded by socket lifetime) and exits promptly on close, so memory is
+    /// bounded and cleanup does not linger on dead transports.
     pub fn with_max_sessions(mut self, max_sessions: usize) -> Self {
         self.max_sessions = max_sessions.max(1);
         self
