@@ -361,7 +361,7 @@ connect_timeout_ms = 10000
         return Err("profile accepted a plaintext password field".into());
     }
 
-    let mut s = Session::new();
+    let s = Session::new();
     if ensure_proxy_ready(&s).is_ok() {
         return Err("proxy accepted a non-Ready session".into());
     }

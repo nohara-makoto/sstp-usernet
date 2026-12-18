@@ -23,4 +23,8 @@ sstp-usernet = { path = "..", default-features = false }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 
+[dev-dependencies]
+# Test-only async cancellation/guard test; not a runtime dependency.
+tokio = { version = "1", features = ["rt", "macros", "time", "sync"] }
+
 [workspace]

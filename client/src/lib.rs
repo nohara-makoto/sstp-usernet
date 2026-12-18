@@ -27,4 +27,4 @@ pub mod session;
 
 pub use config::{load_profile, Profile};
 pub use proxy::{ensure_proxy_ready, ProxyError, ProxyFront};
-pub use session::{Phase, Session};
+pub use session::{CloseOnDrop, Phase, Session};

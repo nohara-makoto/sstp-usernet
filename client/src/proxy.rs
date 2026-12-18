@@ -50,7 +50,7 @@ mod tests {
     use crate::session::Session;
 
     fn ready() -> Session {
-        let mut s = Session::new();
+        let s = Session::new();
         s.lcp_opened().unwrap();
         s.authentication_started().unwrap();
         s.authentication_succeeded().unwrap();
@@ -92,7 +92,7 @@ mod tests {
 
     #[test]
     fn closed_is_not_ready() {
-        let mut s = ready();
+        let s = ready();
         s.close().unwrap();
         s.finish_close().unwrap();
         assert_eq!(ensure_proxy_ready(&s), Err(ProxyError::NotReady));
