@@ -1,0 +1,88 @@
+# U-CLIENT C1.3 Report — Active TCP relay over one SSTP session (2026-12-18)
+
+Status: C1.3 implementation and in-process verification are complete (5
+integration tests, large/parallel 10/10 repeats, 36 total tests green). The
+independent-process large/parallel matrix has reproduced defects (reset/early
+close, intermittent stalls, large-body truncation) and is **not** a full PASS.
+This is a research PoC, not a production VPN.
+
+## 1. Scope and design
+
+- The client is the TCP **client** for application flows: a smoltcp 0.14 active
+  endpoint opens connections toward the destination and emits IPv4 packets
+  through the same authenticated WireSession/TLS stream used by the handshake.
+  The server terminates the TCP endpoint (netstack-smoltcp user-mode NAT) and
+  relays to the real destination. This is not a TUN/TAP, kernel-forwarding,
+  or custom TCP stack; smoltcp provides TCP state/retransmission/windows.
+- netstack-smoltcp 0.2.5 exposes only a passive listener, which cannot act as
+  the active client side without endpoint role conflicts, so the client uses
+  smoltcp directly. The server stays on upstream netstack-smoltcp 0.2.5
+  (unmodified). No fork/unsafe/custom stack.
+- One `TcpStack` per WireSession/data path. Flow IDs/epochs, per-flow 64 KiB
+  rx/tx buffers, bounded app queues (8×8 KiB), backpressure, half-close FIN,
+  connect/idle timeouts, max_flows, stale-flow recovery, and teardown on
+  session close. Only the authenticated Ready data path creates flows; the
+  front authorizes the target first. C1.3 is active connect; U3 remains the
+  passive accept path and is not changed.
+- Wire session ownership: shared handle/generation, `CloseOnDrop`/async abort
+  recovery, `is_usable`, `connect_flow` error mapping; stale flows cannot
+  deliver into a new generation.
+
+## 2. Change set (C1.3)
+
+| Path | Change |
+|---|---|
+| `client/src/tcp_stack.rs` | smoltcp active TCP runtime: connect requests, per-flow sockets/buffers, port/flow IDs, epochs, half-close, idle/connect timeouts, max_flows, stale removal, bounded runner/notify, shutdown/abort. |
+| `client/src/tcp_buffer.rs` | Bounded queues with backpressure/wakers, `IpDevice` (bounded rx/tx, MTU), FlowShared flags, FlowRead/FlowWrite/Flow device tokens. |
+| `client/src/datapath.rs` | TLS read/write pumps, SSTP/PPP IPv4 and Echo/Disconnect, reaper, close/abort, flow/stack ownership. |
+| `client/src/wire.rs` | DataPath connection, `WireSession::connect_flow`/`is_usable`, `close(&self)`, generation/teardown wiring. |
+| `client/tests/tcp_relay.rs` | 5 integration tests: basic/2 flows, half-close→EOF, 1 MiB + 8×256 KiB parallel, close/abort→reclaim→reconnect, max_flows=2 third rejection. |
+| `client/src/cli.rs`, `client/src/bin/sstp-client.rs` | `run --profile` with the C1.4 fronts (C1.3 data path is the underlying transport); liveness watchdog. |
+| `client/qa_suite.sh` | Independent-process basic/matrix/disconnect QA (see C1.4 report/matrix). |
+
+## 3. Verification
+
+- `cargo test --locked` (client): 36 passed / 0 failed — 23 lib, 2
+  `proxy_fronts`, 5 `tcp_relay` (C1.3), 6 `wire_handshake` (C1.2 regression).
+- `tcp_relay::tcp_large_single_and_parallel` (1 MiB + 8×256 KiB parallel):
+  10/10 passes when repeated in-process.
+- `tcp_relay::tcp_flow_limit_enforced`, `tcp_half_close_then_eof`,
+  `tcp_close_aborts_flows_and_reconnect`: PASS.
+- fmt clean; clippy `-D warnings` clean; musl release/static-pie build and
+  self-test passed for the C1.3 tree (re-capture after the C1.4 CLI additions;
+  see C1.4 report §6).
+- Independent-process basic E2E: PASS (64 KiB SOCKS5/HTTP, authz, UDP
+  refusal, disconnect teardown). The large/parallel independent matrix has
+  reproduced failures (see §4) and is not a PASS.
+
+## 4. Independent E2E caveat (open defects)
+
+The independent server-process/front matrix shows, in one sample and isolated
+repeats:
+
+- 256 KiB par≥4: partial successes/stalls/RST (e.g. par 8 4/8, par 16 6/16 in
+  one sample).
+- 1 MiB par=1: intermittent RST/empty (1/3 pass isolated); 1 MiB par≥4 flaky.
+- 10 MiB par=1: 0/2 pass isolated; a run reproduced a Python echo
+  `BrokenPipeError` after the client side reset/closed around ~3.25 MiB.
+- Server SSTP counters matched only the flows that reached the client while
+  gateway relays had exchanged echo responses, indicating a separate
+  server-process/netstack egress and/or client front/flow issue under large
+  parallel load. The in-process C1.3 large test is stable 10/10, so the defect
+  is not proven to be the client stack alone.
+
+These are recorded as FAIL/BLOCKED. Next: minimize with the debug harness,
+capture socket/flow counters/gdb on both processes, determine netstack-smoltcp
+egress vs client Flow/front backpressure, fix or compare an unmodified smoltcp
+backend per the design rules (no silent TUN/FFI switch), then re-run the full
+matrix and add dedicated timeout/leak soak tests. Do not claim PASS until a
+clean full matrix (or a documented, justified reduced scope) is obtained.
+
+## 5. Not claimed
+
+- No production deployment, external networks, real credentials, Windows
+  interop, or 24 h soak. Windows native build/interop is NOT RUN (no MSVC
+  toolchain/Windows hardware; the MSVC `cargo check` attempt failed in
+  aws-lc-sys C compilation with the host `cc`, an environment limitation).
+- No claim that the independent large/parallel matrix is PASS; in-process
+  passes are not substituted for independent-process evidence.

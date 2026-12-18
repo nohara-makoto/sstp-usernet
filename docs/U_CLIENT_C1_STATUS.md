@@ -1,14 +1,16 @@
-# U-CLIENT C1 Status — Increment 1 (self-test scaffold)
+# U-CLIENT C1 Status — C1.3/C1.4 implementation (2026-12-18)
 
-Status: C1 increment 1 implemented and verified on `feature/unified-client`,
-commit `10202fa` (increment 1), `e6ab409` (session ownership
-refactor), and `6326168` (C1.2 wire client). Worktree
-`/home/makoto/sstp-client`. Date: 2026-12-18.
-
-This is a scaffold/self-test increment, **not** a connected client. C1 acceptance
-(`U_CLIENT_DEV_PLAN.md` §6) is **not** met yet: there is no wire SSTP/PPP session,
-no Crypto Binding on the wire, no user-mode TCP relay, no SOCKS5/HTTP CONNECT,
-no Windows build evidence, and no flow/teardown/resource e2e. See §3.
+Status: C1.3 (active TCP relay) and C1.4 (loopback SOCKS5/HTTP CONNECT fronts)
+are implemented and pass all in-process unit/integration tests (36 total) and
+the independent-process basic E2E (64 KiB both proxies, authorization, UDP
+refusal, disconnect teardown). The independent large/parallel data matrix has
+reproduced open defects (RST/early close, intermittent stalls, large-body
+truncation) and is recorded as FAIL/BLOCKED, not PASS. Windows native
+build/interop is NOT RUN (no MSVC toolchain/Windows hardware). C1 acceptance
+is therefore **not** met until the large/parallel E2E defects are fixed and a
+clean full matrix is obtained. Base: increment 1 `10202fa`, ownership
+`e6ab409`, C1.2 `6326168`, C1.3 `a696d46`; worktree
+`/home/makoto/sstp-client`, branch `feature/unified-client`. Date: 2026-12-18.
 
 ## 1. What is implemented
 
@@ -17,11 +19,17 @@ unaffected), library `sstp_client` + binary `sstp-client`:
 
 | File | Purpose |
 |---|---|
-| `client/src/config.rs` | Profile TOML validation. `deny_unknown_fields`; no `password`/NT-hash field. Loopback-only SOCKS5/HTTP listeners on distinct ports; username/credential_ref/bounds validated. |
+| `client/src/config.rs` | Profile TOML validation. `deny_unknown_fields`; no `password`/NT-hash field. Loopback-only SOCKS5/HTTP listeners on distinct ports; username/credential_ref/bounds validated. C1.4 profile adds server_name/ca_file/vpn_subnet/gateway_ip/mtu/idle_timeout_ms/allow_cidrs (mtu defaults to 1400 when omitted). |
 | `client/src/session.rs` | Ordered phase state machine (Init → Lcp → Authenticating → CryptoBinding → Ipcp → Ready → Closing → Closed). `allow_ip()` is true only in Ready; duplicates/out-of-order/post-close events error; no public Ready constructor shortcut. |
-| `client/src/proxy.rs` | Shared readiness gate: `NotReady` before Ready, and `UnsupportedIncrement` after Ready because the relay is not implemented. No fake success. |
+| `client/src/proxy.rs` | C1.4 front: concurrent SOCKS5 CONNECT + HTTP CONNECT on one shared `Arc<WireSession>`, explicit CIDR authorization before any flow, error replies, UDP ASSOCIATE/BIND and IPv6 refusal (never success), `copy_bidirectional`, shutdown abort/reap. (Increment 1's readiness-only `UnsupportedIncrement` scaffold was replaced by this front; the C1.2 self-test Ready expectation was updated accordingly.) |
+| `client/src/tcp_stack.rs`, `tcp_buffer.rs` | C1.3 active smoltcp TCP runtime/flows/epochs/limits/backpressure/half-close/timeouts/cleanup, and the bounded device/queues. |
+| `client/src/datapath.rs`, `wire.rs` | TLS/SSH pumps and reaper; DataPath connection, `connect_flow`, `is_usable`, `&self` close/teardown; generation/stale-flow isolation. |
+| `client/src/policy.rs` | C1.4 `AllowList` (IPv4 CIDR, empty deny, DOMAINNAME → OS resolver → allowed IPv4 only). |
+| `client/src/cli.rs`, `client/src/bin/sstp-client.rs` | C1.4 `run --profile`: CA PEM/DER load, credential tty/file, WireConfig setup, both listeners concurrent, READY, SIGINT/SIGTERM, session-loss watchdog, bounded shutdown. |
+| `client/tests/proxy_fronts.rs` | C1.4 integration: shared session, concurrent fronts, allow/deny, UDP/BIND refusal, proxy 407, HTTP bad requests, teardown. |
+| `client/qa_suite.sh` | Independent-process basic E2E + size×parallelism matrix + disconnect teardown, RSS/FD sampling, per-cell records, nonzero exit on failure. |
 | `client/src/self_test.rs` | RFC 2759 / MS-SSTP vector checks, SSTP/PPP framing round-trips, malformed/oversized/duplicate rejection, config/gate checks. Prints PASS/FAIL only; no credentials/hashes. |
-| `client/src/bin/sstp-client.rs` | Minimal CLI: `self-test`, `--version`, `--help`. Explicitly states this increment does not connect or relay. |
+| `client/src/bin/sstp-client.rs` | CLI: `self-test`, `run --profile`, `--version`, `--help`. States the PoC scope. |
 
 The crate uses the server library's already-tested protocol/crypto primitives
 via a temporary path dependency (`sstp-usernet`, `default-features = false`).
@@ -84,8 +92,9 @@ dependency, per `docs/client-commonization-policy.md`.
 | Increment | Work | Exit evidence |
 |---|---|---|
 | C1.2 | **Done (`6326168`):** wire TLS/SSTP/PPP client + MS-CHAPv2/server authenticator verification + Crypto Binding on the actual TLS leaf + IPCP, with negative cases and cleanup | 6 integration tests pass (Ready/IP, close/reconnect, wrong password, bad CA/name, tampered CB Mac/Nonce/CertHash, abrupt drop); no data path before Ready |
-| C1.3 | Shared-session user-mode TCP relay with flow IDs/epochs, bounded table, backpressure/half-close/timeouts; stale-flow isolation | Bidirectional TCP, reconnect, no stale data, FD/IP checks |
-| C1.4 | Loopback SOCKS5 CONNECT and HTTP CONNECT fronts (distinct fixed ports), max flows/deadlines/errors | Protocol conformance, denial/limits, no OS changes |
+| C1.3 | **Implemented (`a696d46` + datapath/wire wiring):** shared-session active TCP relay, flow IDs/epochs, bounded table/backpressure/half-close/timeouts, stale-flow isolation | 5 `tcp_relay` integration tests pass; 1 MiB + 8×256 KiB in-process 10/10 repeats; close/reclaim/reconnect and flow-limit pass. Independent large/parallel E2E has open defects (RST/stalls/truncation) — not a full PASS |
+| C1.4 | **Implemented:** loopback SOCKS5 CONNECT + HTTP CONNECT fronts on one shared session, authz, errors, UDP/BIND/IPv6 refusal, CLI/run, watchdog | 2 `proxy_fronts` tests pass; independent basic E2E PASS (64 KiB both, denied 0x02, UDP 0x07, disconnect). Independent large/parallel matrix FAIL/BLOCKED (see §4) |
+| C1.5 | Teardown/reload/load: resource/FD/log checks, retry/cooldown per U3 evidence, no fixed sleeps as product fix | Teardown/reconnect e2e, resource bounds, clean full matrix after E2E fixes |
 | C1.5 | Teardown/reload/load: resource/FD/log checks, retry/cooldown per U3 evidence, no fixed sleeps as product fix | Teardown/reconnect e2e, resource bounds |
 | C1.6 | Build/CI: Linux musl static (done for increment 1), Windows native, dependency/SBOM/deny guards | CI matrix, SBOM, static-link checks |
 
@@ -100,13 +109,20 @@ Commands run from `/home/makoto/sstp-client/client` (unless noted):
 |---|---|---|
 | Unit tests | `cargo test --lib` | 21 passed, 0 failed (lib 21, bin/doc 0); includes 5 ownership tests |
 | Wire integration | `cargo test --test wire_handshake` | 6 passed, 0 failed (~0.8s): Ready/IP/close/reconnect, wrong password, wrong ServerName, bad CA, tampered CB Mac/Nonce/CertHash (each with recovery), abrupt drop/reconnect |
-| Total | `cargo test` | 27 passed / 0 failed (21 unit + 6 integration) |
-| Lint | `cargo clippy --locked --all-targets -- -D warnings` | clean |
-| Format | `cargo fmt --all -- --check` | clean |
-| Release/musl build | `cargo build --release --locked --target x86_64-unknown-linux-musl` | success (~1m19s) |
-| Static link | `file`, `ldd`, `readelf -lW \| grep INTERP` | ELF static-pie, `statically linked`, 0 INTERP |
-| Binary self-test | `target/.../musl/release/sstp-client self-test` | `PASS: C1 increment 1 self-test` |
-| Server workspace | root `cargo metadata --no-deps` | OK (client does not enter server workspace) |
+| Total (increment 1/C1.2) | `cargo test` | 27 passed / 0 failed (21 unit + 6 integration) at that point |
+| C1.3/C1.4 tests | `cargo test --locked` (client) | 36 passed / 0 failed — 23 lib, 2 `proxy_fronts`, 5 `tcp_relay`, 6 `wire_handshake` |
+| C1.3 large/parallel (in-process) | `cargo test --test tcp_relay tcp_large_single_and_parallel` ×10 | 10/10 pass |
+| C1.4 fronts (in-process) | `cargo test --test proxy_fronts` | 2 passed / 0 failed |
+| Independent basic E2E | `MODE=basic BUILD=1 ./qa_suite.sh basic` | PASS: 64 KiB SOCKS5/HTTP, denied 0x02, UDP 0x07, server-disconnect teardown |
+| Independent matrix | `MODE=all MATRIX_OUT=... ./qa_suite.sh all` | 1 KiB/64 KiB all parallelisms PASS; 256 KiB par≥4, 1 MiB/10 MiB cells FAIL/BLOCKED (RST/stalls/truncation); one sample recorded in `U_CLIENT_C1_TEST_MATRIX.md` §2 |
+| In-process large C1.3 ×10 | `tcp_large_single_and_parallel` loop | 10/10 PASS (contrast: independent large/parallel open defects) |
+| C1.3 large/parallel (in-process) | `cargo test --test tcp_relay tcp_large_single_and_parallel` ×10 | 10/10 pass |
+| Lint/Format (C1.4 changes included) | `cargo clippy --locked --all-targets -- -D warnings`; `cargo fmt --all -- --check` | clean |
+| Release/musl build (client + server) | `cargo build --release --locked --target x86_64-unknown-linux-musl --bin sstp-client --bin qa_setup` (client workspace) and `--bin sstp-usernet` (root) | client success (static-pie, not stripped); server success (static-pie, stripped) |
+| Static link/self-test (client + server) | `file`, `readelf -lW \| grep INTERP`, `ldd`, musl `self-test`, `--version` | client static-pie/no PT_INTERP/statically linked/self-test PASS; server static-pie/no PT_INTERP/statically linked/`--version` OK |
+| Root workspace test | root `cargo test --locked` | client 36/36 + fmt/clippy clean; root test run was in flight when this status was written (re-capture before sign-off) |
+| Windows native build/interop | `cargo check --target x86_64-pc-windows-msvc` / Windows client | NOT RUN/BLOCKED: no MSVC toolchain; aws-lc-sys C build used host `cc` and failed (pthread types). No Windows hardware. |
+| Root workspace test/release/build | root `cargo test`/`cargo build --release --target x86_64-unknown-linux-musl` | Re-capture in the final QA step (a root test run was in progress when this status was written); client 36/36 and fmt/clippy are clean. |
 
 The debug test binary and the release musl binary both pass the self-test.
 `client/target/` is git-ignored.
@@ -114,7 +130,11 @@ The debug test binary and the release musl binary both pass the self-test.
 ## 5. Constraints / compliance
 
 - Crate has `#![forbid(unsafe_code)]`; no `unsafe`, FFI, TUN, raw sockets, or
-  external commands in this increment.
+  external commands in C1.3/C1.4. The client's active TCP uses smoltcp 0.14
+  safe APIs; the server keeps upstream netstack-smoltcp 0.2.5 unmodified.
+  C1.4 adds `rpassword`, `rustls-pemfile`, and tokio signal/macros/rt
+  dependencies; `file:` credentials are QA/autonomy only (production needs a
+  credential store/TTY), and no password/NT hash is stored in profiles.
 - No external/customer/production use. C1.2 tests start a local in-process
   server on loopback and connect the wire client to it; there are no OS
   route/DNS/NIC/firewall/system-proxy changes or service registrations.
@@ -142,15 +162,30 @@ The debug test binary and the release musl binary both pass the self-test.
 - U3 netstack 0.2.5 lifecycle findings (same-4-tuple TIME-WAIT/failed-SYN
   cooldown, shutdown coupling, internal socket/task visibility) are not yet
   exercised by the client; C1.3/C1.5 must test the client's active path.
-- Windows native build/CI not attempted for this increment.
+- Windows native build/CI not attempted for this increment; the MSVC
+  `cargo check` attempt failed in aws-lc-sys C compilation with the host `cc`
+  (no MSVC toolchain), which is an environment limitation.
+- Independent large/parallel E2E defects (RST/early close, intermittent stalls,
+  large-body truncation) are open. In-process C1.3 large/parallel is stable
+  10/10, so the separate server-process/netstack egress and/or client front/flow
+  path needs minimization; the matrix is flaky and one sample is not a stable
+  PASS claim.
+- Root workspace test/release capture and a final musl static re-check for the
+  C1.4 CLI additions were pending when this status was written; the client
+  36/36, fmt, and clippy are clean.
 - Single-profile/single-process/single-session assumption holds for C1; C3
   changes the isolation model.
 
 ## 7. Next action
 
-C1.2 is implemented (`6326168`): the wire client and 6 in-process
-integration/negative/cleanup tests pass (27 total). Proceed to C1.3
-(shared-session user-mode TCP relay/flow isolation), then C1.4 fronts and
-C1.5 teardown/load. C1 acceptance remains open until the §3 exit evidence is
-produced and reviewed; product adoption/release still requires separate owner
-approval.
+C1.3 (`a696d46`) and C1.4 (front/CLI/QA) are implemented, with 36/36 in-process
+tests passing and the independent basic E2E passing. The blocking item for C1
+acceptance is the independent large/parallel E2E: minimize and diagnose the
+RST/early-close, intermittent stalls, and large-body truncation (server-process
+netstack egress vs client Flow/front backpressure), fix or compare an unmodified
+smoltcp backend per the design rules, then re-run the full matrix and add
+dedicated timeout/leak soak tests. Windows native build/interop needs an MSVC
+toolchain/CI (currently NOT RUN). After those, re-capture the root workspace
+test/release/musl static evidence and update this status; C1 acceptance remains
+open until a clean full matrix and the remaining exit evidence are reviewed.
+Product adoption/release still requires separate owner approval.

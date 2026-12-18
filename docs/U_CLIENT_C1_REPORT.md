@@ -119,9 +119,48 @@ server IP)/orderly close/reconnect; wrong password rejected then correct
 connect recovers; wrong ServerName fails TLS; bad CA fails; tampered CB
 (Mac/Nonce/CertHash) each rejected then correct CB recovers; abrupt drop
 reclaims and reconnects. The password is `Zeroizing` in-memory for the PoC;
-the CB corruption hook is test-only (default `None`). Remaining: TCP relay,
-flow table, SOCKS5/HTTP CONNECT fronts, Windows build/CI, production credential
-retrieval, and third-party interop (C1.3–C1.6/C2).
+the CB corruption hook is test-only (default `None`). C1.3 (active TCP relay)
+and C1.4 (loopback SOCKS5/HTTP CONNECT fronts on one shared session) are
+implemented; see §3.4 and the dedicated C1.3/C1.4 reports/matrix. Remaining
+work is the independent large/parallel E2E defect fix, C1.5 teardown/load,
+Windows build/CI, production credential retrieval, and third-party interop.
+
+## 3.4 C1.3/C1.4 addendum (2026-12-18)
+
+C1.3 (`client/src/tcp_stack.rs`, `tcp_buffer.rs`, `datapath.rs`, `wire.rs`
+`connect_flow`/`is_usable`/`&self` close) implements an active smoltcp 0.14 TCP
+client per session with flow IDs/epochs, 64 KiB per-flow buffers, bounded app
+queues/backpressure, half-close FIN, connect/idle timeouts, max_flows, stale
+recovery, and teardown on close. The server keeps unmodified netstack-smoltcp
+0.2.5; the client uses smoltcp directly because netstack exposes only a
+passive listener. No fork/unsafe/custom stack.
+
+C1.4 adds `policy.rs` (explicit IPv4 CIDR allow; empty deny; DOMAINNAME via OS
+resolver to allowed IPv4 only), a rewritten `proxy.rs` with concurrent SOCKS5
+CONNECT and HTTP CONNECT on one shared `Arc<WireSession>` (authz before any
+flow, error replies, UDP ASSOCIATE/BIND and IPv6 refused, `copy_bidirectional`,
+shutdown abort/reap), `cli.rs` `run --profile` (CA PEM/DER, `tty`/`file`
+credentials, both listeners, READY, SIGINT/SIGTERM, session-loss watchdog), CLI
+wiring, and `tests/proxy_fronts.rs` (2 integration tests). `qa_suite.sh` runs
+independent echo/server/client processes with basic checks, a size×parallelism
+matrix (per-cell records, nonzero exit), RSS/FD sampling, and disconnect
+teardown.
+
+Verification: 36/36 in-process tests pass (23 lib, 2 proxy_fronts, 5
+tcp_relay, 6 wire_handshake); fmt/clippy `-D warnings` clean; the in-process
+C1.3 large test (1 MiB + 8×256 KiB) passes 10/10 repeats; the independent
+basic E2E passes (64 KiB both proxies, denied 0x02, UDP 0x07, disconnect
+teardown). The independent large/parallel matrix has open defects: one sample
+showed 1 KiB/64 KiB all cells PASS but 256 KiB par≥4, 1 MiB, and 10 MiB cells
+FAIL/BLOCKED (curl 28/56/52, partial/mismatched bodies); isolated 1 MiB par=1
+was 1/3 pass and 10 MiB par=1 0/2, with a reproduced echo `BrokenPipeError`
+after ~3.25 MiB and server SSTP counters matching only flows that reached the
+client. These are FAIL/BLOCKED, not hidden/retried into PASS. Windows native
+build/interop is NOT RUN (no MSVC toolchain; the MSVC check failed in
+aws-lc-sys C compilation with the host cc). Full matrix/next steps and the
+C1-T01〜T24 rows are in `U_CLIENT_C1_TEST_MATRIX.md`; implementation/verification
+details are in `U_CLIENT_C1_3_REPORT.md` and `U_CLIENT_C1_4_REPORT.md`, and the
+Linux quickstart is `U_CLIENT_LINUX_QUICKSTART.md`.
 
 ## 4. Self-test coverage and observed results
 
@@ -149,9 +188,13 @@ All checks ran in both debug tests and the release musl binary (self-test).
 
 - C1.2 now exercises TLS/SSTP/PPP/MS-CHAPv2/Crypto Binding/IPCP over a real
   (loopback, in-process server) socket, including certificate validation and
-  the server authenticator response. Remaining gaps: TCP/UDP relay, flow
-  table, SOCKS5/HTTP CONNECT fronts, Windows build/CI, production credential
-  retrieval, and third-party interop.
+  the server authenticator response. C1.3 (active TCP relay) and C1.4
+  (SOCKS5/HTTP CONNECT fronts on one shared session) are implemented with 36/36
+  in-process tests passing and the independent basic E2E passing. Remaining
+  gaps: the independent large/parallel E2E defects (RST/early close, stalls,
+  large-body truncation; matrix FAIL/BLOCKED), C1.5 teardown/load, Windows
+  build/CI (NOT RUN; no MSVC toolchain), production credential retrieval, and
+  third-party interop.
 - No Windows build/CI, no third-party SSTP interop, no Windows client test.
 - The self-test uses public test vectors; it does not validate any real
   credential and must not be treated as one.
@@ -174,15 +217,24 @@ All checks ran in both debug tests and the release musl binary (self-test).
 
 1. C1.2 is implemented (`6326168`): wire TLS/SSTP/PPP client + MS-CHAPv2 +
    server authenticator verification + Crypto Binding (actual leaf) + IPCP,
-   with negative cases (wrong password/CA/name, tampered CB Mac/Nonce/CertHash)
-   and cleanup; 27 tests pass. No data path before Ready.
-2. C1.3: shared-session user-mode TCP relay with epochs/flow IDs, bounds,
-   backpressure/half-close, stale isolation; FD/IP/reconnect checks.
-3. C1.4: SOCKS5 CONNECT + HTTP CONNECT loopback fronts with limits/errors.
-4. C1.5: teardown/load/retry; incorporate U3 evidence without fixed sleeps.
-5. C1.6: CI/build matrix (musl static, Windows native), dependency/SBOM/deny
-   guards, docs/runbook.
-6. Extract the shared `common` crate and remove the temporary reverse dependency
+   with negative cases and cleanup; 27 tests passed at that point (now 36 with
+   C1.3/C1.4). No data path before Ready.
+2. C1.3 is implemented (`a696d46` + datapath/wire wiring): active smoltcp TCP
+   relay with epochs/flow IDs, bounds, backpressure/half-close, stale
+   isolation; 5 integration tests and 10/10 in-process large/parallel repeats.
+3. C1.4 is implemented: loopback SOCKS5/HTTP CONNECT fronts on one shared
+   session, authz/errors/UDP-BIND-IPv6 refusal, `run --profile`, watchdog;
+   2 integration tests and independent basic E2E pass.
+4. **Priority:** minimize/fix the independent large/parallel E2E defects
+   (RST/early close, stalls, large-body truncation) by determining
+   server-process netstack egress vs client Flow/front backpressure; then run
+   a clean full matrix and add dedicated timeout/leak soak tests. Do not claim
+   C1 acceptance until that matrix is clean (or a justified reduced scope is
+   approved).
+5. C1.5: teardown/load/retry; incorporate U3 evidence without fixed sleeps.
+6. C1.6: CI/build matrix (musl static re-capture for the C1.4 CLI, Windows
+   native with an MSVC toolchain), dependency/SBOM/deny guards, docs/runbook.
+7. Extract the shared `common` crate and remove the temporary reverse dependency
    before scaling (C1.3 or early C2).
 
 C1 acceptance stays OPEN until the §3 exit evidence in
