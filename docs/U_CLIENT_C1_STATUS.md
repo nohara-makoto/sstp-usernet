@@ -1,7 +1,8 @@
 # U-CLIENT C1 Status — Increment 1 (self-test scaffold)
 
 Status: C1 increment 1 implemented and verified on `feature/unified-client`,
-commit `10202fa`. Worktree `/home/makoto/sstp-client`. Date: 2026-12-18.
+commit `10202fa` (increment 1) and `e6ab409` (session ownership
+refactor). Worktree `/home/makoto/sstp-client`. Date: 2026-12-18.
 
 This is a scaffold/self-test increment, **not** a connected client. C1 acceptance
 (`U_CLIENT_DEV_PLAN.md` §6) is **not** met yet: there is no wire SSTP/PPP session,
@@ -40,6 +41,22 @@ dependency, per `docs/client-commonization-policy.md`.
 - Self-test vectors are public test values (`clientPass`), not production
   secrets. Output contains only PASS/FAIL and check names.
 
+### 2.1 Session ownership review (implemented, commit `e6ab409`)
+
+- `Session` is a shared handle (`Arc<Core>`) with a process-unique generation
+  and `Mutex<SessionState { phase, alive }>`. `Clone` shares the same
+  generation/state; it is not an independent Ready copy.
+- `close()` sets `alive=false` and `Closing` on the core, so every clone loses
+  `allow_ip` immediately; transitions on a closed session error.
+- `finish_close()`/`close_complete()` reach `Closed` idempotently.
+- `CloseOnDrop` closes on early return/drop/async abort, covering cancellation
+  cleanup. Transitions hold a short `std Mutex` and never cross `.await`.
+- Real I/O must keep one logical owner and use handles only for gate checks;
+  do not create independent Ready states or duplicate authorization.
+- Tests: clone invalidation, generation uniqueness, drop idempotence, and
+  async abort closing the shared session. 21 tests pass; fmt/clippy clean;
+  musl release build/self-test pass.
+
 ## 3. What is not implemented / next increments
 
 | Increment | Work | Exit evidence |
@@ -59,7 +76,7 @@ Commands run from `/home/makoto/sstp-client/client` (unless noted):
 
 | Check | Command | Result |
 |---|---|---|
-| Unit tests | `cargo test` | 16 passed, 0 failed (lib 16, bin/doc 0) |
+| Unit tests | `cargo test` | 21 passed, 0 failed (lib 21, bin/doc 0); includes 5 ownership tests |
 | Lint | `cargo clippy --locked --all-targets -- -D warnings` | clean |
 | Format | `cargo fmt --all -- --check` | clean |
 | Release/musl build | `cargo build --release --locked --target x86_64-unknown-linux-musl` | success (~1m19s) |

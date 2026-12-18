@@ -1,10 +1,12 @@
 # U-CLIENT C1 Report — Increment 1 (2026-12-18)
 
-Status: increment 1 implemented and verified; branch `feature/unified-client`,
-commit `10202fa`. Worktree `/home/makoto/sstp-client`.
+Status: increment 1 implemented and verified, plus the session ownership
+review; branch `feature/unified-client`, commits `10202fa` (increment 1) and
+`e6ab409` (ownership refactor). Worktree `/home/makoto/sstp-client`.
 
-This report covers only C1 increment 1 (self-test scaffold). It is **not** C1
-acceptance and makes no interop, Windows, relay, or production claim.
+This report covers C1 increment 1 (self-test scaffold) and the session
+ownership review. It is **not** C1 acceptance and makes no interop, Windows,
+relay, or production claim.
 
 ## 1. Scope
 
@@ -25,8 +27,10 @@ public RFC/MS-SSTP vectors without a network connection:
 | `client/Cargo.toml`, `client/Cargo.lock` | Standalone crate; own `[workspace]`; temporary path dependency on the server library with `default-features = false` (WSTP sidecar disabled); locked deps. |
 | `client/src/lib.rs` | Module exports; `#![forbid(unsafe_code)]`; documentation of scope and temporary coupling. |
 | `client/src/config.rs` | Profile schema/validation + unit tests (valid, plaintext rejection, non-loopback listeners, same ports, bad username/ref, bounds, non-IPv4/hostname). |
-| `client/src/session.rs` | Ordered phase state machine + IP gate + close/terminal semantics + unit tests (gate closed until Ready, duplicates/out-of-order, close from each phase/Ready, terminal). |
+| `client/src/session.rs` | Ordered phase state machine + IP gate + close/terminal semantics + unit tests (gate closed until Ready, duplicates/out-of-order, close from each phase/Ready, terminal). Ownership refactor: shared handle (`Arc<Core>`, unique generation, `alive`), `Clone` shares state instead of copying Ready, `CloseOnDrop` for drop/async cancellation. |
 | `client/src/proxy.rs` | Readiness gate + front types; `NotReady` before Ready, `UnsupportedIncrement` after Ready; unit tests. |
+| `client/src/proxy.rs`, `client/src/self_test.rs` | Removed now-unneeded `mut` bindings after the `&self` transition API. |
+| `client/Cargo.toml`, `client/Cargo.lock` (test-only) | Added `tokio` dev-dependency (`rt`/`macros`/`time`/`sync`) for the async cancellation test; no runtime dependency added. |
 | `client/src/self_test.rs` | Vector/framing/config/gate self-tests + two test entries. |
 | `client/src/bin/sstp-client.rs` | CLI (`self-test`, `--version`, `--help`), explicit self-test-only wording. |
 | `docs/U_CLIENT_C1_STATUS.md` | Status/non-claims/next increments. |
@@ -40,7 +44,7 @@ public RFC/MS-SSTP vectors without a network connection:
 |---|---|---|
 | Format | `cargo fmt --all -- --check` | clean |
 | Lint | `cargo clippy --locked --all-targets -- -D warnings` | clean |
-| Tests | `cargo test` | 16 passed / 0 failed (lib), 0 bin, 0 doc |
+| Tests | `cargo test` | 21 passed / 0 failed (lib), 0 bin, 0 doc |
 | Release musl build | `cargo build --release --locked --target x86_64-unknown-linux-musl` | success |
 | Static linkage | `file`, `ldd`, `readelf -lW \| grep INTERP` | static-pie ELF, `statically linked`, no PT_INTERP |
 | Runtime self-test (musl release) | `sstp-client self-test` | PASS |
@@ -64,6 +68,29 @@ product logic and not skipped tests:
 
 No assertions were weakened, no tests skipped, and no `#![allow]`/warnings
 suppression was added.
+
+### 3.2 Session ownership review and verification (commit `e6ab409`)
+
+Reviewed before real I/O, as requested. The old `#[derive(Clone)]` copied the
+`phase` value, which could duplicate a Ready authorization state. The new model:
+
+- `Session` is a shared handle to `Arc<Core>` with a process-unique generation
+  and a `Mutex<SessionState { phase, alive }>`. `Clone` shares the core and
+  generation; it is not an independent state copy.
+- `close()` sets `alive=false` and `Closing` on the core, so every clone loses
+  `allow_ip` immediately; transitions on a closed session error.
+- `finish_close()`/`close_complete()` reach `Closed`; teardown is idempotent.
+- `CloseOnDrop` calls `close_complete` on early return, panic-unwind/drop, or
+  async task abort, covering cancellation cleanup.
+- Transitions hold a short `std Mutex` and never cross `.await`; no IP/
+  credential/secret is stored. The real client must keep one logical owner and
+  use handles only for gate checks, not create independent Ready states.
+
+Verified by 5 new tests (21 total): clone observes invalidation, generations
+are unique per session, close-on-drop closes the shared handle, terminal close
+is idempotent, and aborting a parked task drops the guard and closes the
+shared session (observer sees `Closed`, `allow_ip == false`). fmt/clippy
+(`-D warnings`) clean; musl release build and self-test still pass.
 
 ## 4. Self-test coverage and observed results
 
