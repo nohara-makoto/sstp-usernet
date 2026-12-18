@@ -204,6 +204,36 @@
   bench のみで、認証/セキュリティのignoredは検出されず。無視試験の
   件数/理由をCI/レポートで可視化する。
 
+### R-RES-1/RES-2 対応（2026-12-18, commit 30729d2）
+
+- R-RES-2 対応済み（テストのみ、製品コード変更なし）:
+  - `open_fd_count_from`/`read_rss_kb_from` を純粋なパーサーにし、`open_fd_count`/
+    `read_rss_kb` は `Result` を返す。`/proc` の読取失敗、`VmRSS` 欠落/不正は
+    `0` ではなく `Err`/`None` になる（誤PASS防止）。
+  - ヘルパ単体試験: 欠落パス→Err、`VmRSS` 欠落/非数値→None/Err、正値→Some/OK。
+  - 120サイクル試験は baseline/after の読取成功と正値（>0）を assert し、
+    非Linuxでは `cfg(target_os="linux")` で明示スキップ（PASS扱いしない）。
+  - 実測: baseline_fd=12 → after_fd=11、RSS 20552→20664 KB、120サイクルで
+    リークなし、PASS。
+- R-RES-1 部分対応（テストのみ、製品コード変更なし）:
+  - `tests/global_resource_limits.rs` を追加。TCP/UDP とも
+    `max_clients=2 × per-client=2` の集約容量4を実測:
+    - 全NクライアントをMフローで満たした後、5本目のフローはOS接続/受信を
+      増やさない（accepts/active/サーバDatagram数が不変）。
+    - 確定RSTでスロットを解放した後、同じ集約内で再接続でき、active/accepts
+      が期待どおりに戻る（permit reuse）。
+    - サーバーは生存し、shutdownまで正常。
+  - 結果: TCP/UDP 2試験 PASS（2.41s）、fmt/clippy（-D warnings）clean。
+  - 残る制限: ICMP pending は依然クライアント単位で、独立したグローバル
+    cap/集約assert/警告は製品に無い。集約の最悪値は有限
+    （max_clients × max_icmp_pending_per_client、設定上限 1..=65535 と
+    1..=1024）だが大きくなり得る。ハードなグローバルcap/warn/assertや
+    運用maxの引き下げは製品変更/別承認とする。TCP/UDPの集約は本試験で
+    明示的に確認済み。
+- 未解決（R-TEST-1）: `#[ignore]` の件数/理由のCI可視化と、セキュリティ/
+  資源/回収のassertに default/0/タイムアウト成功を使わないチェックリストは
+  未実施（CI/テスト整備）。
+
 ### R-PLAT-1 Windows/Linux共通コード — 観察/PASS
 
 - `src/` に `cfg(target_os)`/unix/windows分岐は検出されず、std/tokioの
@@ -289,10 +319,10 @@
 
 | 優先 | 項目 | 種別 | 提案 | 製品コード変更 |
 |---|---|---|---|---|
-| 高 | R-RES-2 FD/RSSヘルパー | テスト誤PASS | Result化/fail-closed、Linux明示 | なし（テスト） |
+| 高 | R-RES-2 FD/RSSヘルパー | テスト誤PASS | 対応済み 30729d2: Result化/fail-closed、Linux明示、ヘルパunit test | なし（テスト） |
 | 高 | R-U2-1/U2-U3U4 | ステータス/統合 | unit/e2e分離、依存/順序、NOT RUN明記 | なし（文書/計画） |
 | 中 | R-LIC-1 | ライセンス/SBOM | r-efi選択/NOTICE、cargo-deny/cyclonedx、link確認 | なし（手続き） |
-| 中 | R-RES-1 | 資源上限 | グローバル上限/導出/assert/集約試験（必要なら設定） | 仕様変更は別承認 |
+| 中 | R-RES-1 | 資源上限 | TCP/UDP集約試験を追加（30729d2）; ICMPのグローバルcap/warn/assertは別承認 | 仕様変更は別承認 |
 | 中 | R-DNS-1 | 未実装/文書 | DNS方針明記、許可/拒否e2e、U2ラベル | 実装は別承認 |
 | 低 | R-ACL-1/3, R-GW-1, R-IPAM-1, R-STALE-1 | 記録/追加試験 | 等価性/デフォルト/Gateway e2e/e2e stale | なし（試験/文書） |
 | 低 | R-PLAT-1, R-FEAT-1, R-TUN-1 | CI/ガード | feature/TUN依存/release guard/--no-default | なし（CI） |
