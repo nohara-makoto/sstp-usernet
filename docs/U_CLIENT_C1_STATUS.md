@@ -120,7 +120,7 @@ Commands run from `/home/makoto/sstp-client/client` (unless noted):
 | Lint/Format (C1.4 changes included) | `cargo clippy --locked --all-targets -- -D warnings`; `cargo fmt --all -- --check` | clean |
 | Release/musl build (client + server) | `cargo build --release --locked --target x86_64-unknown-linux-musl --bin sstp-client --bin qa_setup` (client workspace) and `--bin sstp-usernet` (root) | client success (static-pie, not stripped); server success (static-pie, stripped) |
 | Static link/self-test (client + server) | `file`, `readelf -lW \| grep INTERP`, `ldd`, musl `self-test`, `--version` | client static-pie/no PT_INTERP/statically linked/self-test PASS; server static-pie/no PT_INTERP/statically linked/`--version` OK |
-| Root workspace test | root `cargo test --locked` | client 36/36 + fmt/clippy clean; root test run was in flight when this status was written (re-capture before sign-off) |
+| Root workspace test | root `cargo test --locked -p sstp-usernet --lib` | 204 passed / 0 failed / 2 ignored (11.92s). The full root integration run was not completed in this pass (an earlier background run produced no results and was stopped); the client 36/36, fmt, and clippy are clean. |
 | Windows native build/interop | `cargo check --target x86_64-pc-windows-msvc` / Windows client | NOT RUN/BLOCKED: no MSVC toolchain; aws-lc-sys C build used host `cc` and failed (pthread types). No Windows hardware. |
 | Root workspace test/release/build | root `cargo test`/`cargo build --release --target x86_64-unknown-linux-musl` | Re-capture in the final QA step (a root test run was in progress when this status was written); client 36/36 and fmt/clippy are clean. |
 

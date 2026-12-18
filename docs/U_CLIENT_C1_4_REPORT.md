@@ -138,6 +138,10 @@ so the table is a sample, not a stable PASS claim.
 
 ## 6. Final build/QA capture (2026-12-18)
 
+- Root server library tests: `cargo test --locked -p sstp-usernet --lib`
+  → 204 passed / 0 failed / 2 ignored (11.92s). The full root integration run
+  was not completed in this pass (an earlier background run produced no output
+  and was stopped); the client workspace 36/36, fmt, and clippy are clean.
 - Client musl release: `target/x86_64-unknown-linux-musl/release/sstp-client`
   — ELF 64-bit LSB pie, x86-64, **static-pie linked, not stripped**, no
   `PT_INTERP`, `ldd` = statically linked; `--version` reports the C1.2/C1.3/
