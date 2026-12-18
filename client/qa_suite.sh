@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 # C1 independent-process QA suite: real server binary + real client binary +
 # separate echo process, SOCKS5/HTTP CONNECT data, authorization, teardown,
-# and a data matrix (sizes x parallelism) with client/server RSS/FD samples.
+# and a data matrix (sizes x parallelism x front) with per-connection unique
+# payloads (size + SHA256) and client/server RSS/FD samples.
+#
+# The matrix deliberately poisons proxy/NO_PROXY environment variables and
+# passes --noproxy "" plus an explicit front. A harness/environment bypass
+# therefore fails instead of silently testing a direct path. Every response
+# is compared with the SHA256 of that connection's own payload and the echo
+# log must contain a per-connection token, so shared-seed or cross-connection
+# mixing cannot produce a false PASS.
 #
 # This is a QA harness, not a product runtime dependency. It uses only local
 # loopback/test credentials and a dedicated test CA; no OS network changes.
@@ -55,7 +63,7 @@ PY
 SRV="$(free_port)"; SOCKS="$(free_port)"; HTTP="$(free_port)"; ECHO="$(free_port)"
 
 # Separate echo process: HTTP server that returns the request body, logging
-# each request (server-side observation).
+# each request path (server-side observation, including a per-connection token).
 cat > "$TMP/echo.py" <<'PY'
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -148,6 +156,87 @@ if [[ "$READY" != "1" ]]; then
 fi
 echo "READY: client=$CLIENT_PID server=$SERVER_PID echo=$ECHO_PID socks=$SOCKS http=$HTTP target=10.100.0.1:$ECHO"
 
+# Run one request through an explicit front with hostile proxy environment.
+# $1=front $2=size $3=par $4=i $5=rep; writes a TSV cell and logs PASS/FAIL.
+# The payload and output are per-connection, and the echo path carries a
+# unique token so the echo log proves this exact request traversed the proxy.
+run_cell() {
+  local front=$1 size=$2 par=$3 i=$4 rep=$5
+  local tag="${front}.${size}.${par}.${i}.${rep}"
+  local payload="$TMP/payload.$tag.bin"
+  local out="$TMP/out.$tag.bin"
+  local err="$TMP/curl.$tag.err"
+  local res="$TMP/curl.$tag.res"
+  local tok="tok-${front}-${size}-${par}-${i}-${rep}-$$-${RANDOM}"
+  head -c "$size" /dev/urandom > "$payload"
+  local expected
+  expected=$(sha256sum "$payload" | awk '{print $1}')
+
+  local -a pargs
+  if [[ "$front" == "socks5" ]]; then
+    pargs=(--socks5 "127.0.0.1:$SOCKS")
+  else
+    pargs=(--proxy "http://127.0.0.1:$HTTP" --proxytunnel)
+  fi
+
+  # Deliberately bogus proxy env plus NO_PROXY for the target. The explicit
+  # front and --noproxy "" must win; any env bypass fails this cell with
+  # PROXY_ENV_LEAK instead of silently bypassing the VPN front.
+  local rc=0 http=0 time=0 dl=0
+  env http_proxy="http://127.0.0.1:1" https_proxy="http://127.0.0.1:1" \
+      all_proxy="http://127.0.0.1:1" HTTP_PROXY="http://127.0.0.1:1" \
+      HTTPS_PROXY="http://127.0.0.1:1" ALL_PROXY="http://127.0.0.1:1" \
+      NO_PROXY="10.100.0.0/24,10.100.0.1" no_proxy="10.100.0.0/24,10.100.0.1" \
+      curl "${pargs[@]}" --noproxy "" \
+        --max-time "${CURL_MAX_TIME:-60}" \
+        -X POST --data-binary @"$payload" \
+        "http://10.100.0.1:$ECHO/echo/$tok" \
+        -o "$out" \
+        -w '%{http_code} %{time_total} %{size_download}\n' > "$res" 2>"$err" || rc=$?
+  if [[ -s "$res" ]]; then read -r http time dl < "$res" || true; fi
+
+  local result=FAIL class=""
+  if [[ $rc -ne 0 ]]; then
+    if grep -q '127\.0\.0\.1' "$err" 2>/dev/null && ! grep -q '10\.100\.0\.1' "$err" 2>/dev/null; then
+      class=PROXY_ENV_LEAK
+    elif [[ $rc -eq 28 ]]; then class=TIMEOUT
+    elif [[ $rc -eq 56 ]]; then class=CONNECTION_RESET
+    elif [[ $rc -eq 52 ]]; then class=EMPTY_REPLY
+    elif [[ $rc -eq 7 ]]; then class=CONNECTION_REFUSED
+    elif [[ $rc -eq 6 ]]; then class=DNS_FAILURE
+    else class=CURL_ERROR
+    fi
+  elif [[ "$http" != "200" ]]; then
+    class=HTTP_ERROR
+  elif [[ ! -s "$out" ]]; then
+    class=NO_OUTPUT
+  else
+    local actual asize
+    actual=$(sha256sum "$out" | awk '{print $1}')
+    asize=$(stat -c%s "$out")
+    if [[ "$actual" != "$expected" || "$asize" != "$size" ]]; then
+      class=INTEGRITY_MISMATCH
+    elif ! grep -qF -- "$tok" "$TMP/echo.log" 2>/dev/null; then
+      class=SERVER_OBSERVATION_MISSING
+    else
+      result=PASS
+      class=ok
+    fi
+  fi
+
+  printf '%s %s %s %s %s %s %s %s %s %s %s %s %s\n' \
+    "$front" "$size" "$par" "$i" "$rep" "$rc" "${http:-0}" "$time" "${dl:-0}" \
+    "$result" "$class" "$expected" "$tok" > "$TMP/cell.$tag.tsv"
+  if [[ "$result" == PASS ]]; then
+    # Keep hashes/tokens in the TSV, not the multi-megabyte payloads.
+    if [[ "${KEEP:-0}" != "1" ]]; then rm -f "$payload" "$out"; fi
+    echo "PASS cell front=$front size=$size par=$par i=$i rep=$rep time=${time}s bytes=$dl" >&2
+  else
+    echo "FAIL cell front=$front size=$size par=$par i=$i rep=$rep rc=$rc http=$http class=$class" >&2
+    sed -n '1,5p' "$err" >&2 || true
+  fi
+}
+
 socks5_code() {
   # $1=cmd $2=ip $3=port; prints the SOCKS5 REP byte.
   python3 - "$SOCKS" "$1" "$2" "$3" <<'PY'
@@ -166,34 +255,119 @@ s.close()
 PY
 }
 
-# --- Basic independent-process checks ---
-head -c 65536 /dev/urandom > "$TMP/payload.bin"
-curl -sS --max-time 20 --socks5 "127.0.0.1:$SOCKS" \
-  -X POST --data-binary @"$TMP/payload.bin" \
-  "http://10.100.0.1:$ECHO/echo" -o "$TMP/out.socks"
-cmp "$TMP/payload.bin" "$TMP/out.socks"
-curl -sS --max-time 20 --proxytunnel -x "http://127.0.0.1:$HTTP" \
-  -X POST --data-binary @"$TMP/payload.bin" \
-  "http://10.100.0.1:$ECHO/echo" -o "$TMP/out.http"
-cmp "$TMP/payload.bin" "$TMP/out.http"
-echo "PASS: SOCKS5 CONNECT and HTTP CONNECT carried 64 KiB bidirectionally"
+http_connect_status() {
+  # $1=host $2=port; prints the proxy CONNECT status code.
+  python3 - "$HTTP" "$1" "$2" <<'PY'
+import socket, sys
+proxy = int(sys.argv[1]); host = sys.argv[2]; port = int(sys.argv[3])
+s = socket.create_connection(("127.0.0.1", proxy), timeout=5)
+s.sendall(f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode())
+line = s.recv(64).split(b"\r\n")[0].decode()
+parts = line.split()
+print(parts[1] if len(parts) > 1 else "0")
+s.close()
+PY
+}
+
+# --- Basic independent-process checks (both fronts, unique 64 KiB payload) ---
+BASIC_FAILED=0
+for front in socks5 http; do
+  run_cell "$front" 65536 1 0 0 >/dev/null 2>&1 || true
+  cell="$TMP/cell.${front}.65536.1.0.0.tsv"
+  if [[ -f "$cell" ]] && grep -q ' PASS ' "$cell"; then
+    echo "PASS: $front CONNECT carried 64 KiB with matching SHA256 and server-side token"
+  else
+    echo "FAIL: $front 64 KiB basic check" >&2
+    [[ -f "$cell" ]] && cat "$cell" >&2
+    BASIC_FAILED=1
+  fi
+done
+[[ "$BASIC_FAILED" == "0" ]] || exit 1
 
 DENIED="$(socks5_code 0x01 10.100.0.2 1234)"
 [[ "$DENIED" == "2" ]] || { echo "FAIL: denied SOCKS5 rep=$DENIED (expected 02)"; exit 1; }
 UDP="$(socks5_code 0x03 10.100.0.1 "$ECHO")"
 [[ "$UDP" == "7" ]] || { echo "FAIL: UDP ASSOCIATE rep=$UDP (expected 07)"; exit 1; }
-echo "PASS: explicit authorization (denied=02) and UDP ASSOCIATE refused (07), not success"
+HTTP_DENIED="$(http_connect_status 10.100.0.2 1234)"
+[[ "$HTTP_DENIED" == "403" ]] || { echo "FAIL: denied HTTP CONNECT status=$HTTP_DENIED (expected 403)"; exit 1; }
+echo "PASS: explicit authorization (SOCKS5 denied=02, HTTP CONNECT denied=403) and UDP ASSOCIATE refused (07), not success"
 
-# --- Matrix (sizes x parallelism) through SOCKS5, RSS/FD sampled ---
+# --- Matrix (fronts x sizes x parallelism), unique per-connection payloads ---
+MATRIX_TSV="$TMP/matrix.tsv"
+: > "$MATRIX_TSV"
+MATRIX_RUNS=0
+MATRIX_PASS=0
 MATRIX_FAILED=0
-matrix() {
+declare -A FAIL_CLASSES=()
+
+preflight_front() {
+  local front=$1
+  # 1 KiB through the explicit front with the hostile env. If this fails the
+  # harness cannot prove the front was used, so the matrix is invalid.
+  run_cell "$front" 1024 1 0 0 >/dev/null 2>&1 || true
+  local f="$TMP/cell.${front}.1024.1.0.0.tsv"
+  if [[ -f "$f" ]] && grep -q ' PASS ' "$f"; then
+    return 0
+  fi
+  echo "FAIL: proxy/NO_PROXY preflight for $front did not pass; explicit front required" >&2
+  [[ -f "$f" ]] && cat "$f" >&2
+  [[ -f "$TMP/curl.${front}.1024.1.0.0.err" ]] && sed -n '1,10p' "$TMP/curl.${front}.1024.1.0.0.err" >&2
+  return 1
+}
+
+matrix_front() {
+  local front=$1
   local sizes_str=${MATRIX_SIZES:-"1024 65536 262144 1048576 10485760"}
   local pars_str=${MATRIX_PARS:-"1 2 4 8 16"}
+  local base_repeats=${MATRIX_REPEAT:-1}
+  local important_repeats=${MATRIX_IMPORTANT_REPEAT:-3}
   read -r -a sizes <<< "$sizes_str"
   read -r -a pars <<< "$pars_str"
-  local results="$TMP/matrix.tsv"
-  : > "$results"
-  # Resource sampler: max RSS (kB) and FD count for client/server.
+  MATRIX_BASE_CELLS=$(( ${#sizes[@]} * ${#pars[@]} ))
+  local size par reps i rep pid
+  local -a pids=()
+  for size in "${sizes[@]}"; do
+    for par in "${pars[@]}"; do
+      reps=$base_repeats
+      if (( size >= 1048576 || par >= 8 )); then reps=$important_repeats; fi
+      for ((rep = 1; rep <= reps; rep++)); do
+        pids=()
+        for ((i = 0; i < par; i++)); do
+          run_cell "$front" "$size" "$par" "$i" "$rep" &
+          pids+=($!)
+        done
+        for pid in "${pids[@]}"; do wait "$pid" || true; done
+        for ((i = 0; i < par; i++)); do
+          local f="$TMP/cell.${front}.${size}.${par}.${i}.${rep}.tsv"
+          if [[ -f "$f" ]]; then
+            cat "$f" >> "$MATRIX_TSV"
+            MATRIX_RUNS=$((MATRIX_RUNS + 1))
+            # front size par i rep rc http time dl result class expected tok
+            read -r _ _ _ _ _ _ _ _ _ result class _ _ < "$f" || true
+            if [[ "$result" == PASS ]]; then
+              MATRIX_PASS=$((MATRIX_PASS + 1))
+            else
+              MATRIX_FAILED=1
+              FAIL_CLASSES[$class]=$(( ${FAIL_CLASSES[$class]:-0} + 1 ))
+            fi
+          else
+            MATRIX_RUNS=$((MATRIX_RUNS + 1))
+            MATRIX_FAILED=1
+            FAIL_CLASSES[MISSING_RESULT]=$(( ${FAIL_CLASSES[MISSING_RESULT]:-0} + 1 ))
+            echo "FAIL cell front=$front size=$size par=$par i=$i rep=$rep (missing result)" >&2
+          fi
+        done
+      done
+    done
+  done
+}
+
+matrix() {
+  MATRIX_BASE_CELLS=0
+  local fronts=${MATRIX_FRONS:-"socks5 http"}
+  read -r -a front_arr <<< "$fronts"
+  # Resource sampler for the whole matrix (previous version sampled only the
+  # first size and stopped early).
   (
     while kill -0 "$CLIENT_PID" 2>/dev/null && kill -0 "$SERVER_PID" 2>/dev/null; do
       local_crss=$(awk '/VmRSS/{print $2}' "/proc/$CLIENT_PID/status" 2>/dev/null || echo 0)
@@ -206,52 +380,41 @@ matrix() {
   ) > "$TMP/resources.log" &
   MON_PID=$!
 
-  for size in "${sizes[@]}"; do
-    head -c "$size" /dev/urandom > "$TMP/seed.bin"
-    for par in "${pars[@]}"; do
-      local pids=() i=0
-      local start=$(date +%s%N)
-      for ((i = 0; i < par; i++)); do
-          rm -f "$TMP/out.$i"
-          curl -sS --max-time 60 --socks5 "127.0.0.1:$SOCKS" \
-            -X POST --data-binary @"$TMP/seed.bin" \
-            "http://10.100.0.1:$ECHO/echo" -o "$TMP/out.$i" \
-            -w "$size $par %{time_total} %{size_download}\n" >> "$results" &
-          pids+=($!)
-        done
-        local cell_ok=1
-        local failed=0
-        for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
-        local end=$(date +%s%N)
-        local ms=$(( (end - start) / 1000000 ))
-        if [[ "$failed" != "0" ]]; then cell_ok=0; fi
-        for ((i = 0; i < par; i++)); do
-          cmp -s "$TMP/seed.bin" "$TMP/out.$i" || { echo "FAIL: matrix payload mismatch size=$size par=$par i=$i"; cell_ok=0; }
-        done
-        if [[ "$cell_ok" == "1" ]]; then
-          echo "PASS matrix size=$size par=$par wall_ms=$ms" >&2
-        else
-          echo "FAIL: matrix size=$size par=$par (see $results)" >&2
-          MATRIX_FAILED=1
-        fi
-      done
-    done
+  local front
+  for front in "${front_arr[@]}"; do
+    if ! preflight_front "$front"; then
+      kill "$MON_PID" 2>/dev/null || true
+      MATRIX_FAILED=1
+      return
+    fi
+    matrix_front "$front"
+  done
   kill "$MON_PID" 2>/dev/null || true
+
   local max_crss max_cfds max_srss max_sfds
   max_crss=$(awk '{if($1>m)m=$1} END{print m+0}' "$TMP/resources.log")
   max_cfds=$(awk '{if($2>m)m=$2} END{print m+0}' "$TMP/resources.log")
   max_srss=$(awk '{if($3>m)m=$3} END{print m+0}' "$TMP/resources.log")
   max_sfds=$(awk '{if($4>m)m=$4} END{print m+0}' "$TMP/resources.log")
-  if [[ "$MATRIX_FAILED" == "1" ]]; then
-    echo "MATRIX FAIL: one or more cells failed (see $results)"
-  else
-    echo "MATRIX PASS: ${#sizes[@]} sizes x ${#pars[@]} parallelisms; max client RSS=${max_crss}kB FD=${max_cfds}; server RSS=${max_srss}kB FD=${max_sfds}"
+  local combos=$(( MATRIX_BASE_CELLS * ${#front_arr[@]} ))
+  echo "MATRIX_SUMMARY fronts=$fronts base_cells_per_front=$MATRIX_BASE_CELLS combos=$combos runs=$MATRIX_RUNS pass=$MATRIX_PASS fail=$((MATRIX_RUNS - MATRIX_PASS))"
+  if [[ ${#FAIL_CLASSES[@]} -gt 0 ]]; then
+    local k
+    for k in "${!FAIL_CLASSES[@]}"; do
+      echo "MATRIX_FAIL_CLASS class=$k count=${FAIL_CLASSES[$k]}"
+    done
   fi
-  echo "MATRIX_LOG=$results"
+  echo "MATRIX_RESOURCES max_client_rss_kb=$max_crss client_fd=$max_cfds server_rss_kb=$max_srss server_fd=$max_sfds"
+  echo "MATRIX_LOG=$MATRIX_TSV"
   if [[ -n "${MATRIX_OUT:-}" ]]; then
     mkdir -p "$(dirname "$MATRIX_OUT")"
-    cp "$results" "${MATRIX_OUT}.tsv"
+    cp "$MATRIX_TSV" "${MATRIX_OUT}.tsv"
     cp "$TMP/resources.log" "${MATRIX_OUT}.resources.log" 2>/dev/null || true
+  fi
+  if [[ "$MATRIX_FAILED" == "1" ]]; then
+    echo "MATRIX FAIL: one or more cells failed (classes above; log $MATRIX_TSV)"
+  else
+    echo "MATRIX PASS: $combos (size,par,front) combos, $MATRIX_RUNS connection runs"
   fi
 }
 
@@ -275,11 +438,15 @@ if [[ "$MODE" == "all" || "$MODE" == "basic" ]]; then
     echo "FAIL: SOCKS port still open after client exit"
     exit 1
   fi
+  if python3 -c "import socket; s=socket.socket(); s.settimeout(0.3); s.connect(('127.0.0.1',$HTTP))" 2>/dev/null; then
+    echo "FAIL: HTTP CONNECT port still open after client exit"
+    exit 1
+  fi
   echo "PASS: server disconnect ended the client and closed the loopback fronts"
 fi
 
-if [[ "${MATRIX_FAILED:-0}" == "1" ]]; then
-  echo "QA_SUITE_FAIL mode=$MODE matrix_failures=1 log=$TMP/client.log server=$TMP/server.log echo=$TMP/echo.log"
+if [[ "${BASIC_FAILED:-0}" == "1" || "${MATRIX_FAILED:-0}" == "1" ]]; then
+  echo "QA_SUITE_FAIL mode=$MODE matrix_failures=$MATRIX_FAILED basic_failures=$BASIC_FAILED log=$TMP/client.log server=$TMP/server.log echo=$TMP/echo.log"
   exit 1
 fi
 
