@@ -112,3 +112,21 @@ Consequences recorded as constraints:
   hostname; this PoC uses the first allowed A record and does not pin a
   resolved address across reconnects. A final implementation with per-profile
   DNS should pin the authorized address and re-check it on reuse.
+
+## 7. R1–R9 addendum (2026-12-18)
+
+The R1/R2/R4 flow fixes (`f271070`), R3 relay logging (`bc60f02`), R5 harness
+(`ccd066e`, `15f2c19`), and R6 DNS docs (`ac252a2`) are committed. Client
+41/41, root lib 204/2 ignored, targeted root integration 38/38, musl
+static-pie for both binaries, fmt/clippy clean. The 50-cell standard-cap
+matrix is not fully clean: runs 2 (835/846) and 3 (808/846) failures are all
+par=16 heavy-load; a 15 s/120 s diagnostic (281/288) shows the 5 s rc97 are
+connect-timeout artifacts, most 60 s stalls complete within 120 s, and 7 real
+10 MiB par16 0-byte SOCKS5 stalls remain; in-process 8×10 MiB/16×10 MiB stall
+(ignored default 16×1 MiB passes). No integrity mismatches/partial
+bodies/corruption. The heavy 10 MiB par16 stall is a separate remaining
+constraint (client runner vs root netstack attribution, root-server
+soak/memory), not claimed fixed; see `U_CLIENT_R1_R9_REPORT.md` for full data,
+classification, reproduction, and before/after. This supersedes the
+"defects open" wording in §4 for the R1–R9 targets, while the heavy par16
+constraint remains open.
