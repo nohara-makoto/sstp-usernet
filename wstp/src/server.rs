@@ -230,7 +230,9 @@ pub async fn handle_users_stream(
                 eprintln!("wstp-serve[users]: session {sid} terminated by reload/revocation");
             }
             r = &mut relay_fut => {
-                let _ = r;
+                if let Err(e) = r {
+                    eprintln!("wstp-serve[users]: relay ended: {e}");
+                }
             }
         }
         Ok(())
