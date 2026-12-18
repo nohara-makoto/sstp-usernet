@@ -86,3 +86,29 @@ clean full matrix (or a documented, justified reduced scope) is obtained.
   aws-lc-sys C compilation with the host `cc`, an environment limitation).
 - No claim that the independent large/parallel matrix is PASS; in-process
   passes are not substituted for independent-process evidence.
+
+## 6. DNS resolution constraint (PoC, not final)
+
+C1.4 `proxy.rs::resolve_allowed` resolves a DOMAINNAME target with
+`tokio::net::lookup_host`, i.e. the OS/system resolver configured for the
+client process. The explicit IPv4 allow list is enforced on the returned A
+records and the first allowed IPv4 address is used; IPv6-only answers are
+denied because the C1 data path is IPv4. There is no per-profile DNS server
+and no DNS-through-tunnel path in C1.4.
+
+Consequences recorded as constraints:
+
+- Resolution is not separated per profile and does not use the VPN's
+  configured DNS servers. A hostname is resolved by the host/resolver, so
+  split-horizon/internal names may be answered (or fail) according to the
+  host's resolver configuration, not the VPN profile.
+- Internal-name lookups performed by the OS resolver are a pre-production
+  resolution/leakage requirement: final DNS separation must define where
+  internal/resolver queries go (for example, routing DNS through the VPN to
+  the profile's DNS servers, or a resolver policy that cannot leak internal
+  queries) before this PoC is used for internal names. Generic UDP/53
+  relay is not a DNS implementation and does not change this.
+- The allow list is applied to the resolved IPv4 address, not to the
+  hostname; this PoC uses the first allowed A record and does not pin a
+  resolved address across reconnects. A final implementation with per-profile
+  DNS should pin the authorized address and re-check it on reuse.

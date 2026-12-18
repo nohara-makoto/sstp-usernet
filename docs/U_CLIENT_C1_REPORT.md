@@ -146,6 +146,12 @@ independent echo/server/client processes with basic checks, a size×parallelism
 matrix (per-cell records, nonzero exit), RSS/FD sampling, and disconnect
 teardown.
 
+DNS constraint: C1.4 `resolve_allowed` uses the OS resolver
+(`tokio::net::lookup_host`) and enforces the IPv4 allow list on returned A
+records. There is no per-profile DNS server or DNS-through-tunnel path;
+internal-name OS queries are a pre-production resolution/leakage requirement.
+See `U_CLIENT_C1_3_REPORT.md` §6.
+
 Verification: 36/36 in-process tests pass (23 lib, 2 proxy_fronts, 5
 tcp_relay, 6 wire_handshake); fmt/clippy `-D warnings` clean; the in-process
 C1.3 large test (1 MiB + 8×256 KiB) passes 10/10 repeats; the independent
