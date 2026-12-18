@@ -665,6 +665,32 @@ pub async fn connect_egress_with_internal(
     Ok(Box::pin(upstream))
 }
 
+async fn shutdown_after_eof<W>(w: &mut W, idle: Duration) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    // EOF must still flush buffered data and propagate a failed/hung
+    // flush/shutdown; silently returning Ok here would lose the half-close.
+    match tokio::time::timeout(idle, w.flush()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "relay flush timeout on EOF (stalled peer)",
+            ))
+        }
+    }
+    match tokio::time::timeout(idle, w.shutdown()).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "relay shutdown timeout on EOF (stalled peer)",
+        )),
+    }
+}
+
 async fn copy_idle<R, W>(r: &mut R, w: &mut W, idle: Duration) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -683,10 +709,9 @@ where
             }
         };
         if n == 0 {
-            // EOF: propagate half-close to the peer writer.
-            let _ = tokio::time::timeout(idle, w.flush()).await;
-            let _ = tokio::time::timeout(idle, w.shutdown()).await;
-            return Ok(());
+            // EOF: propagate half-close to the peer writer, including flush/
+            // shutdown errors and timeouts (fail closed, do not report Ok).
+            return shutdown_after_eof(w, idle).await;
         }
         match tokio::time::timeout(idle, w.write_all(&buf[..n])).await {
             Ok(r) => r?,
@@ -776,7 +801,11 @@ pub async fn handle_stream_with_gateway<S>(
                 return;
             }
             let _ = tls.flush().await;
-            let _ = relay_bidirectional(tls, upstream, idle).await;
+            if let Err(e) = relay_bidirectional(tls, upstream, idle).await {
+                // The relay result is deliberately surfaced diagnostically;
+                // the connection is closed either way. No payload is logged.
+                eprintln!("wstp-relay: relay ended: {e}");
+            }
         }
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
             let _ = tls.write_all(&[STATUS_DENIED]).await;
@@ -988,6 +1017,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite};
 
     fn policy(
         allow: &[(Ipv4Addr, u8)],
@@ -1550,5 +1582,117 @@ mod tests {
             .await
             .expect_err("expired deadline must fail closed");
         assert_eq!(err2.kind(), io::ErrorKind::TimedOut);
+    }
+
+    struct ZeroReader;
+
+    impl AsyncRead for ZeroReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            buf.clear();
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct ScriptWriter {
+        flush: Option<std::io::Error>,
+        shutdown: Option<std::io::Error>,
+        pending_flush: bool,
+    }
+
+    fn ready_result(err: Option<std::io::Error>) -> std::io::Result<()> {
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    impl AsyncWrite for ScriptWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(0))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            if this.pending_flush {
+                Poll::Pending
+            } else {
+                Poll::Ready(ready_result(this.flush.take()))
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            Poll::Ready(ready_result(this.shutdown.take()))
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_idle_eof_clean_flush_shutdown_succeeds() {
+        let mut r = ZeroReader;
+        let mut w = ScriptWriter {
+            flush: None,
+            shutdown: None,
+            pending_flush: false,
+        };
+        copy_idle(&mut r, &mut w, Duration::from_secs(1))
+            .await
+            .expect("clean EOF flush/shutdown");
+    }
+
+    #[tokio::test]
+    async fn copy_idle_eof_flush_error_propagates() {
+        let mut r = ZeroReader;
+        let mut w = ScriptWriter {
+            flush: Some(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "flush fail",
+            )),
+            shutdown: None,
+            pending_flush: false,
+        };
+        let err = copy_idle(&mut r, &mut w, Duration::from_secs(1))
+            .await
+            .expect_err("flush error must propagate");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn copy_idle_eof_flush_timeout_propagates() {
+        let mut r = ZeroReader;
+        let mut w = ScriptWriter {
+            flush: None,
+            shutdown: None,
+            pending_flush: true,
+        };
+        let err = copy_idle(&mut r, &mut w, Duration::from_millis(20))
+            .await
+            .expect_err("flush timeout must propagate");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("flush timeout"));
+    }
+
+    #[tokio::test]
+    async fn copy_idle_eof_shutdown_error_propagates() {
+        let mut r = ZeroReader;
+        let mut w = ScriptWriter {
+            flush: None,
+            shutdown: Some(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "shutdown fail",
+            )),
+            pending_flush: false,
+        };
+        let err = copy_idle(&mut r, &mut w, Duration::from_secs(1))
+            .await
+            .expect_err("shutdown error must propagate");
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
     }
 }
