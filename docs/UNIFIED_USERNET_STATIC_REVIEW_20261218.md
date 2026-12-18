@@ -135,6 +135,24 @@
   ④必要ならDNS-aware policyを将来設計（自動フォールバック禁止）。
 - 製品コード変更: なし（U2の仕様/試験/文書の明確化。実装は別承認）。
 
+### R-DNS-1 対応（2026-12-18, commit 079266d）
+
+- 実装範囲の明確化: DNSはIPCPで最大2件広告され、通常のUDP/TCPとして
+  ユーザーモードスタック経由で実宛先へ中継され、既存のACL
+  （`src/acl.rs`/`src/usernet.rs`）の対象。DNS専用のインターセプト/
+  書き換え/分割DNS/解決後認可の専用処理は無い。
+- 追加試験（テストのみ）: `tests/dns_acl.rs`。許可されたegress IPの
+  UDPスタブには1クエリが到達し応答が返る。拒否されたloopback宛ては
+  応答なし、かつホスト側のリスナに0パケット（ソケット未生成/fail closed）。
+  結果: PASS（0.99s）。fmt/clippy（-D warnings）clean。
+- 残る未実装/非主張: DNS-aware policy、OSリゾルバ/分割DNS/キャッシュ/
+  直接DNSの強制、U2のroot/内部リゾルバ実配線、UDP内部/VXLAN（U4依存）は
+  未実装/別途。クライアント側のsplit DNS/プロファイル分離はサーバー範囲外。
+  TCP DNSは同じrelay/ACL経路だが、本e2eはUDPのみ。よって
+  「DNS統合認可済み」「DNS漏れなし」とは主張しない。製品コード/認証認可は
+  変更なし。レビューの①③（範囲明記）と②（UDP許可/拒否e2e）を対応、
+  ④（DNS-aware policy）は将来設計項目として残す。
+
 ### R-IPAM-1 IPAM所有権/世代 — PASS（単体/統合の範囲）
 
 - `src/ipam.rs:110-310`: fixed/dynamic/reserved/server/brokerの所有権、
@@ -284,6 +302,28 @@
 - 注意: 正式な法務/配布条件判断は owner/法務の別承認。NOT RUNを
   PASSにしない。
 
+### R-LIC-1 対応（2026-12-18, commit 079266d）
+
+- `cargo deny check`（cargo-deny 0.22.3）: advisories ok, bans ok,
+  licenses ok, sources ok。`deny.toml` はLGPLをallowしておらず、
+  r-efiの `MIT OR Apache-2.0 OR LGPL-2.1-or-later` はMIT/Apache-2.0の
+  選択で通過する（LGPL-2.1-or-laterは発生しない）。
+- r-efi 5.3.0: getrandom 0.3.4経由のtarget-specific（UEFI）で、Linux
+  ホストのbuild graphには無い（`cargo tree -i` host: nothing）。r-efi
+  6.0.0: aws-lc-sysのbuild-dependency（build-only）。いずれもlinux
+  x86_64バイナリにリンクされない。
+- SBOM: cargo-cyclonedx 0.5.10（`--format json --target all`）で
+  `docs/sbom.cdx.json` を再生成。282 components、281にhash（root
+  packageは本質的にhashなし）、r-efi 5.3.0/6.0.0とwstp-experimentalを含む。
+  これはresolve-graph SBOM（target-specific/build依存を含む）で、
+  link-graph専用ではない。linuxバイナリにr-efiは含まれない。
+  再生成はSOURCE_DATE_EPOCHで再現可能（ツール/コマンドを記録）。
+- 限界/NOT RUN: 法務/配布条件の正式判断はowner/法務の別承認（NOT PASSに
+  しない）。link-graph専用SBOMは未生成。NOTICEファイルは未追加
+  （SBOMのexpressionと本記録で選択を残す。リリース手順がNOTICEを
+  要求する場合は追加）。旧283 components/0 hashのSBOMを置換。
+  製品コード変更なし。
+
 ### R-TEST-1 テストの誤PASS条件 — 指摘/記録
 
 - 上記R-RES-2のFD/RSSヘルパーが主要。加えて: `#[ignore]`は
@@ -321,9 +361,9 @@
 |---|---|---|---|---|
 | 高 | R-RES-2 FD/RSSヘルパー | テスト誤PASS | 対応済み 30729d2: Result化/fail-closed、Linux明示、ヘルパunit test | なし（テスト） |
 | 高 | R-U2-1/U2-U3U4 | ステータス/統合 | unit/e2e分離、依存/順序、NOT RUN明記 | なし（文書/計画） |
-| 中 | R-LIC-1 | ライセンス/SBOM | r-efi選択/NOTICE、cargo-deny/cyclonedx、link確認 | なし（手続き） |
+| 中 | R-LIC-1 | ライセンス/SBOM | 対応済み 079266d: cargo-deny OK、hash付きSBOM（282/281）、r-efiはtarget/build-only・非リンク | なし（手続き/SBOM） |
 | 中 | R-RES-1 | 資源上限 | TCP/UDP集約試験を追加（30729d2）; ICMPのグローバルcap/warn/assertは別承認 | 仕様変更は別承認 |
-| 中 | R-DNS-1 | 未実装/文書 | DNS方針明記、許可/拒否e2e、U2ラベル | 実装は別承認 |
+| 中 | R-DNS-1 | 未実装/文書 | 対応済み 079266d: 範囲明記＋UDP許可/拒否e2e。DNS-aware policyは将来 | 実装は別承認 |
 | 低 | R-ACL-1/3, R-GW-1, R-IPAM-1, R-STALE-1 | 記録/追加試験 | 等価性/デフォルト/Gateway e2e/e2e stale | なし（試験/文書） |
 | 低 | R-PLAT-1, R-FEAT-1, R-TUN-1 | CI/ガード | feature/TUN依存/release guard/--no-default | なし（CI） |
 | 低 | R-TEST-1 | テスト規律 | ignored可視化/チェックリスト/default成功禁止 | なし（CI/テスト） |
