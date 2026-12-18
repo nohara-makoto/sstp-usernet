@@ -520,26 +520,47 @@ async fn nat_stopped_no_new_external_socket() {
     let _ = std::fs::remove_dir_all(&env.dir);
 }
 
+/// Count open file descriptors in a `/proc/<pid>/fd`-style directory.
+///
+/// Returns `Err` instead of `0` on any read failure so a measurement
+/// outage cannot be mistaken for "no descriptors open" (which could turn a
+/// leak into a false PASS).
+fn open_fd_count_from(dir: &std::path::Path) -> std::io::Result<usize> {
+    Ok(std::fs::read_dir(dir)?.count())
+}
+
 /// Count open file descriptors for this process (Linux /proc).
-fn open_fd_count() -> usize {
-    std::fs::read_dir("/proc/self/fd")
-        .map(|d| d.count())
-        .unwrap_or(0)
+#[cfg(target_os = "linux")]
+fn open_fd_count() -> std::io::Result<usize> {
+    open_fd_count_from(std::path::Path::new("/proc/self/fd"))
+}
+
+/// Parse VmRSS (kB) from `/proc/self/status` content.
+fn read_rss_kb_from(status: &str) -> Option<u64> {
+    status
+        .lines()
+        .find(|l| l.starts_with("VmRSS:"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|v| v.parse::<u64>().ok())
 }
 
 /// Read RSS (resident set size) in kilobytes from /proc/self/status (Linux).
-fn read_rss_kb() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("VmRSS:"))
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|v| v.parse::<u64>().ok())
-        })
-        .unwrap_or(0)
+///
+/// Fails (does not return 0) when the file or the `VmRSS:` value is missing.
+#[cfg(target_os = "linux")]
+fn read_rss_kb() -> std::io::Result<u64> {
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    read_rss_kb_from(&status).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "VmRSS missing/unparseable in /proc/self/status",
+        )
+    })
 }
 
+// Linux-only: /proc-based FD/RSS measurement. Non-Linux skips this test
+// explicitly (it is not a PASS and does not claim resource coverage).
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn repeated_reconnect_does_not_leak_fds_or_ips() {
     // Repeatedly connect and tear down; file descriptors (sockets) and the
@@ -551,8 +572,17 @@ async fn repeated_reconnect_does_not_leak_fds_or_ips() {
         let (tls, _ip) = handshake(&env, "alice", "clientPass").await;
         drop(tls);
     }
-    let baseline_fd = open_fd_count();
-    let baseline_rss = read_rss_kb();
+    let baseline_fd = open_fd_count().expect("/proc/self/fd must be readable for the FD leak test");
+    let baseline_rss =
+        read_rss_kb().expect("/proc/self/status VmRSS must be readable for the RSS leak test");
+    assert!(
+        baseline_fd > 0,
+        "baseline FD count should be positive, got {baseline_fd}"
+    );
+    assert!(
+        baseline_rss > 0,
+        "baseline RSS should be positive, got {baseline_rss} KB"
+    );
     let mut last_ip = None;
     for i in 0..120 {
         let (mut tls, ip) = handshake(&env, "alice", "clientPass").await;
@@ -567,8 +597,17 @@ async fn repeated_reconnect_does_not_leak_fds_or_ips() {
         drop(tls);
     }
     // Allow a small delta for unrelated runtime fds, but no per-cycle growth.
-    let after_fd = open_fd_count();
-    let after_rss = read_rss_kb();
+    let after_fd = open_fd_count().expect("/proc/self/fd must be readable for the FD leak test");
+    let after_rss =
+        read_rss_kb().expect("/proc/self/status VmRSS must be readable for the RSS leak test");
+    assert!(
+        after_fd > 0,
+        "after FD count should be positive, got {after_fd}"
+    );
+    assert!(
+        after_rss > 0,
+        "after RSS should be positive, got {after_rss} KB"
+    );
     eprintln!(
         "resource_leak: baseline_fd={baseline_fd} after_fd={after_fd} baseline_rss_kb={baseline_rss} after_rss_kb={after_rss}"
     );
@@ -585,4 +624,23 @@ async fn repeated_reconnect_does_not_leak_fds_or_ips() {
     let (_tls, _ip) = handshake(&env, "alice", "clientPass").await;
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[cfg(test)]
+mod helper_tests {
+    use super::*;
+
+    /// The FD helper must fail rather than report zero when /proc is unreadable.
+    #[test]
+    fn fd_counter_is_fail_closed_on_missing_path() {
+        assert!(open_fd_count_from(std::path::Path::new("/nonexistent/fd")).is_err());
+    }
+
+    /// The RSS parser must fail rather than report zero when VmRSS is absent.
+    #[test]
+    fn rss_parser_is_fail_closed_on_missing_value() {
+        assert!(read_rss_kb_from("Name: t\nVmSize: 1 kB\n").is_none());
+        assert!(read_rss_kb_from("VmRSS: not-a-number kB").is_none());
+        assert_eq!(read_rss_kb_from("VmRSS: 12345 kB"), Some(12345));
+    }
 }
