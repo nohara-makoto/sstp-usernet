@@ -612,20 +612,11 @@ mod tests {
     use tokio::io::AsyncWrite;
     use tokio::sync::Notify;
 
-    struct NoopWake;
-    impl Wake for NoopWake {
-        fn wake(self: Arc<Self>) {}
-    }
-
     struct FlagWaker(Arc<AtomicBool>);
     impl Wake for FlagWaker {
         fn wake(self: Arc<Self>) {
             self.0.store(true, Ordering::SeqCst);
         }
-    }
-
-    fn noop_waker() -> Waker {
-        Waker::from(Arc::new(NoopWake))
     }
 
     fn flag_waker(woke: &Arc<AtomicBool>) -> Waker {
@@ -635,8 +626,8 @@ mod tests {
     #[test]
     fn reserve_push_and_pop_wake_are_lock_atomic() {
         let q = BoundedQueue::new(1);
-        let noop = noop_waker();
-        let ctx = Context::from_waker(&noop);
+        let noop = Waker::noop();
+        let ctx = Context::from_waker(noop);
 
         assert!(matches!(q.reserve_push(vec![1], &ctx), Poll::Ready(Ok(()))));
 
@@ -668,8 +659,8 @@ mod tests {
     #[test]
     fn pop_then_push_observes_space_without_pending() {
         let q = BoundedQueue::new(1);
-        let noop = noop_waker();
-        let ctx = Context::from_waker(&noop);
+        let noop = Waker::noop();
+        let ctx = Context::from_waker(noop);
         assert!(matches!(q.reserve_push(vec![1], &ctx), Poll::Ready(Ok(()))));
         assert_eq!(q.pop_and_wake(), Some(vec![1]));
         // If this regresses to Pending without a wake, a writer could stall.
@@ -681,8 +672,8 @@ mod tests {
     fn flowwrite_flush_and_shutdown_require_completion() {
         let shared = Arc::new(FlowShared::new(Arc::new(Notify::new()), 8));
         let mut w = FlowWrite::new(Arc::clone(&shared));
-        let noop = noop_waker();
-        let mut ctx = Context::from_waker(&noop);
+        let noop = Waker::noop();
+        let mut ctx = Context::from_waker(noop);
 
         shared.set_send_drained(false);
         assert!(matches!(
@@ -719,8 +710,8 @@ mod tests {
     fn flowwrite_full_queue_pending_then_pop_wakes_and_retry_succeeds() {
         let shared = Arc::new(FlowShared::new(Arc::new(Notify::new()), 2));
         let mut w = FlowWrite::new(Arc::clone(&shared));
-        let noop = noop_waker();
-        let mut ctx = Context::from_waker(&noop);
+        let noop = Waker::noop();
+        let mut ctx = Context::from_waker(noop);
 
         for i in 0..2 {
             assert!(matches!(
