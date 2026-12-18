@@ -326,8 +326,9 @@ impl Runner {
             let mut pending = fs.pending_send.take();
             if pending.is_none() {
                 if let Some(data) = shared.from_app.pop_and_wake() {
+                    // pop_and_wake cleared the drained flag under the queue
+                    // mutex; the runner owns the in-progress chunk.
                     pending = Some(data);
-                    shared.set_send_drained(false);
                 }
             }
             if let Some(mut data) = pending {
@@ -360,7 +361,9 @@ impl Runner {
                 }
             }
             if fs.pending_send.is_none() && shared.from_app.is_empty() {
-                shared.set_send_drained(true);
+                // Publish drained under the queue mutex, waking a flush
+                // waiter registered earlier; no stale true/false window.
+                let _ = fs.shared.from_app.mark_drained(false);
             }
 
             // socket -> app: if the app channel is full, keep the received
@@ -548,6 +551,13 @@ impl Runner {
         progress
     }
 
+    /// Fallback timer used when the runner has neither progress nor a
+    /// notification. App->socket enqueues and both network directions
+    /// notify the runner directly, so this tick is not on the data path;
+    /// it bounds smoltcp retransmit/idle/connect-deadline resolution to
+    /// 100 ms (or an earlier connect deadline). Do not shorten it as a
+    /// workaround for missing wakeups: wakeups are the mechanism, and
+    /// the tick is only the fallback when nothing else happens.
     fn next_tick(&self, now: Instant) -> Duration {
         let mut tick = Duration::from_millis(100);
         for fs in self.flows.values() {
@@ -584,6 +594,9 @@ impl Runner {
                 continue;
             }
 
+            // Data/control wakeups are explicit (network reader/writer, app enqueue,
+            // connect request, flow drop/abort). The tick only covers timers
+            // and is the maximum idle sleep, never a substitute for a wakeup.
             let now = Instant::now();
             let tick = self.next_tick(now);
             tokio::select! {

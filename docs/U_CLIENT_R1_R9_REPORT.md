@@ -59,8 +59,8 @@ separate remaining constraint, not claimed fixed.
 
 ## 4. Verification (R8)
 
-- Client: **41/41 pass** — 28 lib (23 existing + 4 queue/shutdown unit +
-  1 exit-classification), 5 `tcp_relay` (incl. half-close), 6 `wire_handshake`,
+- Client: **41/41 pass** — 31 lib (23 existing + 7 queue/shutdown/flush/wake
+  unit + 1 exit-classification), 5 `tcp_relay` (incl. half-close), 6 `wire_handshake`,
   2 `proxy_fronts` (~0.4 s). `cargo fmt --check` and
   `cargo clippy --all-targets -- -D warnings` clean.
 - Root server lib: **204 pass / 0 failed / 2 ignored**.
@@ -259,3 +259,42 @@ The in-process 8×10/16×10 MiB “stall” used the old `echo_roundtrip`
   product stall; the independent heavy par=16 0-byte stalls remain a separate
   product/load finding (high-cap diagnostic: 7/288 real 10 MiB par16 SOCKS5
   0 B stalls; B 16×10 in-process passes).
+
+## 10. R11–R14 addendum (2026-12-19) — flush/shutdown state atomicity, notifications, and the 100 ms tick
+
+- **R11–R13 state/waker consolidation (fixed/verified):** the app→socket
+  drained flag and flush waker now live in `BoundedInner` under the queue's
+  existing mutex; FIN/error/shutdown waker live in `FlowShared::shutdown`
+  (`ShutdownState`) under one mutex. `poll_flush` and `poll_shutdown` check
+  and register under that same lock; `complete_shutdown`/`fail_shutdown`
+  take and wake the registered waker under the same lock; queue lock is
+  taken before the shutdown lock consistently (no lock-order inversion, no
+  `.await` under a lock). Removed the separate atomic drained flag, separate
+  flush/shutdown waker mutexes, and the `set_send_drained` call sites.
+  Deterministic regressions added: `fail_shutdown_wakes_flush_and_shutdown_
+  waiters` (both waiters woken; polling surfaces the abort), a 200-iteration
+  `concurrent_flush_and_drain_wake_is_not_lost` test (per-iteration wake
+  channel with a 2 s bound; a lost wakeup would fail), and
+  `app_push_wakes_runner`. Existing lock-atomicity/full-queue/pop-then-push/
+  flush-completion tests remain.
+- **R14 notification audit and enqueue wakeup (fixed):** `FlowWrite::poll_write`
+  now notifies the runner when it accepts a chunk. Previously an app→socket
+  enqueue could leave the runner asleep until its 100 ms fallback tick, so
+  enqueue latency was timer-dependent even though this is not a timer event.
+  Audit: reader_loop notifies after every IPv4 input enqueue to the stack;
+  writer_loop notifies after outbound writes; `connect` notifies after
+  enqueuing a request; flow drops/abort/removal notify; send space is covered
+  by the writer consuming/writing outbound packets and the runner retrying
+  `try_reserve` on the next poll. The 100 ms `next_tick` remains only as the
+  fallback for smoltcp retransmit/idle/connect-deadline resolution (and the
+  maximum idle sleep, ≤10 wakeups/s); it is not on the app→socket or network
+  data path and was not shortened. Residual limitation: smoltcp timer-granular
+  events can resolve up to ~100 ms late; this is documented, not hidden.
+- **Evidence after the change:** lib **31/31 pass** (was 28; +3 new tests);
+  `concurrent_flush_and_drain_wake_is_not_lost` x20 consecutive runs ok;
+  `cargo clippy --all-targets -- -D warnings` clean; musl release build OK;
+  default `tcp_relay` 10 passed / 10 ignored / 0 failed; B 8×10 MiB pass
+  (21.25 s for 80 MiB aggregate after the enqueue wakeup). The F 8×1/8×10
+  HTTP full-receive-then-respond hang from R10 remains ignored/under
+  characterization and is **not** claimed fixed by this change; the heavy
+  par=16 10 MiB 0-byte stalls remain a separate product/load finding.

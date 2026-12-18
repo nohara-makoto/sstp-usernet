@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -34,6 +34,12 @@ pub(crate) struct BoundedQueue {
 struct BoundedInner {
     queue: VecDeque<Vec<u8>>,
     writers: Vec<std::task::Waker>,
+    /// True when the app->socket queue and any runner-owned chunk are empty.
+    /// Kept under the same mutex as the queue/flush waker so a push, a pop,
+    /// a mark-drained transition, and a flush check/register cannot interleave
+    /// and lose a wakeup or report drained while data is queued.
+    send_drained: bool,
+    flush_waker: Option<std::task::Waker>,
 }
 
 impl BoundedQueue {
@@ -42,6 +48,8 @@ impl BoundedQueue {
             inner: Mutex::new(BoundedInner {
                 queue: VecDeque::with_capacity(cap_items.min(FLOW_BUF_ITEMS)),
                 writers: Vec::new(),
+                send_drained: true,
+                flush_waker: None,
             }),
             cap: cap_items,
         }
@@ -64,9 +72,13 @@ impl BoundedQueue {
     ) -> std::task::Poll<Result<(), ()>> {
         let mut inner = self.lock();
         if inner.queue.len() < self.cap {
+            // The queue now owns data: drained must be false under this same
+            // lock, so a concurrent mark_drained cannot publish a stale true.
+            inner.send_drained = false;
             inner.queue.push_back(data);
             return std::task::Poll::Ready(Ok(()));
         }
+        inner.send_drained = false;
         if !inner.writers.iter().any(|w| w.will_wake(cx.waker())) {
             inner.writers.push(cx.waker().clone());
             if inner.writers.len() > 16 {
@@ -82,16 +94,57 @@ impl BoundedQueue {
     /// Pop the oldest item and wake all registered writers while holding the
     /// lock. A writer registered before this call is woken; a writer that
     /// arrives after the pop observes space in `reserve_push` and pushes
-    /// without needing a wakeup.
+    /// without needing a wakeup. Popping data also clears the drained flag
+    /// (the runner owns the in-progress chunk) under the same lock.
     pub(crate) fn pop_and_wake(&self) -> Option<Vec<u8>> {
         let mut inner = self.lock();
         let data = inner.queue.pop_front();
         if data.is_some() {
+            inner.send_drained = false;
             for w in &inner.writers {
                 w.wake_by_ref();
             }
         }
         data
+    }
+
+    /// Publish the drained transition under the queue lock. When transitioning
+    /// to drained, wake a flush waiter registered earlier; because the check,
+    /// flag update, and waker wake are atomic, a flush that registered after
+    /// seeing not-drained cannot miss the transition, and a flush that saw
+    /// drained=true cannot miss data queued by a concurrent push.
+    pub(crate) fn mark_drained(&self, runner_pending: bool) -> bool {
+        let mut inner = self.lock();
+        let drained = !runner_pending && inner.queue.is_empty();
+        if drained != inner.send_drained {
+            inner.send_drained = drained;
+            if drained {
+                if let Some(w) = inner.flush_waker.take() {
+                    w.wake_by_ref();
+                }
+            }
+        }
+        drained
+    }
+
+    /// Flush check + flush-waker registration under the queue lock. Returns
+    /// Ready when drained, otherwise registers the current waker and Pending;
+    /// the runner's mark_drained transition to drained wakes this exact
+    /// registration.
+    pub(crate) fn poll_flush(&self, cx: &std::task::Context<'_>) -> std::task::Poll<()> {
+        let mut inner = self.lock();
+        if inner.send_drained {
+            std::task::Poll::Ready(())
+        } else {
+            inner.flush_waker = Some(cx.waker().clone());
+            std::task::Poll::Pending
+        }
+    }
+
+    /// Take the registered flush waker without changing the drained flag
+    /// (used when aborting/failing a flow so a pending flush is woken).
+    pub(crate) fn take_flush_waker(&self) -> Option<std::task::Waker> {
+        self.lock().flush_waker.take()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -173,6 +226,14 @@ impl TxToken for IpTxToken<'_> {
 /// handle owns the `to_app` receiver and the app->stack queue. Flags and
 /// wakers are shared so a dropped/half-closed flow is observed without
 /// pushing synchronization across the runner's synchronous processing loop.
+/// Shutdown FIN/error/waker, published under one mutex so poll_shutdown's
+/// check+register and complete/fail's update+wake cannot interleave.
+pub(crate) struct ShutdownState {
+    fin_sent: bool,
+    error: bool,
+    waker: Option<std::task::Waker>,
+}
+
 pub(crate) struct FlowShared {
     pub to_app_tx: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     pub from_app: BoundedQueue,
@@ -184,20 +245,14 @@ pub(crate) struct FlowShared {
     pub abort: std::sync::atomic::AtomicBool,
     pub read_waker: Mutex<Option<std::task::Waker>>,
     pub last_activity: Mutex<tokio::time::Instant>,
-    /// Application -> socket data has been handed to the TCP stack (queue and
-    /// any runner-owned pending chunk are empty). Drives poll_flush.
-    pub send_drained: AtomicBool,
-    /// The runner has sent the FIN after an orderly shutdown.
-    pub fin_sent: AtomicBool,
-    /// The flow was aborted/errored before a clean shutdown completion.
-    pub shutdown_error: AtomicBool,
     /// The peer FIN was observed (or TIME_WAIT/CLOSE was reached after a local
     /// FIN), so a later InvalidState/Closed is a clean completion, not a reset.
     pub peer_fin_seen: AtomicBool,
     /// The runner removed this flow; new writes must fail, reads see EOF/error.
     pub closed: AtomicBool,
-    pub flush_waker: Mutex<Option<std::task::Waker>>,
-    pub shutdown_waker: Mutex<Option<std::task::Waker>>,
+    /// FIN/error/waker state (see ShutdownState); the drained/flush waker is
+    /// owned by `from_app` under the queue mutex.
+    pub shutdown: Mutex<ShutdownState>,
 }
 
 impl FlowShared {
@@ -213,13 +268,13 @@ impl FlowShared {
             abort: std::sync::atomic::AtomicBool::new(false),
             read_waker: Mutex::new(None),
             last_activity: Mutex::new(tokio::time::Instant::now()),
-            send_drained: AtomicBool::new(true),
-            fin_sent: AtomicBool::new(false),
-            shutdown_error: AtomicBool::new(false),
             peer_fin_seen: AtomicBool::new(false),
             closed: AtomicBool::new(false),
-            flush_waker: Mutex::new(None),
-            shutdown_waker: Mutex::new(None),
+            shutdown: Mutex::new(ShutdownState {
+                fin_sent: false,
+                error: false,
+                waker: None,
+            }),
         }
     }
 
@@ -239,37 +294,60 @@ impl FlowShared {
         }
     }
 
-    pub(crate) fn wake_flush(&self) {
-        if let Ok(mut guard) = self.flush_waker.lock() {
-            if let Some(w) = guard.take() {
-                w.wake_by_ref();
-            }
+    pub(crate) fn poll_shutdown(
+        &self,
+        cx: &std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let mut guard = self.shutdown.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.error {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "flow aborted before FIN",
+            )));
+        }
+        if guard.fin_sent {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        guard.waker = Some(cx.waker().clone());
+        std::task::Poll::Pending
+    }
+
+    pub(crate) fn shutdown_failed(&self) -> bool {
+        self.shutdown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .error
+    }
+
+    pub(crate) fn complete_shutdown(&self) {
+        // Queue lock first (take the flush waker), then the shutdown state;
+        // this order is consistent with fail_shutdown and avoids holding both.
+        if let Some(w) = self.from_app.take_flush_waker() {
+            w.wake_by_ref();
+        }
+        let mut guard = self.shutdown.lock().unwrap_or_else(|e| e.into_inner());
+        guard.fin_sent = true;
+        if let Some(w) = guard.waker.take() {
+            w.wake_by_ref();
+        }
+    }
+
+    pub(crate) fn fail_shutdown(&self) {
+        if let Some(w) = self.from_app.take_flush_waker() {
+            w.wake_by_ref();
+        }
+        let mut guard = self.shutdown.lock().unwrap_or_else(|e| e.into_inner());
+        guard.error = true;
+        if let Some(w) = guard.waker.take() {
+            w.wake_by_ref();
         }
     }
 
     pub(crate) fn wake_shutdown(&self) {
-        if let Ok(mut guard) = self.shutdown_waker.lock() {
-            if let Some(w) = guard.take() {
-                w.wake_by_ref();
-            }
+        let mut guard = self.shutdown.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = guard.waker.take() {
+            w.wake_by_ref();
         }
-    }
-
-    pub(crate) fn set_send_drained(&self, drained: bool) {
-        self.send_drained.store(drained, Ordering::Relaxed);
-        if drained {
-            self.wake_flush();
-        }
-    }
-
-    pub(crate) fn complete_shutdown(&self) {
-        self.fin_sent.store(true, Ordering::Relaxed);
-        self.wake_shutdown();
-    }
-
-    pub(crate) fn fail_shutdown(&self) {
-        self.shutdown_error.store(true, Ordering::Relaxed);
-        self.wake_shutdown();
     }
 }
 
@@ -427,9 +505,13 @@ impl tokio::io::AsyncWrite for FlowWrite {
         let n = buf.len().min(FLOW_BUF_ITEM);
         match this.shared.from_app.reserve_push(buf[..n].to_vec(), cx) {
             std::task::Poll::Ready(Ok(())) => {
-                // The app queue now has data; flush must not report drained
-                // until the runner has consumed it.
-                this.shared.set_send_drained(false);
+                // Wake the runner immediately: the queue now owns data and the
+                // runner must pop/transmit it. Without this, the runner could
+                // sleep until its 100 ms fallback tick, making enqueue latency
+                // dependent on the timer even though this is not a timer event.
+                this.shared.notify.notify_one();
+                // The queue marked the flow not-drained under its mutex, so a
+                // concurrent mark_drained cannot publish a stale true.
                 std::task::Poll::Ready(Ok(n))
             }
             std::task::Poll::Ready(Err(())) => std::task::Poll::Ready(Err(std::io::Error::new(
@@ -450,29 +532,30 @@ impl tokio::io::AsyncWrite for FlowWrite {
             .closed
             .load(std::sync::atomic::Ordering::Relaxed)
             || this.shared.abort.load(std::sync::atomic::Ordering::Relaxed)
-            || this
-                .shared
-                .shutdown_error
-                .load(std::sync::atomic::Ordering::Relaxed)
         {
             return std::task::Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "flow closed",
             )));
         }
-        if this
-            .shared
-            .send_drained
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return std::task::Poll::Ready(Ok(()));
+        if this.shared.shutdown_failed() {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "flow aborted before flush",
+            )));
         }
-        *this
-            .shared
-            .flush_waker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
-        std::task::Poll::Pending
+        match this.shared.from_app.poll_flush(cx) {
+            std::task::Poll::Ready(()) => {
+                if this.shared.shutdown_failed() {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "flow aborted before flush",
+                    )));
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
     }
 
     fn poll_shutdown(
@@ -495,29 +578,11 @@ impl tokio::io::AsyncWrite for FlowWrite {
             .send_closed
             .store(true, std::sync::atomic::Ordering::Relaxed);
         this.shared.notify.notify_one();
-        if this
-            .shared
-            .fin_sent
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return std::task::Poll::Ready(Ok(()));
+        match this.shared.poll_shutdown(cx) {
+            std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(Ok(())),
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+            std::task::Poll::Pending => std::task::Poll::Pending,
         }
-        if this
-            .shared
-            .shutdown_error
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return std::task::Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::ConnectionAborted,
-                "flow aborted before FIN",
-            )));
-        }
-        *this
-            .shared
-            .shutdown_waker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
-        std::task::Poll::Pending
     }
 }
 
@@ -607,7 +672,8 @@ impl tokio::io::AsyncWrite for Flow {
 mod tests {
     use super::*;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
     use std::task::{Context, Poll, Wake, Waker};
     use tokio::io::AsyncWrite;
     use tokio::sync::Notify;
@@ -675,12 +741,12 @@ mod tests {
         let noop = Waker::noop();
         let mut ctx = Context::from_waker(noop);
 
-        shared.set_send_drained(false);
+        shared.from_app.mark_drained(true); // runner owns a chunk -> not drained
         assert!(matches!(
             Pin::new(&mut w).poll_flush(&mut ctx),
             Poll::Pending
         ));
-        shared.set_send_drained(true);
+        shared.from_app.mark_drained(false); // queue empty -> drained, wakes flush
         assert!(matches!(
             Pin::new(&mut w).poll_flush(&mut ctx),
             Poll::Ready(Ok(()))
@@ -691,7 +757,6 @@ mod tests {
             Pin::new(&mut w).poll_shutdown(&mut ctx),
             Poll::Pending
         ));
-        assert!(!shared.fin_sent.load(Ordering::SeqCst));
         shared.complete_shutdown();
         assert!(matches!(
             Pin::new(&mut w).poll_shutdown(&mut ctx),
@@ -740,5 +805,128 @@ mod tests {
         ));
         assert_eq!(shared.from_app.pop_and_wake(), Some(vec![1]));
         assert_eq!(shared.from_app.pop_and_wake(), Some(vec![9]));
+    }
+
+    struct CountWaker(Arc<AtomicUsize>);
+    impl Wake for CountWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct ChannelWaker(mpsc::Sender<()>);
+    impl Wake for ChannelWaker {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+
+    #[test]
+    fn fail_shutdown_wakes_flush_and_shutdown_waiters() {
+        let shared = Arc::new(FlowShared::new(Arc::new(Notify::new()), 4));
+        let mut w = FlowWrite::new(Arc::clone(&shared));
+        let woke = Arc::new(AtomicUsize::new(0));
+        let waker = Waker::from(Arc::new(CountWaker(Arc::clone(&woke))));
+        let mut ctx = Context::from_waker(&waker);
+
+        // Queue data so flush is Pending and registers the waker; shutdown
+        // registers its own waker. Both must be woken by the failure.
+        assert!(matches!(
+            shared.from_app.reserve_push(vec![1], &ctx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            Pin::new(&mut w).poll_flush(&mut ctx),
+            Poll::Pending
+        ));
+        assert!(matches!(
+            Pin::new(&mut w).poll_shutdown(&mut ctx),
+            Poll::Pending
+        ));
+        assert_eq!(woke.load(Ordering::SeqCst), 0);
+
+        shared.fail_shutdown();
+
+        // Both waiters were registered under their respective locks and must
+        // be woken; polling must surface the abort instead of hanging.
+        assert!(woke.load(Ordering::SeqCst) >= 2);
+        assert!(matches!(
+            Pin::new(&mut w).poll_flush(&mut ctx),
+            Poll::Ready(Err(_))
+        ));
+        assert!(matches!(
+            Pin::new(&mut w).poll_shutdown(&mut ctx),
+            Poll::Ready(Err(_))
+        ));
+    }
+
+    #[test]
+    fn concurrent_flush_and_drain_wake_is_not_lost() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        const ITERATIONS: usize = 200;
+        let q = Arc::new(BoundedQueue::new(4));
+        let (pending_tx, pending_rx) = mpsc::channel::<()>();
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+
+        let drainer_q = Arc::clone(&q);
+        let drainer = std::thread::spawn(move || {
+            for _ in 0..ITERATIONS {
+                pending_rx.recv().expect("flusher pending");
+                assert!(drainer_q.pop_and_wake().is_some());
+                assert!(drainer_q.is_empty());
+                // Queue empty and the runner owns no chunk: drained, which
+                // must wake a flush waiter registered before the transition.
+                assert!(drainer_q.mark_drained(false));
+            }
+        });
+
+        for i in 0..ITERATIONS {
+            let noop = Waker::noop();
+            let noop_ctx = Context::from_waker(noop);
+            assert!(matches!(
+                q.reserve_push(vec![i as u8], &noop_ctx),
+                Poll::Ready(Ok(()))
+            ));
+
+            let waker = Waker::from(Arc::new(ChannelWaker(wake_tx.clone())));
+            let ctx = Context::from_waker(&waker);
+            assert!(matches!(q.poll_flush(&ctx), Poll::Pending));
+
+            // The flusher is registered; only then may the runner drain.
+            pending_tx.send(()).unwrap();
+            wake_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("flush wakeup lost between registration and drain");
+            assert!(matches!(q.poll_flush(&ctx), Poll::Ready(())));
+        }
+
+        drop(pending_tx);
+        drainer.join().expect("drainer panicked");
+    }
+
+    #[tokio::test]
+    async fn app_push_wakes_runner() {
+        let shared = Arc::new(FlowShared::new(Arc::new(Notify::new()), 4));
+        let notify = Arc::clone(&shared.notify);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            notify.notified().await;
+            let _ = tx.send(());
+        });
+
+        let mut w = FlowWrite::new(Arc::clone(&shared));
+        let noop = Waker::noop();
+        let mut ctx = Context::from_waker(noop);
+        assert!(matches!(
+            Pin::new(&mut w).poll_write(&mut ctx, b"x"),
+            Poll::Ready(Ok(1))
+        ));
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), rx)
+            .await
+            .expect("runner was not woken by the app enqueue")
+            .unwrap();
     }
 }
