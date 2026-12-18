@@ -8,8 +8,9 @@
 # passes --noproxy "" plus an explicit front. A harness/environment bypass
 # therefore fails instead of silently testing a direct path. Every response
 # is compared with the SHA256 of that connection's own payload and the echo
-# log must contain a per-connection token, so shared-seed or cross-connection
-# mixing cannot produce a false PASS.
+# server's anonymous per-request UUID must show full reception and response
+# completion for that UUID, so shared-seed or cross-connection mixing (or a
+# partial server-side reception) cannot produce a false PASS.
 #
 # This is a QA harness, not a product runtime dependency. It uses only local
 # loopback/test credentials and a dedicated test CA; no OS network changes.
@@ -62,26 +63,83 @@ PY
 
 SRV="$(free_port)"; SOCKS="$(free_port)"; HTTP="$(free_port)"; ECHO="$(free_port)"
 
-# Separate echo process: HTTP server that returns the request body, logging
-# each request path (server-side observation, including a per-connection token).
+# Separate echo process: HTTP server that returns the request body and logs
+# staged per-request events (reached, receive start/full, response start/done)
+# with an anonymous UUID. It spools the body to a temp file so large parallel
+# uploads do not accumulate in memory, and emits the UUID in a response header
+# so the client can correlate the exact request without logging payloads.
 cat > "$TMP/echo.py" <<'PY'
+import os
 import sys
+import tempfile
+import threading
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 port = int(sys.argv[1])
-log = sys.argv[2]
+log_path = sys.argv[2]
+lock = threading.Lock()
+
+def log(rid, event, **fields):
+    parts = [rid, event] + [f"{k}={v}" for k, v in fields.items()]
+    line = " ".join(parts) + "\n"
+    with lock:
+        with open(log_path, "ab") as f:
+            f.write(line.encode())
 
 class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def _handle(self):
         n = int(self.headers.get("Content-Length", "0"))
-        body = self.rfile.read(n) if n else b""
-        with open(log, "ab") as f:
-            f.write((self.command + " " + self.path + "\n").encode())
-        self.send_response(200)
-        self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        rid = uuid.uuid4().hex
+        log(rid, "REACH", method=self.command)
+        log(rid, "RECV_START", expected=n)
+        tmp = tempfile.NamedTemporaryFile(delete=False)
+        tmp_path = tmp.name
+        received = 0
+        try:
+            while received < n:
+                chunk = self.rfile.read(min(65536, n - received))
+                if not chunk:
+                    log(rid, "RECV_SHORT", received=received, expected=n)
+                    self.send_response(400)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                tmp.write(chunk)
+                received += len(chunk)
+            tmp.flush()
+            tmp.close()
+            log(rid, "RECV_FULL", bytes=received)
+            with open(tmp_path, "rb") as body:
+                log(rid, "RESP_START", bytes=received)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(received))
+                self.send_header("X-Echo-Request-Id", rid)
+                self.end_headers()
+                written = 0
+                while True:
+                    chunk = body.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    written += len(chunk)
+            log(rid, "RESP_DONE", bytes=written)
+        except Exception as e:
+            log(rid, "ERROR", error=type(e).__name__)
+            raise
+        finally:
+            try:
+                tmp.close()
+            except Exception:
+                pass
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
     do_GET = _handle
     do_POST = _handle
     def log_message(self, *a):
@@ -158,8 +216,13 @@ echo "READY: client=$CLIENT_PID server=$SERVER_PID echo=$ECHO_PID socks=$SOCKS h
 
 # Run one request through an explicit front with hostile proxy environment.
 # $1=front $2=size $3=par $4=i $5=rep; writes a TSV cell and logs PASS/FAIL.
-# The payload and output are per-connection, and the echo path carries a
-# unique token so the echo log proves this exact request traversed the proxy.
+# The payload and output are per-connection. The echo server returns an
+# anonymous request UUID in X-Echo-Request-Id; the client records it and
+# requires matching RECV_FULL/RESP_DONE events, so a response from another
+# connection or a partial server-side reception cannot produce a false PASS.
+# TSV fields (18): front size par i rep rc http time_total time_connect
+# time_starttransfer size_upload size_download speed_upload speed_download
+# result class expected_sha256 request_id
 run_cell() {
   local front=$1 size=$2 par=$3 i=$4 rep=$5
   local tag="${front}.${size}.${par}.${i}.${rep}"
@@ -167,7 +230,7 @@ run_cell() {
   local out="$TMP/out.$tag.bin"
   local err="$TMP/curl.$tag.err"
   local res="$TMP/curl.$tag.res"
-  local tok="tok-${front}-${size}-${par}-${i}-${rep}-$$-${RANDOM}"
+  local hdr="$TMP/curl.$tag.hdr"
   head -c "$size" /dev/urandom > "$payload"
   local expected
   expected=$(sha256sum "$payload" | awk '{print $1}')
@@ -182,7 +245,8 @@ run_cell() {
   # Deliberately bogus proxy env plus NO_PROXY for the target. The explicit
   # front and --noproxy "" must win; any env bypass fails this cell with
   # PROXY_ENV_LEAK instead of silently bypassing the VPN front.
-  local rc=0 http=0 time=0 dl=0
+  local rc=0 http=0 t_total=0 t_connect=0 t_start=0 t_up=0 t_down=0 s_up=0 s_down=0
+  local rid=""
   env http_proxy="http://127.0.0.1:1" https_proxy="http://127.0.0.1:1" \
       all_proxy="http://127.0.0.1:1" HTTP_PROXY="http://127.0.0.1:1" \
       HTTPS_PROXY="http://127.0.0.1:1" ALL_PROXY="http://127.0.0.1:1" \
@@ -190,16 +254,36 @@ run_cell() {
       curl "${pargs[@]}" --noproxy "" \
         --max-time "${CURL_MAX_TIME:-60}" \
         -X POST --data-binary @"$payload" \
-        "http://10.100.0.1:$ECHO/echo/$tok" \
-        -o "$out" \
-        -w '%{http_code} %{time_total} %{size_download}\n' > "$res" 2>"$err" || rc=$?
-  if [[ -s "$res" ]]; then read -r http time dl < "$res" || true; fi
+        "http://10.100.0.1:$ECHO/echo/" \
+        -o "$out" -D "$hdr" \
+        -w '%{http_code}|%{time_total}|%{time_connect}|%{time_starttransfer}|%{size_upload}|%{size_download}|%{speed_upload}|%{speed_download}' > "$res" 2>"$err" || rc=$?
+  if [[ -s "$res" ]]; then
+    IFS='|' read -r http t_total t_connect t_start t_up t_down s_up s_down < "$res" || true
+  fi
+  if [[ -s "$hdr" ]]; then
+    rid=$(grep -i '^X-Echo-Request-Id:' "$hdr" | head -1 | tr -d '\r' | awk '{print $2}')
+  fi
+  local asize=0
+  [[ -f "$out" ]] && asize=$(stat -c%s "$out")
 
   local result=FAIL class=""
   if [[ $rc -ne 0 ]]; then
     if grep -q '127\.0\.0\.1' "$err" 2>/dev/null && ! grep -q '10\.100\.0\.1' "$err" 2>/dev/null; then
       class=PROXY_ENV_LEAK
-    elif [[ $rc -eq 28 ]]; then class=TIMEOUT
+    elif [[ $rc -eq 28 ]]; then
+      # Distinguish a partial transfer, a server that received the upload but
+      # did not finish the response, and a connect/upload-phase timeout. The
+      # time_connect heuristic is a classifier, not proof; the TSV keeps the
+      # raw timings for the 5 s vs 15 s investigation.
+      if [[ "$asize" != "0" && "$asize" != "$size" ]]; then
+        class=PARTIAL_TIMEOUT
+      elif grep -q "^${rid:-__none__} RECV_FULL" "$TMP/echo.log" 2>/dev/null; then
+        class=RESPONSE_TIMEOUT
+      elif [[ "$t_connect" != "0.000000" ]]; then
+        class=UPLOAD_TIMEOUT
+      else
+        class=CONNECT_TIMEOUT
+      fi
     elif [[ $rc -eq 56 ]]; then class=CONNECTION_RESET
     elif [[ $rc -eq 52 ]]; then class=EMPTY_REPLY
     elif [[ $rc -eq 7 ]]; then class=CONNECTION_REFUSED
@@ -208,31 +292,34 @@ run_cell() {
     fi
   elif [[ "$http" != "200" ]]; then
     class=HTTP_ERROR
-  elif [[ ! -s "$out" ]]; then
+  elif [[ "$asize" == "0" ]]; then
     class=NO_OUTPUT
   else
-    local actual asize
+    local actual
     actual=$(sha256sum "$out" | awk '{print $1}')
-    asize=$(stat -c%s "$out")
     if [[ "$actual" != "$expected" || "$asize" != "$size" ]]; then
       class=INTEGRITY_MISMATCH
-    elif ! grep -qF -- "$tok" "$TMP/echo.log" 2>/dev/null; then
+    elif [[ -z "$rid" ]]; then
       class=SERVER_OBSERVATION_MISSING
+    elif ! grep -q "^$rid RECV_FULL bytes=$size$" "$TMP/echo.log" 2>/dev/null; then
+      class=SERVER_OBSERVATION_INCOMPLETE
+    elif ! grep -q "^$rid RESP_DONE bytes=$size$" "$TMP/echo.log" 2>/dev/null; then
+      class=SERVER_OBSERVATION_INCOMPLETE
     else
       result=PASS
       class=ok
     fi
   fi
 
-  printf '%s %s %s %s %s %s %s %s %s %s %s %s %s\n' \
-    "$front" "$size" "$par" "$i" "$rep" "$rc" "${http:-0}" "$time" "${dl:-0}" \
-    "$result" "$class" "$expected" "$tok" > "$TMP/cell.$tag.tsv"
+  printf '%s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s\n' \
+    "$front" "$size" "$par" "$i" "$rep" "$rc" "${http:-0}" "${t_total:-0}" "${t_connect:-0}" "${t_start:-0}" "${t_up:-0}" "${t_down:-0}" "${s_up:-0}" "${s_down:-0}" \
+    "$result" "$class" "$expected" "${rid:-}" > "$TMP/cell.$tag.tsv"
   if [[ "$result" == PASS ]]; then
-    # Keep hashes/tokens in the TSV, not the multi-megabyte payloads.
+    # Keep hashes/IDs in the TSV, not the multi-megabyte payloads.
     if [[ "${KEEP:-0}" != "1" ]]; then rm -f "$payload" "$out"; fi
-    echo "PASS cell front=$front size=$size par=$par i=$i rep=$rep time=${time}s bytes=$dl" >&2
+    echo "PASS cell front=$front size=$size par=$par i=$i rep=$rep time_total=${t_total}s down=$t_down up=$t_up speed_down=${s_down} time_connect=${t_connect} time_start=${t_start}" >&2
   else
-    echo "FAIL cell front=$front size=$size par=$par i=$i rep=$rep rc=$rc http=$http class=$class" >&2
+    echo "FAIL cell front=$front size=$size par=$par i=$i rep=$rep rc=$rc http=$http time_total=${t_total}s class=$class" >&2
     sed -n '1,5p' "$err" >&2 || true
   fi
 }
@@ -275,7 +362,7 @@ for front in socks5 http; do
   run_cell "$front" 65536 1 0 0 >/dev/null 2>&1 || true
   cell="$TMP/cell.${front}.65536.1.0.0.tsv"
   if [[ -f "$cell" ]] && grep -q ' PASS ' "$cell"; then
-    echo "PASS: $front CONNECT carried 64 KiB with matching SHA256 and server-side token"
+    echo "PASS: $front CONNECT carried 64 KiB with matching SHA256 and server-side observation"
   else
     echo "FAIL: $front 64 KiB basic check" >&2
     [[ -f "$cell" ]] && cat "$cell" >&2
@@ -342,8 +429,10 @@ matrix_front() {
           if [[ -f "$f" ]]; then
             cat "$f" >> "$MATRIX_TSV"
             MATRIX_RUNS=$((MATRIX_RUNS + 1))
-            # front size par i rep rc http time dl result class expected tok
-            read -r _ _ _ _ _ _ _ _ _ result class _ _ < "$f" || true
+            # front size par i rep rc http time_total time_connect time_starttransfer
+            # size_upload size_download speed_upload speed_download result class
+            # expected_sha256 request_id
+            read -r _ _ _ _ _ _ _ _ _ _ _ _ _ _ result class _ _ < "$f" || true
             if [[ "$result" == PASS ]]; then
               MATRIX_PASS=$((MATRIX_PASS + 1))
             else
@@ -408,7 +497,10 @@ matrix() {
   echo "MATRIX_LOG=$MATRIX_TSV"
   if [[ -n "${MATRIX_OUT:-}" ]]; then
     mkdir -p "$(dirname "$MATRIX_OUT")"
-    cp "$MATRIX_TSV" "${MATRIX_OUT}.tsv"
+    {
+      echo '# front size par i rep rc http time_total time_connect time_starttransfer size_upload size_download speed_upload speed_download result class expected_sha256 request_id'
+      cat "$MATRIX_TSV"
+    } > "${MATRIX_OUT}.tsv"
     cp "$TMP/resources.log" "${MATRIX_OUT}.resources.log" 2>/dev/null || true
   fi
   if [[ "$MATRIX_FAILED" == "1" ]]; then
