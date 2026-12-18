@@ -31,6 +31,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -96,6 +97,12 @@ struct FlowState {
     read_eof: bool,
     port: u16,
     reply: Option<oneshot::Sender<Result<Flow, StackError>>>,
+    /// Runner-owned app->socket chunk that has been popped but not fully sent.
+    /// Keeping it here (instead of reinserting into the bounded queue) preserves
+    /// ownership/order and avoids requeue races.
+    pending_send: Option<Vec<u8>>,
+    /// Runner-owned socket->app chunk that could not be enqueued yet.
+    pending_to_app: Option<Vec<u8>>,
 }
 
 fn v4_addr(ip: Ipv4Addr) -> IpAddress {
@@ -223,19 +230,33 @@ impl Runner {
                 read_eof: false,
                 port,
                 reply: Some(reply),
+                pending_send: None,
+                pending_to_app: None,
             },
         );
         true
     }
 
-    fn remove_flow(&mut self, id: u64) {
+    fn remove_flow(&mut self, id: u64, abnormal: bool) {
         if let Some(fs) = self.flows.remove(&id) {
-            // Signal any remaining handle: reads EOF, writes BrokenPipe.
-            if let Some(tx) = fs.shared.to_app_tx.lock().unwrap().take() {
+            if abnormal {
+                fs.shared.abort.store(true, Ordering::Relaxed);
+                fs.shared.fail_shutdown();
+            }
+            // No new writes after removal; reads see EOF (clean) or an error
+            // (abnormal via the abort flag above).
+            fs.shared.closed.store(true, Ordering::Relaxed);
+            if let Some(tx) = fs
+                .shared
+                .to_app_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
                 drop(tx);
             }
-            fs.shared.read_eof.store(true, Ordering::Relaxed);
-            fs.shared.abort.store(true, Ordering::Relaxed);
+            fs.shared.wake_read();
+            fs.shared.wake_shutdown();
             let socket = self.sockets.get_mut::<tcp::Socket>(fs.handle);
             socket.abort();
             let _ = self.sockets.remove(fs.handle);
@@ -247,7 +268,7 @@ impl Runner {
         let mut progress = false;
         let now = Instant::now();
         let ids: Vec<u64> = self.flows.keys().copied().collect();
-        let mut remove: Vec<u64> = Vec::new();
+        let mut remove: Vec<(u64, bool)> = Vec::new();
 
         for id in ids {
             let Some(fs) = self.flows.get_mut(&id) else {
@@ -257,10 +278,9 @@ impl Runner {
 
             if fs.connecting {
                 if fs.reply.as_ref().map(|r| r.is_closed()).unwrap_or(false) {
-                    // The caller gave up (timeout/cancel); reclaim the flow.
                     let socket = self.sockets.get_mut::<tcp::Socket>(fs.handle);
                     socket.abort();
-                    remove.push(id);
+                    remove.push((id, true));
                     continue;
                 }
                 let socket = self.sockets.get_mut::<tcp::Socket>(fs.handle);
@@ -281,7 +301,7 @@ impl Runner {
                         if let Some(reply) = fs.reply.take() {
                             let _ = reply.send(Err(StackError::Refused));
                         }
-                        remove.push(id);
+                        remove.push((id, true));
                         continue;
                     }
                     _ => {}
@@ -292,158 +312,237 @@ impl Runner {
                     if let Some(reply) = fs.reply.take() {
                         let _ = reply.send(Err(StackError::Timeout));
                     }
-                    remove.push(id);
+                    remove.push((id, true));
                     continue;
                 }
-                // Do not touch the socket I/O or lifecycle while SYN-SENT:
-                // recv_slice reports InvalidState and must not abort the
-                // connection that is still being established.
                 continue;
             }
 
             let socket = self.sockets.get_mut::<tcp::Socket>(fs.handle);
 
-            // Peer/application close: drain queued app->stack data first, then emit
-            // FIN after it so the peer observes the data before EOF.
-            if shared.send_closed.load(Ordering::Relaxed) && !fs.close_sent {
-                let drained = if let Some(data) = shared.from_app.pop_and_wake() {
-                    match socket.send_slice(&data) {
-                        Ok(n) if n > 0 => {
-                            if n < data.len() {
-                                let rest = data[n..].to_vec();
-                                if !shared.from_app.requeue_front(rest) {
-                                    shared.abort.store(true, Ordering::Relaxed);
-                                }
-                            }
-                            shared.set_last_activity(now);
-                            true
-                        }
-                        Ok(0) => {
-                            let _ = shared.from_app.requeue_front(data);
-                            false
-                        }
-                        Err(_) => {
-                            let _ = shared.from_app.requeue_front(data);
-                            false
-                        }
-                        Ok(_) => false,
-                    }
-                } else {
-                    socket.send_queue() == 0
-                };
-                if drained && shared.from_app.is_empty() && socket.send_queue() == 0 {
-                    socket.close();
-                    fs.close_sent = true;
-                    progress = true;
+            // app -> socket: own the in-progress chunk. Pop one item, send it,
+            // and keep the remainder in pending_send. Never reinsert into the
+            // bounded queue, so a full queue cannot cause loss or reordering.
+            let mut pending = fs.pending_send.take();
+            if pending.is_none() {
+                if let Some(data) = shared.from_app.pop_and_wake() {
+                    pending = Some(data);
+                    shared.set_send_drained(false);
                 }
             }
+            if let Some(mut data) = pending {
+                match socket.send_slice(&data) {
+                    Ok(n) if n > 0 => {
+                        data.drain(..n);
+                        if data.is_empty() {
+                            fs.pending_send = None;
+                        } else {
+                            fs.pending_send = Some(data);
+                        }
+                        shared.set_last_activity(now);
+                        progress = true;
+                    }
+                    Ok(0) => {
+                        // Send buffer full; keep ownership and retry. The
+                        // interface poll/transmit frees space; no busy loop.
+                        fs.pending_send = Some(data);
+                    }
+                    Ok(_) => {
+                        // Exhaustiveness for the guarded arm; retain ownership.
+                        fs.pending_send = Some(data);
+                    }
+                    Err(_) => {
+                        shared.abort.store(true, Ordering::Relaxed);
+                        shared.fail_shutdown();
+                        fs.pending_send = None;
+                        progress = true;
+                    }
+                }
+            }
+            if fs.pending_send.is_none() && shared.from_app.is_empty() {
+                shared.set_send_drained(true);
+            }
 
-            // socket -> app. Do not dequeue unless the app channel has room, so
-            // a slow application applies TCP backpressure instead of loss.
-            if !shared.read_closed.load(Ordering::Relaxed) && !shared.abort.load(Ordering::Relaxed)
+            // socket -> app: if the app channel is full, keep the received
+            // bytes in pending_to_app instead of dropping them.
+            //
+            // After a local FIN, TIME_WAIT/CLOSE means the peer FIN exchange
+            // completed. Do not treat the subsequent InvalidState/Closed recv
+            // as an abort; drain the app channel and expose a clean EOF. This
+            // is the half-close case that previously aborted after the echo.
+            if fs.close_sent && matches!(socket.state(), State::TimeWait | State::Closing) {
+                shared.peer_fin_seen.store(true, Ordering::Relaxed);
+            }
+            if fs.close_sent
+                && shared.peer_fin_seen.load(Relaxed)
+                && matches!(
+                    socket.state(),
+                    State::TimeWait | State::Closing | State::Closed
+                )
+                && fs.pending_to_app.is_none()
+                && fs.pending_send.is_none()
+                && !socket.can_recv()
+                && !shared.abort.load(Relaxed)
             {
-                let has_room = shared
+                // The peer FIN was observed after our FIN and the socket
+                // receive buffer is empty, so there is no pending data to
+                // lose. Drop the app sender so the reader drains queued data
+                // and then sees a clean EOF, and remove the flow cleanly.
+                if let Some(tx) = shared
                     .to_app_tx
                     .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|tx| tx.capacity() > 0)
-                    .unwrap_or(false);
-                if has_room {
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    drop(tx);
+                }
+                fs.read_eof = true;
+                shared.read_eof.store(true, Ordering::Relaxed);
+                shared.wake_read();
+                remove.push((id, false));
+                progress = true;
+                continue;
+            } else if !shared.read_closed.load(Relaxed) && !shared.abort.load(Relaxed) {
+                if let Some(data) = fs.pending_to_app.take() {
+                    let tx_guard = shared.to_app_tx.lock().unwrap_or_else(|e| e.into_inner());
+                    let tx = tx_guard.as_ref();
+                    match tx.map(|t| t.try_send(data)) {
+                        Some(Ok(())) => {
+                            shared.set_last_activity(now);
+                            progress = true;
+                        }
+                        Some(Err(mpsc::error::TrySendError::Full(data))) => {
+                            fs.pending_to_app = Some(data);
+                        }
+                        Some(Err(mpsc::error::TrySendError::Closed(_))) => {
+                            shared.abort.store(true, Ordering::Relaxed);
+                            shared.fail_shutdown();
+                            progress = true;
+                        }
+                        None => {
+                            shared.abort.store(true, Ordering::Relaxed);
+                            shared.fail_shutdown();
+                            progress = true;
+                        }
+                    }
+                }
+                if fs.pending_to_app.is_none()
+                    && !shared.read_closed.load(Relaxed)
+                    && !shared.abort.load(Relaxed)
+                {
                     let mut buf = [0u8; 4096];
+
                     match socket.recv_slice(&mut buf) {
                         Ok(n) if n > 0 => {
-                            if let Some(tx) = shared.to_app_tx.lock().unwrap().as_ref() {
-                                match tx.try_send(buf[..n].to_vec()) {
-                                    Ok(()) => {
-                                        shared.set_last_activity(now);
-                                        progress = true;
-                                    }
-                                    Err(_) => {
-                                        // Channel changed under us; retry later.
-                                    }
+                            let data = buf[..n].to_vec();
+                            let tx_guard =
+                                shared.to_app_tx.lock().unwrap_or_else(|e| e.into_inner());
+                            let tx = tx_guard.as_ref();
+                            match tx.map(|t| t.try_send(data)) {
+                                Some(Ok(())) => {
+                                    shared.set_last_activity(now);
+                                    progress = true;
+                                }
+                                Some(Err(mpsc::error::TrySendError::Full(data))) => {
+                                    fs.pending_to_app = Some(data);
+                                }
+                                Some(Err(mpsc::error::TrySendError::Closed(_))) => {
+                                    shared.abort.store(true, Ordering::Relaxed);
+                                    shared.fail_shutdown();
+                                    progress = true;
+                                }
+                                None => {
+                                    shared.abort.store(true, Ordering::Relaxed);
+                                    shared.fail_shutdown();
+                                    progress = true;
                                 }
                             }
                         }
                         Ok(0) => {}
+                        Ok(_) => {}
                         Err(RecvError::Finished) => {
-                            // Peer FIN: drop the sender so the reader observes
-                            // EOF after any buffered bytes, then keep the flow
-                            // alive for the opposite direction.
-                            if let Some(tx) = shared.to_app_tx.lock().unwrap().take() {
+                            // Peer FIN: drop the sender so the app drains
+                            // buffered data and then sees a clean EOF.
+                            if let Some(tx) = shared
+                                .to_app_tx
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                            {
                                 drop(tx);
                             }
-                            shared.read_eof.store(true, Ordering::Relaxed);
                             fs.read_eof = true;
+                            shared.read_eof.store(true, Ordering::Relaxed);
+                            shared.wake_read();
                             progress = true;
                         }
                         Err(RecvError::InvalidState) => {
                             shared.abort.store(true, Ordering::Relaxed);
+                            shared.fail_shutdown();
                             progress = true;
                         }
-                        Ok(_) => {}
                     }
                 }
             }
 
-            // app -> socket. Bounded queue: the writer blocks when full, so a
-            // slow reader cannot grow memory without limit.
-            if !shared.write_closed.load(Ordering::Relaxed)
-                && !shared.send_closed.load(Ordering::Relaxed)
-                && !shared.abort.load(Ordering::Relaxed)
-            {
-                if let Some(data) = shared.from_app.pop_and_wake() {
-                    match socket.send_slice(&data) {
-                        Ok(n) if n > 0 => {
-                            if n < data.len() {
-                                // Re-queue only the unsent prefix/suffix; the
-                                // socket preserved order up to n.
-                                let rest = data[n..].to_vec();
-                                if !shared.from_app.requeue_front(rest) {
-                                    // Should not happen (one item was popped);
-                                    // drop rather than violate the byte stream.
-                                    shared.abort.store(true, Ordering::Relaxed);
-                                }
-                            }
-                            shared.set_last_activity(now);
-                            progress = true;
-                        }
-                        Ok(0) => {
-                            // Can't accept now; put it back to preserve order.
-                            let _ = shared.from_app.requeue_front(data);
-                        }
-                        Err(_) => {
-                            let _ = shared.from_app.requeue_front(data);
-                        }
-                        Ok(_) => {}
-                    }
-                }
-            }
+            let read_closed = shared.read_closed.load(Relaxed);
+            let write_closed = shared.write_closed.load(Relaxed);
+            let send_closed = shared.send_closed.load(Relaxed);
 
-            let still_open = socket.is_open();
-            let both_closed = shared.read_closed.load(Ordering::Relaxed)
-                && shared.write_closed.load(Ordering::Relaxed);
-            let read_done = fs.read_eof || shared.read_closed.load(Ordering::Relaxed);
-            let write_done = shared.send_closed.load(Ordering::Relaxed)
-                || shared.write_closed.load(Ordering::Relaxed);
-            if shared.abort.load(Ordering::Relaxed)
-                || both_closed
-                || (read_done && write_done && (!still_open || fs.read_eof))
-            {
-                remove.push(id);
+            // Both app halves dropped without an explicit shutdown: the app is
+            // gone, so fail closed rather than sending a clean FIN.
+            if write_closed && read_closed && !send_closed {
+                shared.abort.store(true, Ordering::Relaxed);
+                shared.fail_shutdown();
+                remove.push((id, true));
                 continue;
             }
 
+            // Orderly FIN after the app->socket direction is drained and the
+            // socket send queue is empty. Half-close keeps receiving open.
+            let shutting_down = send_closed || (write_closed && !read_closed);
+
+            if shutting_down
+                && fs.pending_send.is_none()
+                && shared.from_app.is_empty()
+                && socket.send_queue() == 0
+                && !fs.close_sent
+            {
+                socket.close();
+                fs.close_sent = true;
+                shared.complete_shutdown();
+                progress = true;
+            }
+
+            let still_open = socket.is_open();
+            let read_done = fs.read_eof || read_closed;
+            let write_done = fs.close_sent || send_closed || write_closed;
+
+            if shared.abort.load(Relaxed) {
+                remove.push((id, true));
+                continue;
+            }
+            if fs.pending_send.is_none()
+                && fs.pending_to_app.is_none()
+                && read_done
+                && write_done
+                && (!still_open || fs.read_eof || fs.close_sent)
+            {
+                remove.push((id, false));
+                continue;
+            }
             if !fs.connecting && now.duration_since(shared.last_activity()) >= self.idle_timeout {
-                let socket = self.sockets.get_mut::<tcp::Socket>(fs.handle);
-                socket.abort();
-                remove.push(id);
+                // Idle with unsent/unreceived data is an error, not a clean EOF.
+
+                shared.abort.store(true, Ordering::Relaxed);
+                shared.fail_shutdown();
+                remove.push((id, true));
                 progress = true;
             }
         }
 
-        for id in remove {
-            self.remove_flow(id);
+        for (id, abnormal) in remove {
+            self.remove_flow(id, abnormal);
             progress = true;
         }
         progress
@@ -494,9 +593,12 @@ impl Runner {
         }
         // Final cleanup: retire every flow (dropping its app-channel sender so
         // read ends see EOF) and abort its socket. No socket survives shutdown.
+        // Session/data-path shutdown: flows are aborted (the session is
+        // closing), not silently drained as clean EOFs. Flow-level half-close
+        // drains and FINs in process_flows before this point.
         let ids: Vec<u64> = self.flows.keys().copied().collect();
         for id in ids {
-            self.remove_flow(id);
+            self.remove_flow(id, true);
         }
         self.flows.clear();
     }
