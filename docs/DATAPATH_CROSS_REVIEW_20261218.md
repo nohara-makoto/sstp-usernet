@@ -74,16 +74,19 @@ Windows native run, or production release.
 - Heavy par16 10 MiB 0-byte stalls: 7/288 high-cap diagnostic real stalls;
   not reproduced in focused 64/192-cell screens; full 846-run cumulative
   conditions not re-executed.
-- P4 staged memory: measurement script/run in progress; results to
-  `DATAPATH_RESOURCE_REPORT.md` (NOT_EXPOSED for logical tasks/permits/queues;
-  socket FD proxy; allocator high-water vs growth; no leak conclusion from
-  RSS alone).
+- P4 staged memory completed (debug, par8 10 MiB, 5 repeat rounds): baseline
+  25,380 KB / 11 FD / 7 threads; transfer 30,916 → 35,092; initial idle
+  27,896; repeated-load round5 54,688 / 25 FD / 19 sockets; post-repeat idle
+  41,032 → 46,456; all 6 batches integrity-0. PSS/logical tasks/permits/queues
+  NOT_EXPOSED; RSS high-water vs continuous growth not separable; no leak
+  conclusion. Full table in `DATAPATH_RESOURCE_REPORT.md`.
 - P6 100-cell matrix (SSTP+U-CLIENT and WSTP fronts/sizes/pars) not run;
   WSTP matrix not run.
 - P7 Windows native GitHub Actions runner not run/verified; Linux MSVC
   cross-build failure is environmental (aws-lc-sys host cc).
-- P8 docs/branches: this doc + transfer matrix/resource report; common fixes
-  remain on their feature branches pending an explicit merge decision.
+- P8 docs/branches: this doc + transfer matrix + resource report (P4 table
+  included); staged-memory script fix committed; common fixes remain on their
+  feature branches pending an explicit merge decision.
 - P9 constraints honored: no auth/SessionGate/Crypto Binding weakening, no
   limit expansion/unbounded buffers/condition relaxation for fake PASS, no
   master/tag/release/production/real customers/dependency forks/new 24 h
