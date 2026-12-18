@@ -143,6 +143,13 @@ impl WireSession {
         self.session.allow_ip()
     }
 
+    /// True only when the session is Ready and its data path is still open.
+    /// The fronts use this before accepting/relaying; closing either side
+    /// makes new connections fail closed.
+    pub fn is_usable(&self) -> bool {
+        self.session.allow_ip() && !self.data.is_closed()
+    }
+
     /// Open an active flow through this session (C1.3). The caller must
     /// authorize the target; this method does not infer policy. The flow is
     /// returned only after the TCP handshake completes.
@@ -161,7 +168,7 @@ impl WireSession {
     /// the shared session gate closed. The stack teardown is confirmed; the
     /// reader/writer tasks are bounded and forcibly aborted if they do not
     /// exit in time (the TCP/TLS socket is then closed by the drop).
-    pub async fn close(&mut self) -> Result<(), WireError> {
+    pub async fn close(&self) -> Result<(), WireError> {
         let ok = self.data.close().await;
         self.session.close_complete();
         if ok {

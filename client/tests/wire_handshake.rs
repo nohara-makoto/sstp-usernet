@@ -119,7 +119,7 @@ async fn connect_ok(
 #[tokio::test]
 async fn handshake_ready_close_and_reconnect() {
     let server = TestServer::start().await;
-    let mut s = connect_ok(&server, "clientPass", None).await;
+    let s = connect_ok(&server, "clientPass", None).await;
     assert!(s.is_ready());
     assert_eq!(s.session().phase(), sstp_client::Phase::Ready);
     let ip = s.assigned_ip().expect("assigned IP");

@@ -20,8 +20,10 @@
 //! No network connection, TUN, OS route/DNS changes, or real customer/production
 //! use is implemented or claimed here.
 
+pub mod cli;
 pub mod config;
 pub mod datapath;
+pub mod policy;
 pub mod proxy;
 pub mod self_test;
 pub mod session;

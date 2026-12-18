@@ -197,7 +197,7 @@ async fn echo_roundtrip(flow: &mut Flow, payload: &[u8]) -> Vec<u8> {
 async fn tcp_echo_basic_and_bidirectional() {
     let echo = EchoServer::start().await;
     let server = TestServer::start(echo.port()).await;
-    let mut s = connect_ok(&server).await;
+    let s = connect_ok(&server).await;
     assert!(s.is_ready());
     let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 100, 0, 1)), echo.port());
     let mut flow = s
@@ -228,7 +228,7 @@ async fn tcp_echo_basic_and_bidirectional() {
 async fn tcp_half_close_then_eof() {
     let echo = EchoServer::start().await;
     let server = TestServer::start(echo.port()).await;
-    let mut s = connect_ok(&server).await;
+    let s = connect_ok(&server).await;
     let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 100, 0, 1)), echo.port());
     let mut flow = s
         .connect_flow(target, Duration::from_secs(5))
@@ -260,7 +260,7 @@ async fn tcp_half_close_then_eof() {
 async fn tcp_large_single_and_parallel() {
     let echo = EchoServer::start().await;
     let server = TestServer::start(echo.port()).await;
-    let mut s = connect_ok(&server).await;
+    let s = connect_ok(&server).await;
     let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 100, 0, 1)), echo.port());
 
     // Single 1 MiB flow: exercises buffers and backpressure in both
@@ -306,7 +306,7 @@ async fn tcp_large_single_and_parallel() {
 async fn tcp_close_aborts_flows_and_reconnect() {
     let echo = EchoServer::start().await;
     let server = TestServer::start(echo.port()).await;
-    let mut s = connect_ok(&server).await;
+    let s = connect_ok(&server).await;
     let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 100, 0, 1)), echo.port());
 
     let mut flow = s
@@ -337,7 +337,7 @@ async fn tcp_close_aborts_flows_and_reconnect() {
     assert!(ended, "old flow did not end after session close");
 
     // Reconnect: one session per user, new flow, no stale data.
-    let mut s2 = connect_ok(&server).await;
+    let s2 = connect_ok(&server).await;
     let mut flow2 = s2
         .connect_flow(target, Duration::from_secs(5))
         .await
@@ -352,7 +352,7 @@ async fn tcp_close_aborts_flows_and_reconnect() {
 async fn tcp_flow_limit_enforced() {
     let echo = EchoServer::start().await;
     let server = TestServer::start(echo.port()).await;
-    let mut s = connect_ok_max(&server, 2).await;
+    let s = connect_ok_max(&server, 2).await;
     let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 100, 0, 1)), echo.port());
 
     let mut f1 = s

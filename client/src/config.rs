@@ -6,7 +6,7 @@
 //! fields are rejected so a plaintext password cannot be smuggled in under a
 //! new key.
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 
 use serde::Deserialize;
 
@@ -27,6 +27,46 @@ pub struct Profile {
     pub http_connect_listen: String,
     pub max_flows: u32,
     pub connect_timeout_ms: u64,
+    /// TLS name passed as SNI and verified against the server certificate.
+    #[serde(default = "default_server_name")]
+    pub server_name: String,
+    /// PEM CA certificate used as the trust anchor (relative to the profile
+    /// directory when relative).
+    #[serde(default = "default_ca_file")]
+    pub ca_file: String,
+    /// Virtual IPv4 subnet (CIDR) used by the client stack.
+    #[serde(default = "default_subnet")]
+    pub vpn_subnet: String,
+    /// Virtual server/gateway address inside `vpn_subnet`.
+    #[serde(default = "default_gateway")]
+    pub gateway_ip: String,
+    #[serde(default = "default_mtu")]
+    pub mtu: u16,
+    #[serde(default = "default_idle_ms")]
+    pub idle_timeout_ms: u64,
+    /// Explicit egress authorization (IPv4 CIDRs). Empty means deny all:
+    /// every CONNECT target must be listed by the operator.
+    #[serde(default)]
+    pub allow_cidrs: Vec<String>,
+}
+
+fn default_server_name() -> String {
+    "localhost".into()
+}
+fn default_ca_file() -> String {
+    "ca.pem".into()
+}
+fn default_subnet() -> String {
+    "10.100.0.0/24".into()
+}
+fn default_gateway() -> String {
+    "10.100.0.1".into()
+}
+fn default_mtu() -> u16 {
+    1400
+}
+fn default_idle_ms() -> u64 {
+    300_000
 }
 
 impl Profile {
@@ -74,8 +114,66 @@ impl Profile {
         if !(1..=60_000).contains(&self.connect_timeout_ms) {
             return Err("connect_timeout_ms must be 1..=60000".into());
         }
+        if self.server_name.is_empty()
+            || self.server_name.len() > 253
+            || self
+                .server_name
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err("server_name must be a non-empty DNS name without whitespace".into());
+        }
+        if self.ca_file.is_empty() || self.ca_file.len() > 1024 {
+            return Err("ca_file must be a non-empty path".into());
+        }
+        let (net, prefix) = parse_ipv4_cidr(&self.vpn_subnet)
+            .ok_or_else(|| "vpn_subnet must be an IPv4 CIDR".to_string())?;
+        let gateway = parse_ipv4(&self.gateway_ip)
+            .ok_or_else(|| "gateway_ip must be an IPv4 address".to_string())?;
+        if !ipv4_in_net(gateway, net, prefix) {
+            return Err("gateway_ip must be inside vpn_subnet".into());
+        }
+        if !(576..=1500).contains(&self.mtu) {
+            return Err("mtu must be 576..=1500".into());
+        }
+        if !(1..=86_400_000).contains(&self.idle_timeout_ms) {
+            return Err("idle_timeout_ms must be 1..=86400000".into());
+        }
+        for cidr in &self.allow_cidrs {
+            if parse_ipv4_cidr(cidr).is_none() {
+                return Err(format!("allow_cidrs entry is not an IPv4 CIDR: {cidr}"));
+            }
+        }
         Ok(())
     }
+}
+
+fn parse_ipv4(s: &str) -> Option<Ipv4Addr> {
+    s.parse::<Ipv4Addr>().ok()
+}
+
+fn parse_ipv4_cidr(s: &str) -> Option<(Ipv4Addr, u8)> {
+    let (addr, prefix) = s.split_once('/')?;
+    let ip = parse_ipv4(addr)?;
+    let prefix: u8 = prefix.parse().ok()?;
+    if prefix > 32 {
+        return None;
+    }
+    Some((ip, prefix))
+}
+
+fn ipv4_in_net(ip: Ipv4Addr, net: Ipv4Addr, prefix: u8) -> bool {
+    let ip = u32::from(ip);
+    let net = u32::from(net);
+    if prefix == 0 {
+        return true;
+    }
+    let mask = if prefix == 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    (ip & mask) == (net & mask)
 }
 
 /// Parse and validate a profile from TOML.

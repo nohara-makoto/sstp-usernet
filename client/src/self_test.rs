@@ -18,7 +18,7 @@ use sstp_usernet::ppp::{
 use sstp_usernet::sstp::{build_control, build_data, parse_frame, Attribute, Frame, MessageType};
 
 use crate::config::load_profile;
-use crate::proxy::{ensure_proxy_ready, ProxyError, ProxyFront};
+use crate::proxy::{ensure_proxy_ready, ProxyFront};
 use crate::session::{Phase, Session};
 
 fn unhex(s: &str) -> Result<Vec<u8>, String> {
@@ -373,16 +373,16 @@ connect_timeout_ms = 10000
     if s.phase() != Phase::Ready || !s.allow_ip() {
         return Err("session did not reach the ready gate".into());
     }
-    // Ready alone must not fake a SOCKS5/HTTP CONNECT relay in this increment.
-    if ensure_proxy_ready(&s).is_ok() {
-        return Err("proxy returned success without a relay implementation".into());
+    // C1.4: Ready exposes the shared-session relay gate; actual flows are
+    // integration-tested with an independent server/echo. No success before
+    // Ready is accepted above.
+    if ensure_proxy_ready(&s).is_err() {
+        return Err("proxy gate refused a Ready session".into());
     }
-    if ensure_proxy_ready(&s) != Err(ProxyError::UnsupportedIncrement) {
-        return Err("unexpected proxy error after Ready".into());
-    }
-    if ProxyFront::Socks5Connect.connect(&s).is_ok() || ProxyFront::HttpConnect.connect(&s).is_ok()
+    if ProxyFront::Socks5Connect.connect(&s).is_err()
+        || ProxyFront::HttpConnect.connect(&s).is_err()
     {
-        return Err("proxy front returned success without a relay implementation".into());
+        return Err("proxy front refused a Ready session".into());
     }
     Ok(())
 }
