@@ -22,9 +22,13 @@ path = "src/bin/sstp-client.rs"
 sstp-usernet = { path = "..", default-features = false }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+tokio = { version = "1", features = ["net", "time", "sync", "io-util"] }
+tokio-rustls = "0.26"
+zeroize = "1"
+hex = "0.4"
 
 [dev-dependencies]
-# Test-only async cancellation/guard test; not a runtime dependency.
-tokio = { version = "1", features = ["rt", "macros", "time", "sync"] }
+# Test-only async cancellation/guard and in-process server tests.
+tokio = { version = "1", features = ["rt", "macros", "time", "sync", "net", "io-util"] }
 
 [workspace]

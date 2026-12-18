@@ -24,7 +24,9 @@ pub mod config;
 pub mod proxy;
 pub mod self_test;
 pub mod session;
+pub mod wire;
 
 pub use config::{load_profile, Profile};
 pub use proxy::{ensure_proxy_ready, ProxyError, ProxyFront};
 pub use session::{CloseOnDrop, Phase, Session};
+pub use wire::{connect, CbCorruption, WireConfig, WireError, WireSession};

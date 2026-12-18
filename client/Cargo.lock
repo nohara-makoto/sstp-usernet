@@ -1111,10 +1111,13 @@ dependencies = [
 name = "sstp-client"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "serde",
  "sstp-usernet",
  "tokio",
+ "tokio-rustls",
  "toml",
+ "zeroize",
 ]
 
 [[package]]
