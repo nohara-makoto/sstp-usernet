@@ -1,8 +1,9 @@
 # U-CLIENT C1 Status — Increment 1 (self-test scaffold)
 
 Status: C1 increment 1 implemented and verified on `feature/unified-client`,
-commit `10202fa` (increment 1) and `e6ab409` (session ownership
-refactor). Worktree `/home/makoto/sstp-client`. Date: 2026-12-18.
+commit `10202fa` (increment 1), `e6ab409` (session ownership
+refactor), and `6326168` (C1.2 wire client). Worktree
+`/home/makoto/sstp-client`. Date: 2026-12-18.
 
 This is a scaffold/self-test increment, **not** a connected client. C1 acceptance
 (`U_CLIENT_DEV_PLAN.md` §6) is **not** met yet: there is no wire SSTP/PPP session,
@@ -57,11 +58,32 @@ dependency, per `docs/client-commonization-policy.md`.
   async abort closing the shared session. 21 tests pass; fmt/clippy clean;
   musl release build/self-test pass.
 
+### 2.2 C1.2 wire client (implemented, commit `6326168`)
+
+- `client/src/wire.rs`: TLS (rustls/aws-lc-rs, root CA DER, SNI), SSTP
+  `SSTP_DUPLEX_POST` HTTP/1.1 with a 200 check, Call Connect Request/Ack and
+  CB-request nonce extraction, PPP LCP (Request/Ack/Configure-Ack), MS-CHAPv2
+  with the server's Success authenticator response verified, Crypto Binding
+  SHA-256 built over the **actual TLS leaf** (not a file), and IPCP to Ack
+  (assigned IP). The shared `Session` gate reaches `Ready` only after IPCP
+  Ack; any error/timeout closes the gate and drops the socket. `WireSession`
+  exposes no data path before Ready and has orderly `close()`/best-effort
+  `Drop` cleanup.
+- `client/tests/wire_handshake.rs`: in-process server (server library
+  `init::generate` + `run_on_managed`, dedicated test CA, alice/clientPass)
+  integration tests: Ready/assigned IP/orderly close/reconnect; wrong password
+  rejection/recovery; wrong ServerName; bad CA; tampered CB (Mac/Nonce/
+  CertHash) rejection/recovery; abrupt drop reclaim/reconnect. 6 tests pass.
+- The password is held in memory (`Zeroizing`) for the PoC; production must
+  use a credential store/TTY. The CB corruption hook is test-only (default
+  `None`) and exists only to prove negative rejection. No TCP relay/proxy
+  front (C1.3/C1.4) and no Windows build yet.
+
 ## 3. What is not implemented / next increments
 
 | Increment | Work | Exit evidence |
 |---|---|---|
-| C1.2 | Wire TLS client + SSTP HTTP/frames + PPP LCP/CHAP-MSCHAPv2/IPCP against a controlled test server; Crypto Binding verification on the actual TLS leaf; reject wrong password/cert/nonce/MAC | Real handshake logs, rejection tests, no data before Ready |
+| C1.2 | **Done (`6326168`):** wire TLS/SSTP/PPP client + MS-CHAPv2/server authenticator verification + Crypto Binding on the actual TLS leaf + IPCP, with negative cases and cleanup | 6 integration tests pass (Ready/IP, close/reconnect, wrong password, bad CA/name, tampered CB Mac/Nonce/CertHash, abrupt drop); no data path before Ready |
 | C1.3 | Shared-session user-mode TCP relay with flow IDs/epochs, bounded table, backpressure/half-close/timeouts; stale-flow isolation | Bidirectional TCP, reconnect, no stale data, FD/IP checks |
 | C1.4 | Loopback SOCKS5 CONNECT and HTTP CONNECT fronts (distinct fixed ports), max flows/deadlines/errors | Protocol conformance, denial/limits, no OS changes |
 | C1.5 | Teardown/reload/load: resource/FD/log checks, retry/cooldown per U3 evidence, no fixed sleeps as product fix | Teardown/reconnect e2e, resource bounds |
@@ -76,7 +98,9 @@ Commands run from `/home/makoto/sstp-client/client` (unless noted):
 
 | Check | Command | Result |
 |---|---|---|
-| Unit tests | `cargo test` | 21 passed, 0 failed (lib 21, bin/doc 0); includes 5 ownership tests |
+| Unit tests | `cargo test --lib` | 21 passed, 0 failed (lib 21, bin/doc 0); includes 5 ownership tests |
+| Wire integration | `cargo test --test wire_handshake` | 6 passed, 0 failed (~0.8s): Ready/IP/close/reconnect, wrong password, wrong ServerName, bad CA, tampered CB Mac/Nonce/CertHash (each with recovery), abrupt drop/reconnect |
+| Total | `cargo test` | 27 passed / 0 failed (21 unit + 6 integration) |
 | Lint | `cargo clippy --locked --all-targets -- -D warnings` | clean |
 | Format | `cargo fmt --all -- --check` | clean |
 | Release/musl build | `cargo build --release --locked --target x86_64-unknown-linux-musl` | success (~1m19s) |
@@ -91,13 +115,16 @@ The debug test binary and the release musl binary both pass the self-test.
 
 - Crate has `#![forbid(unsafe_code)]`; no `unsafe`, FFI, TUN, raw sockets, or
   external commands in this increment.
-- No network connection, OS route/DNS/NIC/firewall/system-proxy change, service
-  registration, or customer/production use. Only local self-tests and builds.
+- No external/customer/production use. C1.2 tests start a local in-process
+  server on loopback and connect the wire client to it; there are no OS
+  route/DNS/NIC/firewall/system-proxy changes or service registrations.
 - Upstream libraries unmodified; no forks; no custom crypto/stack. MS-CHAPv2/
   Crypto Binding logic is reused from the server's tested primitives, not
   reimplemented here.
-- Credentials are never stored in the profile/config/logs; the profile only
-  references a credential store/TTY prompt for a later increment.
+- The profile/config never stores a plaintext password/NT hash. The C1.2 PoC
+  takes a test password in memory (`Zeroizing`) for the in-process test;
+  production must retrieve it from a credential store/TTY. The CB corruption
+  hook is test-only (default `None`). No secrets are logged.
 - The temporary client→server path dependency is explicit and documented; the
   dependency direction is one-way for now (server does not depend on client).
 
@@ -105,9 +132,13 @@ The debug test binary and the release musl binary both pass the self-test.
 
 - Temporary reverse dependency must be replaced by a shared `common` crate
   before scaling; server policy must not be copied into the client.
-- Self-test does not exercise TLS/SSTP/PPP over a socket, certificate validation,
-  Crypto Binding on the wire, or the netstack relay. A green self-test is not
-  interop evidence.
+- Self-test alone does not exercise TLS/SSTP/PPP over a socket. C1.2 adds an
+  in-process wire handshake plus negative cases (wrong password/CA/name,
+  tampered CB, abrupt drop), but the TCP relay/proxy fronts, Windows build,
+  and production credential retrieval remain.
+- The C1.2 test uses a test-only password in memory and a test-only CB
+  corruption hook; neither is a production credential/relay path. The in-process
+  server is the server library, not an independent third-party interop test.
 - U3 netstack 0.2.5 lifecycle findings (same-4-tuple TIME-WAIT/failed-SYN
   cooldown, shutdown coupling, internal socket/task visibility) are not yet
   exercised by the client; C1.3/C1.5 must test the client's active path.
@@ -117,7 +148,9 @@ The debug test binary and the release musl binary both pass the self-test.
 
 ## 7. Next action
 
-Proceed to C1.2 (wire client session against a controlled test server) with the
-same fail-closed gates, then add the relay/fronts. C1 acceptance remains open
-until the §3 exit evidence is produced and reviewed. Product adoption/release
-still requires separate owner approval.
+C1.2 is implemented (`6326168`): the wire client and 6 in-process
+integration/negative/cleanup tests pass (27 total). Proceed to C1.3
+(shared-session user-mode TCP relay/flow isolation), then C1.4 fronts and
+C1.5 teardown/load. C1 acceptance remains open until the §3 exit evidence is
+produced and reviewed; product adoption/release still requires separate owner
+approval.

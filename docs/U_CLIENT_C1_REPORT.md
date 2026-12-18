@@ -1,12 +1,13 @@
 # U-CLIENT C1 Report — Increment 1 (2026-12-18)
 
 Status: increment 1 implemented and verified, plus the session ownership
-review; branch `feature/unified-client`, commits `10202fa` (increment 1) and
-`e6ab409` (ownership refactor). Worktree `/home/makoto/sstp-client`.
+review; branch `feature/unified-client`, commits `10202fa` (increment 1),
+`e6ab409` (ownership refactor), and `6326168` (C1.2 wire client). Worktree
+`/home/makoto/sstp-client`.
 
-This report covers C1 increment 1 (self-test scaffold) and the session
-ownership review. It is **not** C1 acceptance and makes no interop, Windows,
-relay, or production claim.
+This report covers C1 increment 1 (self-test scaffold), the session ownership
+review, and the C1.2 wire client/integration. It is **not** C1 acceptance and
+makes no relay/proxy/Windows/third-party interop/production claim.
 
 ## 1. Scope
 
@@ -30,7 +31,9 @@ public RFC/MS-SSTP vectors without a network connection:
 | `client/src/session.rs` | Ordered phase state machine + IP gate + close/terminal semantics + unit tests (gate closed until Ready, duplicates/out-of-order, close from each phase/Ready, terminal). Ownership refactor: shared handle (`Arc<Core>`, unique generation, `alive`), `Clone` shares state instead of copying Ready, `CloseOnDrop` for drop/async cancellation. |
 | `client/src/proxy.rs` | Readiness gate + front types; `NotReady` before Ready, `UnsupportedIncrement` after Ready; unit tests. |
 | `client/src/proxy.rs`, `client/src/self_test.rs` | Removed now-unneeded `mut` bindings after the `&self` transition API. |
-| `client/Cargo.toml`, `client/Cargo.lock` (test-only) | Added `tokio` dev-dependency (`rt`/`macros`/`time`/`sync`) for the async cancellation test; no runtime dependency added. |
+| `client/Cargo.toml`, `client/Cargo.lock` (test-only) | Added `tokio` dev-dependency (`rt`/`macros`/`time`/`sync`/`net`/`io-util`) for the async cancellation and in-process server tests; no runtime dependency added. |
+| `client/src/wire.rs` | C1.2 wire client: TLS (rustls/aws-lc-rs, root CA DER, SNI), SSTP HTTP POST/200, Call Connect/Ack nonce, LCP, MS-CHAPv2 + server authenticator verification, Crypto Binding SHA-256 over the actual TLS leaf, IPCP to Ack; timeouts/cleanup; test-only CB corruption hook; no data path before Ready. |
+| `client/tests/wire_handshake.rs` | In-process server integration (6 tests): Ready/assigned IP/close/reconnect, wrong password, wrong ServerName, bad CA, tampered CB (Mac/Nonce/CertHash) rejection/recovery, abrupt drop reclaim/reconnect. |
 | `client/src/self_test.rs` | Vector/framing/config/gate self-tests + two test entries. |
 | `client/src/bin/sstp-client.rs` | CLI (`self-test`, `--version`, `--help`), explicit self-test-only wording. |
 | `docs/U_CLIENT_C1_STATUS.md` | Status/non-claims/next increments. |
@@ -44,7 +47,9 @@ public RFC/MS-SSTP vectors without a network connection:
 |---|---|---|
 | Format | `cargo fmt --all -- --check` | clean |
 | Lint | `cargo clippy --locked --all-targets -- -D warnings` | clean |
-| Tests | `cargo test` | 21 passed / 0 failed (lib), 0 bin, 0 doc |
+| Tests (unit) | `cargo test --lib` | 21 passed / 0 failed (lib), 0 bin, 0 doc |
+| Wire integration | `cargo test --test wire_handshake` | 6 passed / 0 failed (~0.8s) |
+| Total | `cargo test` | 27 passed / 0 failed (21 unit + 6 integration) |
 | Release musl build | `cargo build --release --locked --target x86_64-unknown-linux-musl` | success |
 | Static linkage | `file`, `ldd`, `readelf -lW \| grep INTERP` | static-pie ELF, `statically linked`, no PT_INTERP |
 | Runtime self-test (musl release) | `sstp-client self-test` | PASS |
@@ -92,6 +97,32 @@ is idempotent, and aborting a parked task drops the guard and closes the
 shared session (observer sees `Closed`, `allow_ip == false`). fmt/clippy
 (`-D warnings`) clean; musl release build and self-test still pass.
 
+### 3.3 C1.2 wire client and integration (commit `6326168`)
+
+Implemented a real wire client and exercised it against the server library
+started in-process (dedicated test CA, `alice/clientPass`, loopback):
+
+- TLS with rustls/aws-lc-rs, root CA verification, and SNI `localhost`;
+- SSTP `SSTP_DUPLEX_POST` HTTP/1.1 with a 200 check, Call Connect Request/Ack,
+  and CB-request nonce extraction;
+- PPP LCP Configure/ACK/Configure-Ack;
+- MS-CHAPv2 with the server's Success authenticator response verified
+  (not just the code), then Crypto Binding SHA-256 over the **actual TLS leaf**
+  (via rustls `peer_certificates`), the handshake nonce, and the derived HLAK;
+- IPCP Ack/NAK/Request to Ack, yielding the assigned IPv4;
+- the shared `Session` reaches `Ready` only after IPCP Ack; any error/timeout
+  closes the gate and drops the socket; `WireSession` exposes no data path
+  before Ready, with orderly `close()` and best-effort `Drop`.
+
+Integration results (6 passed, ~0.8s): Ready/assigned IP (10.100.x.x, not the
+server IP)/orderly close/reconnect; wrong password rejected then correct
+connect recovers; wrong ServerName fails TLS; bad CA fails; tampered CB
+(Mac/Nonce/CertHash) each rejected then correct CB recovers; abrupt drop
+reclaims and reconnects. The password is `Zeroizing` in-memory for the PoC;
+the CB corruption hook is test-only (default `None`). Remaining: TCP relay,
+flow table, SOCKS5/HTTP CONNECT fronts, Windows build/CI, production credential
+retrieval, and third-party interop (C1.3–C1.6/C2).
+
 ## 4. Self-test coverage and observed results
 
 - NT hash: RFC/vector `clientPass` → `44ebba8d5312b8d611474411f56989ae`;
@@ -116,10 +147,11 @@ All checks ran in both debug tests and the release musl binary (self-test).
 
 ## 5. Evidence gaps / non-claims
 
-- No TLS, SSTP HTTP/frames, PPP LCP/CHAP/IPCP, or Crypto Binding over a real
-  socket; no certificate validation; no wire authentication.
-- No user-mode TCP/UDP relay, flow table, SOCKS5/HTTP CONNECT, or proxy front.
-- No e2e teardown/reconnect, FD/IP/RSS leak, flow limit, overload, or retry test.
+- C1.2 now exercises TLS/SSTP/PPP/MS-CHAPv2/Crypto Binding/IPCP over a real
+  (loopback, in-process server) socket, including certificate validation and
+  the server authenticator response. Remaining gaps: TCP/UDP relay, flow
+  table, SOCKS5/HTTP CONNECT fronts, Windows build/CI, production credential
+  retrieval, and third-party interop.
 - No Windows build/CI, no third-party SSTP interop, no Windows client test.
 - The self-test uses public test vectors; it does not validate any real
   credential and must not be treated as one.
@@ -140,9 +172,10 @@ All checks ran in both debug tests and the release musl binary (self-test).
 
 ## 7. Next actions
 
-1. C1.2: wire TLS/SSTP/PPP client + MS-CHAPv2 + Crypto Binding + IPCP against a
-   controlled test server; negative cases (wrong password/cert/nonce/MAC, data
-   before Ready) and logs without secrets.
+1. C1.2 is implemented (`6326168`): wire TLS/SSTP/PPP client + MS-CHAPv2 +
+   server authenticator verification + Crypto Binding (actual leaf) + IPCP,
+   with negative cases (wrong password/CA/name, tampered CB Mac/Nonce/CertHash)
+   and cleanup; 27 tests pass. No data path before Ready.
 2. C1.3: shared-session user-mode TCP relay with epochs/flow IDs, bounds,
    backpressure/half-close, stale isolation; FD/IP/reconnect checks.
 3. C1.4: SOCKS5 CONNECT + HTTP CONNECT loopback fronts with limits/errors.
