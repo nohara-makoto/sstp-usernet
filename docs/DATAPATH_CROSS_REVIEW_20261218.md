@@ -7,12 +7,16 @@ Windows native run, or production release.
 
 ## Branches and commits (pushed)
 
-- `feature/unified-client` (U-CLIENT), HEAD `27e2da6`:
+- `feature/unified-client` (U-CLIENT), HEAD `c6e9c22`:
   - `0965730` R10 A–F transfer modes (8/16×10 MiB; A circular-wait repro,
     B 16×10 pass, C/D/E 8×10 pass, F 1×10 pass, F 8-parallel hang ignored)
   - `b89a0f1` P2 richer curl/echo staged-event records and timeout classes
   - `1875c42` R11–R14 atomic flush/shutdown wakeups + enqueue wakeup
   - `27e2da6` P2 5 s/15 s focused results doc
+  - Common WSTP/P3 code commits were cherry-picked and fast-forwarded:
+    `19dfeff` P3 stats, `dcb94b0` W1/W2, `75b48a7` W6, `ed33b06` W3,
+    `c6e9c22` W5; verified wstp lib 25, root server build, root lib 204/2
+    ignored.
 - `feature/unified-usernet` (SSTP/WSTP common), HEAD `233c8eb`:
   - `0becb1e` P3 S1 inject counters/opt-in stats
   - `d04bd60` W1 EOF flush/shutdown propagation + W2 relay-result logging
@@ -80,13 +84,22 @@ Windows native run, or production release.
   41,032 → 46,456; all 6 batches integrity-0. PSS/logical tasks/permits/queues
   NOT_EXPOSED; RSS high-water vs continuous growth not separable; no leak
   conclusion. Full table in `DATAPATH_RESOURCE_REPORT.md`.
-- P6 100-cell matrix (SSTP+U-CLIENT and WSTP fronts/sizes/pars) not run;
-  WSTP matrix not run.
+- P6: U-CLIENT focused runs done (50-cell history, R10 modes, 5 s/15 s,
+  P3 stats); the full 100-cell matrix and a WSTP matrix are not run. WSTP
+  existing suite passes 57/57 (lib 25 + integration 32: acl 2, adapter_rpk
+  4, custom_path 3, engineio_rpk 2, fuzz_smoke 3, gateway_relay 7, negative
+  5, outer_tls 1, rpk_tcp 3, socks5 3, udp_engineio 2, udp_relay 2, users 7)
+  as partial evidence; next is a WSTP matrix harness for WS/WSS/HTTP
+  Polling/HTTPS Polling deployable scope, low-speed/immediate termination/
+  partial disconnect, and the required metrics.
 - P7 Windows native GitHub Actions runner not run/verified; Linux MSVC
-  cross-build failure is environmental (aws-lc-sys host cc).
+  cross-build failure is environmental (aws-lc-sys host cc). Next: native
+  Windows build/self-test/unit tests/isolated loopback E2E and a WSTP
+  Windows CI regression.
 - P8 docs/branches: this doc + transfer matrix + resource report (P4 table
-  included); staged-memory script fix committed; common fixes remain on their
-  feature branches pending an explicit merge decision.
+  included); staged-memory script fix committed; common WSTP/P3 code fixes
+  merged into U-CLIENT by scoped cherry-pick + fast-forward (HEAD c6e9c22)
+  and pushed; temp worktree/branch removed; no master integration/tag/release.
 - P9 constraints honored: no auth/SessionGate/Crypto Binding weakening, no
   limit expansion/unbounded buffers/condition relaxation for fake PASS, no
   master/tag/release/production/real customers/dependency forks/new 24 h
