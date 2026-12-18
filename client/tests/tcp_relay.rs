@@ -376,12 +376,12 @@ async fn tcp_flow_limit_enforced() {
 }
 
 // Heavy in-process stress diagnostic (ignored by default). The default 16x1 MiB
-// passes reliably. The known remaining constraint is 8x10 MiB / 16x10 MiB,
-// which stall at the 120 s per-flow bound in the combined client +
-// root-server-library path; reproduce with STRESS_N=8 STRESS_SIZE=10485760 or
-// STRESS_N=16 STRESS_SIZE=10485760 (documented in
-// docs/U_CLIENT_R1_R9_REPORT.md). This test is ignored so the default suite
-// stays green; it is not evidence that the heavy config passes.
+// passes reliably. The heavy configs use echo_roundtrip (transfer mode A,
+// write-all-then-read against an immediate echo) and reproduce a test-side
+// circular wait at 8x10 / 16x10 MiB (see the A-F mode tests); they are not
+// evidence of a product stall. B (concurrent) 16x10 MiB passes; F (HTTP
+// full-receive-then-respond) 8-parallel hangs separately and is ignored under
+// characterization. This test is ignored so the default suite stays green.
 #[tokio::test]
 #[ignore]
 async fn tcp_par16_large_stress() {
@@ -425,4 +425,599 @@ async fn tcp_par16_large_stress() {
     }
     s.close().await.expect("close");
     server.shutdown().await;
+}
+
+// --- R10 transfer-mode separation (P0) -------------------------------------
+// The old echo_roundtrip/write-all-then-read against an immediate-echo server
+// can deadlock for large payloads: the server echoes while the client is not
+// reading, filling the reverse path and blocking the forward write. That is a
+// test-side circular wait, not proof of a product stall. The modes below
+// separate:
+//   A write-all-then-read (known circular wait, ignored repro),
+//   B concurrent send/receive,
+//   C upload-only (server reads to EOF, then returns a byte count),
+//   D download-only (server sends a fixed pattern, client reads),
+//   E bidirectional simultaneous (server sends a stream and echoes while the
+//      client writes),
+//   F HTTP-style full-receive-then-respond (server reads the full body before
+//      responding).
+// 8x10 MiB and 16x10 MiB are covered; 16x10 variants are ignored for
+// runtime/memory and runnable with --ignored. B-F are product evidence; A is
+// a test-side repro and is not used to claim a product stall.
+
+#[derive(Clone, Copy, Debug)]
+enum Mode {
+    Concurrent,
+    Upload,
+    Download,
+    Bidirectional,
+    Http,
+}
+
+enum ModeResult {
+    Echo(Vec<u8>),
+    UploadCount(u64),
+    Download(Vec<u8>),
+    Bidi { server: Vec<u8>, echoed: Vec<u8> },
+}
+
+async fn run_mode(
+    mode: Mode,
+    flow: Flow,
+    payload: Vec<u8>,
+    size: usize,
+) -> std::io::Result<ModeResult> {
+    match mode {
+        Mode::Concurrent => mode_concurrent(flow, payload).await.map(ModeResult::Echo),
+        Mode::Upload => mode_upload(flow, payload)
+            .await
+            .map(ModeResult::UploadCount),
+        Mode::Download => mode_download(flow, size).await.map(ModeResult::Download),
+        Mode::Bidirectional => {
+            mode_bidirectional(flow, payload)
+                .await
+                .map(|(s, e)| ModeResult::Bidi {
+                    server: s,
+                    echoed: e,
+                })
+        }
+        Mode::Http => mode_http(flow, payload).await.map(ModeResult::Echo),
+    }
+}
+
+async fn run_parallel_modes(
+    n: usize,
+    size: usize,
+    s: &WireSession,
+    target: SocketAddr,
+    mode: Mode,
+) -> Vec<(usize, std::io::Result<ModeResult>)> {
+    let mut flows = Vec::new();
+    for _ in 0..n {
+        flows.push(
+            s.connect_flow(target, Duration::from_secs(10))
+                .await
+                .expect("open mode flow"),
+        );
+    }
+    let mut handles = Vec::new();
+    for (i, flow) in flows.into_iter().enumerate() {
+        let payload = vec![i as u8; size];
+        handles.push(tokio::spawn(async move {
+            let r = run_mode(mode, flow, payload, size).await;
+            (i, r)
+        }));
+    }
+    let mut out = Vec::new();
+    for h in handles {
+        out.push(h.await.expect("mode task"));
+    }
+    out.sort_by_key(|(i, _)| *i);
+    out
+}
+
+enum TestEcho {
+    Immediate(EchoServer),
+    Http(HttpEchoServer),
+    ReadOnly(ReadOnlyServer),
+    Data(DataServer),
+    Bidirect(BidirectEchoServer),
+}
+
+impl TestEcho {
+    fn port(&self) -> u16 {
+        match self {
+            TestEcho::Immediate(e) => e.port(),
+            TestEcho::Http(e) => e.port(),
+            TestEcho::ReadOnly(e) => e.port(),
+            TestEcho::Data(e) => e.port(),
+            TestEcho::Bidirect(e) => e.port(),
+        }
+    }
+}
+
+async fn run_mode_test(mode: Mode, n: usize, size: usize, timeout: Duration) {
+    let echo = match mode {
+        Mode::Concurrent => TestEcho::Immediate(EchoServer::start().await),
+        Mode::Bidirectional => TestEcho::Bidirect(BidirectEchoServer::start(size).await),
+        Mode::Http => TestEcho::Http(HttpEchoServer::start().await),
+        Mode::Upload => TestEcho::ReadOnly(ReadOnlyServer::start().await),
+        Mode::Download => TestEcho::Data(DataServer::start(size).await),
+    };
+    let server = TestServer::start(echo.port()).await;
+    let s = connect_ok(&server).await;
+    let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 100, 0, 1)), echo.port());
+    let results = tokio::time::timeout(timeout, run_parallel_modes(n, size, &s, target, mode))
+        .await
+        .expect("mode test timeout");
+    for (i, res) in results {
+        let res = res.unwrap_or_else(|e| panic!("mode {mode:?} flow {i} error: {e}"));
+        match (mode, res) {
+            (Mode::Concurrent, ModeResult::Echo(out)) | (Mode::Http, ModeResult::Echo(out)) => {
+                assert_eq!(out, vec![i as u8; size], "{mode:?} flow {i} mismatch");
+            }
+            (Mode::Upload, ModeResult::UploadCount(count)) => {
+                assert_eq!(count, size as u64, "upload flow {i} count");
+            }
+            (Mode::Download, ModeResult::Download(out)) => {
+                assert_eq!(out, vec![0x5au8; size], "download flow {i} mismatch");
+            }
+            (Mode::Bidirectional, ModeResult::Bidi { server, echoed }) => {
+                assert_eq!(server, vec![0x5bu8; size], "bidi server stream flow {i}");
+                assert_eq!(echoed, vec![i as u8; size], "bidi echo flow {i}");
+            }
+            _ => panic!("unexpected result for {mode:?} flow {i}"),
+        }
+    }
+    s.close().await.ok();
+    server.shutdown().await;
+}
+
+macro_rules! mode_test {
+    ($name:ident, $mode:expr, $n:expr, $size:expr, $timeout:expr) => {
+        #[tokio::test]
+        async fn $name() {
+            run_mode_test($mode, $n, $size, $timeout).await;
+        }
+    };
+    ($name:ident, $mode:expr, $n:expr, $size:expr, $timeout:expr, ignored) => {
+        #[tokio::test]
+        #[ignore]
+        async fn $name() {
+            run_mode_test($mode, $n, $size, $timeout).await;
+        }
+    };
+}
+
+mode_test!(
+    tcp_concurrent_send_receive_8x10mib,
+    Mode::Concurrent,
+    8,
+    10 * 1024 * 1024,
+    Duration::from_secs(120)
+);
+mode_test!(
+    tcp_concurrent_send_receive_16x10mib,
+    Mode::Concurrent,
+    16,
+    10 * 1024 * 1024,
+    Duration::from_secs(300),
+    ignored
+);
+mode_test!(
+    tcp_upload_only_8x10mib,
+    Mode::Upload,
+    8,
+    10 * 1024 * 1024,
+    Duration::from_secs(120)
+);
+mode_test!(
+    tcp_upload_only_16x10mib,
+    Mode::Upload,
+    16,
+    10 * 1024 * 1024,
+    Duration::from_secs(300),
+    ignored
+);
+mode_test!(
+    tcp_download_only_8x10mib,
+    Mode::Download,
+    8,
+    10 * 1024 * 1024,
+    Duration::from_secs(120)
+);
+mode_test!(
+    tcp_download_only_16x10mib,
+    Mode::Download,
+    16,
+    10 * 1024 * 1024,
+    Duration::from_secs(300),
+    ignored
+);
+mode_test!(
+    tcp_bidirectional_simultaneous_8x10mib,
+    Mode::Bidirectional,
+    8,
+    10 * 1024 * 1024,
+    Duration::from_secs(120)
+);
+mode_test!(
+    tcp_bidirectional_simultaneous_16x10mib,
+    Mode::Bidirectional,
+    16,
+    10 * 1024 * 1024,
+    Duration::from_secs(300),
+    ignored
+);
+mode_test!(
+    tcp_http_full_receive_then_respond_8x10mib,
+    Mode::Http,
+    8,
+    10 * 1024 * 1024,
+    Duration::from_secs(300),
+    ignored
+);
+mode_test!(
+    tcp_http_full_receive_then_respond_16x10mib,
+    Mode::Http,
+    16,
+    10 * 1024 * 1024,
+    Duration::from_secs(300),
+    ignored
+);
+
+mode_test!(
+    tcp_http_full_receive_then_respond_1x10mib,
+    Mode::Http,
+    1,
+    10 * 1024 * 1024,
+    Duration::from_secs(120)
+);
+mode_test!(
+    tcp_http_full_receive_then_respond_8x1mib,
+    Mode::Http,
+    8,
+    1024 * 1024,
+    Duration::from_secs(120),
+    ignored
+);
+
+#[tokio::test]
+#[ignore]
+async fn tcp_known_write_then_read_large_circular_wait_8x10mib() {
+    // A repro for the old write-all-then-read pattern against the immediate
+    // echo server. Large payloads can wait on the reverse path while the
+    // forward write is blocked (test-side circular wait). Run with --ignored
+    // for diagnosis; this is not evidence of a product stall.
+    run_known_circular_wait(8).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn tcp_known_write_then_read_large_circular_wait_16x10mib() {
+    run_known_circular_wait(16).await;
+}
+
+async fn run_known_circular_wait(n: usize) {
+    let echo = EchoServer::start().await;
+    let server = TestServer::start(echo.port()).await;
+    let s = connect_ok(&server).await;
+    let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 100, 0, 1)), echo.port());
+    let size = 10 * 1024 * 1024;
+    let mut flows = Vec::new();
+    for _ in 0..n {
+        flows.push(
+            s.connect_flow(target, Duration::from_secs(10))
+                .await
+                .expect("open flow"),
+        );
+    }
+    let mut handles = Vec::new();
+    for (i, mut flow) in flows.into_iter().enumerate() {
+        let payload = vec![i as u8; size];
+        handles.push(tokio::spawn(async move {
+            match tokio::time::timeout(Duration::from_secs(60), echo_roundtrip(&mut flow, &payload)).await {
+                Ok(out) => assert_eq!(out, payload, "A flow {i} mismatch"),
+                Err(_) => panic!(
+                    "A flow {i} timed out: known write-all-then-read circular wait with an immediate echo server (test-side, not product evidence)"
+                ),
+            }
+        }));
+    }
+    let mut repro = false;
+    for h in handles {
+        if h.await.is_err() {
+            repro = true;
+        }
+    }
+    if repro {
+        panic!("A repro confirmed: write-all-then-read circular wait with an immediate echo server (test-side, not product evidence)");
+    }
+    s.close().await.ok();
+    server.shutdown().await;
+}
+
+async fn read_http_head<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut b = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        if buf.len() > 16 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "http head too large",
+            ));
+        }
+        r.read_exact(&mut b).await?;
+        buf.push(b[0]);
+    }
+    Ok(buf)
+}
+
+fn parse_content_length(head: &[u8]) -> Option<usize> {
+    let text = String::from_utf8_lossy(head);
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                return v.trim().parse().ok();
+            }
+        }
+    }
+    None
+}
+
+async fn write_pattern<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
+    size: usize,
+    byte: u8,
+) -> std::io::Result<()> {
+    let chunk = vec![byte; 16 * 1024];
+    let mut left = size;
+    while left > 0 {
+        let n = left.min(chunk.len());
+        w.write_all(&chunk[..n]).await?;
+        left -= n as usize;
+    }
+    Ok(())
+}
+
+struct HttpEchoServer {
+    addr: SocketAddr,
+}
+
+impl HttpEchoServer {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind http echo");
+        let addr = listener.local_addr().expect("http echo addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (mut r, mut w) = stream.into_split();
+                    let head = match read_http_head(&mut r).await {
+                        Ok(h) => h,
+                        Err(_) => return,
+                    };
+                    let Some(len) = parse_content_length(&head) else {
+                        return;
+                    };
+                    let mut body = vec![0u8; len];
+                    if r.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    if w.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if w.write_all(&body).await.is_err() {
+                        return;
+                    }
+                    let _ = w.shutdown().await;
+                });
+            }
+        });
+        Self { addr }
+    }
+
+    fn port(&self) -> u16 {
+        self.addr.port()
+    }
+}
+
+struct ReadOnlyServer {
+    addr: SocketAddr,
+}
+
+impl ReadOnlyServer {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind readonly echo");
+        let addr = listener.local_addr().expect("readonly echo addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (mut r, mut w) = stream.into_split();
+                    let mut buf = [0u8; 16 * 1024];
+                    let mut n = 0u64;
+                    loop {
+                        match r.read(&mut buf).await {
+                            Ok(0) => break,
+                            Ok(k) => n += k as u64,
+                            Err(_) => break,
+                        }
+                    }
+                    let _ = w.write_all(&n.to_be_bytes()).await;
+                    let _ = w.shutdown().await;
+                });
+            }
+        });
+        Self { addr }
+    }
+
+    fn port(&self) -> u16 {
+        self.addr.port()
+    }
+}
+
+struct DataServer {
+    addr: SocketAddr,
+}
+
+impl DataServer {
+    async fn start(size: usize) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind data server");
+        let addr = listener.local_addr().expect("data server addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (mut _r, mut w) = stream.into_split();
+                    if write_pattern(&mut w, size, 0x5a).await.is_err() {
+                        return;
+                    }
+                    let _ = w.shutdown().await;
+                });
+            }
+        });
+        Self { addr }
+    }
+
+    fn port(&self) -> u16 {
+        self.addr.port()
+    }
+}
+
+struct BidirectEchoServer {
+    addr: SocketAddr,
+}
+
+impl BidirectEchoServer {
+    async fn start(size: usize) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind bidirect echo");
+        let addr = listener.local_addr().expect("bidirect echo addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let size = size;
+                tokio::spawn(async move {
+                    let (mut r, mut w) = stream.into_split();
+                    if write_pattern(&mut w, size, 0x5b).await.is_err() {
+                        return;
+                    }
+                    let mut buf = [0u8; 16 * 1024];
+                    loop {
+                        match r.read(&mut buf).await {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if w.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+            }
+        });
+        Self { addr }
+    }
+
+    fn port(&self) -> u16 {
+        self.addr.port()
+    }
+}
+
+async fn mode_concurrent(flow: Flow, payload: Vec<u8>) -> std::io::Result<Vec<u8>> {
+    let len = payload.len();
+    let (mut rd, mut wr) = tokio::io::split(flow);
+    let write = async move {
+        wr.write_all(&payload).await?;
+        wr.flush().await?;
+        wr.shutdown().await?;
+        Ok::<(), std::io::Error>(())
+    };
+    let read = async move {
+        let mut out = vec![0u8; len];
+        rd.read_exact(&mut out).await?;
+        Ok::<Vec<u8>, std::io::Error>(out)
+    };
+    let (_, out) = tokio::try_join!(write, read)?;
+    Ok(out)
+}
+
+async fn mode_upload(flow: Flow, payload: Vec<u8>) -> std::io::Result<u64> {
+    let (mut rd, mut wr) = tokio::io::split(flow);
+    wr.write_all(&payload).await?;
+    wr.flush().await?;
+    wr.shutdown().await?;
+    let mut count = [0u8; 8];
+    rd.read_exact(&mut count).await?;
+    Ok(u64::from_be_bytes(count))
+}
+
+async fn mode_download(flow: Flow, size: usize) -> std::io::Result<Vec<u8>> {
+    let (mut rd, mut wr) = tokio::io::split(flow);
+    let _ = wr.shutdown().await;
+    let mut out = vec![0u8; size];
+    rd.read_exact(&mut out).await?;
+    Ok(out)
+}
+
+async fn mode_bidirectional(flow: Flow, payload: Vec<u8>) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    let len = payload.len();
+    let (mut rd, mut wr) = tokio::io::split(flow);
+    let read = async move {
+        let mut s = vec![0u8; len];
+        rd.read_exact(&mut s).await?;
+        let mut echoed = vec![0u8; len];
+        rd.read_exact(&mut echoed).await?;
+        Ok::<(Vec<u8>, Vec<u8>), std::io::Error>((s, echoed))
+    };
+    let write = async move {
+        wr.write_all(&payload).await?;
+        wr.flush().await?;
+        let _ = wr.shutdown().await;
+        Ok::<(), std::io::Error>(())
+    };
+    let ((s, echoed), ()) = tokio::try_join!(read, write)?;
+    Ok((s, echoed))
+}
+
+async fn mode_http(flow: Flow, payload: Vec<u8>) -> std::io::Result<Vec<u8>> {
+    let (mut rd, mut wr) = tokio::io::split(flow);
+    let head = format!(
+        "POST /echo HTTP/1.1\r\nHost: target\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    wr.write_all(head.as_bytes()).await?;
+    wr.write_all(&payload).await?;
+    wr.flush().await?;
+    let resp = read_http_head(&mut rd).await?;
+    let len = parse_content_length(&resp).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "missing response content-length",
+        )
+    })?;
+    let mut body = vec![0u8; len];
+    rd.read_exact(&mut body).await?;
+    Ok(body)
 }

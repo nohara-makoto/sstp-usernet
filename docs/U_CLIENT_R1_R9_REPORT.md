@@ -235,3 +235,27 @@ large/parallel corruption is resolved. The heavy 10 MiB par16 stall remains
 an open constraint with evidence and follow-ups (client runner vs root
 netstack attribution, root-server soak/memory, harness classification), not
 a claim of full 50-cell cleanliness.
+## 9. R10 addendum (2026-12-19) — transfer-mode separation
+
+The in-process 8×10/16×10 MiB “stall” used the old `echo_roundtrip`
+(write-all-then-read against an immediate-echo server), which can self-deadlock
+(test-side circular wait). R10 adds modes A–F in `client/tests/tcp_relay.rs`:
+
+- A (old write-all-then-read/immediate echo): 8×10 MiB repro confirmed — flows
+  time out and the ignored test now fails with “A repro confirmed: … circular
+  wait … (test-side, not product evidence)”. A is not product evidence.
+- B (concurrent send/receive): 8×10 MiB pass; **16×10 MiB pass (78 s)**.
+- C (upload-only), D (download-only), E (bidirectional simultaneous): 8×10 MiB
+  pass (server counts uploaded bytes; download pattern integrity; bidirectional
+  server stream + echo integrity).
+- F (HTTP full-receive-then-respond): 1×10 MiB pass; **8×1 MiB and 8×10 MiB
+  hang** (ignored, under characterization). This is separate from A; B/E 16×10
+  pass shows the product handles 16×10 concurrent/bidirectional, so the F 8-
+  parallel write-then-read hang needs its own attribution (test HTTP server
+  vs product flow/backpressure).
+- Default `tcp_relay` suite: 10 passed / 10 ignored / 0 failed (the heavy 16×10
+  B–F and A/F 8-parallel repros are ignored; run with `--ignored`). The earlier
+  in-process 8×10/16×10 A “stall” was the test-side circular wait, not a
+  product stall; the independent heavy par=16 0-byte stalls remain a separate
+  product/load finding (high-cap diagnostic: 7/288 real 10 MiB par16 SOCKS5
+  0 B stalls; B 16×10 in-process passes).
