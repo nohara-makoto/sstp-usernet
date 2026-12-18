@@ -953,6 +953,8 @@ fn mode_name(m: ScenarioMode) -> &'static str {
 async fn run_shutdown_scenario(
     name: &'static str,
     mode: ScenarioMode,
+    peer_observe: Duration,
+    shutdown_timeout: Duration,
 ) -> Result<ScenarioResult, Box<dyn Error>> {
     let mut h = Harness::start().await?;
     let start = Instant::now();
@@ -960,7 +962,7 @@ async fn run_shutdown_scenario(
         &h,
         PeerScript::ReadUntilClose,
         alloc_test_port(),
-        MATRIX_PEER_OBSERVE,
+        peer_observe,
         start,
     );
     let (_local, _remote, mut stream) = await_conn(&mut h).await?;
@@ -991,8 +993,8 @@ async fn run_shutdown_scenario(
         }
     }
     let pre_ms = pre_start.elapsed().as_millis();
-    let so = shutdown_timeout_with(&mut stream, MATRIX_SHUTDOWN_TIMEOUT).await;
-    let peer = await_peer(peer_handle, MATRIX_PEER_OBSERVE).await?;
+    let so = shutdown_timeout_with(&mut stream, shutdown_timeout).await;
+    let peer = await_peer(peer_handle, peer_observe).await?;
     let stats_before = frame_stats(&h);
     drop(stream);
     let stats_after = frame_stats(&h);
@@ -1149,7 +1151,9 @@ async fn shutdown_timing_matrix() -> TestResult<()> {
     ];
     let mut results = Vec::new();
     for (name, mode) in scenarios {
-        results.push(run_shutdown_scenario(name, mode).await?);
+        results.push(
+            run_shutdown_scenario(name, mode, MATRIX_PEER_OBSERVE, MATRIX_SHUTDOWN_TIMEOUT).await?,
+        );
     }
     results.sort_by_key(|r| r.name);
     println!("TIMING name mode read_wait write_bytes pre_ms shutdown_completed shutdown_ms start_rel end_rel peer_data peer_eof server_fin_before server_fin_after parse_failures followup elapsed_ms peer_states");
@@ -1208,10 +1212,61 @@ async fn shutdown_timing_matrix() -> TestResult<()> {
         .filter(|r| r.write_bytes > 0)
         .filter(|r| r.shutdown_completed)
         .count();
+    let no_write_total = results.iter().filter(|r| r.write_bytes == 0).count();
+    let data_total = results.iter().filter(|r| r.write_bytes > 0).count();
     let total = results.len();
     println!(
-        "TIMING_SUMMARY no_write_fin={no_write_fin}/{total} data_fin={data_fin}/{total} no_write_shutdown_done={no_write_done}/{total} data_shutdown_done={data_done}/{total}"
+        "TIMING_SUMMARY no_write_fin={no_write_fin}/{no_write_total} data_fin={data_fin}/{data_total} no_write_shutdown_done={no_write_done}/{no_write_total} data_shutdown_done={data_done}/{data_total}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn accept_only_fin_minimal_reproduction() -> TestResult<()> {
+    // Minimal, short-window reproduction of the known 0.2.5 accept-only/yield
+    // FIN characterization. This is a recorded measurement, NOT a product pass
+    // criterion: it asserts only stable invariants (no parser failures, follow-up
+    // recovery, no data) and prints whether shutdown/FIN complete in a 3s window.
+    // A future upstream fix may change the printed values without invalidating
+    // this test. No fixed sleep is used as a product fix.
+    let mut results = Vec::new();
+    for (name, mode) in [
+        ("accept_only_min", ScenarioMode::AcceptOnly),
+        ("accept_yield_min", ScenarioMode::AcceptYield),
+    ] {
+        results.push(
+            run_shutdown_scenario(name, mode, Duration::from_secs(3), Duration::from_secs(3))
+                .await?,
+        );
+    }
+    for r in &results {
+        println!(
+            "TIMING_MIN {} mode={} shutdown_completed={} shutdown_ms={} peer_eof={} server_fin_before={} server_fin_after={} parse_failures={} followup_ok={} peer_data={} peer_states={}",
+            r.name,
+            mode_name(r.mode),
+            r.shutdown_completed,
+            r.shutdown_ms,
+            r.peer_eof,
+            r.server_fin_before,
+            r.server_fin_after,
+            r.parse_failures,
+            r.followup_ok,
+            r.peer_data_len,
+            r.peer_states
+        );
+        assert_eq!(
+            r.parse_failures, 0,
+            "minimal reproduction parser failures: {r:?}"
+        );
+        assert!(
+            r.followup_ok,
+            "minimal reproduction follow-up must recover: {r:?}"
+        );
+        assert_eq!(
+            r.peer_data_len, 0,
+            "no-write scenario must not receive data: {r:?}"
+        );
+    }
     Ok(())
 }
 

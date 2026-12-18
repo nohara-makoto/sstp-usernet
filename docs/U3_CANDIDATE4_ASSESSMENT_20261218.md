@@ -298,3 +298,18 @@ TUN/fork; record the decision and do not silently switch.
   upstream/validated alternative is available; also if a security/resource gate
   fails. Not BLOCKED for the established passive/TCP/resource scope.
 - Real WSTP/TUN/ABC/product integration: NOT RUN / not claimed.
+
+## 11. Addendum 2026-12-18 — accept-only/yield FIN minimal reproduction
+
+See `docs/U3_ACCEPT_FIN_MINIMAL_REPRO_20261218.md`. New test
+`accept_only_fin_minimal_reproduction` (3 s window) and a parameterized
+`run_shutdown_scenario`; `shutdown_timing_matrix` now prints per-group
+denominators. Results: accept_only/yield do not complete shutdown/emit FIN
+within 3 s/15 s (no peer EOF, follow-up OK, parse 0), while short-wait/read/
+data complete ~10.0–10.1 s with FIN/EOF; summary 2/4 no-write FIN, 2/2 data
+FIN. Upstream note: netstack-smoltcp 0.2.5 `poll_shutdown` sets Close and
+returns Pending without enqueueing a FIN; completion depends on the worker/send
+path, which accept-only/yield do not progress in the window. The exact smoltcp
+socket leftover is not fully isolated (partial gap). This is characterization,
+not a product gate; formal criteria and intentional reds/history are unchanged.
+No fork/unsafe/0.2.5 change.
