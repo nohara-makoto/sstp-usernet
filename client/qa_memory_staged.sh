@@ -151,7 +151,7 @@ sleep 120; sample idle_plus180
 
 for ((r = 1; r <= REPEATS; r++)); do
   run_batch "repeat$r"
-  if ((r == 1 || r == REPEATS)); then sample "repeated_load_round$r_completed"; fi
+  if ((r == 1 || r == REPEATS)); then sample "repeated_load_round${r}_completed"; fi
 done
 sample repeated_load_completed
 
