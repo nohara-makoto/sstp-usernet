@@ -34,6 +34,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant as StdInstant};
 
+/// Per-session sequence number for inject-stats log attribution (diagnostics
+/// only; not exposed as a product API). Bounded, no per-packet state.
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
+
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use netstack_smoltcp::{IpFilters, StackBuilder};
 use tokio::net::UdpSocket as OsUdp;
@@ -447,6 +451,8 @@ pub struct Usernet {
     /// enabled (SSTP_USERNET_INJECT_STATS). No packet contents are stored.
     inject_stats: Arc<InjectStats>,
     stats_logging: bool,
+    /// Per-session sequence number, included in inject-stats log lines.
+    session_id: u64,
 }
 
 /// An external ICMP Echo request relayed from a VPN client (AGENTS.md §6.4).
@@ -482,6 +488,19 @@ pub struct IcmpConfig {
 
 impl Drop for Usernet {
     fn drop(&mut self) {
+        // Log the final per-session inject snapshot when the NAT is dropped
+        // (session end or process teardown), so the last session's counters
+        // are not lost when the process is killed before a graceful shutdown
+        // log. Diagnostics only; never blocks or alters the data path.
+        if self.stats_logging {
+            let s = self.inject_stats.snapshot();
+            tracing::info!(
+                target: "usernet-stats",
+                session = self.session_id,
+                ?s,
+                "usernet inject stats at drop"
+            );
+        }
         let _ = self.stop.send(true);
         self.managers.abort_all();
     }
@@ -586,11 +605,12 @@ pub fn spawn(
     let inject_cap = inject_queue_capacity();
     let (inject_tx, mut inject_rx) = mpsc::channel::<Vec<u8>>(inject_cap);
     let inject_stats = Arc::new(InjectStats::default());
+    let session_id = SESSION_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     if std::env::var_os("SSTP_USERNET_INJECT_QUEUE_CAP").is_some() {
-        tracing::info!(target = "usernet-stats", capacity = inject_cap,
+        tracing::info!(target: "usernet-stats", session = session_id, capacity = inject_cap,
             "usernet inject queue capacity override");
     }
-    tracing::info!(target = "usernet-stats",
+    tracing::info!(target: "usernet-stats", session = session_id,
         snapshot = ?inject_stats.snapshot(),
         "usernet inject stats at session start");
     let stats_logging = std::env::var_os("SSTP_USERNET_INJECT_STATS").is_some();
@@ -676,7 +696,7 @@ pub fn spawn(
                         _ = rx.changed() => return Ok(()),
                         _ = stats_ticker.tick(), if stats_logging => {
                             let s = inject_stats.snapshot();
-                            tracing::info!(target = "usernet-stats", ?s, "usernet inject stats");
+                            tracing::info!(target: "usernet-stats", session = session_id, ?s, "usernet inject stats");
                         }
                         pkt = inject_rx.recv() => match pkt {
                             Some(pkt) => {
@@ -818,8 +838,10 @@ pub fn spawn(
         gate,
         inject_stats,
         stats_logging,
+        session_id,
     })
 }
+
 
 impl Usernet {
     /// Feed an external-destined IPv4 packet (ACL already checked by caller).
@@ -886,7 +908,8 @@ impl Usernet {
         if self.stats_logging {
             let s = self.inject_stats.snapshot();
             tracing::info!(
-                target = "usernet-stats",
+                target: "usernet-stats",
+                session = self.session_id,
                 ?s,
                 "usernet inject stats at shutdown"
             );
