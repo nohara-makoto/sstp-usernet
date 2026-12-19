@@ -211,3 +211,39 @@ counter is exposed for WSTP TCP.
   --queue 64 --out-dir ... --client-bin .../sstp-client --server-bin
   .../sstp-usernet --qa-setup .../qa_setup --wstp-client .../wstp-client
   --wstp-e0 .../wstp-e0`).
+
+---
+
+## Rate-limited WSTP rerun (2026-12-19, supplementary)
+
+Harness change (test-only): `--load-rate-mibs` applies a per-curl
+`--limit-rate` of aggregate/parallel, extending the load window so the
+overlap sample count is no longer limited by the fast localhost load.
+Runs on the R23 binaries (default queue 256), 20 MiB/s aggregate,
+16×10 MiB (~8.04 s wall), 40 samples/condition, **37 overlap samples**,
+0 integrity failures/timeouts for q256/q512/q64. The original fast-load
+R22 data remains historical; this is a supplementary rerun.
+
+Overlap table (p50/p95/max ms; load ≈19.3–19.6 MiB/s):
+
+| Queue | interactive ← load | n | p50 | p95 | max |
+|---|---|---|---|---|---|
+| q256 | socks5 ← http | 37 | 1.59 | 35.6 | 44.6 |
+| q256 | http ← socks5 | 37 | 1.63 | 12.4 | 17.4 |
+| q256 | socks5 ← socks5 | 37 | 1.54 | 14.7 | 21.1 |
+| q256 | http ← http | 37 | 1.61 | 48.3 | 56.0 |
+| q512 | socks5 ← http | 37 | 1.62 | 5.4 | 6.8 |
+| q512 | http ← socks5 | 37 | 1.64 | 11.3 | 14.2 |
+| q512 | socks5 ← socks5 | 37 | 1.61 | 40.4 | 55.4 |
+| q512 | http ← http | 37 | 1.60 | 25.7 | 63.4 |
+| q64 | socks5 ← http | 37 | 1.53 | 4.8 | 6.5 |
+| q64 | http ← socks5 | 37 | 1.65 | 18.3 | 20.6 |
+| q64 | socks5 ← socks5 | 37 | 1.60 | 36.3 | 39.9 |
+| q64 | http ← http | 37 | 1.78 | 21.2 | 32.9 |
+
+Loaded p50 stays ~1.53–1.78 ms (small vs idle); p95/max is
+front-contention dependent. The R22 recommendation (256 default, 512
+high-load, no 4096) is unchanged. The q64 same-front 1031 ms/Full outlier
+from the fast-load run is not reproduced under this rate-limited profile;
+it is not evidence that queue depth solved the original tail. Per-condition
+JSONs: `/home/makoto/build/tmp/r22_wstp_q{256,512,64}_rate2/`.

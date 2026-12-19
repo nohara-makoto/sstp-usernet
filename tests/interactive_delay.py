@@ -374,19 +374,24 @@ def summarize(records, info):
     return out
 
 
-def curl_cmd(front, port, url, out):
+def curl_cmd(front, port, url, out, limit_rate=None):
+    cmd = ["curl", "--silent", "--show-error", "--fail", "--noproxy", ""]
     if front == "socks5":
-        return ["curl", "--silent", "--show-error", "--fail", "--noproxy", "",
-                "--socks5-hostname", f"127.0.0.1:{port}", "--max-time", "180",
-                "-o", out, url]
-    # The HTTP CONNECT front only accepts CONNECT; force the tunnel even
-    # for plain-http URLs (otherwise curl sends a proxy GET and gets 400).
-    return ["curl", "--silent", "--show-error", "--fail", "--noproxy", "",
-            "--proxytunnel", "-x", f"http://127.0.0.1:{port}", "--max-time", "180",
-            "-o", out, url]
+        cmd += ["--socks5-hostname", f"127.0.0.1:{port}"]
+    else:
+        # The HTTP CONNECT front only accepts CONNECT; force the tunnel even
+        # for plain-http URLs (otherwise curl sends a proxy GET and gets 400).
+        cmd += ["--proxytunnel", "-x", f"http://127.0.0.1:{port}"]
+    cmd += ["--max-time", "180"]
+    if limit_rate and limit_rate > 0:
+        # Per-connection rate limit; the load driver launches `par` curls,
+        # so the aggregate load is approximately limit_rate * par.
+        cmd += ["--limit-rate", str(limit_rate)]
+    cmd += ["-o", out, url]
+    return cmd
 
 
-def load_driver(front, port, url, par, outdir, ready, done, result, error_evt):
+def load_driver(front, port, url, par, outdir, ready, done, result, error_evt, limit_rate=0):
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     errlog = outdir / "curl_stderr.log"
@@ -397,7 +402,7 @@ def load_driver(front, port, url, par, outdir, ready, done, result, error_evt):
         for i in range(par):
             out = str(outdir / f"load_{i}.bin")
             errf = open(errlog, "ab")
-            procs.append((subprocess.Popen(curl_cmd(front, port, url, out),
+            procs.append((subprocess.Popen(curl_cmd(front, port, url, out, limit_rate),
                                           stdout=subprocess.DEVNULL,
                                           stderr=errf), out, t_start, errf))
         # Confirm real progress before calling the load active; the
@@ -690,7 +695,7 @@ class Stack:
                 p.wait(timeout=2)
 
 
-def run_condition(args, transport, queue, int_front, load_front, loaded, outdir):
+def run_condition(args, transport, queue, int_front, load_front, loaded, outdir, limit_rate=0):
     tmp = Path(outdir) / f"run_{transport}_{queue}_{int_front}_{load_front}_{'loaded' if loaded else 'idle'}"
     if tmp.exists():
         shutil.rmtree(tmp)
@@ -777,7 +782,7 @@ def run_condition(args, transport, queue, int_front, load_front, loaded, outdir)
             load_thread = threading.Thread(target=load_driver,
                 args=(load_front, socks if load_front == "socks5" else http,
                       load_url, args.load_par, tmp / "loadout",
-                      ready, done, load_result, load_error), daemon=True)
+                      ready, done, load_result, load_error, limit_rate), daemon=True)
             (tmp / "loadout").mkdir(exist_ok=True)
             load_thread.start()
             if not ready.wait(15):
@@ -883,6 +888,10 @@ def main():
     ap.add_argument("--loaded-max-sec", type=float, default=120.0)
     ap.add_argument("--load-size", type=int, default=10 * 1024 * 1024)
     ap.add_argument("--load-par", type=int, default=16)
+    ap.add_argument("--load-rate-mibs", type=float, default=0.0,
+                    help="aggregate load rate limit (MiB/s); 0 = unlimited. "
+                         "Applied per curl as rate/load_par so the aggregate "
+                         "load is extended for overlap sampling.")
     ap.add_argument("--quick", action="store_true")
     args = ap.parse_args()
     if args.quick:
@@ -894,6 +903,7 @@ def main():
         args.min_samples = 10
     outdir = Path(args.out_dir)
     outdir.mkdir(parents=True, exist_ok=True)
+    per_curl_bps = int(args.load_rate_mibs * 1024 * 1024 / args.load_par) if args.load_rate_mibs > 0 else 0
     combos = [
         ("socks5", "http"),
         ("http", "socks5"),
@@ -903,9 +913,9 @@ def main():
     results = []
     # Idle baselines for both fronts.
     for front in ("socks5", "http"):
-        results.append(run_condition(args, args.transport, args.queue, front, front, False, outdir))
+        results.append(run_condition(args, args.transport, args.queue, front, front, False, outdir, 0))
     for int_front, load_front in combos:
-        results.append(run_condition(args, args.transport, args.queue, int_front, load_front, True, outdir))
+        results.append(run_condition(args, args.transport, args.queue, int_front, load_front, True, outdir, per_curl_bps))
     bad = [r for r in results if not r["integrity_ok"]]
     summary = {
         "transport": args.transport,
