@@ -389,9 +389,11 @@ run_cell() {
     fi
   fi
 
+  local tsv_tmp="$TMP/cell.$tag.tsv.tmp"
   printf '%s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s\n' \
     "$front" "$size" "$par" "$i" "$rep" "$rc" "${http:-0}" "${t_total:-0}" "${t_connect:-0}" "${t_start:-0}" "${t_up:-0}" "${t_down:-0}" "${s_up:-0}" "${s_down:-0}" \
-    "$result" "$class" "$expected" "${rid:-}" > "$TMP/cell.$tag.tsv"
+    "$result" "$class" "$expected" "${rid:-}" > "$tsv_tmp"
+  mv -f "$tsv_tmp" "$TMP/cell.$tag.tsv"
   # P0: collect the per-cell payload/output after verification regardless of
   # KEEP; KEEP retains only TSV/SHA/err/logs, never multi-megabyte payloads.
   rm -f "$payload" "$out"
@@ -446,9 +448,11 @@ _CELL_TAG=""; _CELL_EXPECTED=""
 _write_harness_fail_tsv() {
   local f="$TMP/cell.${_CELL_FRONT:-?}.${_CELL_SIZE:-?}.${_CELL_PAR:-?}.${_CELL_I:-?}.${_CELL_REP:-?}.tsv"
   [[ -f "$f" ]] && return 0
+  local tmp="$f.tmp"
   printf '%s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s\n' \
     "${_CELL_FRONT:-?}" "${_CELL_SIZE:-?}" "${_CELL_PAR:-?}" "${_CELL_I:-?}" "${_CELL_REP:-?}" \
-    1 0 0 0 0 0 0 0 0 FAIL HARNESS_ERROR "${_CELL_EXPECTED:-}" "" > "$f" 2>/dev/null || true
+    1 0 0 0 0 0 0 0 0 FAIL HARNESS_ERROR "${_CELL_EXPECTED:-}" "" > "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$f" 2>/dev/null || true
 }
 
 _cell_guard() {
@@ -488,6 +492,8 @@ MATRIX_TSV="$TMP/matrix.tsv"
 MATRIX_RUNS=0
 MATRIX_PASS=0
 MATRIX_FAILED=0
+STATUS_MISMATCH=0
+MISSING_RECONCILED=0
 declare -A FAIL_CLASSES=()
 
 preflight_front() {
@@ -505,6 +511,51 @@ preflight_front() {
   return 1
 }
 
+# P3: collect one launched cell, recording the subshell status. If the cell
+# produced no TSV (e.g. SIGKILL/bypass of the guard), write an honest
+# MISSING_RESULT row instead of leaving the started cell without a final
+# state; MISSING is never counted as PASS.
+collect_cell() {
+  local front=$1 size=$2 par=$3 i=$4 rep=$5 st=$6
+  local tag="${front}.${size}.${par}.${i}.${rep}"
+  local f="$TMP/cell.${tag}.tsv"
+  if [[ -f "$f" ]]; then
+    cat "$f" >> "$MATRIX_TSV"
+    MATRIX_RUNS=$((MATRIX_RUNS + 1))
+    # front size par i rep rc http time_total time_connect time_starttransfer
+    # size_upload size_download speed_upload speed_download result class
+    # expected_sha256 request_id
+    read -r _ _ _ _ _ _ _ _ _ _ _ _ _ _ result class _ _ < "$f" || true
+    if [[ "$result" == PASS ]]; then
+      MATRIX_PASS=$((MATRIX_PASS + 1))
+      if [[ "$st" != "0" ]]; then
+        STATUS_MISMATCH=$((STATUS_MISMATCH + 1))
+        echo "WARN cell tag=$tag wrote PASS but subshell status=$st" >&2
+      fi
+    else
+      MATRIX_FAILED=1
+      FAIL_CLASSES[$class]=$(( ${FAIL_CLASSES[$class]:-0} + 1 ))
+    fi
+  else
+    local tmp="$TMP/cell.${tag}.tsv.tmp"
+    printf '%s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s\n' \
+      "$front" "$size" "$par" "$i" "$rep" "$st" 0 0 0 0 0 0 0 0 0 FAIL MISSING_RESULT "" "" \
+      > "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$f" 2>/dev/null || true
+    MATRIX_RUNS=$((MATRIX_RUNS + 1))
+    MATRIX_FAILED=1
+    MISSING_RECONCILED=$((MISSING_RECONCILED + 1))
+    FAIL_CLASSES[MISSING_RESULT]=$(( ${FAIL_CLASSES[MISSING_RESULT]:-0} + 1 ))
+    echo "FAIL cell front=$front size=$size par=$par i=$i rep=$rep (missing TSV; subshell status=$st)" >&2
+  fi
+}
+
+collect_tag() {
+  local tag=$1 st=$2 tf ts tp ti tr
+  IFS='.' read -r tf ts tp ti tr <<< "$tag"
+  collect_cell "$tf" "$ts" "$tp" "$ti" "$tr" "$st"
+}
+
 matrix_front() {
   local front=$1
   local sizes_str=${MATRIX_SIZES:-"1024 65536 262144 1048576 10485760"}
@@ -515,39 +566,28 @@ matrix_front() {
   read -r -a pars <<< "$pars_str"
   MATRIX_BASE_CELLS=$(( ${#sizes[@]} * ${#pars[@]} ))
   local size par reps i rep pid
-  local -a pids=()
+  local -a pids=() tags=() statuses=()
   for size in "${sizes[@]}"; do
     for par in "${pars[@]}"; do
       reps=$base_repeats
       if (( size >= 1048576 || par >= 8 )); then reps=$important_repeats; fi
       for ((rep = 1; rep <= reps; rep++)); do
-        pids=()
+        pids=(); tags=(); statuses=()
         for ((i = 0; i < par; i++)); do
+          local tag="${front}.${size}.${par}.${i}.${rep}"
+          tags+=("$tag")
           ( _cell_guard "$front" "$size" "$par" "$i" "$rep" ) &
           pids+=($!)
+          echo "launch pid=${pids[-1]} tag=$tag" >> "$TMP/cells.status"
         done
-        for pid in "${pids[@]}"; do wait "$pid" || true; done
-        for ((i = 0; i < par; i++)); do
-          local f="$TMP/cell.${front}.${size}.${par}.${i}.${rep}.tsv"
-          if [[ -f "$f" ]]; then
-            cat "$f" >> "$MATRIX_TSV"
-            MATRIX_RUNS=$((MATRIX_RUNS + 1))
-            # front size par i rep rc http time_total time_connect time_starttransfer
-            # size_upload size_download speed_upload speed_download result class
-            # expected_sha256 request_id
-            read -r _ _ _ _ _ _ _ _ _ _ _ _ _ _ result class _ _ < "$f" || true
-            if [[ "$result" == PASS ]]; then
-              MATRIX_PASS=$((MATRIX_PASS + 1))
-            else
-              MATRIX_FAILED=1
-              FAIL_CLASSES[$class]=$(( ${FAIL_CLASSES[$class]:-0} + 1 ))
-            fi
-          else
-            MATRIX_RUNS=$((MATRIX_RUNS + 1))
-            MATRIX_FAILED=1
-            FAIL_CLASSES[MISSING_RESULT]=$(( ${FAIL_CLASSES[MISSING_RESULT]:-0} + 1 ))
-            echo "FAIL cell front=$front size=$size par=$par i=$i rep=$rep (missing result)" >&2
-          fi
+        for idx in "${!pids[@]}"; do
+          local st=0
+          wait "${pids[$idx]}" || st=$?
+          statuses[$idx]=$st
+          echo "wait pid=${pids[$idx]} tag=${tags[$idx]} status=$st" >> "$TMP/cells.status"
+        done
+        for idx in "${!pids[@]}"; do
+          collect_tag "${tags[$idx]}" "${statuses[$idx]}"
         done
       done
     done
@@ -590,7 +630,7 @@ matrix() {
   max_srss=$(awk '{if($3>m)m=$3} END{print m+0}' "$TMP/resources.log")
   max_sfds=$(awk '{if($4>m)m=$4} END{print m+0}' "$TMP/resources.log")
   local combos=$(( MATRIX_BASE_CELLS * ${#front_arr[@]} ))
-  echo "MATRIX_SUMMARY fronts=$fronts base_cells_per_front=$MATRIX_BASE_CELLS combos=$combos runs=$MATRIX_RUNS pass=$MATRIX_PASS fail=$((MATRIX_RUNS - MATRIX_PASS))"
+  echo "MATRIX_SUMMARY fronts=$fronts base_cells_per_front=$MATRIX_BASE_CELLS combos=$combos runs=$MATRIX_RUNS pass=$MATRIX_PASS fail=$((MATRIX_RUNS - MATRIX_PASS)) status_mismatch=$STATUS_MISMATCH missing_reconciled=$MISSING_RECONCILED statuses=$TMP/cells.status"
   if [[ ${#FAIL_CLASSES[@]} -gt 0 ]]; then
     local k
     for k in "${!FAIL_CLASSES[@]}"; do
@@ -618,6 +658,7 @@ matrix() {
     cp "$TMP/server.log" "${MATRIX_OUT}.server.log" 2>/dev/null || true
     cp "$TMP/client.log" "${MATRIX_OUT}.client.log" 2>/dev/null || true
     cp "$TMP/echo.log" "${MATRIX_OUT}.echo.log" 2>/dev/null || true
+    cp "$TMP/cells.status" "${MATRIX_OUT}.cells.status" 2>/dev/null || true
   fi
   if [[ "$MATRIX_FAILED" == "1" ]]; then
     echo "MATRIX FAIL: one or more cells failed (classes above; log $MATRIX_TSV)"
@@ -652,34 +693,23 @@ mixed() {
 
   local r i f result class
   for ((r = 1; r <= reps; r++)); do
-    local pids=()
+    local -a pids=() tags=() statuses=()
     for ((i = 0; i < par; i++)); do
-      ( _cell_guard "$front_a" "$large_size" "$par" "$i" "$r" ) &
-      pids+=($!)
-      ( _cell_guard "$front_b" "$small_size" "$par" "$i" "$r" ) &
-      pids+=($!)
+      local ltag="${front_a}.${large_size}.${par}.${i}.${r}"
+      local stag="${front_b}.${small_size}.${par}.${i}.${r}"
+      tags+=("$ltag"); ( _cell_guard "$front_a" "$large_size" "$par" "$i" "$r" ) &
+      pids+=($!); echo "launch pid=${pids[-1]} tag=$ltag" >> "$TMP/cells.status"
+      tags+=("$stag"); ( _cell_guard "$front_b" "$small_size" "$par" "$i" "$r" ) &
+      pids+=($!); echo "launch pid=${pids[-1]} tag=$stag" >> "$TMP/cells.status"
     done
-    for pid in "${pids[@]}"; do wait "$pid" || true; done
-    for ((i = 0; i < par; i++)); do
-      for f in "$TMP/cell.${front_a}.${large_size}.${par}.${i}.${r}.tsv" \
-               "$TMP/cell.${front_b}.${small_size}.${par}.${i}.${r}.tsv"; do
-        if [[ -f "$f" ]]; then
-          cat "$f" >> "$MATRIX_TSV"
-          read -r _ _ _ _ _ _ _ _ _ _ _ _ _ _ result class _ _ < "$f" || true
-          MATRIX_RUNS=$((MATRIX_RUNS + 1))
-          if [[ "$result" == PASS ]]; then
-            MATRIX_PASS=$((MATRIX_PASS + 1))
-          else
-            MATRIX_FAILED=1
-            FAIL_CLASSES[$class]=$(( ${FAIL_CLASSES[$class]:-0} + 1 ))
-          fi
-        else
-          MATRIX_RUNS=$((MATRIX_RUNS + 1))
-          MATRIX_FAILED=1
-          FAIL_CLASSES[MISSING_RESULT]=$(( ${FAIL_CLASSES[MISSING_RESULT]:-0} + 1 ))
-          echo "FAIL mixed cell file=$f (missing result)" >&2
-        fi
-      done
+    for idx in "${!pids[@]}"; do
+      local st=0
+      wait "${pids[$idx]}" || st=$?
+      statuses[$idx]=$st
+      echo "wait pid=${pids[$idx]} tag=${tags[$idx]} status=$st" >> "$TMP/cells.status"
+    done
+    for idx in "${!pids[@]}"; do
+      collect_tag "${tags[$idx]}" "${statuses[$idx]}"
     done
   done
   kill "$MON_PID" 2>/dev/null || true
@@ -689,7 +719,7 @@ mixed() {
   max_cfds=$(awk '{if($2>m)m=$2} END{print m+0}' "$TMP/resources.log")
   max_srss=$(awk '{if($3>m)m=$3} END{print m+0}' "$TMP/resources.log")
   max_sfds=$(awk '{if($4>m)m=$4} END{print m+0}' "$TMP/resources.log")
-  echo "MIXED_SUMMARY fronts=$front_a+$front_b large=$large_size small=$small_size par=$par reps=$reps runs=$MATRIX_RUNS pass=$MATRIX_PASS fail=$((MATRIX_RUNS - MATRIX_PASS))"
+  echo "MIXED_SUMMARY fronts=$front_a+$front_b large=$large_size small=$small_size par=$par reps=$reps runs=$MATRIX_RUNS pass=$MATRIX_PASS fail=$((MATRIX_RUNS - MATRIX_PASS)) status_mismatch=$STATUS_MISMATCH missing_reconciled=$MISSING_RECONCILED statuses=$TMP/cells.status"
   if [[ ${#FAIL_CLASSES[@]} -gt 0 ]]; then
     local k
     for k in "${!FAIL_CLASSES[@]}"; do
@@ -717,6 +747,7 @@ mixed() {
     cp "$TMP/server.log" "${MATRIX_OUT}.server.log" 2>/dev/null || true
     cp "$TMP/client.log" "${MATRIX_OUT}.client.log" 2>/dev/null || true
     cp "$TMP/echo.log" "${MATRIX_OUT}.echo.log" 2>/dev/null || true
+    cp "$TMP/cells.status" "${MATRIX_OUT}.cells.status" 2>/dev/null || true
   fi
   if [[ "$MATRIX_FAILED" == "1" ]]; then
     echo "MIXED FAIL: one or more cells failed (classes above; log $MATRIX_TSV)"
