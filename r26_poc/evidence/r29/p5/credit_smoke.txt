@@ -1,0 +1,14 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.15s
+     Running tests/credit_smoke.rs (/home/makoto/sstp-client/target/debug/build/wstp-experimental/67dc231fc7ae59a0/out/credit_smoke-67dc231fc7ae59a0)
+
+running 7 tests
+test client_rejects_bad_done ... ok
+test server_rejects_oversized_single_frame ... ok
+test server_rejects_final_hash_mismatch ... ok
+test server_rejects_unknown_opcode ... ok
+test credit_roundtrip_tiny_window ... ok
+test credit_roundtrip_small_window ... ok
+test credit_roundtrip_default_window ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+

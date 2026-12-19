@@ -65,6 +65,42 @@ fn outer_ca_arg(args: &[String]) -> Option<Vec<u8>> {
     arg(args, "--outer-ca").map(|p| std::fs::read(&p).expect("--outer-ca file readable"))
 }
 
+/// R29 P5 credit window (this side's advertised rx_capacity, per direction).
+fn credit_window_arg(args: &[String]) -> u64 {
+    match arg(args, "--credit-window") {
+        Some(s) => match s.parse::<u64>() {
+            Ok(1..=16777216) => s.parse().expect("range checked"),
+            Ok(_) => {
+                eprintln!("--credit-window must be 1..=16777216");
+                std::process::exit(2);
+            }
+            Err(_) => {
+                eprintln!("--credit-window must be an integer");
+                std::process::exit(2);
+            }
+        },
+        None => 65536,
+    }
+}
+
+fn credit_timeout_arg(args: &[String]) -> std::time::Duration {
+    let secs: u64 = match arg(args, "--credit-timeout-sec") {
+        Some(s) => match s.parse::<u64>() {
+            Ok(1..=3600) => s.parse().expect("range checked"),
+            Ok(_) => {
+                eprintln!("--credit-timeout-sec must be 1..=3600");
+                std::process::exit(2);
+            }
+            Err(_) => {
+                eprintln!("--credit-timeout-sec must be an integer");
+                std::process::exit(2);
+            }
+        },
+        None => 30,
+    };
+    std::time::Duration::from_secs(secs)
+}
+
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
 }
@@ -165,7 +201,7 @@ pub async fn run(args: Vec<String>) {
         "admin-enable" => admin_cmd(&args, AdminOp::SetDisabled(false)),
         "admin-list" => admin_cmd(&args, AdminOp::List),
         _ => {
-            eprintln!("usage: wstp-e0 genkey --out PREFIX | serve --listen ADDR --transport ws|polling|both [--mode echo|relay] [--allow-cidr NET/PREFIX] --key PREFIX --peer-spki FILE | connect --url URL --transport ws|polling --key PREFIX --peer-spki FILE | socks5 --listen 127.0.0.1:1080 --url URL --transport ws|polling --key PREFIX --peer-spki FILE");
+            eprintln!("usage: wstp-e0 genkey --out PREFIX | serve --listen ADDR --transport ws|polling|both [--mode echo|relay|credit] [--allow-cidr NET/PREFIX] --key PREFIX --peer-spki FILE | connect --url URL --transport ws|polling [--credit [--credit-bytes N]] --key PREFIX --peer-spki FILE | socks5 --listen 127.0.0.1:1080 --url URL --transport ws|polling --key PREFIX --peer-spki FILE");
             std::process::exit(2);
         }
     }
@@ -229,10 +265,16 @@ async fn serve(args: &[String]) {
         eprintln!("serve: --mode raw is a test-only mode requiring --features raw-echo");
         std::process::exit(2);
     }
-    if mode != "echo" && mode != "relay" && mode != "raw" {
-        eprintln!("serve: unknown --mode {mode:?} (expected echo|relay|raw)");
+    if mode == "credit" && !cfg!(feature = "credits") {
+        eprintln!("serve: --mode credit requires --features credits");
         std::process::exit(2);
     }
+    if mode != "echo" && mode != "relay" && mode != "raw" && mode != "credit" {
+        eprintln!("serve: unknown --mode {mode:?} (expected echo|relay|raw|credit)");
+        std::process::exit(2);
+    }
+    let credit_window = credit_window_arg(args);
+    let credit_timeout = credit_timeout_arg(args);
     let mut policy = crate::relay::EgressPolicy::default();
     let mut allow_cidrs: Vec<(std::net::Ipv4Addr, u8)> = Vec::new();
     if let Some(cidr) = arg(args, "--allow-cidr") {
@@ -339,6 +381,26 @@ async fn serve(args: &[String]) {
                         "wstp-e0 serve: inner TLS established {:?}",
                         tls.get_ref().1.protocol_version()
                     );
+                    if mode == "credit" {
+                        let cfg = crate::credit::Config::new(
+                            credit_window,
+                            65536,
+                            4096,
+                            16 * 1024 * 1024,
+                            credit_timeout,
+                        );
+                        match tokio::time::timeout(
+                            cfg.idle_timeout,
+                            crate::credit::run_server(&mut tls, &cfg),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => eprintln!("wstp-e0 serve: credit session failed: {e}"),
+                            Err(_) => eprintln!("wstp-e0 serve: credit session timeout"),
+                        }
+                        return;
+                    }
                     if mode == "relay" {
                         crate::relay::handle_stream(
                             tls,
@@ -453,6 +515,58 @@ async fn connect(args: &[String]) {
         "wstp-e0 connect: inner TLS established {:?}",
         tls.get_ref().1.protocol_version()
     );
+    if arg(args, "--credit").is_some() {
+        #[cfg(feature = "credits")]
+        {
+            let bytes: usize = match arg(args, "--credit-bytes") {
+                Some(s) => match s.parse::<usize>() {
+                    Ok(1..=16777216) => s.parse().expect("range checked"),
+                    Ok(_) => {
+                        eprintln!("--credit-bytes must be 1..=16777216");
+                        std::process::exit(2);
+                    }
+                    Err(_) => {
+                        eprintln!("--credit-bytes must be an integer");
+                        std::process::exit(2);
+                    }
+                },
+                None => 5000,
+            };
+            let payload: Vec<u8> = (0..bytes as u32).map(|i| (i % 251) as u8).collect();
+            let cfg = crate::credit::Config::new(
+                credit_window_arg(args),
+                65536,
+                4096,
+                16 * 1024 * 1024,
+                credit_timeout_arg(args),
+            );
+            match tokio::time::timeout(
+                cfg.idle_timeout,
+                crate::credit::run_client(&mut tls, &payload, &cfg),
+            )
+            .await
+            {
+                Ok(Ok(())) => println!(
+                    "WSTP_E0_CREDIT_OK transport={transport_s} bytes={}",
+                    payload.len()
+                ),
+                Ok(Err(e)) => {
+                    eprintln!("wstp-e0 connect: credit failed: {e}");
+                    std::process::exit(1);
+                }
+                Err(_) => {
+                    eprintln!("wstp-e0 connect: credit timeout");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        #[cfg(not(feature = "credits"))]
+        {
+            eprintln!("connect --credit requires --features credits");
+            std::process::exit(2);
+        }
+    }
     let payload: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
     tls.write_all(&payload).await.expect("write");
     tls.flush().await.expect("flush");

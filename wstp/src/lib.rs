@@ -19,3 +19,6 @@ pub mod users;
 
 #[cfg(feature = "engineio-client")]
 pub mod engine_client;
+
+#[cfg(feature = "credits")]
+pub mod credit;

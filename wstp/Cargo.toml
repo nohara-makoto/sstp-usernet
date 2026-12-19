@@ -24,6 +24,10 @@ raw-echo = []
 # WebSocket binary-frame reproduction test (tests/rust_engineio_repro.rs).
 # Not used by the product paths; pulls native-tls/OpenSSL.
 rust-engineio-repro = ["dep:rust_engineio", "dep:url"]
+# R29 P5: isolated, default-off credit echo over the real Engine.IO + inner
+# TLS/RPK stack. Additive framed control on the inner TLS stream; the
+# production relay/CONNECT paths are untouched. Not enabled by default.
+credits = []
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }

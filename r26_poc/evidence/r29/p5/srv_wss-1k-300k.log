@@ -1,0 +1,2 @@
+wstp-e0 serve: listening on 127.0.0.1:19103 transport=ws outer-tls=on
+wstp-e0 serve: inner TLS established Some(TLSv1_3)
