@@ -8,8 +8,9 @@ set -euo pipefail
 
 BIN="${1:-$(pwd)/target/release/wstp-e0}"
 OUT="${2:-/tmp/opencode/p5-matrix-$$}"
-mkdir -p "$OUT"
-cd "$OUT"
+RUN="$OUT/run-$$"
+mkdir -p "$RUN"
+cd "$RUN"
 
 if [ ! -x "$BIN" ]; then
   echo "binary not found/executable: $BIN" >&2
@@ -74,5 +75,5 @@ case_run polling-64k-2m    polling       http://127.0.0.1:19106/     19106 65536
 case_run wss-64k-2m        ws            wss://127.0.0.1:19107/      19107 65536   2097152
 case_run https-polling-64k-2m polling    https://127.0.0.1:19108/    19108 65536   2097152
 
-echo "=== summary: $pass passed, $fail failed (logs: $OUT) ==="
+echo "=== summary: $pass passed, $fail failed (logs: $RUN) ==="
 [ "$fail" -eq 0 ]

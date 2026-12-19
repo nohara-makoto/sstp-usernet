@@ -4,7 +4,7 @@ R29 P5 evidence — 2026-12-20
 Build: cargo build --release --features client-bin,engineio-client,credits --bins
 Unit:  cargo test --features engineio-client,credits --test credit_smoke
        7 passed, 0 failed (see credit_smoke.txt)
-Matrix: ./tests/p5_credit_matrix.sh ./target/release/wstp-e0 /tmp/opencode/p5-matrix-run3
+Matrix: ./tests/p5_credit_matrix.sh ./target/release/wstp-e0 /tmp/opencode/p5-matrix-final (fresh run dir; logs copied here)
        8 passed, 0 failed:
          ws-1k-300k, polling-1k-300k, wss-1k-300k, https-polling-1k-300k
          ws-64k-2m, polling-64k-2m, wss-64k-2m, https-polling-64k-2m
