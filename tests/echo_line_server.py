@@ -13,6 +13,12 @@ MAX_LINE = 16384
 
 
 def handle(conn):
+    # Disable Nagle on the echo connection so measured RTT is not inflated
+    # by delayed-ACK/Nagle interactions at 100 ms cadence.
+    try:
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
     buf = b""
     try:
         while True:

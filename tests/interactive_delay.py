@@ -634,6 +634,14 @@ class Stack:
                 "--user", "alice", "--key", str(wtmp / "alice"), "--grant", "socks5-e1",
                 "--allow-cidr", "127.0.0.0/8",
             ], check=True, capture_output=True)
+            # The R22 load needs 16 concurrent client connections/sessions.
+            # The generated user default is max_sessions = 4; raise the
+            # per-user cap for this test-only users file (product default
+            # unchanged) so the 10 MiB x 16 load is not rejected.
+            users_path = wtmp / "users.toml"
+            ut = users_path.read_text()
+            ut = re.sub(r"max_sessions\s*=\s*\d+", "max_sessions = 64", ut)
+            users_path.write_text(ut)
             env = os.environ.copy()
             env["RUST_LOG"] = "info,wstp-udp=debug"
             srv_log = self.tmp / "server.log"
