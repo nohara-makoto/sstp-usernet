@@ -170,7 +170,9 @@ where
     };
     reply(&mut app, 0x00).await?;
     // Raw relay with half-close propagation and idle timeouts.
-    if let Err(e) = crate::relay::relay_bidirectional(app, tls, Duration::from_secs(300)).await {
+    if let Err(e) =
+        crate::relay::relay_bidirectional_half_close(app, tls, Duration::from_secs(300)).await
+    {
         eprintln!("wstp-socks5: relay ended: {e}");
     }
     Ok(())

@@ -31,7 +31,45 @@ def log(rid, event, **fields):
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def _big_body(self, n):
+        pattern = bytes(range(256))
+        return (pattern * (n // 256 + 1))[:n]
+
     def _handle(self):
+        if self.path.startswith("/echo-big"):
+            from urllib.parse import parse_qs, urlparse
+
+            n = int(parse_qs(urlparse(self.path).query).get("n", ["0"])[0])
+            rid = uuid.uuid4().hex
+            log(rid, "REACH", method=self.command, path=self.path)
+            # Drain the (small) request body before responding.
+            cl = int(self.headers.get("Content-Length", "0"))
+            remaining = cl
+            while remaining > 0:
+                chunk = self.rfile.read(min(65536, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+            log(rid, "RECV_START", expected=n)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(n))
+            self.send_header("X-Echo-Request-Id", rid)
+            self.end_headers()
+            body = self._big_body(n)
+            written = 0
+            try:
+                while written < n:
+                    chunk = body[written:written + 65536]
+                    self.wfile.write(chunk)
+                    written += len(chunk)
+                self.wfile.flush()
+                log(rid, "RECV_FULL", bytes=n)
+                log(rid, "RESP_DONE", bytes=written)
+            except Exception as e:
+                log(rid, "ERROR", error=type(e).__name__)
+                raise
+            return
         n = int(self.headers.get("Content-Length", "0"))
         rid = uuid.uuid4().hex
         log(rid, "REACH", method=self.command)

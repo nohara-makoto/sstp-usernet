@@ -131,7 +131,9 @@ where
     };
     app.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await?;
-    if let Err(e) = crate::relay::relay_bidirectional(app, tls, Duration::from_secs(300)).await {
+    if let Err(e) =
+        crate::relay::relay_bidirectional_half_close(app, tls, Duration::from_secs(300)).await
+    {
         eprintln!("wstp-http-connect: relay ended: {e}");
     }
     Ok(())

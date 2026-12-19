@@ -31,7 +31,13 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 
-pub const DEFAULT_QUEUE_CAPACITY: usize = 256;
+// Bounded Engine.IO message-channel capacity. The default must be large
+// enough to absorb a transfer burst without the server's inbound callback
+// hitting capacity and closing the session (which truncated uploads around
+// queue_size * frame_size). 4096 * 4 KiB ~ 16 MiB is bounded and covers the
+// 10-32 MiB regression matrix; the external capacity limits (clients,
+// flows, ICMP/UDP) are unchanged.
+pub const DEFAULT_QUEUE_CAPACITY: usize = 4096;
 pub const DEFAULT_MAX_MESSAGE: usize = 64 * 1024;
 
 type PermitFuture = std::pin::Pin<
@@ -224,12 +230,17 @@ impl AsyncWrite for PipeStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // Complete any pending write first, then drop the sender so the
-        // peer drains queued messages and observes EOF.
+        // Complete any pending write first, then drop the sender. Dropping
+        // the sender alone makes the outbound pump's `recv()` return None,
+        // and the pump used to close the transport immediately, discarding
+        // queued frames (large-transfer tail loss). Notify the pump so it
+        // drains the remaining queue before closing; the drain is bounded
+        // and emits each frame once, with no retry of ambiguous frames.
         match self.poll_complete_pending(cx) {
             Poll::Ready(Ok(())) => {
                 self.write_closed = true;
                 self.tx = None;
+                self.shutdown_notify.notify_waiters();
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),

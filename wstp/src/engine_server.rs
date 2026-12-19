@@ -158,8 +158,21 @@ impl EngineIoHandler for WstpHandler {
                             match tokio::time::timeout(remaining, out_rx.recv()).await {
                                 Ok(Some(m)) => m,
                                 Ok(None) => {
-                                    sock.close(DisconnectReason::TransportClose);
-                                    return;
+                                    // Queue drained: give the transport a
+                                    // bounded window to flush and the peer to
+                                    // close after receiving the frames before
+                                    // we close. Closing immediately here used
+                                    // to drop the tail on an abrupt close.
+                                    let wait =
+                                        tokio::time::sleep(std::time::Duration::from_secs(10));
+                                    tokio::pin!(wait);
+                                    tokio::select! {
+                                        _ = sock.closed() => return,
+                                        _ = wait => {
+                                            sock.close(DisconnectReason::TransportClose);
+                                            return;
+                                        }
+                                    }
                                 }
                                 Err(_) => {
                                     sock.close(DisconnectReason::TransportClose);
@@ -179,8 +192,13 @@ impl EngineIoHandler for WstpHandler {
                                 m = out_rx.recv() => match m {
                                     Some(m) => m,
                                     None => {
-                                        sock.close(DisconnectReason::TransportClose);
-                                        return;
+                                        // Channel closed without the drain
+                                        // notification: drain (should be empty)
+                                        // then wait for the peer close as above.
+                                        draining = true;
+                                        drain_deadline =
+                                            std::time::Instant::now() + std::time::Duration::from_secs(10);
+                                        continue;
                                     }
                                 },
                             }

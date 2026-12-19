@@ -691,7 +691,12 @@ where
     }
 }
 
-async fn copy_idle<R, W>(r: &mut R, w: &mut W, idle: Duration) -> io::Result<()>
+async fn copy_idle_mode<R, W>(
+    r: &mut R,
+    w: &mut W,
+    idle: Duration,
+    shutdown_on_eof: bool,
+) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -709,9 +714,18 @@ where
             }
         };
         if n == 0 {
-            // EOF: propagate half-close to the peer writer, including flush/
-            // shutdown errors and timeouts (fail closed, do not report Ok).
-            return shutdown_after_eof(w, idle).await;
+            if shutdown_on_eof {
+                // EOF: propagate half-close to the peer writer, including flush/
+                // shutdown errors and timeouts (fail closed, do not report Ok).
+                return shutdown_after_eof(w, idle).await;
+            }
+            // App half-close without terminating the transport: the message
+            // transport cannot represent a TCP FIN without ending the session
+            // (closing it truncated large uploads). Stop this direction and
+            // keep the reverse direction open so a response can still be
+            // delivered. The upstream FIN is not propagated in this mode; a
+            // faithful FIN needs the separate protocol-FIN design.
+            return Ok(());
         }
         match tokio::time::timeout(idle, w.write_all(&buf[..n])).await {
             Ok(r) => r?,
@@ -734,6 +748,14 @@ where
     }
 }
 
+async fn copy_idle<R, W>(r: &mut R, w: &mut W, idle: Duration) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    copy_idle_mode(r, w, idle, true).await
+}
+
 /// Bidirectional relay with per-direction idle/write timeouts and
 /// half-close propagation (EOF in one direction shuts down the
 /// opposite writer while the reverse direction continues).
@@ -745,6 +767,20 @@ where
 {
     let (mut r, mut w) = (r, w);
     copy_idle(&mut r, &mut w, idle).await
+}
+
+async fn copy_idle_mode_owned<R, W>(
+    r: R,
+    w: W,
+    idle: Duration,
+    shutdown_on_eof: bool,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut r, mut w) = (r, w);
+    copy_idle_mode(&mut r, &mut w, idle, shutdown_on_eof).await
 }
 
 pub async fn relay_bidirectional<A, B>(a: A, b: B, idle: Duration) -> io::Result<()>
@@ -764,6 +800,61 @@ where
     // Exactly one direction completes; every arm returns (no loop needed).
     // On Err the survivor is aborted and awaited (W10: no idle-timeout hold);
     // on clean EOF the reverse is awaited to settle (half-close semantics).
+    tokio::select! {
+        res = &mut fwd => match res {
+            Ok(Ok(())) => match bwd.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(e),
+                Err(j) => Err(io::Error::other(j)),
+            },
+            Ok(Err(e)) => {
+                bwd.abort();
+                let _ = bwd.await;
+                Err(e)
+            }
+            Err(j) => {
+                bwd.abort();
+                let _ = bwd.await;
+                Err(io::Error::other(j))
+            }
+        },
+        res = &mut bwd => match res {
+            Ok(Ok(())) => match fwd.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(e),
+                Err(j) => Err(io::Error::other(j)),
+            },
+            Ok(Err(e)) => {
+                fwd.abort();
+                let _ = fwd.await;
+                Err(e)
+            }
+            Err(j) => {
+                fwd.abort();
+                let _ = fwd.await;
+                Err(io::Error::other(j))
+            }
+        },
+    }
+}
+
+/// Bidirectional relay that treats the first stream's read EOF as a
+/// half-close that does NOT terminate the second (transport/TLS) stream.
+/// The message transport cannot represent a TCP FIN without ending the
+/// session, and terminating on app EOF truncated large uploads (the peer
+/// never received the response). The reverse direction stays open so a
+/// response can be delivered; the inner/upstream FIN is not propagated in
+/// this mode (faithful FIN needs the separate protocol-FIN design, no wire
+/// change here). Used by the client fronts for HTTP/HTTP-CONNECT uploads.
+pub async fn relay_bidirectional_half_close<A, B>(a: A, b: B, idle: Duration) -> io::Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (ar, aw) = tokio::io::split(a);
+    let (br, bw) = tokio::io::split(b);
+    let mut fwd = tokio::spawn(copy_idle_mode_owned(ar, bw, idle, false)); // app EOF: keep session
+    let mut bwd = tokio::spawn(copy_idle_owned(br, aw, idle)); // transport EOF: half-close app write
     tokio::select! {
         res = &mut fwd => match res {
             Ok(Ok(())) => match bwd.await {
