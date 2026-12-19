@@ -1,0 +1,23 @@
+{
+  "tag": "p3-windows_credit_echo_33554432_w32768_q32_s0_07",
+  "mode": "credit",
+  "behavior": "echo",
+  "size": 33554432,
+  "window": 32768,
+  "queue": 32,
+  "chunk": 1024,
+  "slow_read_ms": 0,
+  "passed": true,
+  "client_rc": 0,
+  "sent": 33554432,
+  "received": 33554432,
+  "sent_sha256": "af6bd21a0475e2f94b39a44fb3b528a725ac12e37eb9c64e223d29a6ba7adc57",
+  "recv_sha256": "af6bd21a0475e2f94b39a44fb3b528a725ac12e37eb9c64e223d29a6ba7adc57",
+  "response": null,
+  "error": null,
+  "elapsed_s": 7.674,
+  "server_peak_rss_kb": 23464,
+  "server_peak_recv_q_plus_hold": 0,
+  "server_log_tail": "len=25\n[srv] ctrl type=3\n[srv] credit cum=33538048 outstanding=16384 credit=16384\n[srv] recv wait\n[srv] recv type=3 len=25\n[srv] ctrl type=3\n[srv] credit cum=33539072 outstanding=15360 credit=17408\n[srv] recv wait\n[srv] recv type=3 len=25\n[srv] ctrl type=3\n[srv] credit cum=33540096 outstanding=14336 credit=18432\n[srv] recv wait\n[srv] recv type=3 len=25\n[srv] ctrl type=3\n[srv] credit cum=33541120 outstanding=13312 credit=19456\n[srv] recv wait\n[srv] recv type=3 len=25\n[srv] ctrl type=3\n[srv] credit cum=33542144 outstanding=12288 credit=20480\n[srv] recv wait\n[srv] recv type=3 len=25\n[srv] ctrl type=3\n[srv] credit cum=33543168 outstanding=11264 credit=21504\n[srv] recv wait\n[srv] recv type=3 len=25\n[srv] ctrl type=3\n[srv] credit cum=33544192 outstanding=10240 credit=22528\n[srv] recv wait\n[srv] recv type=3 len=25\n[srv] ctrl type=3\n[srv] credit cum=33545216 outstanding=9216 credit=23552\n[srv] recv wait\n[srv] recv type=3 len=25\n[srv] ctrl type=3\n[srv] credit cum=33546240 outstanding=8192 credit=24576\n[srv] recv wait\n[srv] recv type=3 len=25\n[srv] ctrl type=3\n[srv] credit cum=33547264 outstanding=7168 credit=25600\n[srv] recv wait\n[srv] recv type=3 len=25\n[srv] ctrl type=3\n[srv] credit cum=33548288 outstanding=6144 credit=26624\n[srv] recv wait\n[srv] recv type=3 len=25\n[srv] ctrl type=3\n[srv] credit cum=33549312 outstanding=5120 credit=27648\n[srv] recv wait\n[srv] recv type=3 len=25\n[srv] ctrl type=3\n[srv] credit cum=33550336 outstanding=4096 credit=28672\n[srv] recv wait\n[srv] recv type=3 len=25\n[srv] ctrl type=3\n[srv] credit cum=33551360 outstanding=3072 credit=29696\n[srv] recv wait\n[srv] recv type=3 len=25\n[srv] ctrl type=3\n[srv] credit cum=33552384 outstanding=2048 credit=30720\n[srv] recv wait\n[srv] recv type=3 len=25\n[srv] ctrl type=3\n[srv] credit cum=33553408 outstanding=1024 credit=31744\n[srv] recv wait\n[srv] recv type=3 len=25\n[srv] ctrl type=3\n[srv] credit cum=33554432 outstanding=0 credit=32768\n[srv] recv wait\n[srv] abort reason=transport_eof msg='IncompleteReadError'\n",
+  "client_log_tail": "] FIN inbound\n[cli] recv wait\n[cli] send credit cum=33526784 dir=1\n[cli] send credit cum=33527808 dir=1\n[cli] send credit cum=33528832 dir=1\n[cli] send credit cum=33529856 dir=1\n[cli] send credit cum=33530880 dir=1\n[cli] send credit cum=33531904 dir=1\n[cli] send credit cum=33532928 dir=1\n[cli] send credit cum=33533952 dir=1\n[cli] send credit cum=33534976 dir=1\n[cli] send credit cum=33536000 dir=1\n[cli] send credit cum=33537024 dir=1\n[cli] send credit cum=33538048 dir=1\n[cli] send credit cum=33539072 dir=1\n[cli] send credit cum=33540096 dir=1\n[cli] send credit cum=33541120 dir=1\n[cli] send credit cum=33542144 dir=1\n[cli] send credit cum=33543168 dir=1\n[cli] send credit cum=33544192 dir=1\n[cli] send credit cum=33545216 dir=1\n[cli] send credit cum=33546240 dir=1\n[cli] send credit cum=33547264 dir=1\n[cli] send credit cum=33548288 dir=1\n[cli] send credit cum=33549312 dir=1\n[cli] send credit cum=33550336 dir=1\n[cli] send credit cum=33551360 dir=1\n[cli] send credit cum=33552384 dir=1\n[cli] send credit cum=33553408 dir=1\n[cli] send credit cum=33554432 dir=1\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] writer send type=3 len=25\n[cli] abort reason=client_exit msg=''\n"
+}

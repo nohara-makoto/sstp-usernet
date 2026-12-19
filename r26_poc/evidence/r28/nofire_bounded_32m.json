@@ -1,0 +1,51 @@
+{
+  "tag": "r28_nofire_bounded_32m",
+  "mode": "nofire_bounded",
+  "behavior": "discard",
+  "size": 33554432,
+  "window": 65536,
+  "queue": 16,
+  "eof_after": false,
+  "slow_read_ms": 5,
+  "client_rc": 0,
+  "elapsed_s": 0.237,
+  "result": {
+    "ok": true,
+    "error": null,
+    "sent": 33554432,
+    "received": 0,
+    "sent_sha256": null,
+    "recv_sha256": null,
+    "mode": "nofire_bounded",
+    "window": 65536,
+    "queue": 16,
+    "behavior": "discard",
+    "elapsed_s": 0.1307
+  },
+  "server_metrics": {
+    "pid": 141573,
+    "uptime_s": 0.639,
+    "samples": 2,
+    "peak_recv_q_plus_hold": 4,
+    "peak_hold": 0,
+    "peak_sent_bytes": 0,
+    "peak_released_bytes": 0,
+    "peak_send_credit": 65536,
+    "peak_rss_kb": 23472,
+    "peak_pss_kb": 12374
+  },
+  "client_metrics": {
+    "pid": 141574,
+    "uptime_s": 0.135,
+    "samples": 1,
+    "peak_recv_q_plus_hold": 0,
+    "peak_hold": 0,
+    "peak_sent_bytes": 33554432,
+    "peak_released_bytes": 0,
+    "peak_send_credit": 65536,
+    "peak_rss_kb": 56556,
+    "peak_pss_kb": 45458
+  },
+  "server_log_tail": "{\"listening\": true, \"port\": 33325, \"pid\": 141573}\n[srv] reader start\n[srv] recv wait\n[srv] recv type=2 len=16392\n[srv] recv wait\n[srv] send credit cum=16384 dir=0\n[srv] writer send type=3 len=25\n[srv] recv type=2 len=16392\n[srv] recv wait\n[srv] recv type=2 len=16392\n[srv] recv wait\n[srv] recv type=2 len=16392\n[srv] recv wait\n[srv] recv type=2 len=16392\n[srv] recv wait\n[srv] recv type=2 len=16392\n[srv] abort reason=credit_violation msg='DATA beyond authorized inbound window'\n[srv] FIN outbound\n[srv] writer send type=4 len=10\n",
+  "client_log_tail": "type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] writer send type=2 len=16392\n[cli] reader start\n[cli] recv wait\n[cli] abort reason=write_error msg='ConnectionResetError'\n"
+}

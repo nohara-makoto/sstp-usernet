@@ -71,22 +71,47 @@ async def run_echo_server(conn, args):
     # when the send side blocks, and a sentinel lets the writer half-close
     # after draining. The echo queue is bounded; a slow echo consumer applies
     # backpressure by filling it (reader stops reading/grants).
-    q = asyncio.Queue(maxsize=max(1, args.queue // 2))
+    # The echo queue must be able to hold at least the sender's outbound credit
+    # window: otherwise the reader blocks filling the queue before granting the
+    # peer credits, and both directions can deadlock (R28 P1 circular
+    # backpressure). Memory stays bounded by the credit window, not the total
+    # transfer size.
+    # asyncio.Queue maxsize is a count, not bytes; size it so the echo queue
+    # is bounded by roughly the send window in bytes (chunks are ~args.chunk).
+    q = asyncio.Queue(maxsize=max(1, args.window // max(1, args.chunk)))
 
     async def reader():
+        if os.environ.get("R26_POC_DEBUG"):
+            print(f"[srv] echo reader START fin_in={conn.fin_in} q={conn.recv_q.qsize()} ovf={len(conn.overflow)} recv={conn.received_total} rel={conn.local_released}", file=sys.stderr, flush=True)
         while True:
             data = await conn.read()
+            if os.environ.get("R26_POC_DEBUG"):
+                print(f"[srv] echo reader read returned {None if data is None else len(data)} rel={conn.local_released}", file=sys.stderr, flush=True)
             if data is None:
                 break
+            if os.environ.get("R26_POC_DEBUG"):
+                print(f"[srv] echo reader got {len(data)} qsize_before={q.qsize()}", file=sys.stderr, flush=True)
             await q.put(data)
+            if os.environ.get("R26_POC_DEBUG"):
+                print(f"[srv] echo reader put qsize_after={q.qsize()}", file=sys.stderr, flush=True)
+        if os.environ.get("R26_POC_DEBUG"):
+            print(f"[srv] echo reader done qsize={q.qsize()}", file=sys.stderr, flush=True)
         await q.put(None)  # drain queued echoes, then the writer half-closes
 
     async def writer():
         while True:
+            if os.environ.get("R26_POC_DEBUG"):
+                print(f"[srv] echo writer waiting qsize={q.qsize()}", file=sys.stderr, flush=True)
             item = await q.get()
+            if os.environ.get("R26_POC_DEBUG"):
+                print(f"[srv] echo writer got item={None if item is None else len(item)} qsize={q.qsize()}", file=sys.stderr, flush=True)
             if item is None:
                 break
+            if os.environ.get("R26_POC_DEBUG"):
+                print(f"[srv] echo writer sending {len(item)} qsize={q.qsize()}", file=sys.stderr, flush=True)
             await conn.send(item)
+        if os.environ.get("R26_POC_DEBUG"):
+            print("[srv] echo writer eof", file=sys.stderr, flush=True)
         await conn.eof()
 
     rt = asyncio.create_task(reader())
@@ -130,9 +155,16 @@ async def run_upload_server(conn, args):
             break
         total += len(data)
         h.update(data)
+        if args.slow_read_ms:
+            await asyncio.sleep(args.slow_read_ms / 1000.0)
         if total % (256 * 1024) < len(data):
             print(f"[srv] upload read {total}", file=sys.stderr, flush=True)
-    await conn.send(f"DONE {total} {h.hexdigest()}\n".encode())
+    _d = f"DONE {total} {h.hexdigest()}\n".encode()
+    if os.environ.get("R26_POC_DEBUG"):
+        print(f"[srv] sending DONE len={len(_d)} total={total}", file=sys.stderr, flush=True)
+    await conn.send(_d)
+    if os.environ.get("R26_POC_DEBUG"):
+        print("[srv] DONE queued", file=sys.stderr, flush=True)
     await conn.eof()
     return total
 
@@ -232,8 +264,10 @@ async def run_client(args):
                     sent_hash.update(data)
                     await conn.send(data)
                     sent += n
-                if args.eof_after:
-                    await conn.eof()
+                # Echo: half-close after sending so the server drains and
+                # half-closes its echo; without this the FIN/FIN completion
+                # never arrives (R28 harness defect).
+                await conn.eof()
             async def receiver():
                 nonlocal received
                 while True:

@@ -1,0 +1,9 @@
+CREDIT_STATE_SELF_TEST PASS
+PASS: credit_state self-test 
+PASS: echo 1MiB w256K q32 c1k slow=0 sent=1048576 recv=1048576
+PASS: echo 1MiB w256K q32 c1k slow=5 sent=1048576 recv=1048576
+PASS: upload 1MiB w16K q16 credit return sent=1048576
+PASS: credit_bounded echo 1MiB w16K q16 sent=1048576 recv=1048576
+PASS: non-compliant fail-closed credit_violation + bounded RSS rss_kb=23392 queue=4
+
+REGRESSION SUMMARY: PASS

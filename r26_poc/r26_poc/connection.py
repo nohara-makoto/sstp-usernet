@@ -75,8 +75,9 @@ class Metrics:
             await asyncio.sleep(0.1)
 
     def update(self, conn):
-        self.peak_recv_q = max(self.peak_recv_q, conn.recv_q.qsize() + len(conn.hold))
-        self.peak_hold = max(self.peak_hold, len(conn.hold))
+        buffered = conn.recv_q.qsize() + len(getattr(conn, "overflow", ()))
+        self.peak_recv_q = max(self.peak_recv_q, buffered)
+        self.peak_hold = max(self.peak_hold, getattr(conn, "overflow_bytes", 0))
         self.peak_sent = max(self.peak_sent, conn.sent_total)
         self.peak_released = max(self.peak_released, conn.released_total)
         self.peak_credit = max(self.peak_credit, conn.send_credit)
@@ -144,20 +145,23 @@ class Connection:
             if mode in ("credit", "credit_bounded", "nofire_bounded")
             else 0
         )
-        self.hold = collections.deque()
-        self.hold_limit = 8 if mode == "credit" else 0
+        # Inbound DATA is buffered in recv_q plus an overflow deque that can
+        # hold the full inbound window. The reader never overwrites/drops DATA;
+        # a frame beyond the authorized inbound window is a credit violation.
+        self.overflow = collections.deque()
+        self.overflow_bytes = 0
         self.out_data = asyncio.Queue()  # ordered DATA/FIN for our outbound direction
         self.out_ctrl = asyncio.Queue()  # CREDIT control (priority)
         self._writer_task = None
         self._reader_task = None
         self._drain_task = None
         self._write_lock = asyncio.Lock()
+        self._out_event = asyncio.Event()
 
     # ---- lifecycle ----
     async def start(self):
         self._writer_task = asyncio.create_task(self._writer_loop())
         self._reader_task = asyncio.create_task(self._reader_loop())
-        self._drain_task = asyncio.create_task(self._drain_hold_loop())
         self.metrics.sampler_task = asyncio.create_task(self.metrics.sampler())
 
     async def wait_closed(self):
@@ -227,6 +231,9 @@ class Connection:
         # there is no credit gate (this is the architectural gap being modeled).
         self.sent_total += len(data)
         await self.out_data.put((P.T_DATA, P.pack_data(self.stream_id, data)))
+        self._out_event.set()
+        if os.environ.get("R26_POC_DEBUG"):
+            self._log(f"queued DATA len={len(data)} out_data_qsize={self.out_data.qsize()}")
 
     async def eof(self):
         if self.fin_out:
@@ -234,6 +241,7 @@ class Connection:
         self.fin_out = True
         self._log("FIN outbound")
         await self.out_data.put((P.T_FIN, P.pack_fin(self.stream_id, self.out_dir)))
+        self._out_event.set()
         if self.fin_in:
             self.both_fin.set()
             self.done.set()
@@ -298,106 +306,52 @@ class Connection:
         except Exception as e:
             self._abort("protocol_error", str(e))
 
-    async def _drain_hold_loop(self):
-        while not self.closed.is_set():
-            try:
-                while self.hold and self.recv_q.qsize() < self.recv_q.maxsize:
-                    self.recv_q.put_nowait(self.hold.popleft())
-                await asyncio.sleep(0.001)
-            except Exception:
-                return
+    def _buffered_bytes(self):
+        return self.received_total - self.local_released
 
-    async def _reader_loop(self):
-        self._log("reader start")
-        try:
-            while not self.closed.is_set():
-                mtype, payload = await self.link.recv_message()
-                if mtype == P.T_DATA:
-                    stream, data = P.unpack_data(payload)
-                    if stream != self.stream_id:
-                        self._abort("unknown_stream", f"stream {stream}")
-                        continue
-                    if self.mode in ("nofire_bounded", "credit_bounded"):
-                        # Bounded, non-pausing receiver. Abort only on a true
-                        # credit violation: a DATA arrival when the peer
-                        # already has the full inbound window outstanding
-                        # (received but not released). A full queue with a
-                        # compliant sender must not terminate normal credit
-                        # exhaustion; wait for the application to drain.
-                        prior_outstanding = self.received_total - self.local_released
-                        if prior_outstanding >= self.in_window:
-                            self._abort(
-                                "credit_violation",
-                                "DATA beyond authorized inbound window",
-                            )
-                            continue
-                        self.received_total += len(data)
-                        try:
-                            self.recv_q.put_nowait(data)
-                        except asyncio.QueueFull:
-                            # Capacity below the window or transient backpressure;
-                            # wait for the application, bounded, no unbounded growth.
-                            await self.recv_q.put(data)
-                        continue
-                    self.received_total += len(data)
-                    if self.mode == "nofire":
-                        # Fire-and-forget receive with an unbounded buffer:
-                        # models a receiver with neither flow control nor a
-                        # bounded queue (the R26 gap).
-                        self.recv_q.put_nowait(data)
-                    else:
-                        if self.recv_q.qsize() < self.recv_q.maxsize:
-                            self.recv_q.put_nowait(data)
-                        elif len(self.hold) < self.hold_limit:
-                            self.hold.append(data)
-                        else:
-                            # Bounded lookahead overflow exhausted: pause the read.
-                            await self.recv_q.put(data)
-                elif mtype in (P.T_CREDIT, P.T_FIN, P.T_RESET, P.T_SETTINGS):
-                    self._handle_control(mtype, payload)
-                else:
-                    self._abort("protocol_error", f"unknown type {mtype}")
-        except P.FrameTooLarge as e:
-            self._abort("oversized_frame", str(e))
-        except (asyncio.IncompleteReadError, ConnectionError, OSError) as e:
-            self._abort("transport_eof", type(e).__name__)
-        except Exception as e:
-            self._abort("reader_error", str(e))
+    def _offer_data(self, data, prior_outstanding):
+        """Admit DATA without dropping. Abort only on a true window exceed."""
+        if self.mode == "nofire":
+            # Unbounded buffer: the R26 no-flow-control model.
+            self.recv_q.put_nowait(data)
+            return True
+        # prior_outstanding is received-before-this-frame minus released.
+        if prior_outstanding + len(data) > self.in_window:
+            self._abort("credit_violation",
+                        "DATA beyond authorized inbound window")
+            return False
+        if self.recv_q.qsize() < self.recv_q.maxsize:
+            self.recv_q.put_nowait(data)
+            return True
+        # recv_q is count-bounded; overflow holds the rest up to the window.
+        self.overflow.append(data)
+        self.overflow_bytes += len(data)
+        return True
 
-    async def _writer_loop(self):
-        try:
-            while not self.closed.is_set():
-                # Prefer control CREDIT messages, but never reorder DATA/FIN.
-                try:
-                    mtype, payload = self.out_ctrl.get_nowait()
-                except asyncio.QueueEmpty:
-                    mtype, payload = await self.out_data.get()
-                await self.link.send_message(mtype, payload)
-        except (FrameTooLarge, ConnectionError, OSError) as e:
-            self._abort("write_error", type(e).__name__)
-        except Exception as e:
-            self._abort("writer_error", str(e))
-
-    # ---- app API ----
     async def read(self):
+        if os.environ.get("R26_POC_DEBUG"):
+            self._log(f"read call task={asyncio.current_task().get_name()} q={self.recv_q.qsize()} ovf={len(self.overflow)} recv={self.received_total} rel={self.local_released} fin_in={self.fin_in}")
         while not self.closed.is_set():
-            if self.recv_q.empty():
-                # Do not report EOF while buffered DATA is still in the
-                # bounded hold (the reader may have seen FIN after DATA).
-                if self.hold:
-                    self.recv_q.put_nowait(self.hold.popleft())
-                    continue
+            data = None
+            if not self.recv_q.empty():
+                data = await self.recv_q.get()
+            elif self.overflow:
+                data = self.overflow.popleft()
+                self.overflow_bytes -= len(data)
+            else:
+                # Only EOF when no DATA remains in either buffer (FIN may
+                # arrive before the app has drained buffered DATA).
                 if self.fin_in:
+                    if os.environ.get("R26_POC_DEBUG"):
+                        self._log(f"read EOF fin_in=True qsize={self.recv_q.qsize()} ovf={len(self.overflow)} received={self.received_total} released={self.local_released}")
+                    if os.environ.get("R26_POC_DEBUG"):
+                        self._log("read returning None (EOF)")
                     return None
                 await asyncio.sleep(0.001)
                 continue
-            data = await self.recv_q.get()
-            if data is None:
-                return None
             # Release capacity: grant cumulative credits for the inbound direction.
             self.local_released += len(data)
             cumulative = self.local_released
-            # Sanity: the peer cannot have released more than it received.
             if cumulative > self.received_total:
                 self._abort("invalid_credit", "local released > received")
                 return None
@@ -405,12 +359,85 @@ class Connection:
                 await self.out_ctrl.put(
                     (P.T_CREDIT, P.pack_credit(self.stream_id, self.in_dir, cumulative, 0))
                 )
+                self._out_event.set()
             except Exception:
                 self._abort("queue_full", "credit queue full")
                 return None
             self._log(f"send credit cum={cumulative} dir={self.in_dir}")
+            if os.environ.get("R26_POC_DEBUG"):
+                self._log(f"read returning data len={len(data)} released={self.local_released} task={asyncio.current_task().get_name()}")
             return data
-        return None
+
+    async def _reader_loop(self):
+        self._log("reader start")
+        try:
+            while not self.closed.is_set():
+                self._log("recv wait")
+                mtype, payload = await self.link.recv_message()
+                self._log(f"recv type={mtype} len={len(payload)}")
+                if mtype == P.T_DATA:
+                    stream, data = P.unpack_data(payload)
+                    if stream != self.stream_id:
+                        self._abort("unknown_stream", f"stream {stream}")
+                        continue
+                    prior_outstanding = self.received_total - self.local_released
+                    self.received_total += len(data)
+                    if not self._offer_data(data, prior_outstanding):
+                        continue
+                elif mtype in (P.T_CREDIT, P.T_FIN, P.T_RESET, P.T_SETTINGS):
+                    self._handle_control(mtype, payload)
+        except P.FrameTooLarge as e:
+            self._abort("oversized_frame", str(e))
+        except (asyncio.IncompleteReadError, ConnectionError, OSError) as e:
+            self._abort("transport_eof", type(e).__name__)
+        except Exception as e:
+            self._abort("reader_error", str(e))
+
+    async def _next_outbound(self):
+        """Return the next outbound (type, payload), giving CONTROL priority.
+
+        Never cancel a queued-getter that may already have dequeued an item
+        (that loses DATA). Producers signal an event; this loop re-checks both
+        queues without cancelling getters, preserving DATA/FIN order while
+        giving CREDIT priority (R28 P1).
+        """
+        while True:
+            try:
+                return self.out_ctrl.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                return self.out_data.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            self._out_event.clear()
+            # Re-check after clearing to avoid a lost wakeup.
+            try:
+                return self.out_ctrl.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                return self.out_data.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            await self._out_event.wait()
+
+    async def _writer_loop(self):
+        try:
+            while not self.closed.is_set():
+                mtype, payload = await self._next_outbound()
+                self._log(f"writer send type={mtype} len={len(payload)}")
+                await self.link.send_message(mtype, payload)
+                if os.environ.get("R26_POC_DEBUG"):
+                    self._log(f"writer sent type={mtype} len={len(payload)}")
+        except (FrameTooLarge, ConnectionError, OSError) as e:
+            self._abort("write_error", type(e).__name__)
+        except Exception as e:
+            self._abort("writer_error", str(e))
 
     async def aclose(self):
-        self._abort("local_close")
+        try:
+            self.writer.close()
+            await self.writer.wait_closed()
+        except Exception:
+            pass
