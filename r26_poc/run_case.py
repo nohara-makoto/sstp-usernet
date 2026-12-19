@@ -37,6 +37,8 @@ def main():
     ap.add_argument("--cancel-timeout-ms", type=int, default=5000)
     ap.add_argument("--cancel-mode", default="reset")
     ap.add_argument("--deadline-sec", type=float, default=0.0)
+    ap.add_argument("--session-budget", type=int, default=8 * 1024 * 1024)
+    ap.add_argument("--global-budget", type=int, default=64 * 1024 * 1024)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--timeout", type=float, default=60.0)
     ap.add_argument("--tag", default="case")
@@ -63,6 +65,8 @@ def main():
          "--size", str(args.size), "--chunk", str(args.chunk), "--seed", str(args.seed),
          "--slow-read-ms", str(args.slow_read_ms), "--slow-send-ms", str(args.slow_send_ms),
          "--stall-ms", str(args.stall_ms),
+         "--session-budget", str(args.session_budget),
+         "--global-budget", str(args.global_budget),
          "--metrics", srv_metrics],
         cwd=CWD, stdout=srv_log, stderr=subprocess.STDOUT,
     )
@@ -73,6 +77,8 @@ def main():
            "--size", str(args.size), "--chunk", str(args.chunk),
            "--slow-read-ms", str(args.slow_read_ms), "--slow-send-ms", str(args.slow_send_ms),
            "--stall-ms", str(args.stall_ms),
+           "--session-budget", str(args.session_budget),
+           "--global-budget", str(args.global_budget),
            "--cancel-point", args.cancel_point,
            "--cancel-mode", args.cancel_mode,
            "--cancel-timeout-ms", str(args.cancel_timeout_ms),
