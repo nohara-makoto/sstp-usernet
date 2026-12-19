@@ -9,8 +9,14 @@ use engineioxide::handler::EngineIoHandler;
 use engineioxide::socket::DisconnectReason;
 use engineioxide::{Socket, Str};
 use tokio::sync::mpsc;
+use std::time::Duration;
 
 use crate::adapter::{PipeStream, DEFAULT_MAX_MESSAGE, DEFAULT_QUEUE_CAPACITY};
+
+/// Bounded grace for draining queued outbound frames after the stream is
+/// dropped (W8), before the socket is closed. Keeps a normal stream end
+/// from losing queued frames while still bounding pump reclamation.
+const OUTBOUND_DRAIN_GRACE: Duration = Duration::from_secs(5);
 
 /// RAII session permit: dropping it decrements the handler's active
 /// session counter exactly once. Rejected sessions never acquire a
@@ -113,50 +119,102 @@ impl EngineIoHandler for WstpHandler {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(in_tx);
 
+        // Create the stream before the pump so the pump can observe the
+        // stream's shutdown notification and drain the outbound queue
+        // before closing (W8: the old separate task closed the socket on
+        // notify, dropping queued frames).
+        let stream = PipeStream::new(in_rx, out_tx, self.max_message);
+        let shutdown = stream.shutdown_notify();
+
         // Outbound pump: adapter writes -> engineioxide binary emit.
         // engineioxide only exposes try-reserve for its internal queue;
         // on Full we retry the same message after a short delay rather
         // than dropping it (documented E0 limitation, see docs/wstp-e0).
+        // On stream drop, drain with a bounded grace; close the socket
+        // only after the queue drains or the deadline expires (W8).
         let sock = socket.clone();
         tokio::spawn(async move {
-            // Pump is tied to socket lifetime: on disconnect/abnormal
-            // close it exits promptly instead of lingering on a dead
-            // socket, including while retrying a full internal queue.
+            let notified = shutdown.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            let mut draining = false;
+            let mut drain_deadline = std::time::Instant::now();
+            let mut pending: Option<Bytes> = None;
             loop {
-                let msg = tokio::select! {
-                    biased;
-                    _ = sock.closed() => return,
-                    m = out_rx.recv() => match m {
-                        Some(m) => m,
-                        None => return,
-                    },
-                };
-                loop {
-                    match sock.emit_binary(msg.clone()) {
-                        Ok(()) => break,
-                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                if draining && std::time::Instant::now() >= drain_deadline {
+                    tracing::debug!(
+                        target = "wstp-engine",
+                        "outbound drain deadline; closing socket with queued frames"
+                    );
+                    sock.close(DisconnectReason::TransportClose);
+                    return;
+                }
+                let msg = match pending.take() {
+                    Some(m) => m,
+                    None => {
+                        if draining {
+                            let remaining = drain_deadline
+                                .saturating_duration_since(std::time::Instant::now());
+                            match tokio::time::timeout(remaining, out_rx.recv()).await {
+                                Ok(Some(m)) => m,
+                                Ok(None) => {
+                                    sock.close(DisconnectReason::TransportClose);
+                                    return;
+                                }
+                                Err(_) => {
+                                    sock.close(DisconnectReason::TransportClose);
+                                    return;
+                                }
+                            }
+                        } else {
                             tokio::select! {
                                 biased;
                                 _ = sock.closed() => return,
+                                _ = &mut notified => {
+                                    draining = true;
+                                    drain_deadline =
+                                        std::time::Instant::now() + OUTBOUND_DRAIN_GRACE;
+                                    continue;
+                                }
+                                m = out_rx.recv() => match m {
+                                    Some(m) => m,
+                                    None => {
+                                        sock.close(DisconnectReason::TransportClose);
+                                        return;
+                                    }
+                                },
+                            }
+                        }
+                    }
+                };
+                match sock.emit_binary(msg.clone()) {
+                    Ok(()) => continue,
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        // Retain the frame and retry; when not draining,
+                        // also observe shutdown so a queued frame does not
+                        // delay the drain transition. The loop-top deadline
+                        // bounds draining (including this retry).
+                        pending = Some(msg);
+                        if draining {
+                            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                        } else {
+                            tokio::select! {
+                                biased;
+                                _ = sock.closed() => return,
+                                _ = &mut notified => {
+                                    draining = true;
+                                    drain_deadline =
+                                        std::time::Instant::now() + OUTBOUND_DRAIN_GRACE;
+                                }
                                 _ = tokio::time::sleep(std::time::Duration::from_millis(2)) => {}
                             }
                         }
-                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
                     }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
                 }
             }
         });
 
-        let stream = PipeStream::new(in_rx, out_tx, self.max_message);
-        // When the stream handler finishes and drops the stream, close
-        // the Engine.IO socket promptly so its FD/task are released
-        // even if the peer lingers.
-        let notify = stream.shutdown_notify();
-        let sock2 = socket.clone();
-        tokio::spawn(async move {
-            notify.notified().await;
-            sock2.close(DisconnectReason::TransportClose);
-        });
         (self.on_stream)(stream);
     }
 
