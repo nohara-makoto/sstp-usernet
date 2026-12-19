@@ -12,8 +12,8 @@
 use bytes::Bytes;
 use futures_util::StreamExt;
 use socketio_next::engineio::{ClientBuilder, Packet, PacketId};
-use tokio::sync::mpsc;
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 
 use crate::adapter::{PipeStream, DEFAULT_MAX_MESSAGE, DEFAULT_QUEUE_CAPACITY};
 
@@ -190,10 +190,7 @@ pub async fn connect_with_outer_ca(
                     out_rx,
                     |m: Bytes| {
                         let c = emit_client.clone();
-                        async move {
-                            c.emit(Packet::new(PacketId::MessageBinary, m))
-                                .await
-                        }
+                        async move { c.emit(Packet::new(PacketId::MessageBinary, m)).await }
                     },
                     drain_deadline,
                 )
@@ -328,14 +325,18 @@ mod tests {
         }
         drop(tx);
         let (calls, observes) = counter();
-        let (outcome, emitted) = drain_emit_bounded(rx, move |m: Bytes| {
-            let c = Arc::clone(&observes);
-            async move {
-                c.fetch_add(1, Ordering::SeqCst);
-                let _ = m;
-                Ok::<(), std::io::Error>(())
-            }
-        }, Instant::now() + Duration::from_secs(1))
+        let (outcome, emitted) = drain_emit_bounded(
+            rx,
+            move |m: Bytes| {
+                let c = Arc::clone(&observes);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    let _ = m;
+                    Ok::<(), std::io::Error>(())
+                }
+            },
+            Instant::now() + Duration::from_secs(1),
+        )
         .await;
         assert_eq!(outcome, DrainOutcome::Drained);
         assert_eq!(emitted, 3);
@@ -381,10 +382,14 @@ mod tests {
             tx.send(Bytes::from(vec![i as u8])).await.unwrap();
         }
         drop(tx);
-        let (outcome, emitted) = drain_emit_bounded(rx, move |_m: Bytes| async move {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            Ok::<(), std::io::Error>(())
-        }, Instant::now() + Duration::from_secs(2))
+        let (outcome, emitted) = drain_emit_bounded(
+            rx,
+            move |_m: Bytes| async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok::<(), std::io::Error>(())
+            },
+            Instant::now() + Duration::from_secs(2),
+        )
         .await;
         assert_eq!(outcome, DrainOutcome::Drained);
         assert_eq!(emitted, 3);

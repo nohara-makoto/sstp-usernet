@@ -170,10 +170,7 @@ impl InjectStats {
                 // Lock only when a run is active; steady success traffic
                 // takes the fast path without locking.
                 if self.full_run.lock().is_ok() {
-                    let mut g = self
-                        .full_run
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+                    let mut g = self.full_run.lock().unwrap_or_else(|e| e.into_inner());
                     if g.consecutive > 0 {
                         g.consecutive -= 1;
                         if g.consecutive == 0 {
@@ -191,10 +188,7 @@ impl InjectStats {
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.ipv4_full.fetch_add(1, Ordering::Relaxed);
-                let mut g = self
-                    .full_run
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut g = self.full_run.lock().unwrap_or_else(|e| e.into_inner());
                 if g.consecutive == 0 {
                     g.start = Some(StdInstant::now());
                 }
@@ -203,10 +197,7 @@ impl InjectStats {
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 self.ipv4_closed.fetch_add(1, Ordering::Relaxed);
-                let mut g = self
-                    .full_run
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut g = self.full_run.lock().unwrap_or_else(|e| e.into_inner());
                 g.consecutive = 0;
                 g.start = None;
             }
@@ -841,7 +832,6 @@ pub fn spawn(
         session_id,
     })
 }
-
 
 impl Usernet {
     /// Feed an external-destined IPv4 packet (ACL already checked by caller).

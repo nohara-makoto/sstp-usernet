@@ -8,8 +8,8 @@ use bytes::Bytes;
 use engineioxide::handler::EngineIoHandler;
 use engineioxide::socket::DisconnectReason;
 use engineioxide::{Socket, Str};
-use tokio::sync::mpsc;
 use std::time::Duration;
+use tokio::sync::mpsc;
 
 use crate::adapter::{PipeStream, DEFAULT_MAX_MESSAGE, DEFAULT_QUEUE_CAPACITY};
 
@@ -153,8 +153,8 @@ impl EngineIoHandler for WstpHandler {
                     Some(m) => m,
                     None => {
                         if draining {
-                            let remaining = drain_deadline
-                                .saturating_duration_since(std::time::Instant::now());
+                            let remaining =
+                                drain_deadline.saturating_duration_since(std::time::Instant::now());
                             match tokio::time::timeout(remaining, out_rx.recv()).await {
                                 Ok(Some(m)) => m,
                                 Ok(None) => {
