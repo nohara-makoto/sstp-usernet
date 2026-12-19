@@ -157,6 +157,7 @@ class Connection:
         self._drain_task = None
         self._write_lock = asyncio.Lock()
         self._out_event = asyncio.Event()
+        self._in_event = asyncio.Event()  # wake read() on DATA/FIN/close (no polling sleep)
 
     # ---- lifecycle ----
     async def start(self):
@@ -178,6 +179,7 @@ class Connection:
         if self.closed.is_set():
             return
         self.reset_reason = reason
+        self._in_event.set()
         self._log(f"abort reason={reason} msg={message!r}")
         self.closed.set()
         self.done.set()
@@ -347,7 +349,17 @@ class Connection:
                     if os.environ.get("R26_POC_DEBUG"):
                         self._log("read returning None (EOF)")
                     return None
-                await asyncio.sleep(0.001)
+                self._in_event.clear()
+                # Re-check after clearing to avoid a lost wakeup.
+                if not self.recv_q.empty() or self.overflow:
+                    continue
+                if self.fin_in:
+                    if os.environ.get("R26_POC_DEBUG"):
+                        self._log(f"read EOF fin_in=True qsize={self.recv_q.qsize()} ovf={len(self.overflow)} received={self.received_total} released={self.local_released}")
+                    if os.environ.get("R26_POC_DEBUG"):
+                        self._log("read returning None (EOF)")
+                    return None
+                await self._in_event.wait()
                 continue
             # Release capacity: grant cumulative credits for the inbound direction.
             self.local_released += len(data)
@@ -386,6 +398,9 @@ class Connection:
                         continue
                 elif mtype in (P.T_CREDIT, P.T_FIN, P.T_RESET, P.T_SETTINGS):
                     self._handle_control(mtype, payload)
+                # Wake a blocked reader for any inbound frame (DATA/control/FIN/
+                # RESET) so read() needs no arbitrary polling sleep.
+                self._in_event.set()
         except P.FrameTooLarge as e:
             self._abort("oversized_frame", str(e))
         except (asyncio.IncompleteReadError, ConnectionError, OSError) as e:

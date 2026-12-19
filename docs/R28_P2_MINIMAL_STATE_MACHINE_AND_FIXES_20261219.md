@@ -64,6 +64,9 @@ suite; the transport-level tests use fixed binaries and loopback only.
    echo-truncation blocker.
 6. **Harness**: echo client always half-closes; matrix runner accepts
    upload/download count semantics correctly.
+7. **No polling sleep**: `read()` waits on an event set by the connection
+   reader on every inbound frame and by FIN/RESET/abort (with a clear/re-check
+   to avoid lost wakeups), satisfying R28 P2's no-arbitrary-sleep requirement.
 
 ## 3. Deterministic regression suite (`r26_poc/r26_poc/test_regressions_r28.py`)
 
