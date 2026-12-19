@@ -30,6 +30,13 @@ def main():
     ap.add_argument("--chunk", type=int, default=4096)
     ap.add_argument("--eof-after", action="store_true")
     ap.add_argument("--slow-read-ms", type=int, default=0)
+    ap.add_argument("--slow-send-ms", type=int, default=0)
+    ap.add_argument("--stall-ms", type=int, default=0)
+    ap.add_argument("--server-behavior", default=None)
+    ap.add_argument("--cancel-point", default="none")
+    ap.add_argument("--cancel-timeout-ms", type=int, default=5000)
+    ap.add_argument("--cancel-mode", default="reset")
+    ap.add_argument("--deadline-sec", type=float, default=0.0)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--timeout", type=float, default=60.0)
     ap.add_argument("--tag", default="case")
@@ -51,9 +58,12 @@ def main():
     srv = subprocess.Popen(
         [PY, "-m", "r26_poc.app", "server", "--bind", "127.0.0.1", "--port", str(port),
          "--mode", args.mode, "--window", str(args.window), "--queue", str(args.queue),
-         "--max-frame", str(args.max_frame), "--behavior", args.behavior,
+         "--max-frame", str(args.max_frame), "--behavior",
+         args.server_behavior or args.behavior,
          "--size", str(args.size), "--chunk", str(args.chunk), "--seed", str(args.seed),
-         "--slow-read-ms", str(args.slow_read_ms), "--metrics", srv_metrics],
+         "--slow-read-ms", str(args.slow_read_ms), "--slow-send-ms", str(args.slow_send_ms),
+         "--stall-ms", str(args.stall_ms),
+         "--metrics", srv_metrics],
         cwd=CWD, stdout=srv_log, stderr=subprocess.STDOUT,
     )
     time.sleep(0.5)
@@ -61,7 +71,13 @@ def main():
            "--mode", args.mode, "--window", str(args.window), "--queue", str(args.queue),
            "--max-frame", str(args.max_frame), "--behavior", args.behavior,
            "--size", str(args.size), "--chunk", str(args.chunk),
-           "--slow-read-ms", str(args.slow_read_ms), "--metrics", cli_metrics]
+           "--slow-read-ms", str(args.slow_read_ms), "--slow-send-ms", str(args.slow_send_ms),
+           "--stall-ms", str(args.stall_ms),
+           "--cancel-point", args.cancel_point,
+           "--cancel-mode", args.cancel_mode,
+           "--cancel-timeout-ms", str(args.cancel_timeout_ms),
+           "--deadline-sec", str(args.deadline_sec),
+           "--metrics", cli_metrics]
     if args.eof_after:
         cmd.append("--eof-after")
     if args.cycles > 0:

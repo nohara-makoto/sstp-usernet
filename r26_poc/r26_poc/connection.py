@@ -131,6 +131,9 @@ class Connection:
         self.settings = settings
         self.mode = mode
         self.metrics = metrics
+        self.blocked_credit_waiters = 0
+        self.blocked_read_waiters = 0
+        self.blocked_write_waiters = 0
         self.on_log = on_log or (lambda msg: None)
 
         self.out_dir = P.DIR_C2S if is_client else P.DIR_S2C
@@ -234,11 +237,15 @@ class Connection:
                 raise RuntimeError("invalid credit state")
             if credit >= nbytes:
                 return credit
-            async with self.credit_cv:
-                while self._recompute_credit() is not None and self._recompute_credit() < nbytes:
-                    if self.closed.is_set():
-                        raise RuntimeError("connection closed while waiting for credit")
-                    await self.credit_cv.wait()
+            self.blocked_credit_waiters += 1
+            try:
+                async with self.credit_cv:
+                    while self._recompute_credit() is not None and self._recompute_credit() < nbytes:
+                        if self.closed.is_set():
+                            raise RuntimeError("connection closed while waiting for credit")
+                        await self.credit_cv.wait()
+            finally:
+                self.blocked_credit_waiters -= 1
 
     async def send(self, data):
         if self.fin_out:
@@ -387,7 +394,11 @@ class Connection:
                     if os.environ.get("R26_POC_DEBUG"):
                         self._log("read returning None (EOF)")
                     return None
-                await self._in_event.wait()
+                self.blocked_read_waiters += 1
+                try:
+                    await self._in_event.wait()
+                finally:
+                    self.blocked_read_waiters -= 1
                 continue
             # Release capacity: grant cumulative credits for the inbound direction.
             self.local_released += len(data)
@@ -470,7 +481,11 @@ class Connection:
             while not self.closed.is_set():
                 mtype, payload = await self._next_outbound()
                 self._log(f"writer send type={mtype} len={len(payload)}")
-                await self.link.send_message(mtype, payload)
+                self.blocked_write_waiters += 1
+                try:
+                    await self.link.send_message(mtype, payload)
+                finally:
+                    self.blocked_write_waiters -= 1
                 if os.environ.get("R26_POC_DEBUG"):
                     self._log(f"writer sent type={mtype} len={len(payload)}")
         except (FrameTooLarge, ConnectionError, OSError) as e:

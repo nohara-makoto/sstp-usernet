@@ -174,6 +174,8 @@ async def run_download_server(conn, args):
     off = 0
     while off < args.size:
         n = min(args.chunk, args.size - off)
+        if args.slow_send_ms:
+            await asyncio.sleep(args.slow_send_ms / 1000.0)
         await conn.send(deterministic_chunk(args.seed, off, n))
         off += n
     await conn.eof()
@@ -207,6 +209,8 @@ async def run_fullduplex_server(conn, args):
         off = 0
         while off < args.size:
             n = min(args.chunk, args.size - off)
+            if args.slow_send_ms:
+                await asyncio.sleep(args.slow_send_ms / 1000.0)
             await conn.send(deterministic_chunk(args.seed, off, n))
             off += n
         await n_done.wait()
@@ -234,11 +238,24 @@ async def serve(args):
             conn = C.Connection(link, is_client=False, settings=settings,
                                 mode=args.mode, metrics=metrics,
                                 on_log=lambda m: print(f"[srv] {m}", file=sys.stderr, flush=True))
+            if args.behavior == "stall_then_echo" and not first_conn["done"]:
+                first_conn["done"] = True
+                if args.stall_ms > 0:
+                    await asyncio.sleep(args.stall_ms / 1000.0)
             await conn.start()
             # Recovery tests run an echo server for both the reset/abrupt
             # first connection and the full second connection.
-            behavior = "echo" if args.behavior in (
-                "reset_recover", "abrupt_recover", "multi_recover") else args.behavior
+            if args.behavior == "download_then_eof":
+                if first_conn["done"]:
+                    behavior = "echo"
+                else:
+                    behavior = "download"
+                    first_conn["done"] = True
+            else:
+                behavior = "echo" if args.behavior in (
+                    "reset_recover", "abrupt_recover", "multi_recover",
+                    "cancel_recover", "deadline", "repeat_conn",
+                    "stall_then_echo") else args.behavior
             if behavior == "echo":
                 await run_echo_server(conn, args)
             elif behavior == "eof_upstream":
@@ -274,6 +291,7 @@ async def serve(args):
             metrics.update(conn) if conn is not None else None
             await metrics.write()
 
+    first_conn = {"done": False}
     server = await asyncio.start_server(client_handler, args.bind, args.port)
     addrs = server.sockets[0].getsockname()
     print(json.dumps({"listening": True, "port": addrs[1], "pid": os.getpid()}), flush=True)
@@ -324,7 +342,287 @@ async def _echo_transfer(conn, size, chunk, seed):
     return sent, recv, sha.hexdigest(), rsha.hexdigest()
 
 
+async def wait_blocked(conn, kind, timeout_ms):
+    attr = {"credit": "blocked_credit_waiters",
+            "read": "blocked_read_waiters",
+            "write": "blocked_write_waiters"}.get(kind)
+    if attr is None:
+        return False
+    deadline = time.time() + timeout_ms / 1000.0
+    while time.time() < deadline:
+        if getattr(conn, attr, 0) > 0:
+            return True
+        await asyncio.sleep(0.01)
+    return False
+
+
+async def _cancel_task(task):
+    task.cancel()
+    try:
+        await task
+    except BaseException:
+        pass
+
+
+async def _close_conn(conn, writer):
+    try:
+        conn._abort("client_done", "")
+    except Exception:
+        pass
+    try:
+        writer.close()
+        await writer.wait_closed()
+    except Exception:
+        pass
+
+
+async def run_cancel_recover(args):
+    """Cancel a transfer while blocked at a specific wait point, then recover
+    with a fresh full echo on the same server. Records which wait was blocked
+    and the abort reason before cancellation."""
+    t0 = time.time()
+    metrics = C.Metrics(args.metrics)
+    result = {"ok": False, "error": None, "behavior": "cancel_recover",
+              "cancel_point": args.cancel_point, "size": args.size,
+              "window": args.window, "queue": args.queue,
+              "first": {}, "second": {}}
+    conn = None
+    writer = None
+    try:
+        point = args.cancel_point
+        nonce = int.from_bytes(os.urandom(8), "big")
+        link, conn, writer = await _open_echo_conn(args, nonce, "cancel_first")
+
+        async def cancel(reason):
+            if args.cancel_mode == "abrupt":
+                link.abort_linger()
+                await asyncio.sleep(0.2)
+            else:
+                await conn.reset(reason)
+
+        if point == "credit":
+            box = {"sent": 0}
+
+            async def sender():
+                while box["sent"] < args.size:
+                    n = min(args.chunk, args.size - box["sent"])
+                    await conn.send(deterministic_chunk(args.seed, box["sent"], n))
+                    box["sent"] += n
+
+            async def drain():
+                while True:
+                    data = await conn.read()
+                    if data is None:
+                        return
+
+            st = asyncio.create_task(sender())
+            dt = asyncio.create_task(drain())
+            got = await wait_blocked(conn, "credit", args.cancel_timeout_ms)
+            first = {"observed": got, "sent": box["sent"],
+                     "blocked_credit": conn.blocked_credit_waiters,
+                     "blocked_read": conn.blocked_read_waiters,
+                     "blocked_write": conn.blocked_write_waiters}
+            if got:
+                await cancel("r30_cancel_credit")
+            else:
+                conn._abort("cancel_timeout", "")
+            first["abort"] = conn.reset_reason
+            st.cancel(); dt.cancel()
+            try:
+                await asyncio.wait_for(asyncio.gather(st, dt, return_exceptions=True), timeout=3)
+            except Exception:
+                pass
+        elif point == "data":
+            got = 0
+
+            async def receiver():
+                nonlocal got
+                while got < args.size:
+                    data = await conn.read()
+                    if data is None:
+                        return
+                    got += len(data)
+
+            rt = asyncio.create_task(receiver())
+            observed = await wait_blocked(conn, "read", args.cancel_timeout_ms)
+            first = {"observed": observed, "received": got,
+                     "blocked_credit": conn.blocked_credit_waiters,
+                     "blocked_read": conn.blocked_read_waiters,
+                     "blocked_write": conn.blocked_write_waiters}
+            if observed:
+                await cancel("r30_cancel_data")
+            else:
+                conn._abort("cancel_timeout", "")
+            first["abort"] = conn.reset_reason
+            await _cancel_task(rt)
+        else:  # write
+            box = {"sent": 0}
+
+            async def sender():
+                while box["sent"] < args.size:
+                    n = min(args.chunk, args.size - box["sent"])
+                    await conn.send(deterministic_chunk(args.seed, box["sent"], n))
+                    box["sent"] += n
+
+            async def drain():
+                while True:
+                    data = await conn.read()
+                    if data is None:
+                        return
+
+            st = asyncio.create_task(sender())
+            dt = asyncio.create_task(drain())
+            got = await wait_blocked(conn, "write", args.cancel_timeout_ms)
+            first = {"observed": got, "sent": box["sent"],
+                     "blocked_credit": conn.blocked_credit_waiters,
+                     "blocked_read": conn.blocked_read_waiters,
+                     "blocked_write": conn.blocked_write_waiters}
+            if got:
+                await cancel("r30_cancel_write")
+            else:
+                conn._abort("cancel_timeout", "")
+            first["abort"] = conn.reset_reason
+            st.cancel(); dt.cancel()
+            try:
+                await asyncio.wait_for(asyncio.gather(st, dt, return_exceptions=True), timeout=3)
+            except Exception:
+                pass
+        await _close_conn(conn, writer)
+        size2 = min(args.size, 1024 * 1024)
+        nonce2 = int.from_bytes(os.urandom(8), "big")
+        link2, conn2, writer2 = await _open_echo_conn(args, nonce2, "cancel_second")
+        sent2, recv2, sha2, rsha2 = await _echo_transfer(conn2, size2, args.chunk, args.seed)
+        await _close_conn(conn2, writer2)
+        second = {"size": size2, "sent": sent2, "received": recv2,
+                  "sent_sha256": sha2, "recv_sha256": rsha2,
+                  "ok": sent2 == size2 and recv2 == size2 and sha2 == rsha2}
+        result.update(first=first, second=second,
+                      ok=bool(second["ok"] and first.get("observed") and first.get("abort")))
+    except Exception as e:
+        result["error"] = f"{type(e).__name__}: {e}"
+    result["elapsed_s"] = round(time.time() - t0, 4)
+    if conn is not None:
+        try:
+            metrics.update(conn)
+        except Exception:
+            pass
+    await metrics.write()
+    print(json.dumps(result), flush=True)
+    return 0 if result["ok"] else 1
+
+
+async def run_deadline(args):
+    """Absolute total deadline: partial progress must not extend it."""
+    t0 = time.time()
+    metrics = C.Metrics(args.metrics)
+    result = {"ok": False, "error": None, "behavior": "deadline",
+              "deadline_sec": args.deadline_sec, "size": args.size,
+              "window": args.window, "queue": args.queue,
+              "deadline_exceeded": False,
+              "partial_sent": 0, "partial_received": 0}
+    conn = None
+    writer = None
+    try:
+        nonce = int.from_bytes(os.urandom(8), "big")
+        link, conn, writer = await _open_echo_conn(args, nonce, "deadline")
+        box = {"sent": 0, "received": 0}
+        sha = hashlib.sha256()
+        rsha = hashlib.sha256()
+
+        async def sender():
+            while box["sent"] < args.size:
+                n = min(args.chunk, args.size - box["sent"])
+                data = deterministic_chunk(args.seed, box["sent"], n)
+                sha.update(data)
+                await conn.send(data)
+                box["sent"] += n
+            await conn.eof()
+
+        async def receiver():
+            while True:
+                data = await conn.read()
+                if data is None:
+                    break
+                box["received"] += len(data)
+                rsha.update(data)
+
+        st = asyncio.create_task(sender())
+        rt = asyncio.create_task(receiver())
+        try:
+            await asyncio.wait_for(asyncio.gather(st, rt), timeout=args.deadline_sec)
+            result.update(ok=True, sent=box["sent"], received=box["received"],
+                          sent_sha256=sha.hexdigest(), recv_sha256=rsha.hexdigest())
+        except asyncio.TimeoutError:
+            result["deadline_exceeded"] = True
+            result["partial_sent"] = box["sent"]
+            result["partial_received"] = box["received"]
+            result["error"] = "deadline exceeded"
+            conn._abort("deadline", "")
+            st.cancel(); rt.cancel()
+            try:
+                await asyncio.wait_for(asyncio.gather(st, rt, return_exceptions=True), timeout=3)
+            except Exception:
+                pass
+    except Exception as e:
+        result["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        result["elapsed_s"] = round(time.time() - t0, 4)
+        if conn is not None:
+            await _close_conn(conn, writer)
+            try:
+                metrics.update(conn)
+            except Exception:
+                pass
+        await metrics.write()
+        print(json.dumps(result), flush=True)
+        return 0 if result["ok"] else 1
+
+
+async def run_repeat_conn(args):
+    """N sequential full echo connections on one server process; verifies
+    repeated establishment/teardown and aggregate integrity."""
+    t0 = time.time()
+    metrics = C.Metrics(args.metrics)
+    n = max(1, args.cycles)
+    conns = []
+    result = {"ok": False, "error": None, "behavior": "repeat_conn", "cycles": n,
+              "connections": []}
+    try:
+        results = []
+        all_ok = True
+        for i in range(n):
+            size = args.size if i == 0 else min(args.size, 256 * 1024)
+            nonce = int.from_bytes(os.urandom(8), "big")
+            link, conn, writer = await _open_echo_conn(args, nonce, f"repeat_{i}")
+            conns.append(conn)
+            sent, recv, sha, rsha = await _echo_transfer(conn, size, args.chunk, args.seed)
+            ok = sent == size and recv == size and sha == rsha
+            results.append({"i": i, "size": size, "sent": sent, "received": recv,
+                            "sent_sha256": sha, "recv_sha256": rsha, "ok": ok})
+            all_ok = all_ok and ok
+            await _close_conn(conn, writer)
+        result.update(ok=all_ok, connections=results)
+    except Exception as e:
+        result["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        result["elapsed_s"] = round(time.time() - t0, 4)
+        for conn in conns:
+            try:
+                metrics.update(conn)
+            except Exception:
+                pass
+        await metrics.write()
+        print(json.dumps(result), flush=True)
+        return 0 if result["ok"] else 1
+
+
 async def run_client(args):
+    if args.behavior == "cancel_recover":
+        return await run_cancel_recover(args)
+    if args.behavior == "deadline":
+        return await run_deadline(args)
+    if args.behavior == "repeat_conn":
+        return await run_repeat_conn(args)
     if args.behavior == "multi_recover":
         # R29 P4 persistent cancellation: N cycles of (partial upload +
         # RESET/RST + small full echo), then a final full-size echo. The server
@@ -589,6 +887,8 @@ async def run_client(args):
                         break
                     got += len(data)
                     h.update(data)
+                    if args.slow_read_ms:
+                        await asyncio.sleep(args.slow_read_ms / 1000.0)
 
             async def go():
                 # Exercise the reverse direction and yield the loop while the
@@ -639,6 +939,8 @@ async def run_client(args):
                     m_hash.update(data[:take])
                     if len(data) > take:
                         tail.extend(data[take:])
+                if args.slow_read_ms:
+                    await asyncio.sleep(args.slow_read_ms / 1000.0)
                 while True:
                     data = await conn.read()
                     if data is None:
@@ -706,7 +1008,8 @@ def build_parser():
     ap.add_argument("--behavior", default="echo",
                     choices=["echo", "eof_upstream", "discard", "upload", "download",
                              "fullduplex", "reset_recover", "abrupt_recover",
-                             "multi_recover"])
+                             "multi_recover", "cancel_recover", "deadline",
+                             "repeat_conn", "download_then_eof", "stall_then_echo"])
     ap.add_argument("--first-bytes", type=int, default=0)
     ap.add_argument("--cycles", type=int, default=1)
     ap.add_argument("--recover-mode", choices=["reset", "abrupt"], default="reset")
@@ -715,6 +1018,12 @@ def build_parser():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--eof-after", action="store_true")
     ap.add_argument("--slow-read-ms", type=int, default=0)
+    ap.add_argument("--slow-send-ms", type=int, default=0)
+    ap.add_argument("--stall-ms", type=int, default=0)
+    ap.add_argument("--cancel-point", choices=["credit", "data", "write", "none"], default="none")
+    ap.add_argument("--cancel-timeout-ms", type=int, default=5000)
+    ap.add_argument("--cancel-mode", choices=["reset", "abrupt"], default="reset")
+    ap.add_argument("--deadline-sec", type=float, default=0.0)
     ap.add_argument("--version", type=int, default=P.PROTOCOL_VERSION)
     ap.add_argument("--caps", type=int, default=P.CAP_CREDIT | P.CAP_FIN | P.CAP_RESET)
     ap.add_argument("--session-budget", type=int, default=8 * 1024 * 1024)

@@ -1,0 +1,16 @@
+CREDIT_STATE_SELF_TEST PASS
+PASS: credit_state self-test 
+PASS: fullduplex both-slow 1MiB w4K q16 (simultaneous exhaustion) sent=1048576 recv=1048576 violation=False
+PASS: download asym 8MiB w16K q16 (slow server send/fast client) recv=8388608
+PASS: cancel_credit_wait + recovery observed=True cb=1 abort=local_reset second_ok=True
+PASS: cancel_data_wait + recovery observed=True cr=1 abort=local_reset second_ok=True
+PASS: cancel_write_wait + recovery observed=True cw=1 abort=local_reset second_ok=True
+PASS: absolute deadline with partial progress deadline=True partial_sent=27729920 elapsed=3.0015
+PASS: FIN drain before EOF 1MiB w4K q16 resp='EOF:1048576' total=1048576
+PASS: control/NDONE not starved 2MiB w4K q16 ok=True violation=False
+PASS: repeat_connections 8x (all ok, bounded RSS/queue) conns_ok=True n=8 rss_kb=23312 q=0
+PASS: ordinary exhaustion waits (8MiB w4K, slow credits) ok=True sent=8388608 violation=False
+PASS: cancel_credit_wait(abrupt/RST) + recovery observed=True cb=1 abort=write_error second_ok=True
+PASS: event-driven credit path (no polling sleep in data-path functions) data-path functions use events/conditions; no sleep
+
+R30 REGRESSION SUMMARY: PASS
