@@ -9,3 +9,6 @@ Cargo.lock.orig
 *.key
 *.crt
 /dist/
+
+__pycache__/
+*.pyc
