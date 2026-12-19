@@ -15,16 +15,37 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 async fn engine_connect(
     url: &str,
     transport: crate::engine_client::ClientTransport,
+    queue_capacity: usize,
     outer_ca: Option<Vec<u8>>,
 ) -> Result<(socketio_next::engineio::Client, crate::adapter::PipeStream), String> {
     crate::engine_client::connect_with_outer_ca(
         url,
         transport,
-        crate::adapter::DEFAULT_QUEUE_CAPACITY,
+        queue_capacity,
         crate::adapter::DEFAULT_MAX_MESSAGE,
         outer_ca.as_deref(),
     )
     .await
+}
+
+/// Bounded Engine.IO queue capacity for CLI fronts/servers (1..=4096).
+/// Default is the adapter default (64). This is the WSTP analogue of the
+/// SSTP inject-queue override and is never unbounded.
+fn queue_capacity_arg(args: &[String]) -> usize {
+    match arg(args, "--queue-capacity") {
+        Some(s) => match s.parse::<usize>() {
+            Ok(1..=4096) => s.parse().expect("range checked"),
+            Ok(_) => {
+                eprintln!("--queue-capacity must be 1..=4096");
+                std::process::exit(2);
+            }
+            Err(_) => {
+                eprintln!("--queue-capacity must be an integer");
+                std::process::exit(2);
+            }
+        },
+        None => crate::adapter::DEFAULT_QUEUE_CAPACITY,
+    }
 }
 
 fn apply_cli_path(url: String, args: &[String]) -> String {
@@ -274,7 +295,7 @@ async fn serve(args: &[String]) {
             gateway: crate::relay::GatewayConfig::default(),
             internal_resolver: None,
             max_sessions: 64,
-            queue_capacity: crate::adapter::DEFAULT_QUEUE_CAPACITY,
+            queue_capacity: queue_capacity_arg(args),
             max_message: crate::adapter::DEFAULT_MAX_MESSAGE,
             transports,
             req_path: arg(args, "--path"),
@@ -419,7 +440,8 @@ async fn connect(args: &[String]) {
     let identity = load_identity(&key_prefix);
     let ccfg = client_config(&identity, &peer_spki).expect("client config");
     let out_file: Option<PathBuf> = arg(args, "--out-file").map(PathBuf::from);
-    let (_client, stream) = engine_connect(&url, transport, outer_ca_arg(args))
+    let queue_capacity = queue_capacity_arg(args);
+    let (_client, stream) = engine_connect(&url, transport, queue_capacity, outer_ca_arg(args))
         .await
         .expect("engine.io connect");
     let connector = TlsConnector::from(ccfg);
@@ -489,12 +511,13 @@ async fn socks5_cmd(args: &[String]) {
     let ccfg = client_config(&identity, &peer_spki).expect("client config");
     let connector = TlsConnector::from(ccfg);
     let outer_ca = outer_ca_arg(args);
+    let queue_capacity = queue_capacity_arg(args);
     let factory = move || {
         let url = url.clone();
         let connector = connector.clone();
         let outer_ca = outer_ca.clone();
         async move {
-            let (_c, stream) = engine_connect(&url, transport, outer_ca)
+            let (_c, stream) = engine_connect(&url, transport, queue_capacity, outer_ca)
                 .await
                 .map_err(std::io::Error::other)?;
             connector
@@ -553,6 +576,7 @@ async fn http_connect_cmd(args: &[String]) {
     let ccfg = client_config(&identity, &peer_spki).expect("client config");
     let connector = TlsConnector::from(ccfg);
     let outer_ca = outer_ca_arg(args);
+    let queue_capacity = queue_capacity_arg(args);
     let factory = move || {
         let url = url.clone();
         let connector = connector.clone();
@@ -560,7 +584,7 @@ async fn http_connect_cmd(args: &[String]) {
         async move {
             let (_c, stream) = tokio::time::timeout(
                 std::time::Duration::from_secs(15),
-                engine_connect(&url, transport, outer_ca),
+                engine_connect(&url, transport, queue_capacity, outer_ca),
             )
             .await
             .map_err(|_| std::io::Error::other("engine.io connect timeout"))?
