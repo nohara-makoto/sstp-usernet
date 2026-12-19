@@ -82,3 +82,25 @@ do not report unverified Windows execution as passed.
   R21.10 (fix/rerun/logs until resolved). R23: product binaries unchanged by
   this CI/test work, so the R19 manifest remains valid; any product rebuild
   issues a new manifest.
+
+## R21 verification (2026-12-19, after c3ef6fd / 9924026)
+
+- Run 50431306909 (c3ef6fd): all jobs **success** — `build-sstp-client`,
+  `build-wstp-client`, `build-root-server` (BUILD_ONLY path recorded, exit 0),
+  `real-comms` (success). The previously failing `build-sstp-client`
+  (Unix-only APIs in the root lib) now builds on Windows because those APIs
+  are cfg-gated; `pap_saslauthd` is rejected on non-unix at config load and
+  the saslauthd transport fails closed.
+- Run 50431890110 (9924026, adds `wstp --queue-capacity`): also success.
+- real-comms job 155608572236 log: fixed `Copy-Item -Path ... -Destination
+  work`; `tests/windows_transport_matrix.sh` ran to
+  `TRANSPORT_MATRIX_FAIL=0` (negative inner/outer-CA/default-CA rejection
+  PASS, ws/wss/polling/HTTPS-polling/HTTP CONNECT exercised); SSTP server
+  step records `RESULT=BUILD_ONLY` (Unix-only) and the summary explicitly
+  states no SSTP REAL_COMMS is claimed on Windows. No `continue-on-error`
+  masks REAL_COMMS; cleanup is owned by the matrix/test PIDs.
+- The efa2f78 run (test-only R22 harness/manifest) was also triggered; the
+  workflow content is the c3ef6fd version. R21.10 (fix/rerun/logs) is
+  satisfied for the Windows native build/real-comms path. SSTP server
+  REAL_COMMS on Windows remains BLOCKED by the Linux-native Unix API
+  constraint (documented, not faked).

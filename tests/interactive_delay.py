@@ -204,6 +204,10 @@ def interactive(front, front_host, front_port, dst_host, dst_port, per_cell,
     s = open_front(front, front_host, front_port, dst_host, dst_port)
     connect_time = time.monotonic() - t0
     s.settimeout(5.0)
+    try:
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
     # Warm this same connection (first-packet/flow setup) and discard the
     # exchange so measured RTT is steady-state on the established connection.
     warmup_line = b"warmup 0 1 x\n"
@@ -288,6 +292,10 @@ def interactive(front, front_host, front_port, dst_host, dst_port, per_cell,
             try:
                 s = open_front(front, front_host, front_port, dst_host, dst_port)
                 s.settimeout(5.0)
+                try:
+                    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
             except OSError as e2:
                 err = f"reopen_failed:{e2}"
         records.append({
@@ -689,7 +697,11 @@ def run_condition(args, transport, queue, int_front, load_front, loaded, outdir)
             seed = 0
             while remaining > 0:
                 chunk = min(1024 * 1024, remaining)
-                f.write((f"seed={seed};".encode() * ((chunk // 16) + 1))[:chunk])
+                # Write exactly `chunk` bytes (the previous slice could be
+                # short, silently shrinking the 10 MiB load payload).
+                pattern = f"seed={seed};".encode()
+                reps = chunk // len(pattern) + 2
+                f.write((pattern * reps)[:chunk])
                 remaining -= chunk
                 seed += 1
     echo_proc = subprocess.Popen(
@@ -800,9 +812,12 @@ def run_condition(args, transport, queue, int_front, load_front, loaded, outdir)
             "overlap_sec": load_result.get("wall_sec") if loaded else None,
             "resources": sampler.summary(),
         })
-        # Allow load sessions to drop and log final counters before stopping.
+        # Allow load sessions to drop and log final counters, then stop the
+        # stack so the final per-session snapshot is flushed before parsing.
         if loaded:
             done.wait(10)
+        time.sleep(0.5)
+        stack.stop()
         time.sleep(0.5)
         # Full/drop counters from the server log since condition start.
         full = parse_full_rate(stack.logs["server"], stack.offsets.get("server", 0))
