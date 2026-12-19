@@ -115,13 +115,33 @@ BUILD_ONLY vs REAL_COMMS vs BLOCKED explicit. Verified green on the R21
 commits; SSTP server REAL_COMMS on Windows remains BLOCKED by the Linux-native
 Unix API constraint (documented, not faked).
 
-## P8 — quality (to be executed/appended after the P6 rerun)
+## R22 manifest / P8 quality (2026-12-19)
 
-Planned: `cargo fmt --all -- --check` (note any pre-existing diff),
-`cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`,
-musl static-link checks (`file`/`readelf`/`ldd`, no PT_INTERP/DT_NEEDED),
-dependency/license/SBOM notes, and git hygiene (no master/tags/Release).
-Results appended below after execution.
+P8 clippy failure (`needless_return` in the saslauthd cfg(unix) block) was
+fixed in `1fc4927`; the r21 target was rebuilt and a new **R22** manifest
+was issued (`docs/R22_P6_BINARY_MANIFEST_20261219.md`): post-fix SSTP
+server/client/qa_setup SHAs (`554e501d…`, `388d0489…`, `46277e27…`),
+WSTP unchanged (`134e2b78…`/`e8851532…`), default 256. P8 results:
+clippy `--all-targets -D warnings` **rc=0** after the fix; musl release
+static build **rc=0**, static-pie, **no PT_INTERP/DT_NEEDED**, `ldd`
+statically linked; full `cargo test --locked` had 2 flaky `cli_pty` PTY
+"password leaked" failures, and a clean re-run of `--test cli_pty` is
+**18/18** (not deterministic; emitted TOML has hashes, not plaintext;
+recommended focused full-suite re-run). `cargo fmt --all -- --check` has
+**10 pre-existing diffs** (usernet.rs P1 lines; wstp engine_client/engine_server
+R17/W7–W11 lines), not the R21/R22 changes; not reformatted to avoid
+invalidating the r21/r22 binaries/manifests (known formatting gap; a
+whitespace-only rustfmt commit + rebuild/manifest would be needed for a
+green fmt gate). R22 manifest records all of the above and the P6 re-run
+on the fixed binaries.
+
+## P8 — quality (results above; P6 re-run pending)
+
+The P6 100-cell was re-run on the clippy-fixed R22 binaries
+(`/home/makoto/build/tmp/p6_100cell/run3_r21fix.log`, KEEP=1); its result
+is appended to `docs/P6_100CELL_20261219.md` and the R22 manifest when
+complete. Pre-fix P6 result: 846 runs / 843 pass / 3 `UPLOAD_TIMEOUT` at
+`socks5 262144 par8 rep2 i=2/3/5`, 0 status_mismatch, 0 missing.
 
 ## P9 — this report / remaining gaps and next steps
 
