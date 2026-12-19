@@ -28,6 +28,59 @@ pub enum ClientTransport {
     Polling,
 }
 
+/// Outcome of a bounded outbound drain (R17).
+#[derive(Debug, PartialEq)]
+enum DrainOutcome {
+    /// Channel closed and every frame was emitted before the deadline.
+    Drained,
+    /// Absolute deadline reached with frames still queued/in flight.
+    Deadline,
+    /// Emit returned Err (or the per-frame emit hit the deadline). The frame
+    /// is ambiguous: the dependency may have delivered it before Err (e.g.
+    /// polling HTTP non-200) or the emit was canceled. Never retried.
+    EmitError,
+}
+
+/// Drain `rx` until the sender closes (Drained) or the absolute `deadline`,
+/// emitting each frame with a per-frame timeout bounded by the same deadline.
+///
+/// R17: an emit Err or a deadline-hit is treated as ambiguous and NOT retried
+/// (unconditional resend is prohibited when unsent cannot be guaranteed). A
+/// permanently Pending emit therefore terminates at the deadline with
+/// `EmitError`/`Deadline`; a slow receiver that keeps up within the deadline
+/// drains normally. The caller distinguishes Drained (normal) from the
+/// abnormal outcomes and discards the rest without retry.
+async fn drain_emit_bounded<F, Fut, E>(
+    mut rx: mpsc::Receiver<Bytes>,
+    mut emit: F,
+    deadline: Instant,
+) -> (DrainOutcome, usize)
+where
+    F: FnMut(Bytes) -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    E: std::fmt::Debug,
+{
+    let mut emitted = 0usize;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return (DrainOutcome::Deadline, emitted);
+        }
+        let msg = match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Some(m)) => m,
+            Ok(None) => return (DrainOutcome::Drained, emitted),
+            Err(_) => return (DrainOutcome::Deadline, emitted),
+        };
+        let fut = emit(msg);
+        tokio::pin!(fut);
+        match tokio::time::timeout(remaining, fut).await {
+            Ok(Ok(())) => emitted += 1,
+            // Err or per-frame deadline: ambiguous, no retry.
+            Ok(Err(_)) | Err(_) => return (DrainOutcome::EmitError, emitted),
+        }
+    }
+}
+
 pub async fn connect(
     url_str: &str,
     transport: ClientTransport,
@@ -121,64 +174,75 @@ pub async fn connect_with_outer_ca(
     });
 
     let emit_client = client.clone();
-    tokio::spawn(async move {
-        // Keep one registered shutdown waiter for the same reason as the
-        // inbound pump (W9): re-creating Notified each iteration can miss
-        // a Drop that lands between iterations.
+    let shutdown_watch = shutdown.clone();
+    let pump = tokio::spawn(async move {
+        // Keep one registered shutdown waiter (W9): re-creating Notified
+        // each iteration can miss a Drop between iterations.
         let notified = shutdown.notified();
         tokio::pin!(notified);
         let _ = notified.as_mut().enable();
-        // W7: on shutdown, drain the bounded outbound queue (the PipeStream
-        // sender is dropped, so recv ends after the queue) with a bounded
-        // grace instead of dropping queued frames. The deadline bounds the
-        // drain and pump reclamation even if the transport stalls.
         let mut draining = false;
         let mut drain_deadline = Instant::now();
-        let mut pending: Option<Bytes> = None;
         loop {
-            if draining && Instant::now() >= drain_deadline {
-                return;
-            }
-            let msg = match pending.take() {
-                Some(m) => m,
-                None => {
-                    if draining {
-                        let remaining = drain_deadline.saturating_duration_since(Instant::now());
-                        match tokio::time::timeout(remaining, out_rx.recv()).await {
-                            Ok(Some(m)) => m,
-                            Ok(None) => return, // sender dropped; queue drained
-                            Err(_) => return,   // drain deadline
+            if draining {
+                // R17: bounded drain with NO retry on ambiguous Err/deadline.
+                let (outcome, emitted) = drain_emit_bounded(
+                    out_rx,
+                    |m: Bytes| {
+                        let c = emit_client.clone();
+                        async move {
+                            c.emit(Packet::new(PacketId::MessageBinary, m))
+                                .await
                         }
-                    } else {
-                        tokio::select! {
-                            biased;
-                            _ = &mut notified => {
-                                draining = true;
-                                drain_deadline = Instant::now() + OUTBOUND_DRAIN_GRACE;
-                                continue;
-                            }
-                            m = out_rx.recv() => match m {
-                                Some(m) => m,
-                                None => return,
-                            },
-                        }
+                    },
+                    drain_deadline,
+                )
+                .await;
+                match outcome {
+                    DrainOutcome::Drained => tracing::info!(
+                        target = "wstp-engine-client",
+                        emitted,
+                        "outbound drain completed normally"
+                    ),
+                    DrainOutcome::Deadline | DrainOutcome::EmitError => {
+                        // Abnormal: discard the rest, no duplicates (no retry).
+                        tracing::warn!(
+                            target = "wstp-engine-client",
+                            ?outcome,
+                            emitted,
+                            "outbound drain abnormal discard (no retry; possible loss)"
+                        );
                     }
                 }
-            };
-            let pkt = Packet::new(PacketId::MessageBinary, msg.clone());
-            if emit_client.emit(pkt).await.is_ok() {
-                continue;
-            }
-            if draining {
-                // Retry the same frame until the drain deadline, with a
-                // short delay so a persistently failing transport cannot
-                // hot-loop until the deadline.
-                pending = Some(msg);
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            } else {
                 return;
             }
+            let msg = tokio::select! {
+                biased;
+                _ = &mut notified => {
+                    draining = true;
+                    drain_deadline = Instant::now() + OUTBOUND_DRAIN_GRACE;
+                    continue;
+                }
+                m = out_rx.recv() => match m {
+                    Some(m) => m,
+                    None => return,
+                },
+            };
+            let pkt = Packet::new(PacketId::MessageBinary, msg);
+            if emit_client.emit(pkt).await.is_err() {
+                return; // transport closed (not a drain; no retry)
+            }
         }
+    });
+    // R17 termination backstop: if shutdown lands while an emit is pending,
+    // abort the pump after the grace instead of awaiting forever. The pump
+    // never retries an ambiguous frame, so abort cannot duplicate data.
+    tokio::spawn(async move {
+        let notified = shutdown_watch.notified();
+        tokio::pin!(notified);
+        let _ = notified.await;
+        tokio::time::sleep(OUTBOUND_DRAIN_GRACE).await;
+        pump.abort();
     });
 
     Ok((client, stream))
@@ -242,4 +306,87 @@ pub fn apply_path(url_str: &str, path: &str) -> Result<String, String> {
     url.set_path(&canonical);
     url.set_query(None);
     Ok(url.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn counter() -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let c = Arc::new(AtomicUsize::new(0));
+        let o = Arc::clone(&c);
+        (c, o)
+    }
+
+    #[tokio::test]
+    async fn drain_emit_bounded_normal_no_retry() {
+        let (tx, rx) = mpsc::channel::<Bytes>(4);
+        for i in 0..3 {
+            tx.send(Bytes::from(vec![i as u8])).await.unwrap();
+        }
+        drop(tx);
+        let (calls, observes) = counter();
+        let (outcome, emitted) = drain_emit_bounded(rx, move |m: Bytes| {
+            let c = Arc::clone(&observes);
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                let _ = m;
+                Ok::<(), std::io::Error>(())
+            }
+        }, Instant::now() + Duration::from_secs(1))
+        .await;
+        assert_eq!(outcome, DrainOutcome::Drained);
+        assert_eq!(emitted, 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "no extra retries");
+    }
+
+    #[tokio::test]
+    async fn drain_emit_bounded_pending_emit_no_retry() {
+        let (tx, rx) = mpsc::channel::<Bytes>(4);
+        tx.send(Bytes::from_static(b"a")).await.unwrap();
+        tx.send(Bytes::from_static(b"b")).await.unwrap();
+        drop(tx);
+        let (calls, observes) = counter();
+        let (outcome, emitted) = drain_emit_bounded(
+            rx,
+            move |_m: Bytes| {
+                let c = Arc::clone(&observes);
+                async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        Ok::<(), std::io::Error>(())
+                    } else {
+                        std::future::pending::<Result<(), std::io::Error>>().await
+                    }
+                }
+            },
+            Instant::now() + Duration::from_millis(200),
+        )
+        .await;
+        assert_eq!(outcome, DrainOutcome::EmitError);
+        assert_eq!(emitted, 1);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "pending emit must not be retried (no duplicate)"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_emit_bounded_slow_but_within_deadline() {
+        let (tx, rx) = mpsc::channel::<Bytes>(4);
+        for i in 0..3 {
+            tx.send(Bytes::from(vec![i as u8])).await.unwrap();
+        }
+        drop(tx);
+        let (outcome, emitted) = drain_emit_bounded(rx, move |_m: Bytes| async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Ok::<(), std::io::Error>(())
+        }, Instant::now() + Duration::from_secs(2))
+        .await;
+        assert_eq!(outcome, DrainOutcome::Drained);
+        assert_eq!(emitted, 3);
+    }
 }
