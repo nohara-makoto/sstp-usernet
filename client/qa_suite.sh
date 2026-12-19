@@ -103,10 +103,11 @@ capacity_preflight() {
     local large_size=${MIXED_LARGE_SIZE:-10485760}
     local small_size=${MIXED_SMALL_SIZE:-1024}
     local par=${MIXED_PAR:-16}
+    local small_par=${MIXED_SMALL_PAR:-$par}
     local reps=${MIXED_REPEATS:-3}
-    # Per rep: par large cells + par small cells, each with payload+output.
-    bytes=$(( reps * par * 2 * (large_size + small_size) ))
-    peak=$(( par * 2 * (large_size + small_size) ))
+    # Per rep: par large cells + small_par small cells, each payload+output.
+    bytes=$(( reps * (par * 2 * large_size + small_par * 2 * small_size) ))
+    peak=$(( par * 2 * large_size + small_par * 2 * small_size ))
   elif [[ "$mode" == "basic" ]]; then
     bytes=$(( 2 * 2 * 2 * 65536 ))
     peak=$bytes
@@ -677,6 +678,7 @@ mixed() {
   local large_size=${MIXED_LARGE_SIZE:-10485760}
   local small_size=${MIXED_SMALL_SIZE:-1024}
   local par=${MIXED_PAR:-16}
+  local small_par=${MIXED_SMALL_PAR:-$par}
   local reps=${MIXED_REPEATS:-3}
 
   (
@@ -696,10 +698,12 @@ mixed() {
     local -a pids=() tags=() statuses=()
     for ((i = 0; i < par; i++)); do
       local ltag="${front_a}.${large_size}.${par}.${i}.${r}"
-      local stag="${front_b}.${small_size}.${par}.${i}.${r}"
       tags+=("$ltag"); ( _cell_guard "$front_a" "$large_size" "$par" "$i" "$r" ) &
       pids+=($!); echo "launch pid=${pids[-1]} tag=$ltag" >> "$TMP/cells.status"
-      tags+=("$stag"); ( _cell_guard "$front_b" "$small_size" "$par" "$i" "$r" ) &
+    done
+    for ((i = 0; i < small_par; i++)); do
+      local stag="${front_b}.${small_size}.${small_par}.${i}.${r}"
+      tags+=("$stag"); ( _cell_guard "$front_b" "$small_size" "$small_par" "$i" "$r" ) &
       pids+=($!); echo "launch pid=${pids[-1]} tag=$stag" >> "$TMP/cells.status"
     done
     for idx in "${!pids[@]}"; do
@@ -719,7 +723,7 @@ mixed() {
   max_cfds=$(awk '{if($2>m)m=$2} END{print m+0}' "$TMP/resources.log")
   max_srss=$(awk '{if($3>m)m=$3} END{print m+0}' "$TMP/resources.log")
   max_sfds=$(awk '{if($4>m)m=$4} END{print m+0}' "$TMP/resources.log")
-  echo "MIXED_SUMMARY fronts=$front_a+$front_b large=$large_size small=$small_size par=$par reps=$reps runs=$MATRIX_RUNS pass=$MATRIX_PASS fail=$((MATRIX_RUNS - MATRIX_PASS)) status_mismatch=$STATUS_MISMATCH missing_reconciled=$MISSING_RECONCILED statuses=$TMP/cells.status"
+  echo "MIXED_SUMMARY fronts=$front_a+$front_b large=$large_size small=$small_size par=$par small_par=$small_par reps=$reps runs=$MATRIX_RUNS pass=$MATRIX_PASS fail=$((MATRIX_RUNS - MATRIX_PASS)) status_mismatch=$STATUS_MISMATCH missing_reconciled=$MISSING_RECONCILED statuses=$TMP/cells.status"
   if [[ ${#FAIL_CLASSES[@]} -gt 0 ]]; then
     local k
     for k in "${!FAIL_CLASSES[@]}"; do
