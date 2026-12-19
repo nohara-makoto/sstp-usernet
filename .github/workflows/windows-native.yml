@@ -1,0 +1,80 @@
+name: windows-native (draft)
+
+on:
+  push:
+    branches: [feature/unified-client, feature/unified-usernet]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Windows native build verification. Runtime/real comms are a separate job
+    # and are reported separately (BUILD_ONLY vs REAL_COMMS vs BLOCKED).
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Build root/server/client bins
+        shell: pwsh
+        run: |
+          cargo build --release --bin sstp-usernet
+          cd client
+          cargo build --release --bin sstp-client --bin qa_setup
+      - name: Build wstp-e0 (Engine.IO client feature)
+        shell: pwsh
+        run: |
+          cd wstp
+          cargo build --release --bin wstp-e0 --features client-bin,engineio-client
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-native-bins
+          path: |
+            target/release/sstp-usernet
+            client/target/release/sstp-client
+            client/target/release/qa_setup
+            wstp/target/release/wstp-e0
+
+  real-comms:
+    # Separate job: REAL_COMMS only when the native pair actually runs.
+    # Build-only or BLOCKED must be recorded explicitly; never implied by build.
+    needs: build
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Build (same as build job)
+        shell: pwsh
+        run: |
+          cargo build --release --bin sstp-usernet
+          cd client
+          cargo build --release --bin sstp-client --bin qa_setup
+          cd ../wstp
+          cargo build --release --bin wstp-e0 --features client-bin,engineio-client
+      - name: Attempt WSTP loopback real comms
+        shell: pwsh
+        run: |
+          # Placeholder: run the native WSTP pair on loopback and record
+          # REAL_COMMS only with observed results. If the runner/API is
+          # unavailable, fail the step with a BLOCKED reason (not PASS).
+          echo "REAL_COMMS_WSTP_PLACEHOLDER"
+      - name: Attempt SSTP loopback real comms (if server runs on Windows)
+        shell: pwsh
+        run: |
+          # Record BUILD_ONLY/BLOCKED if the SSTP server is not native-runnable.
+          echo "REAL_COMMS_SSTP_PLACEHOLDER"
+      - name: Cleanup processes/ports
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Process | Where-Object { $_.ProcessName -like '*sstp*' -or $_.ProcessName -like '*wstp*' } | Stop-Process -Force -ErrorAction SilentlyContinue
