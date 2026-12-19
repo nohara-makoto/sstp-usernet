@@ -33,6 +33,13 @@ jobs:
           foreach ($exe in @("target/release/sstp-client.exe", "target/release/qa_setup.exe")) {
             if (-not (Test-Path $exe)) { throw "missing artifact: $exe" }
           }
+      - name: SSTP UNIT_TEST (client workspace)
+        shell: pwsh
+        run: |
+          Set-Location client
+          cargo test --release
+          if ($LASTEXITCODE -ne 0) { throw "sstp-client unit tests failed: $LASTEXITCODE" }
+          "RESULT=UNIT_TEST PASS"
       - name: Upload SSTP client artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -59,7 +66,7 @@ jobs:
           foreach ($exe in @("target/release/wstp-e0.exe", "target/release/wstp-client.exe")) {
             if (-not (Test-Path $exe)) { throw "missing artifact: $exe" }
           }
-      - name: Reuse windows-client.yml checks (unit/client-only/key mgmt)
+      - name: WSTP UNIT_TEST (library/client-only/key mgmt)
         shell: pwsh
         run: |
           cargo test -p wstp-experimental --features engineio-client
@@ -124,7 +131,7 @@ jobs:
 
   real-comms:
     # Not continue-on-error: REAL_COMMS failure must fail the job.
-    needs: [build-wstp-client]
+    needs: [build-wstp-client, build-sstp-client]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -154,13 +161,20 @@ jobs:
           "RESULT=BUILD_ONLY"
           "REASON=root server Unix-only (no Windows binary); SSTP server REAL_COMMS not run"
           Write-Host "::notice::SSTP server BUILD_ONLY on Windows"
-      - name: Summary (explicit; no apparent success)
+      - name: CI classification summary (BUILD_ONLY / UNIT_TEST / REAL_COMMS)
         shell: pwsh
         run: |
-          "### Windows native REAL_COMMS" | Out-File $env:GITHUB_STEP_SUMMARY -Append
-          "- WSTP: REAL_COMMS (tests/windows_transport_matrix.sh; build-wstp-client=${{ needs.build-wstp-client.result }})" | Out-File $env:GITHUB_STEP_SUMMARY -Append
-          "- SSTP server: BUILD_ONLY (root server Unix-only)" | Out-File $env:GITHUB_STEP_SUMMARY -Append
-          "- SSTP client build job: ${{ needs.build-sstp-client.result }}" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "### Windows native CI classification" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "| Component | BUILD | UNIT_TEST | REAL_COMMS |" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "|---|---|---|---|" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "| SSTP client | artifact uploaded (build-sstp-client) | cargo test --release (this run) | BLOCKED: no Windows server/REAL_COMMS scope |" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "| SSTP server | BUILD_ONLY (root server Unix-only) | n/a (server Unix-only) | BLOCKED (no Windows server) |" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "| WSTP e0/client | artifacts uploaded (build-wstp-client) | cargo test + client-only/key mgmt (build-wstp-client) | PASS/FAIL from WSTP transport matrix (this job) |" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "| root server | BUILD_ONLY (Unix-only) | n/a | BLOCKED |" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "- WSTP REAL_COMMS: tests/windows_transport_matrix.sh (ws/wss/HTTP polling/HTTPS polling, HTTP CONNECT, UDP, negatives, cleanup); build-wstp-client=${{ needs.build-wstp-client.result }}" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "- SSTP client UNIT_TEST: cargo test --release in client/ (this run); build-sstp-client=${{ needs.build-sstp-client.result }}" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "- SSTP server REAL_COMMS: not run (root server Unix-only; no Windows server)." | Out-File $env:GITHUB_STEP_SUMMARY -Append
           "No SSTP REAL_COMMS is claimed on Windows in this run." | Out-File $env:GITHUB_STEP_SUMMARY -Append
       # Cleanup is owned by the test scripts (they track the PIDs they start);
       # the workflow does not broad-kill processes.
