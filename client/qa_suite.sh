@@ -37,8 +37,8 @@ SERVER_BIN="${SERVER_BIN:-$CARGO_TARGET_DIR/debug/sstp-usernet}"
 QA_SETUP="${QA_SETUP:-$CARGO_TARGET_DIR/debug/qa_setup}"
 MODE="${1:-all}"
 
-if [[ "$MODE" != "basic" && "$MODE" != "matrix" && "$MODE" != "all" ]]; then
-  echo "usage: $0 [all|basic|matrix]" >&2
+if [[ "$MODE" != "basic" && "$MODE" != "matrix" && "$MODE" != "mixed" && "$MODE" != "all" ]]; then
+  echo "usage: $0 [all|basic|matrix|mixed]" >&2
   exit 2
 fi
 
@@ -99,7 +99,15 @@ capacity_preflight() {
   read -r -a pars <<< "$pars_str"
   read -r -a fronts <<< "$fronts_str"
   local bytes=0 peak=0 size par reps cells batch
-  if [[ "$mode" == "basic" ]]; then
+  if [[ "$mode" == "mixed" ]]; then
+    local large_size=${MIXED_LARGE_SIZE:-10485760}
+    local small_size=${MIXED_SMALL_SIZE:-1024}
+    local par=${MIXED_PAR:-16}
+    local reps=${MIXED_REPEATS:-3}
+    # Per rep: par large cells + par small cells, each with payload+output.
+    bytes=$(( reps * par * 2 * (large_size + small_size) ))
+    peak=$(( par * 2 * (large_size + small_size) ))
+  elif [[ "$mode" == "basic" ]]; then
     bytes=$(( 2 * 2 * 2 * 65536 ))
     peak=$bytes
   else
@@ -423,6 +431,7 @@ PY
 }
 
 # --- Basic independent-process checks (both fronts, unique 64 KiB payload) ---
+if [[ "$MODE" == "basic" || "$MODE" == "all" ]]; then
 capacity_preflight basic
 BASIC_FAILED=0
 for front in socks5 http; do
@@ -445,6 +454,7 @@ UDP="$(socks5_code 0x03 10.100.0.1 "$ECHO")"
 HTTP_DENIED="$(http_connect_status 10.100.0.2 1234)"
 [[ "$HTTP_DENIED" == "403" ]] || { echo "FAIL: denied HTTP CONNECT status=$HTTP_DENIED (expected 403)"; exit 1; }
 echo "PASS: explicit authorization (SOCKS5 denied=02, HTTP CONNECT denied=403) and UDP ASSOCIATE refused (07), not success"
+fi
 
 # --- Matrix (fronts x sizes x parallelism), unique per-connection payloads ---
 MATRIX_TSV="$TMP/matrix.tsv"
@@ -570,6 +580,9 @@ matrix() {
       cat "$MATRIX_TSV"
     } > "${MATRIX_OUT}.tsv"
     cp "$TMP/resources.log" "${MATRIX_OUT}.resources.log" 2>/dev/null || true
+    cp "$TMP/server.log" "${MATRIX_OUT}.server.log" 2>/dev/null || true
+    cp "$TMP/client.log" "${MATRIX_OUT}.client.log" 2>/dev/null || true
+    cp "$TMP/echo.log" "${MATRIX_OUT}.echo.log" 2>/dev/null || true
   fi
   if [[ "$MATRIX_FAILED" == "1" ]]; then
     echo "MATRIX FAIL: one or more cells failed (classes above; log $MATRIX_TSV)"
@@ -577,6 +590,100 @@ matrix() {
     echo "MATRIX PASS: $combos (size,par,front) combos, $MATRIX_RUNS connection runs"
   fi
 }
+
+# P1: concurrent coexistence — one large par group on front_a and one small
+# par group on front_b on the same server/client, repeating. Each cell keeps
+# its own payload/output and TSV; per-cell attribution is by front/size/par/i.
+mixed() {
+  capacity_preflight mixed
+  local front_a=${MIXED_FRONT_A:-socks5}
+  local front_b=${MIXED_FRONT_B:-http}
+  local large_size=${MIXED_LARGE_SIZE:-10485760}
+  local small_size=${MIXED_SMALL_SIZE:-1024}
+  local par=${MIXED_PAR:-16}
+  local reps=${MIXED_REPEATS:-3}
+
+  (
+    while kill -0 "$CLIENT_PID" 2>/dev/null && kill -0 "$SERVER_PID" 2>/dev/null; do
+      local_crss=$(awk '/VmRSS/{print $2}' "/proc/$CLIENT_PID/status" 2>/dev/null || echo 0)
+      local_cfds=$(ls "/proc/$CLIENT_PID/fd" 2>/dev/null | wc -l)
+      local_srss=$(awk '/VmRSS/{print $2}' "/proc/$SERVER_PID/status" 2>/dev/null || echo 0)
+      local_sfds=$(ls "/proc/$SERVER_PID/fd" 2>/dev/null | wc -l)
+      echo "$local_crss $local_cfds $local_srss $local_sfds"
+      sleep 0.5
+    done
+  ) > "$TMP/resources.log" &
+  MON_PID=$!
+
+  local r i f result class
+  for ((r = 1; r <= reps; r++)); do
+    local pids=()
+    for ((i = 0; i < par; i++)); do
+      run_cell "$front_a" "$large_size" "$par" "$i" "$r" &
+      pids+=($!)
+      run_cell "$front_b" "$small_size" "$par" "$i" "$r" &
+      pids+=($!)
+    done
+    for pid in "${pids[@]}"; do wait "$pid" || true; done
+    for ((i = 0; i < par; i++)); do
+      for f in "$TMP/cell.${front_a}.${large_size}.${par}.${i}.${r}.tsv" \
+               "$TMP/cell.${front_b}.${small_size}.${par}.${i}.${r}.tsv"; do
+        if [[ -f "$f" ]]; then
+          cat "$f" >> "$MATRIX_TSV"
+          read -r _ _ _ _ _ _ _ _ _ _ _ _ _ _ result class _ _ < "$f" || true
+          MATRIX_RUNS=$((MATRIX_RUNS + 1))
+          if [[ "$result" == PASS ]]; then
+            MATRIX_PASS=$((MATRIX_PASS + 1))
+          else
+            MATRIX_FAILED=1
+            FAIL_CLASSES[$class]=$(( ${FAIL_CLASSES[$class]:-0} + 1 ))
+          fi
+        else
+          MATRIX_RUNS=$((MATRIX_RUNS + 1))
+          MATRIX_FAILED=1
+          FAIL_CLASSES[MISSING_RESULT]=$(( ${FAIL_CLASSES[MISSING_RESULT]:-0} + 1 ))
+          echo "FAIL mixed cell file=$f (missing result)" >&2
+        fi
+      done
+    done
+  done
+  kill "$MON_PID" 2>/dev/null || true
+
+  local max_crss max_cfds max_srss max_sfds
+  max_crss=$(awk '{if($1>m)m=$1} END{print m+0}' "$TMP/resources.log")
+  max_cfds=$(awk '{if($2>m)m=$2} END{print m+0}' "$TMP/resources.log")
+  max_srss=$(awk '{if($3>m)m=$3} END{print m+0}' "$TMP/resources.log")
+  max_sfds=$(awk '{if($4>m)m=$4} END{print m+0}' "$TMP/resources.log")
+  echo "MIXED_SUMMARY fronts=$front_a+$front_b large=$large_size small=$small_size par=$par reps=$reps runs=$MATRIX_RUNS pass=$MATRIX_PASS fail=$((MATRIX_RUNS - MATRIX_PASS))"
+  if [[ ${#FAIL_CLASSES[@]} -gt 0 ]]; then
+    local k
+    for k in "${!FAIL_CLASSES[@]}"; do
+      echo "MIXED_FAIL_CLASS class=$k count=${FAIL_CLASSES[$k]}"
+    done
+  fi
+  echo "MIXED_RESOURCES max_client_rss_kb=$max_crss client_fd=$max_cfds server_rss_kb=$max_srss server_fd=$max_sfds"
+  echo "MIXED_LOG=$MATRIX_TSV"
+  if [[ -n "${MATRIX_OUT:-}" ]]; then
+    mkdir -p "$(dirname "$MATRIX_OUT")"
+    {
+      echo '# front size par i rep rc http time_total time_connect time_starttransfer size_upload size_download speed_upload speed_download result class expected_sha256 request_id'
+      cat "$MATRIX_TSV"
+    } > "${MATRIX_OUT}.tsv"
+    cp "$TMP/resources.log" "${MATRIX_OUT}.resources.log" 2>/dev/null || true
+    cp "$TMP/server.log" "${MATRIX_OUT}.server.log" 2>/dev/null || true
+    cp "$TMP/client.log" "${MATRIX_OUT}.client.log" 2>/dev/null || true
+    cp "$TMP/echo.log" "${MATRIX_OUT}.echo.log" 2>/dev/null || true
+  fi
+  if [[ "$MATRIX_FAILED" == "1" ]]; then
+    echo "MIXED FAIL: one or more cells failed (classes above; log $MATRIX_TSV)"
+    return 1
+  fi
+  echo "MIXED PASS: $MATRIX_RUNS concurrent large/small connection runs"
+}
+
+if [[ "$MODE" == "mixed" ]]; then
+  mixed
+fi
 
 if [[ "$MODE" == "matrix" || "$MODE" == "all" ]]; then
   matrix
