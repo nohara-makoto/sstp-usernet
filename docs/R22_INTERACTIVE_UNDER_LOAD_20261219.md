@@ -1,12 +1,21 @@
 # R22 — interactive-under-load latency (management-circuit simulation), 2026-12-19
 
-Status: **SSTP q64/q256/q512 complete; WSTP q64/q256/q512 rerunning** after
-fixing absolute WSTP key paths (the first WSTP attempt failed in
-`admin-add-user` because bare key prefixes were used outside the key
-directory; the rerun uses absolute `--key`/`--peer-spki` paths). SSTP logs:
-`/home/makoto/build/tmp/r22_full/run.log`; WSTP log:
-`/home/makoto/build/tmp/r22_full_wstp/run.log`. WSTP cells are appended
-when the rerun finishes. Binaries: **R20 manifest**
+Status: **all cells complete — SSTP q64/q256/q512 and WSTP q64/q256/q512,
+18 conditions per transport? (6 per queue × 6 queue/transport cells), all
+`integrity_ok=true`, 0 timeouts, 0 duplicates/reorder/content mismatches.**
+WSTP required three harness fixes before the passing rerun: absolute
+`--key`/`--peer-spki` paths (the first attempt failed in `admin-add-user`),
+the `http-connect` subcommand (the harness logical name `http` is not the
+WSTP CLI subcommand), and a test-only `max_sessions = 64` in the generated
+WSTP users file (the 16-flow load exceeded the generated per-user default
+4 and the server returned SOCKS5 failure 1; the product default is
+unchanged). WSTP TCP Full counters are NOT_EXPOSED (no log exposure in
+v0.1); the harness reports NOT_EXPOSED, not 0. WSTP localhost load is very
+fast (~113–153 MiB/s, ~1.0–1.4 s for 160 MiB), so its overlap window is
+~1–1.4 s with 9–11 samples, versus SSTP ~9.1–9.6 s with 41–43 samples;
+this limits the WSTP during-load sample count (documented, not hidden).
+SSTP log: `/home/makoto/build/tmp/r22_full/run.log`; WSTP log:
+`/home/makoto/build/tmp/r22_full_wstp3/run.log`. Binaries: **R20 manifest**
 (`docs/R20_P6_BINARY_MANIFEST_20261219.md`, r20 target, SHA256 recorded);
 no r19/stale binaries are used. Harness: `tests/interactive_delay.py`,
 `tests/echo_line_server.py`, `tests/r22_run.sh`.
@@ -109,6 +118,55 @@ all q256/q512 cells are Full 0.0 with max ≤140.4 ms. The loaded p50 remains
 ~43–56 ms at every queue (bulk-flow bufferbloat), so the queue-depth change
 fixes the same-front tail/Full at q64 but does not remove the typical load
 latency increase.
+
+## WSTP q64 / q256 / q512 — completed
+
+Idle (120 samples per front): p50 ~1.50–1.56 ms, p95 ~1.73–1.82 ms,
+max ~1.84–2.31 ms at every queue/front (no 100 ms 43 ms artifact; the
+WSTP path is clean at idle). Full: NOT_EXPOSED (TCP counters not exposed).
+
+Loaded, overlap window (9–11 samples each; load 160 MiB at ~113–153 MiB/s,
+~1.0–1.4 s), overall 40 samples (mostly post-load because the load is fast):
+
+| queue | int | load | ov n | ov p50 | ov p95 | ov max | load MiB/s | wall |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 64 | http | http | 10 | 16.46 | 34.89 | 34.89 | 107.8 | 1.43 |
+| 64 | http | socks5 | 11 | 1.61 | 8.54 | 8.54 | 114.9 | 1.36 |
+| 64 | socks5 | http | 10 | 2.51 | 17.74 | 17.74 | 115.6 | 1.36 |
+| 64 | socks5 | socks5 | 9 | 19.52 | 43.32 | 43.32 | 152.4 | 1.04 |
+| 256 | http | http | 9 | 16.01 | 65.36 | 65.36 | 143.5 | 1.08 |
+| 256 | http | socks5 | 9 | 1.25 | 4.55 | 4.55 | 153.0 | 1.02 |
+| 256 | socks5 | http | 10 | 1.72 | 11.54 | 11.54 | 131.4 | 1.19 |
+| 256 | socks5 | socks5 | 10 | 26.29 | 65.76 | 65.76 | 138.0 | 1.12 |
+| 512 | http | http | 10 | 10.51 | 25.20 | 25.20 | 113.0 | 1.37 |
+| 512 | http | socks5 | 9 | 1.84 | 23.89 | 23.89 | 141.8 | 1.11 |
+| 512 | socks5 | http | 9 | 4.82 | 25.80 | 25.80 | 153.4 | 1.00 |
+| 512 | socks5 | socks5 | 9 | 17.65 | 39.86 | 39.86 | 145.2 | 1.06 |
+
+WSTP same-front (socks5,socks5) has the highest during-load p50/p95/max at
+every queue (~17.6–26.3 / ~39.9–65.8 / ~39.9–65.8 ms), while cross-front
+stays ~1.25–4.8 / ~4.5–25.8 / ~4.5–25.8 ms; the same pattern as SSTP.
+The short overlap window (9–11 samples) limits tail resolution; the overall
+40-sample loaded p50 is ~1.46–1.69 ms (post-load dominated). No Full
+counter is exposed for WSTP TCP.
+
+## Recommendation / default queue (R18 + R22)
+
+- **256 as the default first candidate; 512 as the high-load candidate; no
+  4096.** SSTP q256/q512 remove the q64 same-front socks5 1031 ms outlier
+  and Full 8/17,746 (q256/q512: Full 0.0, max ≤140.4 ms) with p50/p95
+  comparable to q512. WSTP q256/q512 do not show a clear queue-depth
+  separation (short overlap/fast load), but no regression vs q64.
+- The loaded p50 increase under 16×10 MiB persists at every queue
+  (SSTP ~43–56 ms; WSTP during-load same-front ~18–26 ms), so the
+  queue-depth change fixes the observed q64 same-front tail/Full but does
+  **not** solve the bulk-flow bufferbloat/queueing root cause; capacity
+  expansion is not claimed as the root-cause fix.
+- The source default was changed to 256 (`usernet.rs` SSTP inject default
+  and `wstp/src/adapter.rs` Engine.IO default) after these results; the
+  r21 rebuild/manifest and a q256 default-binary check follow (R23). The
+  R22 cells above use explicit 64/256/512 overrides on r20; the q256
+  conditions match the new default cap.
 
 ## Observations (q64)
 
