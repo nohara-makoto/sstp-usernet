@@ -73,8 +73,10 @@ mixed in one result set.
   a parallel-load artifact and did not recur). `idle_30min_tcp_still_works`
   is an existing 30-minute soak and was excluded from this focused gate;
   it was started separately at `2026-12-19T04:43:03Z`
-  (`/home/makoto/build/tmp/p8_idle_long.log`) and its result is recorded
-  when complete.
+  (`/home/makoto/build/tmp/p8_idle_long.log`) and **passed**:
+  `test idle_30min_tcp_still_works ... ok`, 1 passed / 0 failed,
+  1801.93 s (~30 min). Combined with the focused run, the full suite is
+  **387 passed, 0 failed, 7 ignored** across 39 test binaries.
 - Musl release rebuild after fmt: rc=0, static checks clean (see above).
 
 ## P6 100-cell on R23 (authoritative)

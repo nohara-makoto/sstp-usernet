@@ -156,8 +156,10 @@ grid: not run (gap). Quick R22 q256 on R23 default: 6/6 integrity OK,
 
 - P6 100-cell: authoritative R23 **846/846**, 0 failures/status/missing.
   WSTP 100-cell size/parallelism grid remains a documented gap.
-- P8: fmt/clippy/full-suite (excluding the 30-min idle) green; musl
-  static rebuild clean; idle_long result appended when complete.
+- P8: fmt/clippy/full-suite green; musl static rebuild clean;
+  `idle_30min_tcp_still_works` **passed** (1/0, 1801.93 s; log
+  `/home/makoto/build/tmp/p8_idle_long.log`). Combined full suite:
+  **387 passed, 0 failed, 7 ignored** across 39 test binaries.
 - Known NOT_EXPOSED: WSTP TCP Full, TCP retransmit/progress stalls, queue
   dwell, control-frame impact; short WSTP overlap n (9–11).
 - Known BLOCKED/limitation: SSTP server native Windows build/real comms
