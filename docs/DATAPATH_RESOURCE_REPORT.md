@@ -88,3 +88,34 @@ Interpretation:
 - WSTP/engine_server memory: not measured (gap).
 - Long-duration/leak qualification: not claimed; need PSS/allocator data and a
   longer soak (a new 24 h soak requires separate approval per P9).
+## P4 extension — 10 repeats, new fields, NOT_EXPOSED policy (2026-12-19)
+
+- `client/qa_memory_staged.sh` now records an 18-column `stages.tsv`:
+  `rss_kb, pss_kb, private_dirty_kb, anonymous_kb` (smaps_rollup),
+  `fd_count, threads, socket_fds, time_wait` (server-owned via `ss`),
+  `log_kb` (server log size), and
+  `active_sessions, tcp_conns, udp_flows, pending_queue, permits,
+  netstack_logical, logical_tasks, queue_usage`.
+- Sampling rule: unavailable measurements are `NOT_EXPOSED`, never 0.
+  `VmPSS` is absent on this host/kernel (`/proc/pid/status` has VmRSS/Threads
+  but no VmPSS), so `pss_kb` is NOT_EXPOSED here; the server does not expose
+  logical counters, so they remain NOT_EXPOSED. `time_wait`/`log_kb` are OS/log
+  observations: server-owned TIME-WAIT is 0 because external OS sockets are
+  owned by the client (the server's NAT is in-process), and log_kb is the
+  server log size (diagnostic; no payloads).
+- Stages: `server_start_no_session`, `session_established` (connect),
+  `transfer_during`/`transfer_just_completed` (load), `idle_plus30/60/180`
+  (exit+idle), `repeated_load_round1/roundN/completed`,
+  `repeat_idle_plus30/60/180`.
+- Run: 10 identical-load rounds (SIZE=10 MiB, PAR=8) with per-batch integrity
+  checks and per-batch collection of large outputs. The 10-repeat result table
+  is appended when the run completes (measurement in flight at the time of
+  this method note).
+- Comparison: the prior 846-connection load and the 197–202 MB vs 54 MB
+  figures are different load conditions, not a direct resolution; this staged
+  run is a separate memory/recovery measurement, not a replacement for that
+  comparison.
+- No leak conclusion from RSS alone; PSS/allocator high-water and logical
+  counters are NOT_EXPOSED, so retention versus continuous growth is not
+  separable in this run. The earlier 5-round data and this 10-round data are
+  distinct runs; both are debug/loopback, one client.

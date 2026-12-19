@@ -121,15 +121,41 @@ make_payload() {
 }
 
 sample() {
-  local stage=$1 pid=$SERVER_PID
-  local rss pss threads fds sock_fds
-  rss=$(awk '/VmRSS/{print $2}' "/proc/$pid/status" 2>/dev/null || echo 0)
-  pss=$(awk '/VmPSS/{print $2}' "/proc/$pid/status" 2>/dev/null || echo 0)
-  threads=$(awk '/Threads/{print $2}' "/proc/$pid/status" 2>/dev/null || echo 0)
-  fds=$(ls "/proc/$pid/fd" 2>/dev/null | wc -l)
-  sock_fds=$(ls -l "/proc/$pid/fd" 2>/dev/null | grep -c 'socket:' || true)
-  printf '%s,%s,%s,%s,%s,%s,NOT_EXPOSED,NOT_EXPOSED,NOT_EXPOSED\n' \
-    "$stage" "$rss" "$pss" "$fds" "$threads" "$sock_fds" >> "$WORK/stages.tsv"
+  local stage=$1 pid=${2:-$SERVER_PID}
+  local rss pss threads fds sock_fds pd anon tw logk
+  rss=$(awk '/VmRSS/{print $2}' "/proc/$pid/status" 2>/dev/null) || true
+  pss=$(awk '/VmPSS/{print $2}' "/proc/$pid/status" 2>/dev/null) || true
+  threads=$(awk '/Threads/{print $2}' "/proc/$pid/status" 2>/dev/null) || true
+  # P4: unavailable measurements must be NOT_EXPOSED, never fabricated 0.
+  # VmPSS is absent on this host/kernel, so PSS is NOT_EXPOSED here.
+  [[ -n "$rss" ]] || rss=NOT_EXPOSED
+  [[ -n "$pss" ]] || pss=NOT_EXPOSED
+  [[ -n "$threads" ]] || threads=NOT_EXPOSED
+  if [[ -d "/proc/$pid/fd" ]]; then
+    fds=$(ls "/proc/$pid/fd" 2>/dev/null | wc -l)
+    sock_fds=$(ls -l "/proc/$pid/fd" 2>/dev/null | grep -c 'socket:' || true)
+  else
+    fds=NOT_EXPOSED
+    sock_fds=NOT_EXPOSED
+  fi
+  # smaps_rollup private-dirty/anonymous (unavailable -> NOT_EXPOSED).
+  pd=$(awk '/^Private_Dirty:/{print $2; exit}' "/proc/$pid/smaps_rollup" 2>/dev/null) || true
+  anon=$(awk '/^Anonymous:/{print $2; exit}' "/proc/$pid/smaps_rollup" 2>/dev/null) || true
+  [[ -n "$pd" ]] || pd=NOT_EXPOSED
+  [[ -n "$anon" ]] || anon=NOT_EXPOSED
+  # TIME-WAIT owned by the server (external OS sockets are normally owned by
+  # the client; the server's NAT is in-process). ss unavailable -> NOT_EXPOSED.
+  if command -v ss >/dev/null 2>&1 && ss -tanp state time-wait >/dev/null 2>&1; then
+    tw=$(ss -tanp state time-wait 2>/dev/null | grep -c "pid=$pid," || true)
+  else
+    tw=NOT_EXPOSED
+  fi
+  logk=$(stat -c%s "$WORK/server.log" 2>/dev/null) || true
+  [[ -n "$logk" ]] || logk=NOT_EXPOSED
+  # Logical counters are not exposed by the server: never fabricate 0.
+  printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOT_EXPOSED,NOT_EXPOSED,NOT_EXPOSED,NOT_EXPOSED,NOT_EXPOSED,NOT_EXPOSED,NOT_EXPOSED,NOT_EXPOSED\n' \
+    "$stage" "$rss" "$pss" "$pd" "$anon" "$fds" "$threads" "$sock_fds" "$tw" "$logk" \
+    >> "$WORK/stages.tsv"
 }
 
 run_batch() {
@@ -156,7 +182,7 @@ run_batch() {
   rm -f "$WORK/out.$tag."* "$WORK/payload.bin"
 }
 
-echo "stage,rss_kb,pss_kb,fd_count,threads,socket_fds,logical_tasks,permits,queue_usage" > "$WORK/stages.tsv"
+echo "stage,rss_kb,pss_kb,private_dirty_kb,anonymous_kb,fd_count,threads,socket_fds,time_wait,log_kb,active_sessions,tcp_conns,udp_flows,pending_queue,permits,netstack_logical,logical_tasks,queue_usage" > "$WORK/stages.tsv"
 sample server_start_no_session
 sample session_established
 
