@@ -139,7 +139,11 @@ class Connection:
         self.credit_cv = asyncio.Condition()
         self._close_futures = []
 
-        self.recv_q = asyncio.Queue(maxsize=self.queue_elements if mode == "credit" else 0)
+        self.recv_q = asyncio.Queue(
+            maxsize=self.queue_elements
+            if mode in ("credit", "credit_bounded", "nofire_bounded")
+            else 0
+        )
         self.hold = collections.deque()
         self.hold_limit = 8 if mode == "credit" else 0
         self.out_data = asyncio.Queue()  # ordered DATA/FIN for our outbound direction
@@ -217,7 +221,7 @@ class Connection:
     async def send(self, data):
         if self.fin_out:
             raise RuntimeError("send after FIN")
-        if self.mode == "credit":
+        if self.mode in ("credit", "credit_bounded"):
             await self._wait_credit(len(data))
         # Commit the send only when the credit is available; in nofire mode
         # there is no credit gate (this is the architectural gap being modeled).
@@ -313,9 +317,33 @@ class Connection:
                     if stream != self.stream_id:
                         self._abort("unknown_stream", f"stream {stream}")
                         continue
+                    if self.mode in ("nofire_bounded", "credit_bounded"):
+                        # Bounded, non-pausing receiver. Abort only on a true
+                        # credit violation: a DATA arrival when the peer
+                        # already has the full inbound window outstanding
+                        # (received but not released). A full queue with a
+                        # compliant sender must not terminate normal credit
+                        # exhaustion; wait for the application to drain.
+                        prior_outstanding = self.received_total - self.local_released
+                        if prior_outstanding >= self.in_window:
+                            self._abort(
+                                "credit_violation",
+                                "DATA beyond authorized inbound window",
+                            )
+                            continue
+                        self.received_total += len(data)
+                        try:
+                            self.recv_q.put_nowait(data)
+                        except asyncio.QueueFull:
+                            # Capacity below the window or transient backpressure;
+                            # wait for the application, bounded, no unbounded growth.
+                            await self.recv_q.put(data)
+                        continue
                     self.received_total += len(data)
                     if self.mode == "nofire":
-                        # Fire-and-forget receive: no pause, unbounded buffer.
+                        # Fire-and-forget receive with an unbounded buffer:
+                        # models a receiver with neither flow control nor a
+                        # bounded queue (the R26 gap).
                         self.recv_q.put_nowait(data)
                     else:
                         if self.recv_q.qsize() < self.recv_q.maxsize:

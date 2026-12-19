@@ -66,18 +66,33 @@ async def handshake(link, role, args, nonce):
 
 
 async def run_echo_server(conn, args):
-    # Interleaved echo (read one chunk, echo it). This path passed the
-    # 1 MiB credit/integrity runs; the decoupled variant is kept as a
-    # documented variant but is not used for the reliability matrix.
-    while True:
-        data = await conn.read()
-        if data is None:
-            break
-        if args.slow_read_ms:
-            await asyncio.sleep(args.slow_read_ms / 1000.0)
-        await conn.send(data)
-    await conn.eof()
-    return 0
+    # Decoupled echo: the reader always reads/grants client credits; a writer
+    # sends echoes with server credits. This avoids a read/echo send deadlock
+    # when the send side blocks, and a sentinel lets the writer half-close
+    # after draining. The echo queue is bounded; a slow echo consumer applies
+    # backpressure by filling it (reader stops reading/grants).
+    q = asyncio.Queue(maxsize=max(1, args.queue // 2))
+
+    async def reader():
+        while True:
+            data = await conn.read()
+            if data is None:
+                break
+            await q.put(data)
+        await q.put(None)  # drain queued echoes, then the writer half-closes
+
+    async def writer():
+        while True:
+            item = await q.get()
+            if item is None:
+                break
+            await conn.send(item)
+        await conn.eof()
+
+    rt = asyncio.create_task(reader())
+    wt = asyncio.create_task(writer())
+    await rt
+    await wt
 
 
 async def run_eof_upstream_server(conn, args):
@@ -369,7 +384,7 @@ def build_parser():
     ap.add_argument("role", choices=["server", "client"])
     ap.add_argument("--bind", default="127.0.0.1")
     ap.add_argument("--port", type=int, required=True)
-    ap.add_argument("--mode", choices=["credit", "nofire"], default="credit")
+    ap.add_argument("--mode", choices=["credit", "credit_bounded", "nofire", "nofire_bounded"], default="credit")
     ap.add_argument("--window", type=int, default=262144)
     ap.add_argument("--queue", type=int, default=256)
     ap.add_argument("--max-frame", type=int, default=262144)
