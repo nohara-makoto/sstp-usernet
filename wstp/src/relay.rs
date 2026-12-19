@@ -737,24 +737,68 @@ where
 /// Bidirectional relay with per-direction idle/write timeouts and
 /// half-close propagation (EOF in one direction shuts down the
 /// opposite writer while the reverse direction continues).
+/// Owned-halves wrapper so each direction can run in its own task (W10).
+async fn copy_idle_owned<R, W>(r: R, w: W, idle: Duration) -> io::Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut r, mut w) = (r, w);
+    copy_idle(&mut r, &mut w, idle).await
+}
+
 pub async fn relay_bidirectional<A, B>(a: A, b: B, idle: Duration) -> io::Result<()>
 where
     A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut ar, mut aw) = tokio::io::split(a);
-    let (mut br, mut bw) = tokio::io::split(b);
-    let fwd = futures_util::FutureExt::boxed(copy_idle(&mut ar, &mut bw, idle));
-    let bwd = futures_util::FutureExt::boxed(copy_idle(&mut br, &mut aw, idle));
-    // Run both directions; each is independently bounded by `idle`.
-    // Errors are propagated (not discarded): clean EOF in both
-    // directions is Ok; reset/timeout in either direction is Err,
-    // after both directions have settled.
-    let (rf, rb) = futures_util::future::join(fwd, bwd).await;
-    match (rf, rb) {
-        (Err(e), _) => Err(e),
-        (_, Err(e)) => Err(e),
-        _ => Ok(()),
+    let (ar, aw) = tokio::io::split(a);
+    let (br, bw) = tokio::io::split(b);
+    // Run each direction in its own task so an abnormal error in one can
+    // cancel the other promptly (W10: `join` previously waited for the
+    // reverse direction to its idle timeout, holding resources/delaying).
+    // Clean EOF/half-close keeps the reverse direction running and waits
+    // for both to settle (existing half-close semantics).
+    let mut fwd = tokio::spawn(copy_idle_owned(ar, bw, idle));
+    let mut bwd = tokio::spawn(copy_idle_owned(br, aw, idle));
+    // Exactly one direction completes; every arm returns (no loop needed).
+    // On Err the survivor is aborted and awaited (W10: no idle-timeout hold);
+    // on clean EOF the reverse is awaited to settle (half-close semantics).
+    tokio::select! {
+        res = &mut fwd => match res {
+            Ok(Ok(())) => match bwd.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(e),
+                Err(j) => Err(io::Error::other(j)),
+            },
+            Ok(Err(e)) => {
+                bwd.abort();
+                let _ = bwd.await;
+                Err(e)
+            }
+            Err(j) => {
+                bwd.abort();
+                let _ = bwd.await;
+                Err(io::Error::other(j))
+            }
+        },
+        res = &mut bwd => match res {
+            Ok(Ok(())) => match fwd.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(e),
+                Err(j) => Err(io::Error::other(j)),
+            },
+            Ok(Err(e)) => {
+                fwd.abort();
+                let _ = fwd.await;
+                Err(e)
+            }
+            Err(j) => {
+                fwd.abort();
+                let _ = fwd.await;
+                Err(io::Error::other(j))
+            }
+        },
     }
 }
 
@@ -881,8 +925,8 @@ pub async fn read_udp_frame<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<
 /// flow_id to per-flow connected OS UDP sockets (ACL-checked at flow
 /// creation), replies framed back over the same TLS stream.
 /// Queueing between recv tasks and the TLS writer is bounded
-/// (64 frames); on saturation datagrams are dropped (counted
-/// nowhere — UDP semantics), never buffered unboundedly or retried.
+/// (64 frames); on saturation datagrams are dropped (UDP semantics) but
+/// counted and logged at stream end, never buffered unboundedly or retried.
 /// All flow sockets/tasks are reclaimed when the TLS stream ends.
 pub async fn handle_udp_stream<S>(tls: S, policy: EgressPolicy)
 where
@@ -904,6 +948,9 @@ where
 
     let (mut tls_read, mut tls_write) = tokio::io::split(tls);
     let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    // W11: count reply-queue full drops so they are observable instead of
+    // silent (UDP semantics still allow dropping, but never hide it).
+    let dropped_replies = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let writer = tokio::spawn(async move {
         while let Some(frame) = reply_rx.recv().await {
             if tls_write.write_all(&frame).await.is_err() {
@@ -984,12 +1031,16 @@ where
                 let out_port = frame.port;
                 let sock_rx = sock.clone();
                 let reply_tx2 = reply_tx.clone();
+                let dropped_replies = Arc::clone(&dropped_replies);
                 let task = tokio::spawn(async move {
                     let mut buf = [0u8; MAX_UDP_PAYLOAD];
                     while let Ok(n) = sock_rx.recv(&mut buf).await {
                         if let Some(enc) = encode_udp_frame(flow_id, out_ip, out_port, &buf[..n]) {
-                            // Bounded queue: full => drop reply (UDP semantics).
-                            let _ = reply_tx2.try_send(enc);
+                            // Bounded queue: full => drop reply (UDP semantics)
+                            // and count it (W11).
+                            if reply_tx2.try_send(enc).is_err() {
+                                dropped_replies.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
                 });
@@ -1012,6 +1063,14 @@ where
     }
     drop(reply_tx);
     let _ = writer.await;
+    let dropped = dropped_replies.load(Ordering::Relaxed);
+    if dropped > 0 {
+        tracing::debug!(
+            target = "wstp-udp",
+            dropped_replies = dropped,
+            "UDP reply queue full drops (counted, UDP semantics)"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1595,6 +1654,114 @@ mod tests {
             .expect("relay did not finish")
             .expect("relay task join");
         res.expect("relay should return Ok after clean half-closes");
+    }
+
+    #[tokio::test]
+    async fn relay_bidirectional_one_way_abnormal_cancels_reverse() {
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        struct FaultyA;
+        impl AsyncRead for FaultyA {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "test forward reset",
+                )))
+            }
+        }
+        impl AsyncWrite for FaultyA {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        struct DropReader(Arc<AtomicBool>);
+        impl Drop for DropReader {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        impl AsyncRead for DropReader {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                // Block until the reverse task is aborted (test-only).
+                Poll::Pending
+            }
+        }
+
+        struct ReverseB {
+            reader: DropReader,
+        }
+        impl AsyncRead for ReverseB {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.get_mut().reader).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for ReverseB {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let a = FaultyA;
+        let b = ReverseB {
+            reader: DropReader(Arc::clone(&flag)),
+        };
+        let start = std::time::Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            relay_bidirectional(a, b, Duration::from_secs(30)),
+        )
+        .await;
+        let elapsed = start.elapsed();
+        assert!(res.is_ok(), "relay should return promptly, not hang");
+        assert!(
+            res.unwrap().is_err(),
+            "forward reset must propagate as an error"
+        );
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "reverse task must be canceled/aborted on forward error"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "abnormal must not wait for the idle timeout (elapsed {elapsed:?})"
+        );
     }
 
     #[tokio::test]

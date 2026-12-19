@@ -13,8 +13,14 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use socketio_next::engineio::{ClientBuilder, Packet, PacketId};
 use tokio::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use crate::adapter::{PipeStream, DEFAULT_MAX_MESSAGE, DEFAULT_QUEUE_CAPACITY};
+
+/// Bounded grace for draining queued outbound frames after the stream is
+/// dropped (W7). Without it, a biased shutdown branch would drop them; with
+/// it, the drain is bounded and cannot stall pump/FD reclamation.
+const OUTBOUND_DRAIN_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientTransport {
@@ -78,10 +84,14 @@ pub async fn connect_with_outer_ca(
     let mut pump_client = client.clone();
     let shutdown_in = shutdown.clone();
     tokio::spawn(async move {
+        // Register the shutdown waiter once and keep it registered across
+        // loop iterations. Notify::notify_waiters (PipeStream::drop) stores
+        // no permit, so recreating the future each iteration could lose a
+        // Drop landing between iterations and leave the pump parked (W9).
+        let notified = shutdown_in.notified();
+        tokio::pin!(notified);
+        let _ = notified.as_mut().enable();
         loop {
-            let notified = shutdown_in.notified();
-            tokio::pin!(notified);
-            let _ = notified.as_mut().enable();
             let item = tokio::select! {
                 biased;
                 _ = &mut notified => return,
@@ -112,20 +122,60 @@ pub async fn connect_with_outer_ca(
 
     let emit_client = client.clone();
     tokio::spawn(async move {
+        // Keep one registered shutdown waiter for the same reason as the
+        // inbound pump (W9): re-creating Notified each iteration can miss
+        // a Drop that lands between iterations.
+        let notified = shutdown.notified();
+        tokio::pin!(notified);
+        let _ = notified.as_mut().enable();
+        // W7: on shutdown, drain the bounded outbound queue (the PipeStream
+        // sender is dropped, so recv ends after the queue) with a bounded
+        // grace instead of dropping queued frames. The deadline bounds the
+        // drain and pump reclamation even if the transport stalls.
+        let mut draining = false;
+        let mut drain_deadline = Instant::now();
+        let mut pending: Option<Bytes> = None;
         loop {
-            let notified = shutdown.notified();
-            tokio::pin!(notified);
-            let _ = notified.as_mut().enable();
-            let msg = tokio::select! {
-                biased;
-                _ = &mut notified => return,
-                m = out_rx.recv() => match m {
-                    Some(m) => m,
-                    None => return,
-                },
+            if draining && Instant::now() >= drain_deadline {
+                return;
+            }
+            let msg = match pending.take() {
+                Some(m) => m,
+                None => {
+                    if draining {
+                        let remaining = drain_deadline.saturating_duration_since(Instant::now());
+                        match tokio::time::timeout(remaining, out_rx.recv()).await {
+                            Ok(Some(m)) => m,
+                            Ok(None) => return, // sender dropped; queue drained
+                            Err(_) => return,   // drain deadline
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = &mut notified => {
+                                draining = true;
+                                drain_deadline = Instant::now() + OUTBOUND_DRAIN_GRACE;
+                                continue;
+                            }
+                            m = out_rx.recv() => match m {
+                                Some(m) => m,
+                                None => return,
+                            },
+                        }
+                    }
+                }
             };
-            let pkt = Packet::new(PacketId::MessageBinary, msg);
-            if emit_client.emit(pkt).await.is_err() {
+            let pkt = Packet::new(PacketId::MessageBinary, msg.clone());
+            if emit_client.emit(pkt).await.is_ok() {
+                continue;
+            }
+            if draining {
+                // Retry the same frame until the drain deadline, with a
+                // short delay so a persistently failing transport cannot
+                // hot-loop until the deadline.
+                pending = Some(msg);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            } else {
                 return;
             }
         }

@@ -444,7 +444,6 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
             .expect("drop must notify shutdown")
-            .ok()
             .expect("notified task");
     }
 }
