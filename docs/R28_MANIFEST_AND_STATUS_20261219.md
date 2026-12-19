@@ -20,7 +20,8 @@ upstream, or host-network change**.
   priority, no lost items via cancelled getters); byte-accurate non-drop
   inbound buffer (`recv_q` + overflow up to the window, abort only on true
   window exceed); EOF only after draining; restored `read()` return of DATA;
-  removed the stray block; debug-gated per-frame logs.
+  removed the stray block; event-based inbound wakeup (no polling sleep);
+  debug-gated per-frame logs.
 - `r26_poc/r26_poc/app.py`: echo queue byte-bounded to the send window;
   echo client always half-closes; gated DONE/echo debug logs.
 - `r26_poc/r26_poc/credit_state.py`: minimal per-direction credit state
