@@ -34,12 +34,20 @@ saslauthd), SSTP server/client/qa_setup changed.
 
 ## P6 100-cell re-run on these binaries
 
-KEEP=1 rerun started after the rebuild:
-`/home/makoto/build/tmp/p6_100cell/run3_r21fix.log` (temp
-`/home/makoto/build/tmp/sstp-qa.*/`). Result appended to
-`docs/P6_100CELL_20261219.md` and this manifest when complete. The prior
-pre-fix result was `846 runs / 843 pass / 3 UPLOAD_TIMEOUT` at
-`socks5 262144 par8 rep2 i=2/3/5`, 0 status_mismatch, 0 missing.
+KEEP=1 re-run on these binaries completed clean:
+`/home/makoto/build/tmp/p6_100cell/run3_r21fix.log`, retained
+`/home/makoto/build/tmp/sstp-qa.ey3vcw/`:
+
+```
+MATRIX_SUMMARY ... runs=846 pass=846 fail=0 status_mismatch=0 missing_reconciled=0
+MATRIX PASS: 50 (size,par,front) combos, 846 connection runs
+```
+
+Authoritative P6 100-cell result on the R22 binaries: **846/846, 0
+failures, 0 status_mismatch, 0 missing**. Pre-fix runs (history): first
+`845/1 HARNESS_ERROR`; KEEP=1 run2 `843/3 UPLOAD_TIMEOUT` at
+`socks5 262144 par8 rep2 i=2/3/5` (60 s cap/known long-tail), 0
+status_mismatch, 0 missing. See `docs/P6_100CELL_20261219.md`.
 
 ## P8 quality results (2026-12-19)
 
