@@ -183,10 +183,10 @@ impl SaslauthdClient {
                     .map_err(|e| format!("saslauthd read failed: {e}"))?;
                 parse_response(&payload)
             };
-            return match tokio::time::timeout(timeout, op).await {
+            match tokio::time::timeout(timeout, op).await {
                 Ok(r) => r,
                 Err(_) => Err("saslauthd timeout".into()),
-            };
+            }
         }
     }
 }
