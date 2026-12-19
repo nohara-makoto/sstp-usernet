@@ -8,7 +8,6 @@
 
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use rcgen::{
@@ -84,10 +83,16 @@ pub fn generate_with_auth(opts: &InitOptions, mode: AuthMode) -> Result<Generate
     // Prepare TLS material in memory (test) or read source (existing).
     let (cert_pem, key_pem, test_ca_der) = build_tls(opts)?;
 
-    // Create the directory with 0700. If creation fails (already exists,
-    // symlink, permission, race), do NOT delete anything — the directory is
-    // not ours.
-    if let Err(e) = DirBuilder::new().mode(0o700).create(&opts.output_dir) {
+    // Create the directory with 0700 (Unix; Windows uses the default ACL).
+    // If creation fails (already exists, symlink, permission, race), do NOT
+    // delete anything — the directory is not ours.
+    let mut dir_builder = DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dir_builder.mode(0o700);
+    }
+    if let Err(e) = dir_builder.create(&opts.output_dir) {
         return Err(format!("create dir: {e}"));
     }
     // We created the directory. Define the exact files we will create so a
@@ -153,10 +158,17 @@ pub fn generate_with_auth(opts: &InitOptions, mode: AuthMode) -> Result<Generate
 }
 
 fn write_new(path: &Path, contents: &[u8], mode: u32) -> Result<(), String> {
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    opts.create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    let mut f = opts
         .open(path)
         .map_err(|e| format!("create {}: {e}", path.display()))?;
     f.write_all(contents)
@@ -568,14 +580,17 @@ mod tests {
         let resolved = ResolvedConfig::load(&info.config_path).unwrap();
         let users = UsersFile::load(&resolved.users_file).unwrap();
         users.validate(&resolved).unwrap();
-        // Key file must be 0600.
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&info.key_path)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            // Key file must be 0600.
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&info.key_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 
     #[test]

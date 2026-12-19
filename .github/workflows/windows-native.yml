@@ -132,22 +132,17 @@ jobs:
         with:
           name: wstp-windows
           path: wstp-bin
-      - name: Prepare keys/users and run WSTP REAL_COMMS (reuse assets)
+      - name: Run WSTP REAL_COMMS (reuse tests/windows_transport_matrix.sh)
         shell: pwsh
         run: |
-          Copy-Item wstp-bin/wstp-e0.exe wstp-bin/wstp-client.exe .
-          $e0 = (Resolve-Path "wstp-e0.exe").Path
-          $client = (Resolve-Path "wstp-client.exe").Path
+          # The matrix is self-contained: it generates CAs/keys/users, starts
+          # the WSTP pair and echo servers, runs the transport matrix, and
+          # cleans up the PIDs it started. Run it in a clean work dir.
           New-Item -ItemType Directory -Force -Path work | Out-Null
+          Copy-Item -Path wstp-bin/wstp-e0.exe, wstp-bin/wstp-client.exe -Destination work
+          $env:BIN_DIR = (Join-Path $PWD "work")
           Push-Location work
           try {
-            & $e0 genkey --out alice
-            & $e0 genkey --out server
-            & $e0 pubkey --key alice --user alice > pub.txt
-            & $e0 admin-add-user --users users.toml --user alice --key alice --grant socks5-e1 --allow-cidr 127.0.0.0/8
-            if ($LASTEXITCODE -ne 0) { throw "key/user setup failed: $LASTEXITCODE" }
-            $env:BIN_DIR = (Get-Location).Path
-            # Reuse the Windows transport matrix asset (WSTP REAL_COMMS).
             bash ../tests/windows_transport_matrix.sh
             if ($LASTEXITCODE -ne 0) { throw "WSTP transport matrix REAL_COMMS failed: $LASTEXITCODE" }
           } finally { Pop-Location }

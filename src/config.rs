@@ -751,6 +751,10 @@ impl ResolvedConfig {
                     .into(),
             );
         }
+        #[cfg(not(unix))]
+        if raw.auth.mode == AuthMode::PapSaslauthd {
+            return Err("auth.mode pap_saslauthd is not supported on Windows".into());
+        }
         let saslauthd = if raw.auth.mode == AuthMode::PapSaslauthd {
             let s = raw
                 .auth

@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::Semaphore;
 
@@ -81,6 +82,8 @@ pub fn parse_response(payload: &[u8]) -> Result<bool, String> {
 
 /// Verify the connected peer's UID via Tokio's safe `peer_cred()` API.
 /// Called immediately after connect, before any credential bytes are sent.
+/// Unix-only: the socket itself is an AF_UNIX datagram/stream endpoint.
+#[cfg(unix)]
 fn check_peer_uid(stream: &UnixStream, expected: u32) -> Result<(), String> {
     let cred = stream
         .peer_cred()
@@ -128,52 +131,62 @@ impl SaslauthdClient {
     /// Authenticate one login/password pair. Fail-closed: permit shortage,
     /// connect errors, peer mismatch, timeouts, oversize/truncated
     /// responses and unknown tokens are all errors, never success.
+    /// The unix socket transport is Unix-only; on other platforms the
+    /// client exists so the library builds, but every attempt fails closed.
     pub async fn authenticate(&self, login: &str, password: &[u8]) -> Result<bool, String> {
-        // No queueing: reject immediately when every slot is busy.
-        let _permit = self
-            .sem
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| "saslauthd busy".to_string())?;
-        // Zeroizing wrapper: the request buffer (which contains the
-        // password) is wiped on drop, including timeout/cancel paths.
-        let request = zeroize::Zeroizing::new(build_request(
-            login.as_bytes(),
-            password,
-            self.cfg.service.as_bytes(),
-            self.cfg.realm.as_bytes(),
-        )?);
-        let timeout = Duration::from_secs(self.cfg.timeout_sec.max(1));
-        let expected_uid = self.cfg.expected_peer_uid;
-        let socket_path = self.cfg.socket_path.clone();
-        let op = async move {
-            let mut stream = UnixStream::connect(&socket_path)
-                .await
-                .map_err(|e| format!("saslauthd connect failed: {e}"))?;
-            check_peer_uid(&stream, expected_uid)?;
-            stream
-                .write_all(&request)
-                .await
-                .map_err(|e| format!("saslauthd write failed: {e}"))?;
-            let mut len_buf = [0u8; 2];
-            stream
-                .read_exact(&mut len_buf)
-                .await
-                .map_err(|e| format!("saslauthd read failed: {e}"))?;
-            let resp_len = u16::from_be_bytes(len_buf) as usize;
-            if resp_len > MAX_RESPONSE_LEN {
-                return Err("saslauthd response too large".into());
-            }
-            let mut payload = vec![0u8; resp_len];
-            stream
-                .read_exact(&mut payload)
-                .await
-                .map_err(|e| format!("saslauthd read failed: {e}"))?;
-            parse_response(&payload)
-        };
-        match tokio::time::timeout(timeout, op).await {
-            Ok(r) => r,
-            Err(_) => Err("saslauthd timeout".into()),
+        #[cfg(not(unix))]
+        {
+            let _ = (login, password);
+            return Err("saslauthd authentication is Unix-only (UnixStream socket)".into());
+        }
+        #[cfg(unix)]
+        {
+            // No queueing: reject immediately when every slot is busy.
+            let _permit = self
+                .sem
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| "saslauthd busy".to_string())?;
+            // Zeroizing wrapper: the request buffer (which contains the
+            // password) is wiped on drop, including timeout/cancel paths.
+            let request = zeroize::Zeroizing::new(build_request(
+                login.as_bytes(),
+                password,
+                self.cfg.service.as_bytes(),
+                self.cfg.realm.as_bytes(),
+            )?);
+            let timeout = Duration::from_secs(self.cfg.timeout_sec.max(1));
+            let expected_uid = self.cfg.expected_peer_uid;
+            let socket_path = self.cfg.socket_path.clone();
+            let op = async move {
+                let mut stream = UnixStream::connect(&socket_path)
+                    .await
+                    .map_err(|e| format!("saslauthd connect failed: {e}"))?;
+                check_peer_uid(&stream, expected_uid)?;
+                stream
+                    .write_all(&request)
+                    .await
+                    .map_err(|e| format!("saslauthd write failed: {e}"))?;
+                let mut len_buf = [0u8; 2];
+                stream
+                    .read_exact(&mut len_buf)
+                    .await
+                    .map_err(|e| format!("saslauthd read failed: {e}"))?;
+                let resp_len = u16::from_be_bytes(len_buf) as usize;
+                if resp_len > MAX_RESPONSE_LEN {
+                    return Err("saslauthd response too large".into());
+                }
+                let mut payload = vec![0u8; resp_len];
+                stream
+                    .read_exact(&mut payload)
+                    .await
+                    .map_err(|e| format!("saslauthd read failed: {e}"))?;
+                parse_response(&payload)
+            };
+            return match tokio::time::timeout(timeout, op).await {
+                Ok(r) => r,
+                Err(_) => Err("saslauthd timeout".into()),
+            };
         }
     }
 }
