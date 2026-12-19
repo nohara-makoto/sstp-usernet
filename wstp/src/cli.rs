@@ -66,6 +66,7 @@ fn outer_ca_arg(args: &[String]) -> Option<Vec<u8>> {
 }
 
 /// R29 P5 credit window (this side's advertised rx_capacity, per direction).
+#[cfg(feature = "credits")]
 fn credit_window_arg(args: &[String]) -> u64 {
     match arg(args, "--credit-window") {
         Some(s) => match s.parse::<u64>() {
@@ -83,6 +84,7 @@ fn credit_window_arg(args: &[String]) -> u64 {
     }
 }
 
+#[cfg(feature = "credits")]
 fn credit_timeout_arg(args: &[String]) -> std::time::Duration {
     let secs: u64 = match arg(args, "--credit-timeout-sec") {
         Some(s) => match s.parse::<u64>() {
@@ -273,8 +275,8 @@ async fn serve(args: &[String]) {
         eprintln!("serve: unknown --mode {mode:?} (expected echo|relay|raw|credit)");
         std::process::exit(2);
     }
-    let credit_window = credit_window_arg(args);
-    let credit_timeout = credit_timeout_arg(args);
+    #[cfg(feature = "credits")]
+    let (credit_window, credit_timeout) = (credit_window_arg(args), credit_timeout_arg(args));
     let mut policy = crate::relay::EgressPolicy::default();
     let mut allow_cidrs: Vec<(std::net::Ipv4Addr, u8)> = Vec::new();
     if let Some(cidr) = arg(args, "--allow-cidr") {
@@ -382,23 +384,30 @@ async fn serve(args: &[String]) {
                         tls.get_ref().1.protocol_version()
                     );
                     if mode == "credit" {
-                        let cfg = crate::credit::Config::new(
-                            credit_window,
-                            65536,
-                            4096,
-                            16 * 1024 * 1024,
-                            credit_timeout,
-                        );
-                        match tokio::time::timeout(
-                            cfg.idle_timeout,
-                            crate::credit::run_server(&mut tls, &cfg),
-                        )
-                        .await
+                        #[cfg(feature = "credits")]
                         {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => eprintln!("wstp-e0 serve: credit session failed: {e}"),
-                            Err(_) => eprintln!("wstp-e0 serve: credit session timeout"),
+                            let cfg = crate::credit::Config::new(
+                                credit_window,
+                                65536,
+                                4096,
+                                16 * 1024 * 1024,
+                                credit_timeout,
+                            );
+                            match tokio::time::timeout(
+                                cfg.idle_timeout,
+                                crate::credit::run_server(&mut tls, &cfg),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    eprintln!("wstp-e0 serve: credit session failed: {e}")
+                                }
+                                Err(_) => eprintln!("wstp-e0 serve: credit session timeout"),
+                            }
                         }
+                        #[cfg(not(feature = "credits"))]
+                        eprintln!("wstp-e0 serve: --mode credit requires --features credits");
                         return;
                     }
                     if mode == "relay" {
