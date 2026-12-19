@@ -573,6 +573,15 @@ matrix() {
   fi
   echo "MATRIX_RESOURCES max_client_rss_kb=$max_crss client_fd=$max_cfds server_rss_kb=$max_srss server_fd=$max_sfds"
   echo "MATRIX_LOG=$MATRIX_TSV"
+  # Let the client close its sessions before capturing logs, so the server
+  # emits per-session final inject stats (Drop) into the copied log.
+  kill -TERM "$CLIENT_PID" 2>/dev/null || true
+  for _ in $(seq 1 200); do
+    kill -0 "$CLIENT_PID" 2>/dev/null || break
+    sleep 0.05
+  done
+  kill -KILL "$CLIENT_PID" 2>/dev/null || true
+
   if [[ -n "${MATRIX_OUT:-}" ]]; then
     mkdir -p "$(dirname "$MATRIX_OUT")"
     {
@@ -663,6 +672,15 @@ mixed() {
   fi
   echo "MIXED_RESOURCES max_client_rss_kb=$max_crss client_fd=$max_cfds server_rss_kb=$max_srss server_fd=$max_sfds"
   echo "MIXED_LOG=$MATRIX_TSV"
+  # Let the client close its sessions before capturing logs, so the server
+  # emits per-session final inject stats (Drop) into the copied log.
+  kill -TERM "$CLIENT_PID" 2>/dev/null || true
+  for _ in $(seq 1 200); do
+    kill -0 "$CLIENT_PID" 2>/dev/null || break
+    sleep 0.05
+  done
+  kill -KILL "$CLIENT_PID" 2>/dev/null || true
+
   if [[ -n "${MATRIX_OUT:-}" ]]; then
     mkdir -p "$(dirname "$MATRIX_OUT")"
     {
