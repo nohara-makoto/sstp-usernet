@@ -31,8 +31,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant as StdInstant};
 
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use netstack_smoltcp::{IpFilters, StackBuilder};
@@ -119,6 +119,21 @@ pub struct InjectStats {
     malformed_drop: AtomicU64,
     stack_sink_error: AtomicU64,
     queue_high_water: AtomicU64,
+    /// Full-run counters (lock-protected; see FullRun).
+    full_run: Mutex<FullRun>,
+}
+
+/// Lock-protected Full-run counters. The lock is taken on Full (back-pressure)
+/// and on a success while a run is active, so steady idle/loaded traffic does
+/// not serialize on it; diagnostics only, never on the packet payload path.
+#[derive(Default)]
+struct FullRun {
+    consecutive: u64,
+    max_run: u64,
+    runs_completed: u64,
+    total_ms: u64,
+    max_ms: u64,
+    start: Option<StdInstant>,
 }
 
 /// Copyable snapshot of [`InjectStats`] for logging/tests.
@@ -135,6 +150,11 @@ pub struct InjectStatsSnapshot {
     pub malformed_drop: u64,
     pub stack_sink_error: u64,
     pub queue_high_water: u64,
+    pub full_consecutive: u64,
+    pub full_max_run: u64,
+    pub full_runs_completed: u64,
+    pub full_run_time_total_ms: u64,
+    pub full_run_time_max_ms: u64,
 }
 
 impl InjectStats {
@@ -142,13 +162,49 @@ impl InjectStats {
         self.ipv4_attempts.fetch_add(1, Ordering::Relaxed);
         match r {
             Ok(()) => {
+                // End the current Full run at the first successful enqueue.
+                // Lock only when a run is active; steady success traffic
+                // takes the fast path without locking.
+                if self.full_run.lock().is_ok() {
+                    let mut g = self
+                        .full_run
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if g.consecutive > 0 {
+                        g.consecutive -= 1;
+                        if g.consecutive == 0 {
+                            let start = g.start.take().unwrap_or_else(StdInstant::now);
+                            let ms = StdInstant::now()
+                                .saturating_duration_since(start)
+                                .as_millis() as u64;
+                            g.runs_completed += 1;
+                            g.total_ms = g.total_ms.saturating_add(ms);
+                            g.max_ms = g.max_ms.max(ms);
+                        }
+                    }
+                }
                 self.ipv4_success.fetch_add(1, Ordering::Relaxed);
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.ipv4_full.fetch_add(1, Ordering::Relaxed);
+                let mut g = self
+                    .full_run
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if g.consecutive == 0 {
+                    g.start = Some(StdInstant::now());
+                }
+                g.consecutive += 1;
+                g.max_run = g.max_run.max(g.consecutive);
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 self.ipv4_closed.fetch_add(1, Ordering::Relaxed);
+                let mut g = self
+                    .full_run
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                g.consecutive = 0;
+                g.start = None;
             }
         }
     }
@@ -194,6 +250,26 @@ impl InjectStats {
             malformed_drop: self.malformed_drop.load(Ordering::Relaxed),
             stack_sink_error: self.stack_sink_error.load(Ordering::Relaxed),
             queue_high_water: self.queue_high_water.load(Ordering::Relaxed),
+            full_consecutive: {
+                let g = self.full_run.lock().unwrap_or_else(|e| e.into_inner());
+                g.consecutive
+            },
+            full_max_run: {
+                let g = self.full_run.lock().unwrap_or_else(|e| e.into_inner());
+                g.max_run
+            },
+            full_runs_completed: {
+                let g = self.full_run.lock().unwrap_or_else(|e| e.into_inner());
+                g.runs_completed
+            },
+            full_run_time_total_ms: {
+                let g = self.full_run.lock().unwrap_or_else(|e| e.into_inner());
+                g.total_ms
+            },
+            full_run_time_max_ms: {
+                let g = self.full_run.lock().unwrap_or_else(|e| e.into_inner());
+                g.max_ms
+            },
         }
     }
 }
@@ -411,6 +487,22 @@ impl Drop for Usernet {
     }
 }
 
+/// Bounded diagnostic override for the IPv4 inject queue capacity
+/// (SSTP_USERNET_INJECT_QUEUE_CAP, 1..=4096, default 64). The default and
+/// all values are bounded; this exists for isolated capacity comparison, not
+/// as an unbounded-buffer path.
+fn inject_queue_capacity() -> usize {
+    const DEFAULT: usize = 64;
+    const MAX: usize = 4096;
+    match std::env::var("SSTP_USERNET_INJECT_QUEUE_CAP") {
+        Ok(v) => v
+            .parse::<usize>()
+            .map(|n| n.clamp(1, MAX))
+            .unwrap_or(DEFAULT),
+        Err(_) => DEFAULT,
+    }
+}
+
 /// Spawn a NAT for one session. `tx` delivers outbound PPP frames (0x0021+IPv4).
 ///
 /// `local_recv_mru` is the largest IPv4 packet the server can receive (its
@@ -491,8 +583,16 @@ pub fn spawn(
         );
     }
     let (mut stack_sink, mut stack_stream) = stack.split();
-    let (inject_tx, mut inject_rx) = mpsc::channel::<Vec<u8>>(64);
+    let inject_cap = inject_queue_capacity();
+    let (inject_tx, mut inject_rx) = mpsc::channel::<Vec<u8>>(inject_cap);
     let inject_stats = Arc::new(InjectStats::default());
+    if std::env::var_os("SSTP_USERNET_INJECT_QUEUE_CAP").is_some() {
+        tracing::info!(target = "usernet-stats", capacity = inject_cap,
+            "usernet inject queue capacity override");
+    }
+    tracing::info!(target = "usernet-stats",
+        snapshot = ?inject_stats.snapshot(),
+        "usernet inject stats at session start");
     let stats_logging = std::env::var_os("SSTP_USERNET_INJECT_STATS").is_some();
     let inject_stats_task = Arc::clone(&inject_stats);
     let inject_tx_probe = inject_tx.clone();
