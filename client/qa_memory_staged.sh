@@ -4,15 +4,23 @@
 # establishment, during/just after a transfer, idle +30/+60/+180 s, repeated
 # load, and post-repeat idle. Logical tasks/permits/queue usage are not exposed
 # by the server and are recorded as NOT_EXPOSED; socket FD count is a proxy.
+# P0 (AGENTS §17): temp/build under /home/makoto/build; /tmp and /tmp/opencode
+# are the same small tmpfs and are not used for large artifacts. Per-batch
+# payloads/outputs are collected immediately; only stages/batches/logs remain.
 set -euo pipefail
+umask 077
 
-CLIENT_BIN="${CLIENT_BIN:-/home/makoto/sstp-client/client/target/debug/sstp-client}"
-SERVER_BIN="${SERVER_BIN:-/tmp/opencode/unified/target/debug/sstp-usernet}"
-QA_SETUP="${QA_SETUP:-/home/makoto/sstp-client/client/target/debug/qa_setup}"
+export TMPDIR="${TMPDIR:-/home/makoto/build/tmp}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/home/makoto/build/sstp-usernet/target}"
+mkdir -p "$TMPDIR"
+
+CLIENT_BIN="${CLIENT_BIN:-/home/makoto/build/sstp-usernet/target/debug/sstp-client}"
+SERVER_BIN="${SERVER_BIN:-/home/makoto/build/unified/target/debug/sstp-usernet}"
+QA_SETUP="${QA_SETUP:-/home/makoto/build/sstp-usernet/target/debug/qa_setup}"
 SIZE="${SIZE:-10485760}"
 PAR="${PAR:-8}"
 REPEATS="${REPEATS:-5}"
-WORK="$(mktemp -d /tmp/opencode/p4.XXXXXX)"
+WORK="$(mktemp -d "${TMPDIR}/p4.XXXXXX")"
 SRV="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')"
 ECHO="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')"
 SOCKS="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')"
@@ -25,6 +33,17 @@ cleanup() {
   echo "artifacts: $WORK"
 }
 trap cleanup EXIT
+
+# P0: binaries must exist in the P0 target dirs; fail before starting.
+for b in "$CLIENT_BIN" "$SERVER_BIN" "$QA_SETUP"; do
+  [[ -x "$b" ]] || { echo "missing binary: $b (build with the P0 target dirs)" >&2; exit 2; }
+done
+avail_kb=$(df -Pk "$TMPDIR" | awk 'NR==2{print $4}')
+home_avail_kb=$(df -Pk /home | awk 'NR==2{print $4}')
+required_kb=$(( (REPEATS * PAR * 2 * SIZE / 1024) * 6 / 5 ))
+(( home_avail_kb < 30*1024*1024 )) && { echo "CAPACITY STOP: /home free <30G" >&2; exit 2; }
+(( avail_kb < required_kb )) && { echo "CAPACITY STOP: TMPDIR avail < required" >&2; exit 2; }
+echo "CAPACITY p4 tmp_avail_kb=$avail_kb home_avail_kb=$home_avail_kb required_kb=$required_kb"
 
 cat > "$WORK/echo.py" <<'PY'
 import sys
@@ -96,8 +115,10 @@ for _ in $(seq 1 200); do
 done
 grep -q '^READY' "$WORK/client.log" || { echo "client not ready"; cat "$WORK/client.log" "$WORK/server.log"; exit 1; }
 
-head -c "$SIZE" /dev/urandom > "$WORK/payload.bin"
-EXPECTED=$(sha256sum "$WORK/payload.bin" | awk '{print $1}')
+make_payload() {
+  head -c "$SIZE" /dev/urandom > "$WORK/payload.bin"
+  EXPECTED=$(sha256sum "$WORK/payload.bin" | awk '{print $1}')
+}
 
 sample() {
   local stage=$1 pid=$SERVER_PID
@@ -112,8 +133,9 @@ sample() {
 }
 
 run_batch() {
-  local tag=$1 i
+  local tag=$1 i bad=0 got
   local pids=()
+  make_payload
   for ((i = 0; i < PAR; i++)); do
     curl --socks5 "127.0.0.1:$SOCKS" --noproxy "" \
       -X POST --data-binary @"$WORK/payload.bin" \
@@ -125,12 +147,13 @@ run_batch() {
   done
   for pid in "${pids[@]}"; do wait "$pid" || true; done
   # Integrity: every output must match the payload.
-  local bad=0
   for ((i = 0; i < PAR; i++)); do
-    local got; got=$(sha256sum "$WORK/out.$tag.$i" | awk '{print $1}')
+    got=$(sha256sum "$WORK/out.$tag.$i" | awk '{print $1}')
     [[ "$got" == "$EXPECTED" ]] || bad=1
   done
-  echo "batch $tag bad_integrity=$bad" >> "$WORK/batches.txt"
+  echo "batch $tag bad_integrity=$bad payload_sha256=$EXPECTED" >> "$WORK/batches.txt"
+  # P0: collect large outputs/payload immediately; keep only the small summary.
+  rm -f "$WORK/out.$tag."* "$WORK/payload.bin"
 }
 
 echo "stage,rss_kb,pss_kb,fd_count,threads,socket_fds,logical_tasks,permits,queue_usage" > "$WORK/stages.tsv"

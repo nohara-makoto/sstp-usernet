@@ -4,11 +4,11 @@
 # not stop later phases. Overall exit: 1 if any phase FAILed, 2 if any
 # phase was BLOCKED without failures, 0 if everything passed.
 #
-# Results directory: $OCI_RESULTS_DIR or /tmp/opencode/sstp-oci-results/<ts>
+# Results directory: $OCI_RESULTS_DIR or /home/makoto/build/tmp/sstp-oci-results/<ts>
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 TS="$(date +%Y%m%d%H%M%S)"
-RESULTS="${OCI_RESULTS_DIR:-/tmp/opencode/sstp-oci-results/$TS}"
+RESULTS="${OCI_RESULTS_DIR:-/home/makoto/build/tmp/sstp-oci-results/$TS}"
 mkdir -p "$RESULTS"
 echo "INFO: results_dir=$RESULTS"
 echo "INFO: git_commit=$(git -C "$HERE/../.." rev-parse HEAD 2>/dev/null || echo unknown)"

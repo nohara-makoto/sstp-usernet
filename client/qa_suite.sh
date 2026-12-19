@@ -12,15 +12,29 @@
 # completion for that UUID, so shared-seed or cross-connection mixing (or a
 # partial server-side reception) cannot produce a false PASS.
 #
+# P0 (AGENTS §17): builds/temp live under /home/makoto/build (TMPDIR and
+# CARGO_TARGET_DIR below); /tmp and /tmp/opencode are the same small tmpfs and
+# are not used for large artifacts. A capacity preflight runs before tests,
+# and each cell's payload/output is collected after verification even when
+# KEEP=1 (only TSV/SHA/err/logs are retained).
+#
 # This is a QA harness, not a product runtime dependency. It uses only local
 # loopback/test credentials and a dedicated test CA; no OS network changes.
 
 set -euo pipefail
+umask 077
+
+# P0: dedicated 0700 mktemp run dirs under TMPDIR (default /home/makoto/build/tmp)
+# and Cargo target under /home/makoto/build (AGENTS §17). /tmp is a small tmpfs
+# and /tmp/opencode is the same mount; neither is used for large artifacts.
+export TMPDIR="${TMPDIR:-/home/makoto/build/tmp}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/home/makoto/build/sstp-usernet/target}"
+mkdir -p "$TMPDIR"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CLIENT_BIN="${CLIENT_BIN:-$ROOT/client/target/debug/sstp-client}"
-SERVER_BIN="${SERVER_BIN:-$ROOT/target/debug/sstp-usernet}"
-QA_SETUP="${QA_SETUP:-$ROOT/client/target/debug/qa_setup}"
+CLIENT_BIN="${CLIENT_BIN:-$CARGO_TARGET_DIR/debug/sstp-client}"
+SERVER_BIN="${SERVER_BIN:-$CARGO_TARGET_DIR/debug/sstp-usernet}"
+QA_SETUP="${QA_SETUP:-$CARGO_TARGET_DIR/debug/qa_setup}"
 MODE="${1:-all}"
 
 if [[ "$MODE" != "basic" && "$MODE" != "matrix" && "$MODE" != "all" ]]; then
@@ -33,7 +47,7 @@ if [[ "${BUILD:-1}" == "1" ]]; then
   (cd "$ROOT/client" && cargo build --bin sstp-client --bin qa_setup)
 fi
 
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/sstp-qa.XXXXXX")"
+TMP="$(mktemp -d "$TMPDIR/sstp-qa.XXXXXX")"
 CLIENT_PID=""; SERVER_PID=""; ECHO_PID=""; MON_PID=""
 cleanup() {
   if [[ "${KEEP_PROC:-0}" == "1" ]]; then
@@ -63,6 +77,54 @@ PY
 
 SRV="$(free_port)"; SOCKS="$(free_port)"; HTTP="$(free_port)"; ECHO="$(free_port)"
 
+# P0: estimate required temp bytes (payload+output per cell, +20% headroom) and
+# enforce AGENTS §17 thresholds. Fail before starting heavy work, not mid-run.
+capacity_preflight() {
+  local mode=${1:-matrix}
+  local avail_kb home_avail_kb tmp_pct
+  avail_kb=$(df -Pk "$TMPDIR" | awk 'NR==2{print $4}')
+  home_avail_kb=$(df -Pk /home | awk 'NR==2{print $4}')
+  tmp_pct=$(df -P /tmp | awk 'NR==2{gsub("%","",$5); print $5}')
+  (( tmp_pct >= 85 )) && { echo "CAPACITY STOP: /tmp ${tmp_pct}% (>=85%)" >&2; exit 2; }
+  (( tmp_pct >= 70 )) && echo "CAPACITY WARN: /tmp ${tmp_pct}% (>=70%)" >&2
+  (( home_avail_kb < 30*1024*1024 )) && { echo "CAPACITY STOP: /home free <30G" >&2; exit 2; }
+  (( home_avail_kb < 50*1024*1024 )) && echo "CAPACITY WARN: /home free <50G" >&2
+
+  local sizes_str=${MATRIX_SIZES:-"1024 65536 262144 1048576 10485760"}
+  local pars_str=${MATRIX_PARS:-"1 2 4 8 16"}
+  local fronts_str=${MATRIX_FRONS:-"socks5 http"}
+  local base_repeats=${MATRIX_REPEAT:-1} important_repeats=${MATRIX_IMPORTANT_REPEAT:-3}
+  local -a sizes pars fronts
+  read -r -a sizes <<< "$sizes_str"
+  read -r -a pars <<< "$pars_str"
+  read -r -a fronts <<< "$fronts_str"
+  local bytes=0 peak=0 size par reps cells batch
+  if [[ "$mode" == "basic" ]]; then
+    bytes=$(( 2 * 2 * 2 * 65536 ))
+    peak=$bytes
+  else
+    for size in "${sizes[@]}"; do
+      for par in "${pars[@]}"; do
+        reps=$base_repeats
+        (( size >= 1048576 || par >= 8 )) && reps=$important_repeats
+        cells=$(( reps * par ))
+        bytes=$(( bytes + cells * 2 * size ))
+        batch=$(( par * 2 * size ))
+        (( batch > peak )) && peak=$batch
+      done
+    done
+    bytes=$(( bytes * ${#fronts[@]} ))
+  fi
+  bytes=$(( bytes + 4 * 2 * 65536 ))  # basic/preflight cells
+  local required_kb=$(( (bytes + bytes / 5) / 1024 ))
+  local peak_kb=$(( (peak + peak / 5) / 1024 ))
+  echo "CAPACITY mode=$mode tmp_avail_kb=$avail_kb home_avail_kb=$home_avail_kb required_kb=$required_kb peak_batch_kb=$peak_kb"
+  if (( avail_kb < required_kb )); then
+    echo "CAPACITY STOP: TMPDIR avail < required; free temp space or reduce MATRIX_SIZES/PARS/REPEAT" >&2
+    exit 2
+  fi
+}
+
 # Separate echo process: HTTP server that returns the request body and logs
 # staged per-request events (reached, receive start/full, response start/done)
 # with an anonymous UUID. It spools the body to a temp file so large parallel
@@ -78,6 +140,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 port = int(sys.argv[1])
 log_path = sys.argv[2]
+spool_dir = sys.argv[3]
+os.makedirs(spool_dir, exist_ok=True)
 lock = threading.Lock()
 
 def log(rid, event, **fields):
@@ -95,7 +159,7 @@ class H(BaseHTTPRequestHandler):
         rid = uuid.uuid4().hex
         log(rid, "REACH", method=self.command)
         log(rid, "RECV_START", expected=n)
-        tmp = tempfile.NamedTemporaryFile(delete=False)
+        tmp = tempfile.NamedTemporaryFile(delete=False, dir=spool_dir)
         tmp_path = tmp.name
         received = 0
         try:
@@ -148,7 +212,8 @@ class H(BaseHTTPRequestHandler):
 ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
 PY
 
-python3 "$TMP/echo.py" "$ECHO" "$TMP/echo.log" &
+mkdir -p "$TMP/spool"
+python3 "$TMP/echo.py" "$ECHO" "$TMP/echo.log" "$TMP/spool" &
 ECHO_PID=$!
 for _ in $(seq 1 100); do
   python3 -c "import socket,sys; s=socket.socket(); s.settimeout(0.2); s.connect(('127.0.0.1',$ECHO)); s.close()" 2>/dev/null && break
@@ -314,9 +379,10 @@ run_cell() {
   printf '%s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s\n' \
     "$front" "$size" "$par" "$i" "$rep" "$rc" "${http:-0}" "${t_total:-0}" "${t_connect:-0}" "${t_start:-0}" "${t_up:-0}" "${t_down:-0}" "${s_up:-0}" "${s_down:-0}" \
     "$result" "$class" "$expected" "${rid:-}" > "$TMP/cell.$tag.tsv"
+  # P0: collect the per-cell payload/output after verification regardless of
+  # KEEP; KEEP retains only TSV/SHA/err/logs, never multi-megabyte payloads.
+  rm -f "$payload" "$out"
   if [[ "$result" == PASS ]]; then
-    # Keep hashes/IDs in the TSV, not the multi-megabyte payloads.
-    if [[ "${KEEP:-0}" != "1" ]]; then rm -f "$payload" "$out"; fi
     echo "PASS cell front=$front size=$size par=$par i=$i rep=$rep time_total=${t_total}s down=$t_down up=$t_up speed_down=${s_down} time_connect=${t_connect} time_start=${t_start}" >&2
   else
     echo "FAIL cell front=$front size=$size par=$par i=$i rep=$rep rc=$rc http=$http time_total=${t_total}s class=$class" >&2
@@ -357,6 +423,7 @@ PY
 }
 
 # --- Basic independent-process checks (both fronts, unique 64 KiB payload) ---
+capacity_preflight basic
 BASIC_FAILED=0
 for front in socks5 http; do
   run_cell "$front" 65536 1 0 0 >/dev/null 2>&1 || true
@@ -452,6 +519,7 @@ matrix_front() {
 }
 
 matrix() {
+  capacity_preflight matrix
   MATRIX_BASE_CELLS=0
   local fronts=${MATRIX_FRONS:-"socks5 http"}
   read -r -a front_arr <<< "$fronts"

@@ -13,7 +13,7 @@ cd "$HERE"
 START="$(date +%s)"
 ITER=0
 FAIL=0
-LOG="${SOAK_RESULTS_DIR:-/tmp/opencode/feature-soak}/feature-soak.log"
+LOG="${SOAK_RESULTS_DIR:-/home/makoto/build/tmp/feature-soak}/feature-soak.log"
 mkdir -p "$(dirname "$LOG")"
 : > "$LOG"
 echo "feature-soak start duration=${SECONDS_TOTAL}s $(date -Is)" >> "$LOG"

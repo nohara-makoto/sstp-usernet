@@ -3,6 +3,7 @@
 # polling) in front of wstp serve. Requires nginx binary (NGINX_BIN) and
 # a built wstp-e0 (WSTP_BIN). Isolated loopback ports only.
 set -uo pipefail
+NGINX_ROOT="${NGINX_ROOT:-/home/makoto/build/tmp/nginx}"
 BIN="${WSTP_BIN:-./target/debug/wstp-e0}"
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 NGINX="${NGINX_BIN:-nginx}"
@@ -24,8 +25,8 @@ echo "static-web-ok" > www/hello.txt
 "$BIN" genkey --out client >/dev/null
 mkdir -p client_body_temp proxy_temp fastcgi_temp scgi_temp uwsgi_temp logs
 STREAM_LINE=""
-if [ -f /tmp/nginx/usr/lib/nginx/modules/ngx_stream_module.so ]; then
-    STREAM_LINE="load_module /tmp/nginx/usr/lib/nginx/modules/ngx_stream_module.so;"
+if [ -f "$NGINX_ROOT"/usr/lib/nginx/modules/ngx_stream_module.so ]; then
+    STREAM_LINE="load_module "$NGINX_ROOT"/usr/lib/nginx/modules/ngx_stream_module.so;"
 fi
 cat > nginx.conf <<EOF
 $STREAM_LINE

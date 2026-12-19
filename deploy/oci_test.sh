@@ -38,7 +38,7 @@ fi
 echo "[oci-test] static-pie OK"
 
 echo "[oci-test] 2. build image"
-cat > /tmp/opencode/oci-test.Dockerfile <<'DOCKERFILE'
+cat > ${TMPDIR:-/home/makoto/build/tmp}/oci-test.Dockerfile <<'DOCKERFILE'
 FROM scratch
 COPY sstp-usernet /sstp-usernet
 USER 65532:65532
@@ -47,8 +47,8 @@ ENTRYPOINT ["/sstp-usernet"]
 CMD ["serve", "--config", "/config/config.toml"]
 DOCKERFILE
 
-cp "$BIN_PATH" /tmp/opencode/sstp-usernet
-$CONTAINER_ENGINE build -t "$IMAGE_NAME" -f /tmp/opencode/oci-test.Dockerfile /tmp/opencode \
+cp "$BIN_PATH" ${TMPDIR:-/home/makoto/build/tmp}/sstp-usernet
+$CONTAINER_ENGINE build -t "$IMAGE_NAME" -f ${TMPDIR:-/home/makoto/build/tmp}/oci-test.Dockerfile ${TMPDIR:-/home/makoto/build/tmp} \
   --build-arg BINARY=sstp-usernet
 
 echo "[oci-test] 3. run non-privileged container"
