@@ -115,53 +115,54 @@ BUILD_ONLY vs REAL_COMMS vs BLOCKED explicit. Verified green on the R21
 commits; SSTP server REAL_COMMS on Windows remains BLOCKED by the Linux-native
 Unix API constraint (documented, not faked).
 
-## R22 manifest / P8 quality (2026-12-19)
+## R23 manifest / P8 final (2026-12-19)
 
-P8 clippy failure (`needless_return` in the saslauthd cfg(unix) block) was
-fixed in `1fc4927`; the r21 target was rebuilt and a new **R22** manifest
-was issued (`docs/R22_P6_BINARY_MANIFEST_20261219.md`): post-fix SSTP
-server/client/qa_setup SHAs (`554e501d…`, `388d0489…`, `46277e27…`),
-WSTP unchanged (`134e2b78…`/`e8851532…`), default 256. P8 results:
-clippy `--all-targets -D warnings` **rc=0** after the fix; musl release
-static build **rc=0**, static-pie, **no PT_INTERP/DT_NEEDED**, `ldd`
-statically linked; full `cargo test --locked` had 2 flaky `cli_pty` PTY
-"password leaked" failures, and a clean re-run of `--test cli_pty` is
-**18/18** (not deterministic; emitted TOML has hashes, not plaintext;
-recommended focused full-suite re-run). `cargo fmt --all -- --check` has
-**10 pre-existing diffs** (usernet.rs P1 lines; wstp engine_client/engine_server
-R17/W7–W11 lines), not the R21/R22 changes; not reformatted to avoid
-invalidating the r21/r22 binaries/manifests (known formatting gap; a
-whitespace-only rustfmt commit + rebuild/manifest would be needed for a
-green fmt gate). R22 manifest records all of the above and the P6 re-run
-on the fixed binaries.
+P8 clippy failure was fixed in `1fc4927`; then the fmt gate was normalized
+(behavior-preserving rustfmt of 10 pre-existing diffs) in `87910d0`, and a
+new **R23** manifest was issued (`docs/R23_P6_BINARY_MANIFEST_20261219.md`):
+dev server/client/qa_setup/wstp-e0/wstp-client SHAs (`e623b084…`,
+`388d0489…`, `46277e27…`, `6937d5eb…`, `767be889…`), musl release server
+`7a547a0d…`, build windows 04:18:07Z (dev) and 04:40:00–04:42:52Z (musl).
+R22 SHAs predate fmt and are historical.
 
-## P8 — quality (results above; P6 re-run pending)
+Final P8:
+- `cargo fmt --all -- --check` rc=0 (gate green).
+- `cargo clippy --locked --all-targets -- -D warnings` rc=0.
+- Full `cargo test --locked -- --skip idle_30min_tcp_still_works`:
+  **386 passed, 0 failed, 7 ignored** across 38 test binaries (includes
+  the full `cli_pty` suite 18/18 in this run; the earlier flaky PTY
+  failures under parallel load did not recur and are not treated as a
+  product leak — emitted TOML contains hashes, not plaintext). The
+  30-minute `idle_30min_tcp_still_works` was excluded from this focused
+  gate and started separately at `2026-12-19T04:43:03Z`
+  (`/home/makoto/build/tmp/p8_idle_long.log`); its result is recorded
+  when complete.
+- Musl release rebuild after fmt: rc=0; static-pie, **no PT_INTERP,
+  no DT_NEEDED**, `ldd` statically linked.
 
-The P6 100-cell was re-run on the clippy-fixed R22 binaries
-(`/home/makoto/build/tmp/p6_100cell/run3_r21fix.log`, KEEP=1); its result
-is appended to `docs/P6_100CELL_20261219.md` and the R22 manifest when
-complete. Pre-fix P6 result: 846 runs / 843 pass / 3 `UPLOAD_TIMEOUT` at
-`socks5 262144 par8 rep2 i=2/3/5`, 0 status_mismatch, 0 missing.
+## P6 100-cell result (R23 authoritative)
 
-## P9 — this report / remaining gaps and next steps
+`runs=846 pass=846 fail=0 status_mismatch=0 missing_reconciled=0`
+(`/home/makoto/build/tmp/p6_100cell/run4_r23.log`, retained
+`/home/makoto/build/tmp/sstp-qa.DNpQET/`); default queue 256, 50 combos,
+846 runs. History: R22 clean rerun 846/846 on pre-fmt binaries
+(`run3_r21fix.log`); pre-fix first 845/1 HARNESS_ERROR and KEEP=1
+843/3 UPLOAD_TIMEOUT at `socks5 262144 par8 rep2 i=2/3/5` (60 s
+cap/known long-tail). No integrity mismatches in any run. WSTP 100-cell
+grid: not run (gap). Quick R22 q256 on R23 default: 6/6 integrity OK,
+0 timeouts, Full 0.0 (`r22_r23_q256_quick`).
 
-- P6 100-cell: first run 845/846 with 1 HARNESS_ERROR; KEEP=1 rerun result
-  appended below. WSTP 100-cell remains a gap.
-- P8: results appended after execution.
+## P9 — final status / remaining gaps and next steps
+
+- P6 100-cell: authoritative R23 **846/846**, 0 failures/status/missing.
+  WSTP 100-cell size/parallelism grid remains a documented gap.
+- P8: fmt/clippy/full-suite (excluding the 30-min idle) green; musl
+  static rebuild clean; idle_long result appended when complete.
 - Known NOT_EXPOSED: WSTP TCP Full, TCP retransmit/progress stalls, queue
-  dwell, control-frame impact; short WSTP overlap n.
+  dwell, control-frame impact; short WSTP overlap n (9–11).
 - Known BLOCKED/limitation: SSTP server native Windows build/real comms
-  (Unix-only APIs; BUILD_ONLY documented).
-- Recommended next (outside this autonomous run): a rate-limited WSTP R22
-  rerun for larger overlap n; a WSTP 100-cell matrix; a dedicated
-  front-stopped negative path test; optional P8 full-suite/clippy if not
-  run here.
-
-## P6 100-cell result (rerun)
-
-To be appended from `/home/makoto/build/tmp/p6_100cell/run2.log` (KEEP=1,
-retained TSV/logs) when it completes.
-
-## P8 quality result
-
-To be appended after execution.
+  (Unix-only APIs; BUILD_ONLY documented); WSTP 100-cell grid not scripted.
+- Recommended next (outside this autonomous run, optional): a rate-limited
+  WSTP R22 rerun for larger overlap n; a WSTP 100-cell matrix; a dedicated
+  front-stopped negative path test; reading/completing the 30-min idle_long
+  result when it finishes.

@@ -1,5 +1,10 @@
 # R22 — clippy-fix rebuild / P6 re-run manifest (2026-12-19, supersedes R21 for the fixed binaries)
 
+> **Superseded for current binaries by R23** (`docs/R23_P6_BINARY_MANIFEST_20261219.md`):
+> the `87910d0` fmt normalization rebuilt the server/WSTP binaries and the
+> P6 100-cell/default-q256 quick checks were re-run on R23. Keep this file
+> for the R22 clippy-fix history and its pre-fmt P6 result.
+
 R21 (pre-clippy-fix) is retained. P8 found a clippy `-D warnings` failure
 (`needless_return` in the `cfg(unix)` saslauthd block added for the Windows
 build). It was fixed in `1fc4927` (removed the redundant `return`; behavior
