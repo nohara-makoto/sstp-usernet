@@ -164,3 +164,30 @@ is a later candidate, not part of the initial Linux target.
    not run/out of scope.
 
 No production deployment or real customers/third-party devices in this phase.
+## 9. R25 status / independent preparation (2026-12-19)
+
+R25 added no product TUN code, dependency, CLI, or server behavior. The
+common packet/flow engine and the unprivileged server architecture are
+preserved. The isolated harness preparation below is independent of the
+unresolved WSTP backpressure defect (P1) and can proceed without waiting for
+it:
+
+- Isolated environment/controls: dedicated network namespace or test
+  interface, controlled allowed/denied targets, no host route/DNS/firewall
+  changes by the app, no production ACL weakening.
+- Harness items: T57-T59 (TCP/UDP integrity, ACL/limits/teardown, IP
+  re-use/generation), full-duplex/slow-consumer/cancellation/abrupt cleanup,
+  FD/RSS/PSS/queue/task recovery, TUN-off non-privileged regression (socket
+  mode/server OCI unchanged), musl static/scratch OCI, Windows native build/
+  real comms only if a spike is approved.
+- Mock/isolated results are labeled and never substituted for real underlay
+  evidence; real passive-accept/ABC 12-direction remains NOT RUN/BLOCKED
+  (the current Client Core lacks a public passive-accept API; candidate 4
+  netstack-smoltcp direct IP + TUN is the research lead).
+- Windows Wintun investigation items unchanged (driver/distribution/signing,
+  privileges/service vs standard user, WFP/firewall, naming/routes/MTU, DNS,
+  cleanup, CI/build packaging, unmodified upstream TUN library); no
+  implementation/claim.
+- Any implementation is a product change: rebuild affected binaries and issue
+  an R26+ manifest before measurement. Master/tag/Release/production/new
+  24 h soak/wire change/host route-DNS-FW changes remain separate approvals.
