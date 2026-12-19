@@ -1,0 +1,51 @@
+{
+  "tag": "nofire32",
+  "mode": "nofire",
+  "behavior": "discard",
+  "size": 33554432,
+  "window": 262144,
+  "queue": 256,
+  "eof_after": false,
+  "slow_read_ms": 5,
+  "client_rc": 0,
+  "elapsed_s": 2.324,
+  "result": {
+    "ok": true,
+    "error": null,
+    "sent": 33554432,
+    "received": 0,
+    "sent_sha256": null,
+    "recv_sha256": null,
+    "mode": "nofire",
+    "window": 262144,
+    "queue": 256,
+    "behavior": "discard",
+    "elapsed_s": 0.19
+  },
+  "server_metrics": {
+    "pid": 126835,
+    "uptime_s": 2.728,
+    "samples": 22,
+    "peak_recv_q_plus_hold": 1702,
+    "peak_hold": 0,
+    "peak_sent_bytes": 0,
+    "peak_released_bytes": 0,
+    "peak_send_credit": 262144,
+    "peak_rss_kb": 57708,
+    "peak_pss_kb": 46639
+  },
+  "client_metrics": {
+    "pid": 127103,
+    "uptime_s": 2.192,
+    "samples": 20,
+    "peak_recv_q_plus_hold": 0,
+    "peak_hold": 0,
+    "peak_sent_bytes": 33554432,
+    "peak_released_bytes": 0,
+    "peak_send_credit": 262144,
+    "peak_rss_kb": 56480,
+    "peak_pss_kb": 45453
+  },
+  "server_log_tail": "4800512 dir=0\n[srv] send credit cum=4816896 dir=0\n[srv] send credit cum=4833280 dir=0\n[srv] send credit cum=4849664 dir=0\n[srv] send credit cum=4866048 dir=0\n[srv] send credit cum=4882432 dir=0\n[srv] send credit cum=4898816 dir=0\n[srv] send credit cum=4915200 dir=0\n[srv] send credit cum=4931584 dir=0\n[srv] send credit cum=4947968 dir=0\n[srv] send credit cum=4964352 dir=0\n[srv] send credit cum=4980736 dir=0\n[srv] send credit cum=4997120 dir=0\n[srv] send credit cum=5013504 dir=0\n[srv] send credit cum=5029888 dir=0\n[srv] send credit cum=5046272 dir=0\n[srv] send credit cum=5062656 dir=0\n[srv] send credit cum=5079040 dir=0\n[srv] send credit cum=5095424 dir=0\n[srv] send credit cum=5111808 dir=0\n[srv] send credit cum=5128192 dir=0\n[srv] send credit cum=5144576 dir=0\n[srv] send credit cum=5160960 dir=0\n[srv] send credit cum=5177344 dir=0\n[srv] send credit cum=5193728 dir=0\n[srv] send credit cum=5210112 dir=0\n[srv] send credit cum=5226496 dir=0\n[srv] send credit cum=5242880 dir=0\n[srv] send credit cum=5259264 dir=0\n[srv] send credit cum=5275648 dir=0\n[srv] send credit cum=5292032 dir=0\n[srv] send credit cum=5308416 dir=0\n[srv] send credit cum=5324800 dir=0\n[srv] send credit cum=5341184 dir=0\n[srv] send credit cum=5357568 dir=0\n[srv] send credit cum=5373952 dir=0\n[srv] send credit cum=5390336 dir=0\n[srv] send credit cum=5406720 dir=0\n[srv] send credit cum=5423104 dir=0\n[srv] send credit cum=5439488 dir=0\n[srv] send credit cum=5455872 dir=0\n[srv] send credit cum=5472256 dir=0\n[srv] send credit cum=5488640 dir=0\n[srv] send credit cum=5505024 dir=0\n[srv] send credit cum=5521408 dir=0\n[srv] send credit cum=5537792 dir=0\n[srv] send credit cum=5554176 dir=0\n[srv] send credit cum=5570560 dir=0\n[srv] send credit cum=5586944 dir=0\n[srv] send credit cum=5603328 dir=0\n[srv] send credit cum=5619712 dir=0\n[srv] send credit cum=5636096 dir=0\n[srv] send credit cum=5652480 dir=0\n[srv] send credit cum=5668864 dir=0\n[srv] abort reason=transport_eof msg='IncompleteReadError'\n[srv] FIN outbound\n",
+  "client_log_tail": "[cli] FIN outbound\n[cli] reader start\n[cli] abort reason=client_exit msg=''\n"
+}

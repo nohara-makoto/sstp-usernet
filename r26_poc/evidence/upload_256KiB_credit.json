@@ -1,0 +1,52 @@
+{
+  "tag": "u256k",
+  "mode": "credit",
+  "behavior": "upload",
+  "size": 262144,
+  "window": 262144,
+  "queue": 256,
+  "eof_after": false,
+  "slow_read_ms": 0,
+  "client_rc": 0,
+  "elapsed_s": 0.1,
+  "result": {
+    "ok": true,
+    "error": null,
+    "sent": 262144,
+    "received": 77,
+    "sent_sha256": "59558b3162f3011b77f0866c036c7b4394e987cd3e67e3857d9a505d262d5964",
+    "recv_sha256": null,
+    "mode": "credit",
+    "window": 262144,
+    "queue": 256,
+    "behavior": "upload",
+    "response": "DONE 262144 59558b3162f3011b77f0866c036c7b4394e987cd3e67e3857d9a505d262d5964",
+    "elapsed_s": 0.0048
+  },
+  "server_metrics": {
+    "pid": 125993,
+    "uptime_s": 0.506,
+    "samples": 1,
+    "peak_recv_q_plus_hold": 0,
+    "peak_hold": 0,
+    "peak_sent_bytes": 77,
+    "peak_released_bytes": 0,
+    "peak_send_credit": 262144,
+    "peak_rss_kb": 23392,
+    "peak_pss_kb": 12439
+  },
+  "client_metrics": {
+    "pid": 125994,
+    "uptime_s": 0.006,
+    "samples": 1,
+    "peak_recv_q_plus_hold": 0,
+    "peak_hold": 0,
+    "peak_sent_bytes": 262144,
+    "peak_released_bytes": 262144,
+    "peak_send_credit": 262144,
+    "peak_rss_kb": 23680,
+    "peak_pss_kb": 12732
+  },
+  "server_log_tail": "{\"listening\": true, \"port\": 48699, \"pid\": 125993}\n[srv] FIN inbound\n[srv] FIN outbound\n[srv] abort reason=transport_eof msg='IncompleteReadError'\n",
+  "client_log_tail": "[cli] FIN outbound\n[cli] credit cum=16384 outstanding=245760 credit=16384\n[cli] credit cum=32768 outstanding=229376 credit=32768\n[cli] credit cum=49152 outstanding=212992 credit=49152\n[cli] credit cum=65536 outstanding=196608 credit=65536\n[cli] credit cum=81920 outstanding=180224 credit=81920\n[cli] credit cum=98304 outstanding=163840 credit=98304\n[cli] credit cum=114688 outstanding=147456 credit=114688\n[cli] credit cum=131072 outstanding=131072 credit=131072\n[cli] credit cum=147456 outstanding=114688 credit=147456\n[cli] credit cum=163840 outstanding=98304 credit=163840\n[cli] credit cum=180224 outstanding=81920 credit=180224\n[cli] credit cum=196608 outstanding=65536 credit=196608\n[cli] credit cum=212992 outstanding=49152 credit=212992\n[cli] credit cum=229376 outstanding=32768 credit=229376\n[cli] credit cum=245760 outstanding=16384 credit=245760\n[cli] credit cum=262144 outstanding=0 credit=262144\n[cli] FIN inbound\n[cli] abort reason=client_exit msg=''\n"
+}
