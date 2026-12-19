@@ -29,7 +29,7 @@ async fn engine_connect(
 }
 
 /// Bounded Engine.IO queue capacity for CLI fronts/servers (1..=4096).
-/// Default is the adapter default (4096). This is the WSTP analogue of the
+/// Default is the adapter default (256); 512/4096 are comparison configs. This is the WSTP analogue of the
 /// SSTP inject-queue override and is never unbounded.
 fn queue_capacity_arg(args: &[String]) -> usize {
     match arg(args, "--queue-capacity") {

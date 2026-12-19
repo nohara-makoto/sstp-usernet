@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import threading
+import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import uuid
 
@@ -36,6 +37,52 @@ class H(BaseHTTPRequestHandler):
         return (pattern * (n // 256 + 1))[:n]
 
     def _handle(self):
+        if self.path.startswith("/echo-fin"):
+            # EOF-dependent upstream: respond only after the request side
+            # FIN is observed. Used by the P2 test to determine whether the
+            # existing wire can propagate TCP FIN correctly.
+            cl = int(self.headers.get("Content-Length", "0"))
+            rid = uuid.uuid4().hex
+            log(rid, "REACH", method=self.command, path=self.path)
+            buf = bytearray()
+            remaining = cl
+            while remaining > 0:
+                chunk = self.rfile.read(min(65536, remaining))
+                if not chunk:
+                    log(rid, "RECV_SHORT", received=len(buf), expected=cl)
+                    self.send_response(400)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                buf.extend(chunk)
+                remaining -= len(chunk)
+            log(rid, "RECV_FULL", bytes=len(buf))
+            self.connection.settimeout(5.0)
+            try:
+                b = self.rfile.read(1)
+                if b == b"":
+                    log(rid, "FIN_SEEN")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(buf)))
+                    self.send_header("X-Echo-Request-Id", rid)
+                    self.end_headers()
+                    self.wfile.write(bytes(buf))
+                    self.wfile.flush()
+                    log(rid, "RESP_DONE", bytes=len(buf))
+                else:
+                    log(rid, "FIN_UNEXPECTED")
+                    self.send_response(400)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+            except socket.timeout:
+                log(rid, "NO_FIN_TIMEOUT")
+                self.send_response(408)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            finally:
+                self.connection.settimeout(None)
+            return
         if self.path.startswith("/echo-big"):
             from urllib.parse import parse_qs, urlparse
 

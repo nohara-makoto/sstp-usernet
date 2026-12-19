@@ -31,13 +31,13 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 
-// Bounded Engine.IO message-channel capacity. The default must be large
-// enough to absorb a transfer burst without the server's inbound callback
-// hitting capacity and closing the session (which truncated uploads around
-// queue_size * frame_size). 4096 * 4 KiB ~ 16 MiB is bounded and covers the
-// 10-32 MiB regression matrix; the external capacity limits (clients,
-// flows, ICMP/UDP) are unchanged.
-pub const DEFAULT_QUEUE_CAPACITY: usize = 4096;
+// Bounded Engine.IO message-channel capacity. Candidate default: 256.
+// 512 is a high-load comparison and 4096 is experimental only; neither is
+// claimed to fix the root cause (see P1: the inbound callback cannot apply
+// async backpressure in the pinned upstream API, so a larger queue only
+// postpones the full-channel close to a larger transfer). External capacity
+// limits (clients, flows, ICMP/UDP) are unchanged.
+pub const DEFAULT_QUEUE_CAPACITY: usize = 256;
 pub const DEFAULT_MAX_MESSAGE: usize = 64 * 1024;
 
 type PermitFuture = std::pin::Pin<

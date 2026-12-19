@@ -158,13 +158,16 @@ impl EngineIoHandler for WstpHandler {
                             match tokio::time::timeout(remaining, out_rx.recv()).await {
                                 Ok(Some(m)) => m,
                                 Ok(None) => {
-                                    // Queue drained: give the transport a
-                                    // bounded window to flush and the peer to
-                                    // close after receiving the frames before
-                                    // we close. Closing immediately here used
-                                    // to drop the tail on an abrupt close.
-                                    let wait =
-                                        tokio::time::sleep(std::time::Duration::from_secs(10));
+                                    // Queue drained. This bounded cleanup
+                                    // deadline is NOT proof of delivery:
+                                    // delivery is proven end-to-end by
+                                    // final-data/hash tests and by the peer
+                                    // closing after receiving the drained
+                                    // frames. The deadline only bounds
+                                    // cleanup when the peer never closes.
+                                    let cleanup_deadline = tokio::time::Instant::now()
+                                        + std::time::Duration::from_secs(10);
+                                    let wait = tokio::time::sleep_until(cleanup_deadline);
                                     tokio::pin!(wait);
                                     tokio::select! {
                                         _ = sock.closed() => return,

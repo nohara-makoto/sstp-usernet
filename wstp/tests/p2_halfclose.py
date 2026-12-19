@@ -81,7 +81,8 @@ def parse_content_length(head):
 
 
 def run_client(front_port, echo_port, size, eof, mode, timeout, payload_path,
-               send_chunk=0, chunk_delay_ms=0):
+               send_chunk=0, chunk_delay_ms=0, path="/echo/", slow_read_ms=0,
+               cancel_after=0):
     with open(payload_path, "rb") as f:
         body = f.read()
     expected = hashlib.sha256(body).hexdigest()
@@ -109,7 +110,7 @@ def run_client(front_port, echo_port, size, eof, mode, timeout, payload_path,
                 raise RuntimeError(f"http connect failed: {head[:80]!r}")
 
         hdr = (
-            f"POST /echo/ HTTP/1.1\r\n"
+            f"POST {path} HTTP/1.1\r\n"
             f"Host: echo\r\n"
             f"Content-Length: {size}\r\n"
             f"Connection: close\r\n\r\n"
@@ -123,6 +124,12 @@ def run_client(front_port, echo_port, size, eof, mode, timeout, payload_path,
                     time.sleep(chunk_delay_ms / 1000.0)
         else:
             s.sendall(hdr + body)
+        if cancel_after and size >= cancel_after:
+            # Client-side mid-transfer cancellation/abrupt close: close after
+            # a partial upload. The next cell in the same run checks recovery.
+            s.close()
+            return {"ok": False, "cancelled": True, "cancelled_after": cancel_after,
+                    "front": mode, "size": size, "eof_sent": eof, "mode": "upload"}
         if eof:
             s.shutdown(socket.SHUT_WR)
 
@@ -140,6 +147,8 @@ def run_client(front_port, echo_port, size, eof, mode, timeout, payload_path,
             chunk = s.recv(cl - len(resp_body))
             if not chunk:
                 raise EOFError(f"response eof {len(resp_body)}/{cl}")
+            if slow_read_ms:
+                time.sleep(slow_read_ms / 1000.0)
             resp_body += chunk
         ok = status == 200 and hashlib.sha256(resp_body).hexdigest() == expected
         return {
@@ -162,7 +171,7 @@ def big_body(n):
     return (pattern * (n // 256 + 1))[:n]
 
 
-def run_download_client(front_port, echo_port, size, eof, mode, timeout, close_header=True):
+def run_download_client(front_port, echo_port, size, eof, mode, timeout, close_header=True, slow_read_ms=0):
     s = socket.create_connection(("127.0.0.1", front_port), timeout=timeout)
     s.settimeout(timeout)
     t0 = time.time()
@@ -206,6 +215,8 @@ def run_download_client(front_port, echo_port, size, eof, mode, timeout, close_h
             chunk = s.recv(cl - len(resp_body))
             if not chunk:
                 raise EOFError(f"response eof {len(resp_body)}/{cl}")
+            if slow_read_ms:
+                time.sleep(slow_read_ms / 1000.0)
             resp_body += chunk
         expected = big_body(size)
         ok = status == 200 and hashlib.sha256(resp_body).hexdigest() == hashlib.sha256(expected).hexdigest()
@@ -238,7 +249,7 @@ def main():
     ap.add_argument("--eofs", default="yes,no")
     ap.add_argument("--fronts", default="socks5,http")
     ap.add_argument("--transports", default="ws")
-    ap.add_argument("--queue", default="4096")
+    ap.add_argument("--queue", default="256")
     ap.add_argument("--front-queue", default=None)
     ap.add_argument("--server-queue", default=None)
     ap.add_argument("--rep", type=int, default=1)
@@ -247,6 +258,9 @@ def main():
     ap.add_argument("--chunk-delay-ms", type=int, default=0)
     ap.add_argument("--download", action="store_true")
     ap.add_argument("--close-header", action="store_true")
+    ap.add_argument("--fin-upstream", action="store_true")
+    ap.add_argument("--slow-read-ms", type=int, default=0)
+    ap.add_argument("--cancel-after", type=int, default=0)
     ap.add_argument("--keep-stack", action="store_true")
     args = ap.parse_args()
 
@@ -318,6 +332,9 @@ def main():
         results = []
         sizes = [int(x) for x in args.sizes.split(",")]
         eofs = [x == "yes" for x in args.eofs.split(",")]
+        if args.fin_upstream:
+            # EOF-dependent upstream: the echo responds only after FIN.
+            eofs = [True]
         for size in sizes:
             payload = os.path.join(work, f"payload.{size}.bin")
             if not os.path.exists(payload):
@@ -329,11 +346,13 @@ def main():
                     try:
                         if args.download:
                             r = run_download_client(port, echo_port, size, eof, front, args.timeout,
-                                                        args.close_header)
+                                                        args.close_header, args.slow_read_ms)
                             r["mode"] = "download"
                         else:
                             r = run_client(port, echo_port, size, eof, front, args.timeout, payload,
-                                          args.send_chunk, args.chunk_delay_ms)
+                                          args.send_chunk, args.chunk_delay_ms,
+                                          "/echo-fin" if args.fin_upstream else "/echo/",
+                                          args.slow_read_ms, args.cancel_after)
                             r["mode"] = "upload"
                         r["front"] = front
                         r["size"] = size
