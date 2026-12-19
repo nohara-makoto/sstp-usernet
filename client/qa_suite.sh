@@ -299,6 +299,8 @@ echo "READY: client=$CLIENT_PID server=$SERVER_PID echo=$ECHO_PID socks=$SOCKS h
 run_cell() {
   local front=$1 size=$2 par=$3 i=$4 rep=$5
   local tag="${front}.${size}.${par}.${i}.${rep}"
+  _CELL_FRONT=$front; _CELL_SIZE=$size; _CELL_PAR=$par; _CELL_I=$i; _CELL_REP=$rep
+  _CELL_TAG=$tag; _CELL_EXPECTED=""
   local payload="$TMP/payload.$tag.bin"
   local out="$TMP/out.$tag.bin"
   local err="$TMP/curl.$tag.err"
@@ -307,6 +309,7 @@ run_cell() {
   head -c "$size" /dev/urandom > "$payload"
   local expected
   expected=$(sha256sum "$payload" | awk '{print $1}')
+  _CELL_EXPECTED=$expected
 
   local -a pargs
   if [[ "$front" == "socks5" ]]; then
@@ -324,7 +327,8 @@ run_cell() {
       all_proxy="http://127.0.0.1:1" HTTP_PROXY="http://127.0.0.1:1" \
       HTTPS_PROXY="http://127.0.0.1:1" ALL_PROXY="http://127.0.0.1:1" \
       NO_PROXY="10.100.0.0/24,10.100.0.1" no_proxy="10.100.0.0/24,10.100.0.1" \
-      curl "${pargs[@]}" --noproxy "" \
+      timeout --kill-after=5 "${CELL_TIMEOUT:-90}" \
+        curl "${pargs[@]}" --noproxy "" \
         --max-time "${CURL_MAX_TIME:-60}" \
         -X POST --data-binary @"$payload" \
         "http://10.100.0.1:$ECHO/echo/" \
@@ -357,6 +361,7 @@ run_cell() {
       else
         class=CONNECT_TIMEOUT
       fi
+    elif [[ $rc -eq 124 ]]; then class=CELL_TIMEOUT
     elif [[ $rc -eq 56 ]]; then class=CONNECTION_RESET
     elif [[ $rc -eq 52 ]]; then class=EMPTY_REPLY
     elif [[ $rc -eq 7 ]]; then class=CONNECTION_REFUSED
@@ -430,6 +435,27 @@ s.close()
 PY
 }
 
+# P3: always initialize harness counters; matrix/mixed skip the basic block
+# but the final summary still reads these (previously unbound under set -u).
+BASIC_FAILED=0
+_CELL_FRONT=""; _CELL_SIZE=""; _CELL_PAR=""; _CELL_I=""; _CELL_REP=""
+_CELL_TAG=""; _CELL_EXPECTED=""
+
+# P3: if a cell exits before writing its TSV (unexpected shell error/signal),
+# record an honest FAIL HARNESS_ERROR row instead of a missing result.
+_write_harness_fail_tsv() {
+  local f="$TMP/cell.${_CELL_FRONT:-?}.${_CELL_SIZE:-?}.${_CELL_PAR:-?}.${_CELL_I:-?}.${_CELL_REP:-?}.tsv"
+  [[ -f "$f" ]] && return 0
+  printf '%s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s\n' \
+    "${_CELL_FRONT:-?}" "${_CELL_SIZE:-?}" "${_CELL_PAR:-?}" "${_CELL_I:-?}" "${_CELL_REP:-?}" \
+    1 0 0 0 0 0 0 0 0 FAIL HARNESS_ERROR "${_CELL_EXPECTED:-}" "" > "$f" 2>/dev/null || true
+}
+
+_cell_guard() {
+  trap '_write_harness_fail_tsv' EXIT
+  run_cell "$@"
+}
+
 # --- Basic independent-process checks (both fronts, unique 64 KiB payload) ---
 if [[ "$MODE" == "basic" || "$MODE" == "all" ]]; then
 capacity_preflight basic
@@ -497,7 +523,7 @@ matrix_front() {
       for ((rep = 1; rep <= reps; rep++)); do
         pids=()
         for ((i = 0; i < par; i++)); do
-          run_cell "$front" "$size" "$par" "$i" "$rep" &
+          ( _cell_guard "$front" "$size" "$par" "$i" "$rep" ) &
           pids+=($!)
         done
         for pid in "${pids[@]}"; do wait "$pid" || true; done
@@ -628,9 +654,9 @@ mixed() {
   for ((r = 1; r <= reps; r++)); do
     local pids=()
     for ((i = 0; i < par; i++)); do
-      run_cell "$front_a" "$large_size" "$par" "$i" "$r" &
+      ( _cell_guard "$front_a" "$large_size" "$par" "$i" "$r" ) &
       pids+=($!)
-      run_cell "$front_b" "$small_size" "$par" "$i" "$r" &
+      ( _cell_guard "$front_b" "$small_size" "$par" "$i" "$r" ) &
       pids+=($!)
     done
     for pid in "${pids[@]}"; do wait "$pid" || true; done
@@ -731,7 +757,7 @@ if [[ "$MODE" == "all" || "$MODE" == "basic" ]]; then
 fi
 
 if [[ "${BASIC_FAILED:-0}" == "1" || "${MATRIX_FAILED:-0}" == "1" ]]; then
-  echo "QA_SUITE_FAIL mode=$MODE matrix_failures=$MATRIX_FAILED basic_failures=$BASIC_FAILED log=$TMP/client.log server=$TMP/server.log echo=$TMP/echo.log"
+  echo "QA_SUITE_FAIL mode=$MODE matrix_failures=$MATRIX_FAILED basic_failures=${BASIC_FAILED:-0} log=$TMP/client.log server=$TMP/server.log echo=$TMP/echo.log"
   exit 1
 fi
 
