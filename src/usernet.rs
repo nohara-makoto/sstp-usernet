@@ -511,7 +511,7 @@ impl Drop for Usernet {
 /// all values are bounded; this exists for isolated capacity comparison, not
 /// as an unbounded-buffer path.
 fn inject_queue_capacity() -> usize {
-    const DEFAULT: usize = 64;
+    const DEFAULT: usize = 256;
     const MAX: usize = 4096;
     match std::env::var("SSTP_USERNET_INJECT_QUEUE_CAP") {
         Ok(v) => v

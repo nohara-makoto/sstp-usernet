@@ -650,10 +650,13 @@ class Stack:
             self._wait(self.srv, self.procs[-1], srv_log)
             self.front_pids = {}
             for front, port in (("socks5", self.socks), ("http", self.http)):
+                # wstp-client subcommand is "http-connect" (the harness uses
+                # "http" as the logical front name for both transports).
+                sub = "http-connect" if front == "http" else front
                 log = self.tmp / f"front_{front}.log"
                 log.write_text("")
                 p = subprocess.Popen(
-                    [wstp_client, front, "--listen", f"127.0.0.1:{port}",
+                    [wstp_client, sub, "--listen", f"127.0.0.1:{port}",
                      "--url", f"http://127.0.0.1:{self.srv}", "--transport", "ws",
                      "--key", str(wtmp / "alice"),
                      "--peer-spki", str(wtmp / "server.spki.der"),
