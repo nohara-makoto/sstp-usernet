@@ -135,8 +135,9 @@ Final P8:
   product leak — emitted TOML contains hashes, not plaintext). The
   30-minute `idle_30min_tcp_still_works` was excluded from this focused
   gate and started separately at `2026-12-19T04:43:03Z`
-  (`/home/makoto/build/tmp/p8_idle_long.log`); its result is recorded
-  when complete.
+  (`/home/makoto/build/tmp/p8_idle_long.log`); it was then run separately
+  and **passed** (1/0, 1801.93 s), giving the combined
+  **387 passed, 0 failed, 7 ignored** across 39 test binaries below.
 - Musl release rebuild after fmt: rc=0; static-pie, **no PT_INTERP,
   no DT_NEEDED**, `ldd` statically linked.
 
