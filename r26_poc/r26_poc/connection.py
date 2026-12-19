@@ -40,6 +40,22 @@ class TCPLink:
         except Exception:
             pass
 
+    def abort_linger(self):
+        """Force an RST (SO_LINGER 0) to simulate abrupt client failure."""
+        try:
+            import socket as _socket
+            import struct as _struct
+            sock = self.writer.get_extra_info("socket")
+            if sock is not None:
+                sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_LINGER,
+                                _struct.pack("ii", 1, 0))
+        except Exception:
+            pass
+        try:
+            self.writer.close()
+        except Exception:
+            pass
+
 
 class Metrics:
     def __init__(self, path):
@@ -247,6 +263,18 @@ class Connection:
         if self.fin_in:
             self.both_fin.set()
             self.done.set()
+
+    async def reset(self, reason="client_reset"):
+        """Send a RESET frame, then abort locally (R29 P4 lifecycle test)."""
+        if self.closed.is_set():
+            return
+        try:
+            await self.link.send_message(
+                P.T_RESET, P.pack_reset(self.stream_id, 1, reason.encode("utf-8", "replace"))
+            )
+        except Exception:
+            pass
+        self._abort("local_reset", reason)
 
     # ---- receiver side ----
     def _handle_control(self, mtype, payload):

@@ -22,11 +22,14 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # outer r26_
 RUN_CASE = os.path.join(HERE, "run_case.py")
 
 
-def run_case(mode, behavior, size, window, queue, chunk, slow=0, timeout=120, tag="reg"):
+def run_case(mode, behavior, size, window, queue, chunk, slow=0, timeout=120, tag="reg",
+             extra=None):
     cmd = [sys.executable, "-u", RUN_CASE, "--mode", mode,
            "--window", str(window), "--queue", str(queue),
            "--behavior", behavior, "--size", str(size), "--chunk", str(chunk),
            "--slow-read-ms", str(slow), "--timeout", str(timeout), "--tag", tag]
+    if extra:
+        cmd += extra
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 40)
     try:
         return json.loads(p.stdout)
@@ -88,6 +91,33 @@ def main():
     ok &= check("non-compliant fail-closed credit_violation + bounded RSS",
                 "credit_violation" in srv and bounded,
                 f"rss_kb={sm.get('peak_rss_kb')} queue={sm.get('peak_recv_q_plus_hold')}")
+
+    # R29 P4: independent full-duplex, RESET/abrupt recovery, and persistent
+    # multi-cycle cancellation/recovery (server abort evidence in full log).
+    d = run_case("credit", "fullduplex", 1024 * 1024, 16384, 16, 1024, tag="r29_reg_full")
+    r = d.get("result") or {}
+    ok &= check("fullduplex 1MiB w16K q16 (independent directions)",
+                r.get("ok") and r.get("sent") == r.get("received") == 1024 * 1024,
+                f"sent={r.get('sent')} recv={r.get('received')}")
+
+    for behavior, key, tag in (("reset_recover", "abort reason=reset", "r29_reg_reset"),
+                              ("abrupt_recover", "abort reason=transport_eof", "r29_reg_abrupt")):
+        d = run_case("credit", behavior, 1024 * 1024, 16384, 16, 1024, tag=tag)
+        r = d.get("result") or {}
+        full = d.get("server_log_full", d.get("server_log_tail", ""))
+        ok &= check(f"{behavior} 1MiB (first abort + second full echo)",
+                    r.get("ok") and r.get("sent") == r.get("received") == 1024 * 1024
+                    and key in full,
+                    f"sent={r.get('sent')} recv={r.get('received')} abort={key in full}")
+
+    d = run_case("credit", "multi_recover", 1024 * 1024, 16384, 16, 1024, tag="r29_reg_multi",
+                 extra=["--cycles", "3", "--recover-mode", "reset"])
+    r = d.get("result") or {}
+    full = d.get("server_log_full", d.get("server_log_tail", ""))
+    n_abort = sum(1 for ln in full.splitlines() if "abort reason=reset" in ln)
+    ok &= check("multi_recover 3 cycles (persistent cancellation/recovery)",
+                r.get("ok") and r.get("sent") == r.get("received") == 1024 * 1024 and n_abort >= 3,
+                f"sent={r.get('sent')} recv={r.get('received')} aborts={n_abort}")
 
     print(f"\nREGRESSION SUMMARY: {'PASS' if ok else 'FAIL'}")
     return 0 if ok else 1

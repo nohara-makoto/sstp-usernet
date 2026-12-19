@@ -44,6 +44,25 @@ def cases_for(batch):
             for size in (1024 * 1024, 32 * 1024 * 1024):
                 for behavior in ("echo", "upload"):
                     c.append(("credit_bounded", behavior, size, window, 16, 1024, 0, 180))
+    elif batch == "p4":
+        # Independent full-duplex (separate sender/receiver, NDONE tail) and
+        # RESET/abrupt-recovery with a second connection on the same server.
+        for size in (1024 * 1024, 32 * 1024 * 1024):
+            for slow in ((0, 5) if size == 1024 * 1024 else (0,)):
+                c.append(("credit", "fullduplex", size, 16384, 16, 1024, slow, 180))
+        for size, window, queue in ((1024 * 1024, 262144, 32),
+                                    (32 * 1024 * 1024, 262144, 32)):
+            c.append(("credit", "fullduplex", size, window, queue, 1024, 0, 180))
+        c.append(("credit", "reset_recover", 1024 * 1024, 16384, 16, 1024, 0, 90))
+        c.append(("credit", "reset_recover", 32 * 1024 * 1024, 16384, 16, 1024, 0, 180))
+        c.append(("credit", "abrupt_recover", 1024 * 1024, 16384, 16, 1024, 0, 90))
+        c.append(("credit", "abrupt_recover", 32 * 1024 * 1024, 16384, 16, 1024, 0, 180))
+        # Persistent cancellation: 3 alternating-ish cycles of partial +
+        # RESET/RST + recovery echo, then a final full-size echo.
+        c.append(("credit", "multi_recover", 1024 * 1024, 16384, 16, 1024, 0, 120,
+                  "reset", 3))
+        c.append(("credit", "multi_recover", 1024 * 1024, 16384, 16, 1024, 0, 120,
+                  "abrupt", 3))
     elif batch == "lifecycle":
         # R28 P4 lifecycle/full-duplex cases (single stream per connection).
         c += [
@@ -70,12 +89,17 @@ def main():
         cases = [c for c in cases if c[0] + "-" + str(c[2]) + "-" + str(c[3]) == args.only_tag]
     rows = []
     failed = 0
-    for i, (mode, behavior, size, window, queue, chunk, slow, cto) in enumerate(cases, 1):
+    for i, case in enumerate(cases, 1):
+        mode, behavior, size, window, queue, chunk, slow, cto = case[:8]
+        recover_mode = case[8] if len(case) > 8 else None
+        cycles = case[9] if len(case) > 9 else 1
         tag = f"{args.batch}_{mode}_{behavior}_{size}_w{window}_q{queue}_s{slow}_{i:02d}"
         cmd = [sys.executable, "-u", os.path.join(HERE, "run_case.py"),
                "--mode", mode, "--window", str(window), "--queue", str(queue),
                "--behavior", behavior, "--size", str(size), "--chunk", str(chunk),
                "--slow-read-ms", str(slow), "--timeout", str(cto), "--tag", tag]
+        if recover_mode:
+            cmd += ["--cycles", str(cycles), "--recover-mode", recover_mode]
         t0 = time.time()
         try:
             p = subprocess.run(cmd, capture_output=True, text=True, timeout=cto + 40)
@@ -99,6 +123,22 @@ def main():
             # Download reports sent=0 (the client sends only a GO frame);
             # the payload arrives in the receive direction.
             passed = bool(r.get("ok")) and r.get("received") == size
+        elif behavior in ("reset_recover", "abrupt_recover", "multi_recover"):
+            # Second/final connection must be a full, hash-correct echo; the
+            # server must have aborted the first connection(s) (reset / RST).
+            # Check the full log and, for multi_recover, the abort count.
+            if behavior == "reset_recover":
+                key = "reset"
+            elif behavior == "abrupt_recover":
+                key = "transport_eof"
+            else:  # multi_recover
+                key = "reset" if recover_mode == "reset" else "transport_eof"
+            full_log = d.get("server_log_full", d.get("server_log_tail", ""))
+            abort_lines = [ln for ln in full_log.splitlines() if key in ln]
+            need = cycles if behavior == "multi_recover" else 1
+            abort_line = abort_lines[0] if abort_lines else ""
+            passed = (bool(r.get("ok")) and r.get("sent") == size
+                      and r.get("received") == size and len(abort_lines) >= need)
         else:
             passed = (bool(r.get("ok")) and r.get("sent") == size
                       and r.get("received") == size)
@@ -116,6 +156,10 @@ def main():
             "server_peak_recv_q_plus_hold": sm.get("peak_recv_q_plus_hold"),
             "server_log_tail": d.get("server_log_tail", ""),
             "client_log_tail": d.get("client_log_tail", ""),
+            "first_abort_line": (next((ln for ln in d.get("server_log_full", d.get("server_log_tail", "")).splitlines()
+                                      if ("reset" in ln or "transport_eof" in ln)), "")),
+            "abort_line_count": len([ln for ln in d.get("server_log_full", d.get("server_log_tail", "")).splitlines()
+                                     if ("reset" in ln or "transport_eof" in ln)]),
         }
         rows.append(row)
         with open(os.path.join(EVIDENCE, tag + ".json"), "w") as f:

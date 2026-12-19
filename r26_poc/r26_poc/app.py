@@ -180,6 +180,45 @@ async def run_download_server(conn, args):
     return args.size
 
 
+async def run_fullduplex_server(conn, args):
+    """Independent sender/receiver: M flows one way while N flows the other.
+
+    The bulk M is sent immediately and independently; only a small NDONE tail
+    waits for the client's upload FIN, so both directions exercise independent
+    credits and simultaneous exhaustion/recovery without echo coupling.
+    """
+    n_total = 0
+    n_hash = hashlib.sha256()
+    n_done = asyncio.Event()
+
+    async def reader():
+        nonlocal n_total
+        while True:
+            data = await conn.read()
+            if data is None:
+                break
+            n_total += len(data)
+            n_hash.update(data)
+            if args.slow_read_ms:
+                await asyncio.sleep(args.slow_read_ms / 1000.0)
+        n_done.set()
+
+    async def sender():
+        off = 0
+        while off < args.size:
+            n = min(args.chunk, args.size - off)
+            await conn.send(deterministic_chunk(args.seed, off, n))
+            off += n
+        await n_done.wait()
+        await conn.send(f"NDONE {n_total} {n_hash.hexdigest()}\n".encode())
+        await conn.eof()
+
+    rt = asyncio.create_task(reader())
+    st = asyncio.create_task(sender())
+    await rt
+    await st
+
+
 async def serve(args):
     nonce = os.urandom(8)
     nonce_int = int.from_bytes(nonce, "big")
@@ -196,18 +235,24 @@ async def serve(args):
                                 mode=args.mode, metrics=metrics,
                                 on_log=lambda m: print(f"[srv] {m}", file=sys.stderr, flush=True))
             await conn.start()
-            if args.behavior == "echo":
+            # Recovery tests run an echo server for both the reset/abrupt
+            # first connection and the full second connection.
+            behavior = "echo" if args.behavior in (
+                "reset_recover", "abrupt_recover", "multi_recover") else args.behavior
+            if behavior == "echo":
                 await run_echo_server(conn, args)
-            elif args.behavior == "eof_upstream":
+            elif behavior == "eof_upstream":
                 await run_eof_upstream_server(conn, args)
-            elif args.behavior == "discard":
+            elif behavior == "discard":
                 await run_discard_server(conn, args)
-            elif args.behavior == "upload":
+            elif behavior == "upload":
                 await run_upload_server(conn, args)
-            elif args.behavior == "download":
+            elif behavior == "download":
                 await run_download_server(conn, args)
+            elif behavior == "fullduplex":
+                await run_fullduplex_server(conn, args)
             else:
-                raise RuntimeError(f"unknown behavior {args.behavior}")
+                raise RuntimeError(f"unknown behavior {behavior}")
             await conn.wait_closed()
             # Allow the peer to read final frames before teardown; wait for the
             # peer's TCP close (or a bounded grace) rather than a fixed sleep.
@@ -236,7 +281,185 @@ async def serve(args):
         await server.serve_forever()
 
 
+async def _open_echo_conn(args, nonce_int, tag):
+    reader, writer = await asyncio.open_connection(args.bind, args.port)
+    link = C.TCPLink(reader, writer, args.max_frame)
+    settings = await handshake(link, "client", args, nonce_int)
+    conn = C.Connection(link, is_client=True, settings=settings, mode=args.mode,
+                        metrics=C.Metrics(f"/tmp/r28_{tag}.json"),
+                        on_log=lambda m: print(f"[cli] {m}", file=sys.stderr, flush=True))
+    await conn.start()
+    return link, conn, writer
+
+
+async def _echo_transfer(conn, size, chunk, seed):
+    sent = 0
+    sha = hashlib.sha256()
+    recv = 0
+    rsha = hashlib.sha256()
+
+    async def sender():
+        nonlocal sent
+        while sent < size:
+            n = min(chunk, size - sent)
+            data = deterministic_chunk(seed, sent, n)
+            sha.update(data)
+            await conn.send(data)
+            sent += n
+        await conn.eof()
+
+    async def receiver():
+        nonlocal recv
+        while True:
+            data = await conn.read()
+            if data is None:
+                break
+            recv += len(data)
+            rsha.update(data)
+
+    st = asyncio.create_task(sender())
+    rt = asyncio.create_task(receiver())
+    await st
+    await rt
+    return sent, recv, sha.hexdigest(), rsha.hexdigest()
+
+
 async def run_client(args):
+    if args.behavior == "multi_recover":
+        # R29 P4 persistent cancellation: N cycles of (partial upload +
+        # RESET/RST + small full echo), then a final full-size echo. The server
+        # must abort every first connection and keep serving/cleaning up.
+        cycles = max(1, args.cycles)
+        use_reset = args.recover_mode == "reset"
+        t0 = time.time()
+        result = {"ok": False, "error": None, "sent": 0, "received": 0,
+                  "mode": args.mode, "window": args.window, "queue": args.queue,
+                  "behavior": args.behavior, "cycles": cycles,
+                  "recover_mode": args.recover_mode}
+        try:
+            last = None
+            for cycle in range(cycles):
+                is_last = (cycle == cycles - 1)
+                verify_size = args.size if is_last else min(args.size, 256 * 1024)
+                first_bytes = max(1024, min(args.size if is_last else min(args.size, 65536),
+                                           args.size))
+                nonce = int.from_bytes(os.urandom(8), "big")
+                link, conn, writer = await _open_echo_conn(args, nonce, f"multi_{cycle}")
+                async def discard_first():
+                    while True:
+                        data = await conn.read()
+                        if data is None:
+                            return
+                discard_task = asyncio.create_task(discard_first())
+                sent = 0
+                while sent < first_bytes:
+                    n = min(args.chunk, first_bytes - sent)
+                    await conn.send(deterministic_chunk(args.seed, sent, n))
+                    sent += n
+                if use_reset:
+                    await conn.reset("r29_multi_reset")
+                else:
+                    link.abort_linger()
+                try:
+                    await asyncio.wait_for(discard_task, timeout=3)
+                except Exception:
+                    discard_task.cancel()
+                conn._abort("client_done", "")
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+                nonce2 = int.from_bytes(os.urandom(8), "big")
+                link2, conn2, writer2 = await _open_echo_conn(args, nonce2, f"multi2_{cycle}")
+                sent2, recv2, sha2, rsha2 = await _echo_transfer(conn2, verify_size, args.chunk, args.seed)
+                conn2._abort("client_done", "")
+                try:
+                    writer2.close()
+                    await writer2.wait_closed()
+                except Exception:
+                    pass
+                ok_cycle = (sent2 == verify_size and recv2 == verify_size and sha2 == rsha2)
+                last = (sent2, recv2, sha2, rsha2, ok_cycle, sent)
+                if not ok_cycle:
+                    result["error"] = f"cycle {cycle} second transfer failed"
+                    break
+            if last is not None and last[4]:
+                sent2, recv2, sha2, rsha2, _, _ = last
+                result.update(sent=sent2, received=recv2, sent_sha256=sha2,
+                             recv_sha256=rsha2, ok=True)
+        except Exception as e:
+            result["error"] = f"{type(e).__name__}: {e}"
+        result["elapsed_s"] = round(time.time() - t0, 4)
+        print(json.dumps(result), flush=True)
+        return 0 if result["ok"] else 1
+
+    if args.behavior in ("reset_recover", "abrupt_recover"):
+        # R29 P4: first connection partial + RESET (or abrupt RST), then a
+        # second full echo on the same server, verifying cleanup/recovery and
+        # that the first connection was aborted server-side.
+        t0 = time.time()
+        result = {"ok": False, "error": None, "sent": 0, "received": 0,
+                  "mode": args.mode, "window": args.window, "queue": args.queue,
+                  "behavior": args.behavior}
+        try:
+            first_bytes = args.first_bytes if args.first_bytes > 0 else min(args.size, 65536)
+            first_bytes = max(1024, min(first_bytes, args.size))
+            nonce1 = int.from_bytes(os.urandom(8), "big")
+            link, conn, writer = await _open_echo_conn(args, nonce1, f"{args.behavior}_first")
+            # Drain the reverse direction so the first connection's partial
+            # upload is not starved by echo data (the server echoes for both
+            # recovery connections). The first connection is then RESET or
+            # abruptly RST'd.
+            async def discard_first():
+                while True:
+                    data = await conn.read()
+                    if data is None:
+                        return
+            discard_task = asyncio.create_task(discard_first())
+            sent = 0
+            while sent < first_bytes:
+                n = min(args.chunk, first_bytes - sent)
+                await conn.send(deterministic_chunk(args.seed, sent, n))
+                sent += n
+            if args.behavior == "reset_recover":
+                await conn.reset("r29_reset_test")
+            else:
+                link.abort_linger()
+            try:
+                await asyncio.wait_for(discard_task, timeout=3)
+            except Exception:
+                discard_task.cancel()
+            try:
+                await asyncio.wait_for(conn.wait_closed(), timeout=5)
+            except Exception:
+                pass
+            conn._abort("client_done", "")
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+            result["first_bytes"] = sent
+            # Second connection: full echo on the same server (recovery/reuse).
+            nonce2 = int.from_bytes(os.urandom(8), "big")
+            link2, conn2, writer2 = await _open_echo_conn(args, nonce2, f"{args.behavior}_second")
+            sent2, recv2, sha2, rsha2 = await _echo_transfer(conn2, args.size, args.chunk, args.seed)
+            conn2._abort("client_done", "")
+            try:
+                writer2.close()
+                await writer2.wait_closed()
+            except Exception:
+                pass
+            result.update(sent=sent2, received=recv2,
+                         sent_sha256=sha2, recv_sha256=rsha2,
+                         ok=(sent2 == args.size and recv2 == args.size and sha2 == rsha2))
+        except Exception as e:
+            result["error"] = f"{type(e).__name__}: {e}"
+        result["elapsed_s"] = round(time.time() - t0, 4)
+        print(json.dumps(result), flush=True)
+        return 0 if result["ok"] else 1
+
     nonce_int = int.from_bytes(os.urandom(8), "big")
     metrics = C.Metrics(args.metrics)
     reader, writer = await asyncio.open_connection(args.bind, args.port)
@@ -386,6 +609,64 @@ async def run_client(args):
             result.update(sent=0, received=got, recv_sha256=h.hexdigest(),
                          expected_sha256=expected.hexdigest(),
                          ok=(got == args.size and h.hexdigest() == expected.hexdigest()))
+        elif args.behavior == "fullduplex":
+            # Independent sender (upload N) and receiver (download M + NDONE
+            # tail); the bulk directions are not coupled by an echo queue.
+            n_sha = hashlib.sha256()
+            sent = 0
+            m_buf = bytearray()
+            m_hash = hashlib.sha256()
+            tail = bytearray()
+
+            async def sender():
+                nonlocal sent
+                while sent < args.size:
+                    n = min(args.chunk, args.size - sent)
+                    data = deterministic_chunk(args.seed, sent, n)
+                    n_sha.update(data)
+                    await conn.send(data)
+                    sent += n
+                await conn.eof()
+
+            async def receiver():
+                nonlocal m_buf, tail
+                while len(m_buf) < args.size:
+                    data = await conn.read()
+                    if data is None:
+                        break
+                    take = min(len(data), args.size - len(m_buf))
+                    m_buf += data[:take]
+                    m_hash.update(data[:take])
+                    if len(data) > take:
+                        tail.extend(data[take:])
+                while True:
+                    data = await conn.read()
+                    if data is None:
+                        break
+                    tail.extend(data)
+
+            st = asyncio.create_task(sender())
+            rt = asyncio.create_task(receiver())
+            await st
+            await rt
+            expected_m = hashlib.sha256()
+            off = 0
+            while off < args.size:
+                n = min(args.chunk, args.size - off)
+                expected_m.update(deterministic_chunk(args.seed, off, n))
+                off += n
+            parts = tail.decode("utf-8", "replace").strip().split()
+            nd_ok = (len(parts) == 3 and parts[0] == "NDONE"
+                     and int(parts[1]) == args.size
+                     and parts[2] == n_sha.hexdigest())
+            result.update(sent=sent, received=len(m_buf),
+                         sent_sha256=n_sha.hexdigest(),
+                         recv_sha256=m_hash.hexdigest(),
+                         expected_sha256=expected_m.hexdigest(),
+                         response=tail.decode("utf-8", "replace")[:200],
+                         ok=(sent == args.size and len(m_buf) == args.size
+                             and m_hash.hexdigest() == expected_m.hexdigest()
+                             and nd_ok))
         else:
             raise RuntimeError(f"unknown client behavior {args.behavior}")
     except Exception as e:
@@ -423,7 +704,12 @@ def build_parser():
     ap.add_argument("--queue", type=int, default=256)
     ap.add_argument("--max-frame", type=int, default=262144)
     ap.add_argument("--behavior", default="echo",
-                    choices=["echo", "eof_upstream", "discard", "upload", "download"])
+                    choices=["echo", "eof_upstream", "discard", "upload", "download",
+                             "fullduplex", "reset_recover", "abrupt_recover",
+                             "multi_recover"])
+    ap.add_argument("--first-bytes", type=int, default=0)
+    ap.add_argument("--cycles", type=int, default=1)
+    ap.add_argument("--recover-mode", choices=["reset", "abrupt"], default="reset")
     ap.add_argument("--size", type=int, default=0)
     ap.add_argument("--chunk", type=int, default=65536)
     ap.add_argument("--seed", type=int, default=1)

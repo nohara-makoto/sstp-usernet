@@ -33,6 +33,8 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--timeout", type=float, default=60.0)
     ap.add_argument("--tag", default="case")
+    ap.add_argument("--cycles", type=int, default=0)
+    ap.add_argument("--recover-mode", default="")
     args = ap.parse_args()
 
     port = free_port()
@@ -62,6 +64,10 @@ def main():
            "--slow-read-ms", str(args.slow_read_ms), "--metrics", cli_metrics]
     if args.eof_after:
         cmd.append("--eof-after")
+    if args.cycles > 0:
+        cmd += ["--cycles", str(args.cycles)]
+    if args.recover_mode:
+        cmd += ["--recover-mode", args.recover_mode]
     t0 = time.time()
     try:
         p = subprocess.run(cmd, cwd=CWD, capture_output=True, text=True, timeout=args.timeout)
@@ -99,6 +105,7 @@ def main():
         "slow_read_ms": args.slow_read_ms, "client_rc": rc, "elapsed_s": round(elapsed, 3),
         "result": result, "server_metrics": srv_metrics, "client_metrics": cli_metrics,
         "server_log_tail": open(f"/tmp/r26_{tag}_srv.log").read()[-2000:],
+        "server_log_full": open(f"/tmp/r26_{tag}_srv.log").read(),
         "client_log_tail": (err or "")[-2000:],
     }
     print(json.dumps(summary, indent=2))
