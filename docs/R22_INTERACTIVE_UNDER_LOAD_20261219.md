@@ -1,9 +1,12 @@
 # R22 — interactive-under-load latency (management-circuit simulation), 2026-12-19
 
-Status: **partial — SSTP q64 complete; SSTP q256/q512 and WSTP q64/q256/q512
-running** (matrix log: `/home/makoto/build/tmp/r22_full/run.log`). This page
-records the method and the completed q64 measurements; the remaining cells
-are appended when the matrix finishes. Binaries: **R20 manifest**
+Status: **SSTP q64/q256/q512 complete; WSTP q64/q256/q512 rerunning** after
+fixing absolute WSTP key paths (the first WSTP attempt failed in
+`admin-add-user` because bare key prefixes were used outside the key
+directory; the rerun uses absolute `--key`/`--peer-spki` paths). SSTP logs:
+`/home/makoto/build/tmp/r22_full/run.log`; WSTP log:
+`/home/makoto/build/tmp/r22_full_wstp/run.log`. WSTP cells are appended
+when the rerun finishes. Binaries: **R20 manifest**
 (`docs/R20_P6_BINARY_MANIFEST_20261219.md`, r20 target, SHA256 recorded);
 no r19/stale binaries are used. Harness: `tests/interactive_delay.py`,
 `tests/echo_line_server.py`, `tests/r22_run.sh`.
@@ -72,6 +75,40 @@ Loaded resources (max during the condition, smaps_rollup): client/front
 PSS ~11.8–11.9 MB / RSS ~14.0 MB, FDs 29; server PSS ~39.0 MB / RSS
 ~41.1 MB, FDs 28 (samples 19–20). Full rate is 0 for the two cross-front
 cases except 2/17,995 and 8/17,746 for the same-front socks5 case.
+
+## SSTP q256 / q512 — completed
+
+Same harness/binaries (r20, explicit queue override). All 12 conditions
+(q256 + q512) `integrity_ok=true`, 0 timeouts, 0 duplicates/reorder/content
+mismatches, 0 reconnects.
+
+Idle (120 samples per front):
+
+| queue | front | p50 | p95 | max | Full |
+| --- | --- | --- | --- | --- | --- |
+| 256 | socks5 | 1.99 ms | 45.71 ms | 49.44 ms | 0.0 |
+| 256 | http | 1.98 ms | 46.90 ms | 47.81 ms | 0.0 |
+| 512 | socks5 | 1.98 ms | 46.59 ms | 48.08 ms | 0.0 |
+| 512 | http | 1.95 ms | 47.47 ms | 49.92 ms | 0.0 |
+
+Loaded overlap (41–43 samples each, ~9.2–9.6 s, 16×10 MiB at ~16–18 MiB/s):
+
+| queue | int | load | n | p50 | p95 | p99 | max | Full |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 256 | socks5 | http | 41 | 55.67 | 93.52 | 121.56 | 121.56 | 0.0 |
+| 256 | http | socks5 | 43 | 52.52 | 88.13 | 108.35 | 108.35 | 0.0 |
+| 256 | socks5 | socks5 | 42 | 45.63 | 100.76 | 121.47 | 121.47 | 0.0 |
+| 256 | http | http | 42 | 44.91 | 79.37 | 98.90 | 98.90 | 0.0 |
+| 512 | socks5 | http | 42 | 42.80 | 77.26 | 95.69 | 95.69 | 0.0 |
+| 512 | http | socks5 | 41 | 56.02 | 86.07 | 140.36 | 140.36 | 0.0 |
+| 512 | socks5 | socks5 | 43 | 47.41 | 96.55 | 102.20 | 102.20 | 0.0 |
+| 512 | http | http | 42 | 55.91 | 98.37 | 136.38 | 136.38 | 0.0 |
+
+q256/q512 remove the q64 same-front socks5 1031 ms outlier and Full 8/17,746;
+all q256/q512 cells are Full 0.0 with max ≤140.4 ms. The loaded p50 remains
+~43–56 ms at every queue (bulk-flow bufferbloat), so the queue-depth change
+fixes the same-front tail/Full at q64 but does not remove the typical load
+latency increase.
 
 ## Observations (q64)
 

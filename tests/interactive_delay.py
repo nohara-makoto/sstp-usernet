@@ -631,7 +631,7 @@ class Stack:
                                check=True, capture_output=True)
             subprocess.run([
                 wstp_client, "admin-add-user", "--users", str(wtmp / "users.toml"),
-                "--user", "alice", "--key", "alice", "--grant", "socks5-e1",
+                "--user", "alice", "--key", str(wtmp / "alice"), "--grant", "socks5-e1",
                 "--allow-cidr", "127.0.0.0/8",
             ], check=True, capture_output=True)
             env = os.environ.copy()
@@ -641,7 +641,7 @@ class Stack:
             self.procs.append(subprocess.Popen(
                 [wstp_e0, "serve", "--listen", f"127.0.0.1:{self.srv}",
                  "--transport", "both", "--mode", "relay",
-                 "--users", str(wtmp / "users.toml"), "--key", "server",
+                 "--users", str(wtmp / "users.toml"), "--key", str(wtmp / "server"),
                  "--queue-capacity", str(self.queue)],
                 stdout=srv_log.open("ab"), stderr=subprocess.STDOUT, env=env,
             ))
@@ -655,7 +655,8 @@ class Stack:
                 p = subprocess.Popen(
                     [wstp_client, front, "--listen", f"127.0.0.1:{port}",
                      "--url", f"http://127.0.0.1:{self.srv}", "--transport", "ws",
-                     "--key", "alice", "--peer-spki", str(wtmp / "server.spki.der"),
+                     "--key", str(wtmp / "alice"),
+                     "--peer-spki", str(wtmp / "server.spki.der"),
                      "--queue-capacity", str(self.queue)],
                     stdout=log.open("ab"), stderr=subprocess.STDOUT, env=env,
                 )
