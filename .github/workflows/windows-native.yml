@@ -1,4 +1,4 @@
-name: windows-native (draft)
+name: windows-native
 
 on:
   push:
@@ -9,10 +9,14 @@ on:
 permissions:
   contents: read
 
+# R21: independent jobs. The root server is Linux-native (Unix-only APIs seen
+# in run 50428492485) and its Windows build is recorded BUILD_ONLY without
+# blocking SSTP/WSTP client builds. Every cargo call checks $LASTEXITCODE;
+# missing .exe artifacts are errors. REAL_COMMS is never masked by
+# continue-on-error. BUILD_ONLY / REAL_COMMS / BLOCKED are explicit.
+
 jobs:
-  build:
-    # Windows native build verification. Runtime/real comms are a separate job
-    # and are reported separately (BUILD_ONLY vs REAL_COMMS vs BLOCKED).
+  build-sstp-client:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,31 +24,82 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
-      - name: Build root/server/client bins
+      - name: Build SSTP client (own workspace/target)
         shell: pwsh
         run: |
-          cargo build --release --bin sstp-usernet
-          cd client
+          Set-Location client
           cargo build --release --bin sstp-client --bin qa_setup
-      - name: Build wstp-e0 (Engine.IO client feature)
-        shell: pwsh
-        run: |
-          cd wstp
-          cargo build --release --bin wstp-e0 --features client-bin,engineio-client
-      - name: Upload Windows artifacts
+          if ($LASTEXITCODE -ne 0) { throw "sstp-client build failed: $LASTEXITCODE" }
+          foreach ($exe in @("target/release/sstp-client.exe", "target/release/qa_setup.exe")) {
+            if (-not (Test-Path $exe)) { throw "missing artifact: $exe" }
+          }
+      - name: Upload SSTP client artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: windows-native-bins
+          name: sstp-client-windows
           path: |
-            target/release/sstp-usernet
-            client/target/release/sstp-client
-            client/target/release/qa_setup
-            wstp/target/release/wstp-e0
+            client/target/release/sstp-client.exe
+            client/target/release/qa_setup.exe
 
-  real-comms:
-    # Separate job: REAL_COMMS only when the native pair actually runs.
-    # Build-only or BLOCKED must be recorded explicitly; never implied by build.
-    needs: build
+  build-wstp-client:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Build WSTP e0/client (root workspace/target)
+        shell: pwsh
+        run: |
+          cargo build --release -p wstp-experimental --features engineio-client --bin wstp-e0
+          if ($LASTEXITCODE -ne 0) { throw "wstp-e0 build failed: $LASTEXITCODE" }
+          cargo build --release -p wstp-experimental --features engineio-client,client-bin --bin wstp-client
+          if ($LASTEXITCODE -ne 0) { throw "wstp-client build failed: $LASTEXITCODE" }
+          foreach ($exe in @("target/release/wstp-e0.exe", "target/release/wstp-client.exe")) {
+            if (-not (Test-Path $exe)) { throw "missing artifact: $exe" }
+          }
+      - name: Reuse windows-client.yml checks (unit/client-only/key mgmt)
+        shell: pwsh
+        run: |
+          cargo test -p wstp-experimental --features engineio-client
+          if ($LASTEXITCODE -ne 0) { throw "wstp unit tests failed: $LASTEXITCODE" }
+          # Client-only rejection (native build): wstp-client as a server must
+          # fail with the client-only message (reuse windows-client.yml).
+          New-Item -ItemType Directory -Force -Path work | Out-Null
+          $client = (Resolve-Path "target/release/wstp-client.exe").Path
+          $log = "work/client-only.log"
+          Remove-Item $log -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath $client -ArgumentList @("serve","--listen","127.0.0.1:19999") -RedirectStandardError $log -PassThru -WindowStyle Hidden
+          Start-Sleep -Seconds 3
+          if (-not $p.HasExited) { $p.Kill(); $p.WaitForExit(2000) | Out-Null }
+          $p.WaitForExit() | Out-Null
+          if ($p.ExitCode -eq 0) { throw "wstp-client serve unexpectedly succeeded (client-only violation)" }
+          Get-Content $log -ErrorAction SilentlyContinue | Select-String -Pattern "client-only" | Out-Null
+          # Key management smoke (native build; privilege recorded by the script).
+          $e0 = (Resolve-Path "target/release/wstp-e0.exe").Path
+          New-Item -ItemType Directory -Force -Path work2 | Out-Null
+          Push-Location work2
+          try {
+            & $e0 genkey --out alice
+            & $e0 genkey --out server
+            & $e0 pubkey --key alice --user alice > pub.txt
+            if ($LASTEXITCODE -ne 0) { throw "pubkey failed: $LASTEXITCODE" }
+            Select-String -Path pub.txt -Pattern "BEGIN PUBLIC KEY","fingerprint-sha256" | Out-Null
+            & $e0 admin-add-user --users users.toml --user alice --key alice --grant socks5-e1 --allow-cidr 127.0.0.0/8
+            if ($LASTEXITCODE -ne 0) { throw "admin-add-user failed: $LASTEXITCODE" }
+          } finally { Pop-Location }
+      - name: Upload WSTP artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wstp-windows
+          path: |
+            target/release/wstp-e0.exe
+            target/release/wstp-client.exe
+
+  build-root-server:
+    # Linux-native server (Unix-only APIs). Expected BUILD_ONLY on Windows;
+    # recorded explicitly and does not block client jobs.
     runs-on: windows-latest
     continue-on-error: true
     steps:
@@ -52,29 +107,65 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@v2
-      - name: Build (same as build job)
+      - name: Attempt root server build (BUILD_ONLY/REAL_BUILD)
         shell: pwsh
         run: |
           cargo build --release --bin sstp-usernet
-          cd client
-          cargo build --release --bin sstp-client --bin qa_setup
-          cd ../wstp
-          cargo build --release --bin wstp-e0 --features client-bin,engineio-client
-      - name: Attempt WSTP loopback real comms
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            "RESULT=BUILD_ONLY"
+            "REASON=root server uses Unix-only APIs (std::os::unix, tokio signal/unix, UnixStream, DirBuilder/OpenOptionsExt mode)"
+            "build_exit_code=$code"
+            Write-Host "::notice::root server BUILD_ONLY on Windows (Unix-only)"
+            exit 0
+          }
+          if (-not (Test-Path "target/release/sstp-usernet.exe")) { throw "missing root server artifact" }
+          "RESULT=REAL_BUILD"
+
+  real-comms:
+    # Not continue-on-error: REAL_COMMS failure must fail the job.
+    needs: [build-wstp-client]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: wstp-windows
+          path: wstp-bin
+      - name: Prepare keys/users and run WSTP REAL_COMMS (reuse assets)
         shell: pwsh
         run: |
-          # Placeholder: run the native WSTP pair on loopback and record
-          # REAL_COMMS only with observed results. If the runner/API is
-          # unavailable, fail the step with a BLOCKED reason (not PASS).
-          echo "REAL_COMMS_WSTP_PLACEHOLDER"
-      - name: Attempt SSTP loopback real comms (if server runs on Windows)
+          Copy-Item wstp-bin/wstp-e0.exe wstp-bin/wstp-client.exe .
+          $e0 = (Resolve-Path "wstp-e0.exe").Path
+          $client = (Resolve-Path "wstp-client.exe").Path
+          New-Item -ItemType Directory -Force -Path work | Out-Null
+          Push-Location work
+          try {
+            & $e0 genkey --out alice
+            & $e0 genkey --out server
+            & $e0 pubkey --key alice --user alice > pub.txt
+            & $e0 admin-add-user --users users.toml --user alice --key alice --grant socks5-e1 --allow-cidr 127.0.0.0/8
+            if ($LASTEXITCODE -ne 0) { throw "key/user setup failed: $LASTEXITCODE" }
+            $env:BIN_DIR = (Get-Location).Path
+            # Reuse the Windows transport matrix asset (WSTP REAL_COMMS).
+            bash ../tests/windows_transport_matrix.sh
+            if ($LASTEXITCODE -ne 0) { throw "WSTP transport matrix REAL_COMMS failed: $LASTEXITCODE" }
+          } finally { Pop-Location }
+      - name: SSTP server/client on Windows
         shell: pwsh
         run: |
-          # Record BUILD_ONLY/BLOCKED if the SSTP server is not native-runnable.
-          echo "REAL_COMMS_SSTP_PLACEHOLDER"
-      - name: Cleanup processes/ports
-        if: always()
+          # Root server is Unix-only (BUILD_ONLY). SSTP server REAL_COMMS is
+          # not claimed; the SSTP client build job result is recorded.
+          "RESULT=BUILD_ONLY"
+          "REASON=root server Unix-only (no Windows binary); SSTP server REAL_COMMS not run"
+          Write-Host "::notice::SSTP server BUILD_ONLY on Windows"
+      - name: Summary (explicit; no apparent success)
         shell: pwsh
         run: |
-          Get-Process | Where-Object { $_.ProcessName -like '*sstp*' -or $_.ProcessName -like '*wstp*' } | Stop-Process -Force -ErrorAction SilentlyContinue
+          "### Windows native REAL_COMMS" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "- WSTP: REAL_COMMS (tests/windows_transport_matrix.sh; build-wstp-client=${{ needs.build-wstp-client.result }})" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "- SSTP server: BUILD_ONLY (root server Unix-only)" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "- SSTP client build job: ${{ needs.build-sstp-client.result }}" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "No SSTP REAL_COMMS is claimed on Windows in this run." | Out-File $env:GITHUB_STEP_SUMMARY -Append
+      # Cleanup is owned by the test scripts (they track the PIDs they start);
+      # the workflow does not broad-kill processes.

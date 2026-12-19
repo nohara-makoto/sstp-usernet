@@ -60,3 +60,25 @@ No master integration/tags/Release/production, no real customers/third-party
 devices, no auth/ACL/Crypto Binding weakening, no new unsafe/upstream forks,
 no host route/DNS/FW changes, preserve Maildir/mail/old soak/evidence, and
 do not report unverified Windows execution as passed.
+## R21 (2026-12-19) — CI status and workflow correction
+
+- Run 50428492485 (commit db2c363) failed in the single combined build step:
+  `sstp-usernet` (lib) did not compile on Windows due to Unix-only APIs
+  (`std::os::unix`, `tokio::signal::unix`, `tokio::net::UnixStream`,
+  `DirBuilder/OpenOptionsExt::mode`), so the WSTP build/upload and
+  real-comms were skipped. Root server is Linux-native; this is a platform
+  constraint, not a client defect.
+- Workflow rewritten (`windows-native.yml`): independent
+  `build-sstp-client`, `build-wstp-client`, `build-root-server`
+  (BUILD_ONLY with explicit reason/exit 0, does not block), and
+  `real-comms` (needs WSTP build only, not continue-on-error). Every cargo
+  call checks `$LASTEXITCODE`; missing `.exe` artifacts are errors; workspace
+  targets verified (`client/target/release/*.exe`, root `target/release/*.exe`).
+  REAL_COMMS reuses `tests/windows_transport_matrix.sh` and the
+  windows-client.yml checks (unit/client-only/key mgmt); SSTP server is
+  BUILD_ONLY (Unix-only) and not claimed as REAL_COMMS. Cleanup is owned by
+  the test scripts (their PIDs), not broad workflow kills.
+- Re-run triggered on the corrected workflow; results/logs to be recorded per
+  R21.10 (fix/rerun/logs until resolved). R23: product binaries unchanged by
+  this CI/test work, so the R19 manifest remains valid; any product rebuild
+  issues a new manifest.
