@@ -99,8 +99,10 @@ do not report unverified Windows execution as passed.
   step records `RESULT=BUILD_ONLY` (Unix-only) and the summary explicitly
   states no SSTP REAL_COMMS is claimed on Windows. No `continue-on-error`
   masks REAL_COMMS; cleanup is owned by the matrix/test PIDs.
-- The efa2f78 run (test-only R22 harness/manifest) was also triggered; the
-  workflow content is the c3ef6fd version. R21.10 (fix/rerun/logs) is
-  satisfied for the Windows native build/real-comms path. SSTP server
+- Runs 50434030064 (efa2f78) and 50434352203 (ad7ec35, includes the R22
+  harness/default-queue source changes) also completed **success** with all
+  jobs including `real-comms`; the workflow content is the c3ef6fd version.
+  R21.10 (fix/rerun/logs) is satisfied for the Windows native
+  build/real-comms path. SSTP server
   REAL_COMMS on Windows remains BLOCKED by the Linux-native Unix API
   constraint (documented, not faked).
