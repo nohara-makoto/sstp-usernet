@@ -187,3 +187,30 @@ SSTP側だけで成立/検証可能な項目（先行・実施/計画）と、U3
 - P0完了: `AllowList`（Unset/Explicit、Explicit(empty)）を導入し、`intersect_layers`/`restrict_by_user`で上位明示空の再拡張を防止。`acl_allow_list_state_matrix`（8ケース）追加、既存テストを`AllowList::Explicit`へ更新、`src/serve.rs`/`wstp/src/cli.rs`構築更新。`wstp` lib 15/15、root `wstp_policy` 5/5、clippy/fmt clean。コミット `9a3c6d0`。
 - P1完了: フルCI `49959758021` success（P0前・tests含む全job）。P0後のLinux/Windows回帰: full `50024949221` success、Windows client `50024943828` success、`wstp-e0` `50026256240` success（workflow target-pathバグを `09f449f` で修正; 初回 `50024937750` は当該バグでfailure）。P0コードのfull/windowsは `9a3c6d0`、workflow修正は `09f449f`、docs追記は別commit。
 - P2: 上記再評価。P3: 上記§4b/§4b-2（`dd2fbc0`、9テスト green 112.04s、shutdown/ライフサイクル実測とdoc訂正）。docs commit `5302c41` 後の回帰（コード変更なし）: `cargo test --workspace --lib` 204+15 pass、`wstp_policy` 5/5、`session_teardown` 10/10、`teardown_cancel` 2/2、`udp_flow_limit` 5/5。P4: 自律継続。master/タグ/Release/本番/新規24h Soakは別承認。旧Soak INTERRUPTED/凍結、新規Soakなし。
+
+## 8. 2026-12-20 ステータス（R37: WSTP 根本原因調査・クリーン async 再計測）
+
+- P0 完了: HEAD `98c1dc4`、clean/sync 0/0、CI green。コード修正なし（P1 修正は継続隔離）。
+- **クリーン async クライアント（`fd_async2.py`、固定 20s 上限なし・真の並行）で R35/R36 の
+  「full-duplex ~16MiB で credit/non-credit とも必ず失敗」は過度な一般化と判明**:
+  - 非credit: upload 20MiB 3/3 失敗(RST)、download 20MiB 3/3 通過、full-duplex 3/3 失敗
+    （upload 失敗の帰結）。→ 非credit upload 方向の大容量失敗（qcap 256/1024 とも）。
+  - credit full-duplex 20MiB: 両デフォルト窓で 3/3 通過、front-default+server-明示2MiB
+    窓で 3/3 ハング（one-way は通過）。→ 構成依存（真デフォルトは通る）。
+  - 非credit upload 128MiB は ~5-7MiB で RST 2/2（非credit upload 大と整合）。
+  - 旧 upload-128 タイムアウトはフィクスチャ（echo/socks5_client upload; plain pure-upload
+    128MiB PASS）起因。rc97 は別現象・未 root-cause。
+- P1-A: queue 256/512/1024 とも 20MiB full-duplex 失敗（キュー容量で閾値動かず）。
+  adapter 方向別チャネル+バックプレッシャ、relay_bidirectional(2タスク+select)、
+  engine_server outbound pump(Full リトライ)は構造的に正しい。qcap 64MiB でも失敗→
+  キュー/close-on-Full でない。修正は行継続隔離（Engine.IO フォーク/推測/緩和なし）。
+  回帰ハーネス `docs/R37_p1_fullduplex_repro.sh`（credit front-default+server-2MiB
+  qcap256 で full-duplex ハング/one-way 通過を pre-fix 再現、検証済み）を追加。
+- P1-B: credit download 512MiB は 256MiB（4096×64KiB フレーム予算）で停止。non-credit
+  は無し。設計は承認事項（max_frames/message 拡大/合流）。P1-C: engineioxide 0.18.1,
+  ws_max_frame 16MiB 単一（非公開）。片方向 20MiB 通過ゆえ主因でない。
+- P2/P3/P4/P5/P6: 詳細は R37_REPORT_20261220.md。P3 max_total 設計は承認事項として
+  提案（独断撤廃なし）。P4 Wine NOT RUN（NO WINE）。P5 別バイナリ（単一EXE統合未実装）。
+  P6 rc1 NO-GO（P1/P2 修正と Wine/Windows 環境が前提）。
+- 非claimed: production/master/タグ/Release/デプロイなし、緩和/unsafe/SSTPデータパス変更/
+  Engine.IOフォーク/ホストネットワーク変更なし、queue 256 維持、WSTP 実験デフォルト無効。
