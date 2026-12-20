@@ -105,7 +105,10 @@ except Exception:
 
 stop_all() { kill $SP $FP $SK $SE $TP 2>/dev/null; wait 2>/dev/null; }
 
-expected_sha() { python3 -c "import hashlib,sys; s=int(sys.argv[1]); print(hashlib.sha256((b'0123456789abcdef'*(s//16+8))[:s]).hexdigest())" "$SIZE"; }
+expected_sha() { python3 -c "import hashlib,sys; s=int(sys.argv[1]); x=0x9E3779B97F4A7C15; out=bytearray(s)
+for i in range(s):
+    x^=(x<<13)&0xFFFFFFFFFFFFFFFF; x^=x>>7; x^=(x<<17)&0xFFFFFFFFFFFFFFFF; out[i]=(x>>24)&0xFF
+print(hashlib.sha256(bytes(out)).hexdigest())" "$SIZE"; }
 SHA_EXPECTED="$(expected_sha)"
 
 run_one() { # <name> <mode> <size> <cmode> <expect:pass|fail> <is_upload:0|1> <tport>
