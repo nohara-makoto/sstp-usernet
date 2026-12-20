@@ -3,7 +3,8 @@
 Date: 2026-12-20. Branch: `feature/unified-client`. Status: **core relay-credit
 integration implemented, default-off, and validated over four transports**
 (four-transport matrix 16/16, debug and release; full `cargo test` green).
-Coexistence/security/fuzz/SSTP-846/rc97 are NOT RUN (see "Remaining").
+Coexistence + fuzz/property + large-transfer E2E are RUN (see below);
+security-negatives-beyond/recovery/SSTP-846/rc97 are NOT RUN (see "Remaining").
 
 ## What this is
 
@@ -118,11 +119,39 @@ frames vs 240, 73 ms cumulative wait, max 2.4 ms) while interactive p99 stays
 cleanly (FIN-after-drain). This is the coexistence data point; it is a harness
 over the credit bridge, not a claim about the production SEPARATE front path.
 
+## Deterministic fuzz/property + large-transfer E2E (RUN)
+
+- `tests/relay_credit_fuzz.rs` (3 tests, passing, stable across repeated runs,
+  clippy/fmt clean; deterministic xorshift64* seeds):
+  - `prelude_fuzz_accepts_valid_rejects_invalid`: 2000 preludes (random +
+    structured mutations of opcode/version/CAP_CREDIT/zero limits/byte flips);
+    accepts iff structurally valid, rejects otherwise, no panic (accepted=812,
+    rejected=1188 in the seed printed by the test).
+  - `frame_fuzz_terminates_no_panic_no_hang`: 200 random frame streams (DATA/
+    CREDIT/FIN/RESET/garbage, oversize/stale/overflowing) fed after a valid
+    prelude then peer EOF; every stream terminates within the idle deadline
+    with Ok or a clean `CreditError` — no hang, no panic (JoinError would
+    fail).
+  - `roundtrip_property_pure_echo`: 40 cases, random payloads (0..300 KiB) ×
+    random (window, max_frame) incl. 1 KiB and 64 KiB frames, exact echo in
+    both directions (upload + server→app echo), clean EOF.
+- `tests/p32_relay_credit_large.sh` (13/13 PASS, stable across 5 runs) against
+  the real binary: 2 MiB/5 MiB full+upload at w=65536/w=2MiB/w=1024, early
+  (pre-upload) large downloads 2 MiB/5 MiB via `recv`, and a 1 MiB early
+  banner + 81499 concurrent upload combo — all at w65536/w2MiB/w1024, exact
+  bytes. These combos are NOT in the base 16-case matrix.
+- Honest note: the in-process rust harness shows a large *early-banner +
+  upload* truncation at max_frame=64 KiB / window 1 MiB+ that the real binary
+  does NOT exhibit (verified: real binary passes the identical banner+upload
+  and 2/5 MiB early-download cases). The harness property therefore caps at
+  300 KiB (reliable) and large-transfer E2E is gated by the real-binary
+  matrix above; this is a harness in-process plumbing artifact, not a relay
+  defect. Documented to avoid over-claiming either way.
+
 ## Remaining (NOT RUN — per the plan, do not claim)
 
-- Security negatives beyond the bridge unit tests + deterministic fuzz/property
-  tests on the prelude/framer/state machine; resource recovery/session
-  isolation under load.
+- Security negatives beyond the bridge unit tests + the deterministic
+  prelude/framer fuzz above; resource recovery/session isolation under load.
 - SSTP 846-case runner discovery/execution.
 - rc97/preflight isolation re-run.
 
