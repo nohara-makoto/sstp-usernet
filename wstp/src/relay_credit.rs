@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const OP_PRELUDE: u8 = 0xE9;
@@ -257,22 +258,26 @@ enum Frame {
     Reset { reason: u32 },
 }
 
-async fn read_frame<S>(
-    s: &mut S,
+/// Parse ONE complete frame from the front of `buf`. Returns Ok(None) if a
+/// full frame is not yet available (caller must read more). Advances `buf` by
+/// the frame length on success. Frame state (partial bytes) lives in the
+/// caller's persistent buffer, so it survives across select! iterations and a
+/// read future dropped mid-frame cannot lose it (cancellation-safe).
+fn parse_frame_from_buf(
+    buf: &mut BytesMut,
     peer_tx: &Limits,
     rx_state: &mut RxState,
-) -> Result<Frame, CreditError>
-where
-    S: AsyncRead + Unpin,
-{
-    let mut op = [0u8; 1];
-    s.read_exact(&mut op).await?;
-    match op[0] {
+) -> Result<Option<Frame>, CreditError> {
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    match buf[0] {
         OP_DATA => {
-            let mut b = [0u8; 5];
-            s.read_exact(&mut b).await?;
-            let dir = b[0];
-            let len = u32::from_be_bytes(b[1..5].try_into().expect("slice")) as u64;
+            if buf.len() < 6 {
+                return Ok(None);
+            }
+            let dir = buf[1];
+            let len = u32::from_be_bytes(buf[2..6].try_into().expect("slice")) as u64;
             if len > peer_tx.tx_max_frame as u64 {
                 return Err(CreditError::Violation("DATA exceeds peer max_frame"));
             }
@@ -283,33 +288,97 @@ where
             {
                 return Err(CreditError::Overflow);
             }
-            let mut payload = vec![0u8; len as usize];
-            s.read_exact(&mut payload).await?;
+            if buf.len() < 6 + len as usize {
+                return Ok(None); // incomplete payload; wait for more bytes
+            }
+            let payload = buf[6..6 + len as usize].to_vec();
+            buf.advance(6 + len as usize);
             rx_state.total += len;
             rx_state.frames += 1;
-            Ok(Frame::Data { dir, payload })
+            Ok(Some(Frame::Data { dir, payload }))
         }
         OP_CREDIT => {
-            let mut b = [0u8; 9];
-            s.read_exact(&mut b).await?;
-            let dir = b[0];
-            let cumulative = u64::from_be_bytes(b[1..9].try_into().expect("slice"));
-            Ok(Frame::Credit { dir, cumulative })
+            if buf.len() < 10 {
+                return Ok(None);
+            }
+            let dir = buf[1];
+            let cumulative = u64::from_be_bytes(buf[2..10].try_into().expect("slice"));
+            buf.advance(10);
+            Ok(Some(Frame::Credit { dir, cumulative }))
         }
         OP_FIN => {
-            let mut b = [0u8; 1];
-            s.read_exact(&mut b).await?;
-            Ok(Frame::Fin { dir: b[0] })
+            if buf.len() < 2 {
+                return Ok(None);
+            }
+            let dir = buf[1];
+            buf.advance(2);
+            Ok(Some(Frame::Fin { dir }))
         }
         OP_RESET => {
-            let mut b = [0u8; 4];
-            s.read_exact(&mut b).await?;
-            Ok(Frame::Reset {
-                reason: u32::from_be_bytes(b),
-            })
+            if buf.len() < 6 {
+                return Ok(None);
+            }
+            let reason = u32::from_be_bytes(buf[1..5].try_into().expect("slice"));
+            buf.advance(6);
+            Ok(Some(Frame::Reset { reason }))
         }
         _ => Err(CreditError::Protocol("unknown frame opcode (fail closed)")),
     }
+}
+
+/// Process one decoded frame: apply direction checks and update state.
+/// Extracted so it runs outside any cancellable read future (fixes the
+/// mid-frame drop that lost partial frame state in the old read_frame).
+#[allow(clippy::too_many_arguments)] // bundles the bridge's mutable state by design
+fn process_frame(
+    frame: Frame,
+    tx: &mut Tx,
+    rx_received: &mut u64,
+    rx_granted: &mut u64,
+    fin_in_seen: &mut bool,
+    buf_in: &mut Vec<u8>,
+    rx_cap: u64,
+    outbound: u8,
+    inbound: u8,
+    m: Option<&Metrics>,
+) -> Result<(), CreditError> {
+    match frame {
+        Frame::Credit { dir, cumulative } if dir == outbound => {
+            tx.grant(cumulative)?;
+            if let Some(mm) = m {
+                mm.note_credit();
+            }
+        }
+        Frame::Credit { .. } => return Err(CreditError::Protocol("unexpected credit direction")),
+        Frame::Data { dir, payload } if dir == inbound => {
+            if *fin_in_seen {
+                return Err(CreditError::Violation("data after FIN"));
+            }
+            let n = payload.len() as u64;
+            if *rx_received - *rx_granted + n > rx_cap {
+                return Err(CreditError::Violation("inbound capacity exceeded"));
+            }
+            *rx_received += n;
+            buf_in.extend_from_slice(&payload);
+            if let Some(mm) = m {
+                mm.note_data(n);
+            }
+        }
+        Frame::Data { .. } => return Err(CreditError::Protocol("unexpected data direction")),
+        Frame::Fin { dir } if dir == inbound => {
+            *fin_in_seen = true;
+            if let Some(mm) = m {
+                mm.note_fin();
+            }
+        }
+        Frame::Fin { .. } => return Err(CreditError::Protocol("unexpected FIN direction")),
+        Frame::Reset { reason } => {
+            // Fail closed on peer reset; log the non-secret code.
+            eprintln!("wstp relay-credit: peer reset reason={reason}");
+            return Err(CreditError::Violation("peer reset"));
+        }
+    }
+    Ok(())
 }
 
 struct RxState {
@@ -437,6 +506,11 @@ where
     // one max frame so the app/target sees TCP backpressure instead of an
     // unbounded local queue.
     let out_high_water = tx.window.saturating_add(tx.max_frame as u64);
+    // Persistent reassembly buffer for the credit stream. Frame state lives
+    // here so it survives across select! iterations; reads into it are
+    // cancellation-safe (read_buf retains bytes in the BytesMut), so a read
+    // future dropped mid-frame by another branch cannot lose partial frames.
+    let mut rx_buf: BytesMut = BytesMut::new();
 
     loop {
         // Forward inbound data from buf_in to raw and grant credits exactly
@@ -518,48 +592,21 @@ where
         };
         let progressed = tokio::select! {
             _ = &mut sleep => return Err(CreditError::Timeout),
-            framed = read_frame(&mut cr, &pre.peer, &mut rx_state) => {
-                match framed? {
-                    Frame::Credit { dir, cumulative } if dir == outbound => {
-                        tx.grant(cumulative)?;
-                        if let Some(mm) = m {
-                            mm.note_credit();
-                        }
+            // Read MORE credit bytes into the persistent buffer. read_buf is
+            // cancellation-safe: bytes read so far remain in rx_buf even if
+            // this future is dropped mid-read by another branch, so a partial
+            // frame can never be lost here.
+            n = cr.read_buf(&mut rx_buf) => {
+                match n {
+                    Ok(0) => {
+                        // Credit stream EOF (peer closed the read side): fail closed.
+                        return Err(CreditError::Io(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "credit stream EOF",
+                        )));
                     }
-                    Frame::Credit { .. } => {
-                        return Err(CreditError::Protocol("unexpected credit direction"));
-                    }
-                    Frame::Data { dir, payload } if dir == inbound => {
-                        if fin_in_seen {
-                            return Err(CreditError::Violation("data after FIN"));
-                        }
-                        let n = payload.len() as u64;
-                        if rx_received - rx_granted + n > rx_cap {
-                            return Err(CreditError::Violation("inbound capacity exceeded"));
-                        }
-                        rx_received += n;
-                        buf_in.extend_from_slice(&payload);
-                        if let Some(mm) = m {
-                            mm.note_data(n);
-                        }
-                    }
-                    Frame::Data { .. } => {
-                        return Err(CreditError::Protocol("unexpected data direction"));
-                    }
-                    Frame::Fin { dir } if dir == inbound => {
-                        fin_in_seen = true;
-                        if let Some(mm) = m {
-                            mm.note_fin();
-                        }
-                    }
-                    Frame::Fin { .. } => {
-                        return Err(CreditError::Protocol("unexpected FIN direction"));
-                    }
-                    Frame::Reset { reason } => {
-                        // Fail closed on peer reset; log the non-secret code.
-                        eprintln!("wstp relay-credit: peer reset reason={reason}");
-                        return Err(CreditError::Violation("peer reset"));
-                    }
+                    Ok(_) => {}
+                    Err(e) => return Err(CreditError::Io(e)),
                 }
                 true
             }
@@ -578,6 +625,29 @@ where
                 true
             }
         };
+        // Parse and process all complete frames from the persistent buffer.
+        // Partial frames stay in rx_buf across iterations; processing is not
+        // inside a cancellable read future, so it cannot be dropped mid-frame.
+        loop {
+            match parse_frame_from_buf(&mut rx_buf, &pre.peer, &mut rx_state) {
+                Ok(Some(frame)) => {
+                    process_frame(
+                        frame,
+                        &mut tx,
+                        &mut rx_received,
+                        &mut rx_granted,
+                        &mut fin_in_seen,
+                        &mut buf_in,
+                        rx_cap,
+                        outbound,
+                        inbound,
+                        m,
+                    )?;
+                }
+                Ok(None) => break,
+                Err(e) => return Err(e),
+            }
+        }
         if progressed {
             last_progress = tokio::time::Instant::now();
         }
