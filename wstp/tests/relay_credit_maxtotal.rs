@@ -1,21 +1,8 @@
-//! R34 P1: attribute the 16 MiB e2e transfer limitation.
-//!
-//! Evidence (R34): the e2e path caps at exactly 16777216 (16 MiB). The fixtures
-//! (socks5_client.py / send_target.py / curl) contain no such constant, and the
-//! R33 cancellation fix is unrelated (that was 65536). The cause is the
-//! experimental credit relay's default per-session `max_total` budget:
-//! `Config::new(.., 16 * 1024 * 1024, ..)` in wstp/src/cli.rs (:141 server,
-//! :495 front), enforced as a hard total cap in `Tx` (`sent > max_total ->
-//! Overflow`) and inbound (`rx_state.total` vs peer `tx_max_total`). It is not
-//! CLI-configurable.
-//!
-//! This test pins the behavior in-process: a 32 MiB download is capped at the
-//! max_total budget when max_total is small (16 MiB — the R33-era default,
-//! now raised to a 1 GiB default) but completes intact when max_total is
-//! raised (64 MiB). That isolates the limitation to the `max_total` budget
-//! parameter (which defaulted to 16 MiB), not the fixture and not corruption.
-//! The CLI default is now 1 GiB with `--*-max-total` override; budget logic
-//! is unchanged and still enforced when set.
+//! P2: the per-session `max_total`/`max_frames` are now ADMIN-ONLY finite
+//! limits (default UNLIMITED). This test pins that an explicit finite budget
+//! still caps (16 MiB caps 32 MiB; 64 MiB allows it) — i.e. admin-specified
+//! limits are maintained — while the default no longer terminates a session on
+//! a cumulative count. Budget logic enforced when set, unchanged.
 
 #![cfg(feature = "relay-credits")]
 

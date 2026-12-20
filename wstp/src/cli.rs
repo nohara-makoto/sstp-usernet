@@ -124,7 +124,7 @@ fn credit_max_total(args: &[String], flag: &str) -> u64 {
                 std::process::exit(2);
             }
         },
-        None => 1 << 30, // 1 GiB default
+        None => u64::MAX, // unlimited by default (P2: no session-terminating cumulative cap)
     }
 }
 
@@ -162,7 +162,7 @@ fn relay_credit_config(args: &[String]) -> crate::relay_credit::Config {
     crate::relay_credit::Config::new(
         window,
         65536,
-        4096,
+        u32::MAX,
         credit_max_total(args, "--relay-credit-max-total"),
         std::time::Duration::from_secs(idle_secs),
     )
@@ -524,7 +524,7 @@ async fn serve(args: &[String]) {
                             let cfg = crate::credit::Config::new(
                                 credit_window,
                                 65536,
-                                4096,
+                                u32::MAX,
                                 credit_max_total_owned,
                                 credit_timeout,
                             );
@@ -683,7 +683,7 @@ async fn connect(args: &[String]) {
             let cfg = crate::credit::Config::new(
                 credit_window_arg(args),
                 65536,
-                4096,
+                u32::MAX,
                 credit_max_total(args, "--credit-max-total"),
                 credit_timeout_arg(args),
             );

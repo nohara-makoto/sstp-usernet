@@ -281,12 +281,18 @@ fn parse_frame_from_buf(
             if len > peer_tx.tx_max_frame as u64 {
                 return Err(CreditError::Violation("DATA exceeds peer max_frame"));
             }
-            if rx_state.frames + 1 > peer_tx.tx_max_frames as u64 {
+            // Finite admin cumulative cap terminates; u32::MAX/u64::MAX = unlimited (default).
+            // Saturating arithmetic: no overflow/underflow (P2).
+            if peer_tx.tx_max_frames != u32::MAX
+                && rx_state.frames.saturating_add(1) > peer_tx.tx_max_frames as u64
+            {
                 return Err(CreditError::FrameBudget);
             }
-            if rx_state.total > peer_tx.tx_max_total || len > peer_tx.tx_max_total - rx_state.total
-            {
-                return Err(CreditError::Overflow);
+            if peer_tx.tx_max_total != u64::MAX {
+                let remaining = peer_tx.tx_max_total.saturating_sub(rx_state.total);
+                if rx_state.total >= peer_tx.tx_max_total || len > remaining {
+                    return Err(CreditError::Overflow);
+                }
             }
             if buf.len() < 6 + len as usize {
                 return Ok(None); // incomplete payload; wait for more bytes
@@ -466,18 +472,27 @@ impl Tx {
         if n > self.max_frame as u64 {
             return Err(CreditError::FrameTooLarge);
         }
-        if self.frames + 1 > self.max_frames as u64 {
-            return Err(CreditError::FrameBudget);
-        }
-        if self.sent > self.max_total || n > self.max_total - self.sent {
-            return Err(CreditError::Overflow);
-        }
-        if n > self.available() {
-            return Ok(false);
-        }
-        self.sent += n;
-        self.frames += 1;
-        Ok(true)
+        // Finite admin cumulative caps terminate the session; u32::MAX/u64::MAX
+            // mean "unlimited" (the default) so normal long sessions never end on
+            // a cumulative frame/byte count (P2). Saturating arithmetic: no
+            // overflow/underflow (overflow-checks on in release).
+            if self.max_frames != u32::MAX
+                && self.frames.saturating_add(1) > self.max_frames as u64
+            {
+                return Err(CreditError::FrameBudget);
+            }
+            if self.max_total != u64::MAX {
+                let remaining = self.max_total.saturating_sub(self.sent);
+                if self.sent >= self.max_total || n > remaining {
+                    return Err(CreditError::Overflow);
+                }
+            }
+            if n > self.available() {
+                return Ok(false);
+            }
+            self.sent = self.sent.saturating_add(n);
+            self.frames = self.frames.saturating_add(1);
+            Ok(true)
     }
     fn grant(&mut self, cumulative: u64) -> Result<bool, CreditError> {
         if cumulative < self.acked {
