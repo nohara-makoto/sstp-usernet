@@ -140,6 +140,13 @@ over the credit bridge, not a claim about the production SEPARATE front path.
   (pre-upload) large downloads 2 MiB/5 MiB via `recv`, and a 1 MiB early
   banner + 81499 concurrent upload combo — all at w65536/w2MiB/w1024, exact
   bytes. These combos are NOT in the base 16-case matrix.
+- `tests/relay_credit_negatives.rs` (5 tests, passing, clippy/fmt clean):
+  exact budget boundaries — at max_frames / max_total all frames/bytes are
+  forwarded in full (no truncation at the limit), while max_frames+1 and
+  max_total+100 are rejected (fail-closed) without forwarding past the limit;
+  oversize DATA (> peer max_frame) and u32::MAX length rejected before
+  allocation; RESET terminates cleanly (no hang/panic). Complements the random
+  fuzz with exact boundaries.
 - `tests/relay_credit_recovery.rs` (3 tests, passing, clippy/fmt clean):
   - `isolation_under_load_no_cross_contamination`: 24 concurrent sessions × 256 KiB distinct payloads — all correct, zero cross-contamination.
   - `mass_disconnect_recovery_no_stale_state`: 16 sessions × 1 MiB, 8 abruptly aborted mid-transfer; the 8 survivors complete correctly and 8 fresh sessions after recover correctly (no stale-state leakage, resource recycling).
