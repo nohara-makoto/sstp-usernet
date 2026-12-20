@@ -103,6 +103,31 @@ fn credit_timeout_arg(args: &[String]) -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
+/// Per-session max TOTAL BYTES budget (not memory: in-flight memory is bounded
+/// by window/max_frame/buffers; this bounds cumulative bytes per credit session).
+/// Default 1 GiB (was 16 MiB, which capped every relay-credit session at
+/// 16 MiB). Tunable via `--relay-credit-max-total` / `--credit-max-total`.
+/// Raised to fix the R34 16 MiB transfer limitation; the memory, concurrency,
+/// rate-limit and authentication bounds are unchanged.
+#[cfg(any(feature = "relay-credits", feature = "credits"))]
+fn credit_max_total(args: &[String], flag: &str) -> u64 {
+    const MAX_TOTAL: u64 = 1 << 48; // 256 TiB; total-bytes budget, not memory
+    match arg(args, flag) {
+        Some(s) => match s.parse::<u64>() {
+            Ok(1..=MAX_TOTAL) => s.parse().expect("range checked"),
+            Ok(_) => {
+                eprintln!("{flag} must be 1..={MAX_TOTAL}");
+                std::process::exit(2);
+            }
+            Err(_) => {
+                eprintln!("{flag} must be an integer");
+                std::process::exit(2);
+            }
+        },
+        None => 1 << 30, // 1 GiB default
+    }
+}
+
 /// R32 relay-credit configuration from CLI (feature-gated).
 #[cfg(feature = "relay-credits")]
 fn relay_credit_config(args: &[String]) -> crate::relay_credit::Config {
@@ -138,7 +163,7 @@ fn relay_credit_config(args: &[String]) -> crate::relay_credit::Config {
         window,
         65536,
         4096,
-        16 * 1024 * 1024,
+        credit_max_total(args, "--relay-credit-max-total"),
         std::time::Duration::from_secs(idle_secs),
     )
 }
@@ -492,7 +517,7 @@ async fn serve(args: &[String]) {
                                 credit_window,
                                 65536,
                                 4096,
-                                16 * 1024 * 1024,
+                                credit_max_total(args, "--credit-max-total"),
                                 credit_timeout,
                             );
                             match tokio::time::timeout(
@@ -648,7 +673,7 @@ async fn connect(args: &[String]) {
                 credit_window_arg(args),
                 65536,
                 4096,
-                16 * 1024 * 1024,
+                credit_max_total(args, "--credit-max-total"),
                 credit_timeout_arg(args),
             );
             match tokio::time::timeout(
