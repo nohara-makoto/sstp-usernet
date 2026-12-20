@@ -33,6 +33,14 @@ where
 
 pub const DEFAULT_MAX_FLOWS: usize = 256;
 
+/// Credit-relay configuration for the client front, when the optional
+/// `relay-credits` feature is enabled. `()` when the feature is off so the
+/// legacy code paths compile unchanged.
+#[cfg(feature = "relay-credits")]
+type CreditCfg = crate::relay_credit::Config;
+#[cfg(not(feature = "relay-credits"))]
+type CreditCfg = ();
+
 pub async fn run_socks5<S, F>(
     listen: SocketAddr,
     factory: ArcOk<F>,
@@ -42,7 +50,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     F: SessionFactory<S>,
 {
-    run_socks5_limited(listen, factory, handshake_timeout, DEFAULT_MAX_FLOWS).await
+    run_socks5_limited(listen, factory, handshake_timeout, DEFAULT_MAX_FLOWS, None).await
 }
 
 /// Loopback-only SOCKS5 server with a global in-flight flow cap.
@@ -52,6 +60,7 @@ pub async fn run_socks5_limited<S, F>(
     factory: ArcOk<F>,
     handshake_timeout: Duration,
     max_flows: usize,
+    credit: Option<CreditCfg>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -76,9 +85,10 @@ where
             }
         };
         let factory = factory.clone();
+        let credit = credit.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = handle_socks5_conn(stream, factory, handshake_timeout).await;
+            let _ = handle_socks5_conn(stream, factory, handshake_timeout, credit).await;
         });
     }
 }
@@ -90,6 +100,7 @@ async fn handle_socks5_conn<S, F>(
     mut app: TcpStream,
     factory: ArcOk<F>,
     handshake_timeout: Duration,
+    credit: Option<CreditCfg>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -153,10 +164,39 @@ where
     let port = u16::from_be_bytes(pb);
 
     if cmd == 0x03 {
-        return handle_udp_associate(app, factory, handshake_timeout).await;
+        return handle_udp_associate(app, factory, handshake_timeout, credit).await;
     }
 
     // Fresh inner-TLS session for this flow.
+    #[cfg(feature = "relay-credits")]
+    if let Some(cfg) = credit {
+        match open_tunnel_credits(
+            factory.as_ref(),
+            &addr,
+            port,
+            handshake_timeout,
+            cfg.clone(),
+        )
+        .await
+        {
+            Ok((tls, pre)) => {
+                reply(&mut app, 0x00).await?;
+                if let Err(e) = crate::relay_credit::credit_bridge(tls, app, true, &cfg, &pre).await
+                {
+                    eprintln!("wstp-socks5: credit relay ended: {e}");
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                reply(&mut app, 0x02).await?;
+                return Ok(());
+            }
+            Err(_) => {
+                reply(&mut app, 0x01).await?;
+                return Ok(());
+            }
+        }
+    }
     let tls = match open_tunnel(factory.as_ref(), &addr, port, handshake_timeout).await {
         Ok(s) => s,
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
@@ -234,6 +274,67 @@ async fn read_exact_deadline(
     }
 }
 
+/// Establish an inner-TLS session in UDP mode: send CONTROL_UDP opcode and
+/// require STATUS_OK. Credit variant: prelude first (client sends it), then
+/// CONTROL_UDP + STATUS_OK. The UDP data path itself remains the existing raw
+/// frame handler (UDP is not credit-framed).
+#[cfg(feature = "relay-credits")]
+pub async fn open_udp_tunnel_credits<S, F>(
+    factory: &F,
+    handshake_timeout: Duration,
+    cfg: crate::relay_credit::Config,
+) -> io::Result<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: SessionFactory<S>,
+{
+    let mut tls = tokio::time::timeout(handshake_timeout, factory.create())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "session create timeout"))??;
+    crate::relay_credit::exchange_prelude(true, &mut tls, &cfg)
+        .await
+        .map_err(|e| io::Error::other(format!("credit prelude: {e}")))?;
+    tls.write_all(&[crate::relay::CONTROL_UDP])
+        .await
+        .map_err(|e| io::Error::new(e.kind(), format!("send UDP opcode: {e}")))?;
+    let _ = tls.flush().await;
+    let mut st = [0u8; 1];
+    tokio::time::timeout(handshake_timeout, tls.read_exact(&mut st))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "status read timeout"))??;
+    if st[0] == crate::relay::STATUS_OK {
+        Ok(tls)
+    } else {
+        Err(io::Error::other(format!(
+            "UDP associate failed status={}",
+            st[0]
+        )))
+    }
+}
+
+/// Credit variant of `open_tunnel`: prelude first (client sends it), then
+/// CONNECT + STATUS_OK. Returns the stream and the prelude for the bridge.
+#[cfg(feature = "relay-credits")]
+pub async fn open_tunnel_credits<S, F>(
+    factory: &F,
+    addr: &str,
+    port: u16,
+    handshake_timeout: Duration,
+    cfg: crate::relay_credit::Config,
+) -> io::Result<(S, crate::relay_credit::Prelim)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: SessionFactory<S>,
+{
+    let mut tls = tokio::time::timeout(handshake_timeout, factory.create())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "session create timeout"))??;
+    let pre = crate::relay_credit::prelude_connect(&mut tls, &cfg, addr, port)
+        .await
+        .map_err(|e| io::Error::other(format!("credit prelude/connect: {e}")))?;
+    Ok((tls, pre))
+}
+
 /// Open an inner-TLS session in UDP mode: send CONTROL_UDP opcode and
 /// require STATUS_OK.
 pub async fn open_udp_tunnel<S, F>(factory: &F, handshake_timeout: Duration) -> io::Result<S>
@@ -269,6 +370,7 @@ async fn handle_udp_associate<S, F>(
     mut app: TcpStream,
     factory: ArcOk<F>,
     handshake_timeout: Duration,
+    credit: Option<CreditCfg>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -276,6 +378,25 @@ where
 {
     use std::collections::HashMap;
 
+    #[cfg(feature = "relay-credits")]
+    let tls = if let Some(cfg) = credit {
+        match open_udp_tunnel_credits(factory.as_ref(), handshake_timeout, cfg).await {
+            Ok(s) => s,
+            Err(_) => {
+                reply(&mut app, 0x01).await?;
+                return Ok(());
+            }
+        }
+    } else {
+        match open_udp_tunnel(factory.as_ref(), handshake_timeout).await {
+            Ok(s) => s,
+            Err(_) => {
+                reply(&mut app, 0x01).await?;
+                return Ok(());
+            }
+        }
+    };
+    #[cfg(not(feature = "relay-credits"))]
     let tls = match open_udp_tunnel(factory.as_ref(), handshake_timeout).await {
         Ok(s) => s,
         Err(_) => {
@@ -283,6 +404,8 @@ where
             return Ok(());
         }
     };
+    #[cfg(not(feature = "relay-credits"))]
+    let _ = credit;
     let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
     let bound = udp.local_addr()?;
     // SOCKS5 reply: success with relay address (loopback IP + port).

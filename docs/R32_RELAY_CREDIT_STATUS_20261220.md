@@ -1,0 +1,111 @@
+# R32 — Rust experimental credit-enabled relay over Engine.IO + inner TLS/RPK
+
+Date: 2026-12-20. Branch: `feature/unified-client`. Status: **core relay-credit
+integration implemented, default-off, and validated over four transports**
+(four-transport matrix 16/16, debug and release; full `cargo test` green).
+Coexistence/security/fuzz/SSTP-846/rc97 are NOT RUN (see "Remaining").
+
+## What this is
+
+An experimental, default-off, feature-gated (`relay-credits`) credit-enabled
+**relay** (CONNECT TCP relay; UDP preserved on the existing raw path) that runs
+on top of the real Engine.IO + inner TLS/RPK stack. It does NOT alter the
+production CONNECT/STATUS bytes or the production `relay`/`udp` paths. Legacy
+`--mode relay` and non-`--credits` fronts are unchanged and regression-tested.
+
+This builds on the R29 P5 echo-only credit (`credits` feature) by generalizing
+it into a directional credit **relay**: a versioned prelude, then framed DATA
+with independent directional byte/frame credits, FIN/half-close, RESET, and an
+idle deadline.
+
+## Design (wire)
+
+Inner-TLS stream after a client-first prelude (big-endian):
+
+```
+PRELUDE  E9 ver u16 caps u32 rx_capacity u64 tx_max_frame u32
+           tx_max_frames u32 tx_max_total u64            (31 bytes)
+DATA     01 dir u8 len u32 payload
+CREDIT   ED dir u8 cumulative u64
+FIN      F1 dir u8
+RESET    EE reason u32
+```
+
+- `dir0` = client→server (upload), `dir1` = server→client (download).
+- Sender-enforced credits: the receiver grants a cumulative per direction only
+  after the data has been released to the raw stream (bounded buffer), so the
+  downstream TCP provides backpressure. engineioxide 0.18.1 `on_binary` is
+  synchronous/no pause, so credits are sender-enforced with a bounded,
+  fail-closed receiver (no Engine.IO fork/replace).
+- Both directions have independent windows; the implicit initial window equals
+  the peer's `rx_capacity` (matches the R29 echo model).
+- FIN is sent **only after the outbound buffer is fully drained** (`buf_out`
+  empty), and inbound FIN half-closes the raw write side. An early FIN would
+  truncate the stream (this bug was found and fixed in testing — see below).
+- Idle deadline refreshed on any progress; outbound reads stop at a
+  high-water mark (window + one max frame) to apply backpressure instead of
+  growing an unbounded buffer.
+- Fail closed: version mismatch, missing credit capability, non-PRELUDE,
+  wrong-direction data, data-after-FIN, credit violations, frame/total budget
+  overflow, idle timeout, peer RESET — all reject. Session state is per-bridge;
+  concurrent sessions do not cross-talk (tested).
+- UDP: the server's `relay-credit` session dispatches CONTROL_UDP to the
+  existing raw UDP handler after the prelude (UDP is not credit-framed but is
+  preserved); the client front's UDP ASSOCIATE runs after the prelude with the
+  existing raw frame handler. Legacy (no prelude) UDP is unchanged.
+
+## Wiring (default-off)
+
+- `serve --mode relay-credit` (requires `--features relay-credits`): prelude →
+  CONNECT (credit relay) or UDP (raw). Reuses the production egress policy
+  (`--allow-cidr`, gateway) and `connect_egress_with_gateway`, including
+  STATUS_DENIED/STATUS_FAILED reporting.
+- `socks5 --credits` / `http-connect --credits` (requires the feature): prelude
+  → CONNECT → `credit_bridge` (client direction), or UDP ASSOCIATE after the
+  prelude on the raw path. Without `--credits`, the original paths run.
+- `--relay-credit-window N` (default 65536), `--relay-credit-idle-sec S`
+  (default 300). Without the `relay-credits` feature, `--mode relay-credit` and
+  `--credits` exit 2 (verified).
+
+## Validation (this change)
+
+- `tests/relay_credit.rs` (9 integration tests, all pass): bidirectional exact
+  512 KiB under credit exhaustion (1 KiB window / 256 B frames), half-close
+  upload propagation + download FIN, concurrent-session isolation,
+  wrong-direction DATA reject, data-after-FIN reject, prelude version/missing
+  capability/non-opcode fail-closed, idle timeout with a live silent peer.
+- Full `cargo test --features client-bin,engineio-client,relay-credits`: all
+  targets green (unit 29, incl. existing credit/echo; relay_credit 9; and all
+  legacy suites: socks5_relay, udp_relay, gateway_relay, negative, fuzz_smoke,
+  users, etc.). No regressions.
+- Binary E2E over the real Engine.IO + RPK stack (`tests/p32_relay_credit_matrix.sh`,
+  16/16 PASS debug and release): four transports (ws, polling, wss,
+  https-polling) × SOCKS5/HTTP-CONNECT `--credits` fronts × full-duplex and
+  half-close upload × small (1 KiB, 2 MiB transfer = credit exhaustion) and
+  large windows, exact hashes (identical across ws/wss). Legacy `--mode relay`
+  + non-`--credits` front still passes 300 KiB (regression).
+- Default-off verified: a build without `relay-credits` exits 2 for
+  `--mode relay-credit` and `--credits` (clean, no misleading "listening").
+- `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean.
+
+## Bug found and fixed during testing
+
+The first bridge version sent FIN immediately on raw EOF without draining the
+outbound buffer, truncating the tail (~2.8 KiB of 512 KiB). Fixed by sending
+FIN only after `buf_out` is fully drained (and after an EOF), with the finish
+condition requiring both directions' EOF/FIN and full credit accounting. The
+512 KiB and 2 MiB cases now pass with exact hashes.
+
+## Remaining (NOT RUN — per the plan, do not claim)
+
+- Low-latency coexistence harness (60/120 Hz interactive, RTT 1–100 ms,
+  p50/p95/p99/max/jitter, credit-wait/control-frame latency instrumentation).
+- Security negatives beyond the bridge unit tests + deterministic fuzz/property
+  tests on the prelude/framer/state machine; resource recovery/session
+  isolation under load.
+- SSTP 846-case runner discovery/execution.
+- rc97/preflight isolation re-run.
+
+Note: additive framed control is not wire-neutral across endpoints that do not
+speak this prelude; the relay-credit path requires both peers to implement it
+(version-negotiated). Production relay/CONNECT/UDP bytes are untouched.

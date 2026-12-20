@@ -103,6 +103,65 @@ fn credit_timeout_arg(args: &[String]) -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
+/// R32 relay-credit configuration from CLI (feature-gated).
+#[cfg(feature = "relay-credits")]
+fn relay_credit_config(args: &[String]) -> crate::relay_credit::Config {
+    let window: u64 = match arg(args, "--relay-credit-window") {
+        Some(s) => match s.parse::<u64>() {
+            Ok(1..=16_777_216) => s.parse().expect("range checked"),
+            Ok(_) => {
+                eprintln!("--relay-credit-window must be 1..=16777216");
+                std::process::exit(2);
+            }
+            Err(_) => {
+                eprintln!("--relay-credit-window must be an integer");
+                std::process::exit(2);
+            }
+        },
+        None => 65536,
+    };
+    let idle_secs: u64 = match arg(args, "--relay-credit-idle-sec") {
+        Some(s) => match s.parse::<u64>() {
+            Ok(1..=3600) => s.parse().expect("range checked"),
+            Ok(_) => {
+                eprintln!("--relay-credit-idle-sec must be 1..=3600");
+                std::process::exit(2);
+            }
+            Err(_) => {
+                eprintln!("--relay-credit-idle-sec must be an integer");
+                std::process::exit(2);
+            }
+        },
+        None => 300,
+    };
+    crate::relay_credit::Config::new(
+        window,
+        65536,
+        4096,
+        16 * 1024 * 1024,
+        std::time::Duration::from_secs(idle_secs),
+    )
+}
+
+/// R32 credit option for a client front (feature-gated). `None` = legacy.
+#[cfg(feature = "relay-credits")]
+fn cli_relay_credit(args: &[String]) -> Option<crate::relay_credit::Config> {
+    if args.iter().any(|a| a == "--credits") {
+        Some(relay_credit_config(args))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(feature = "relay-credits"))]
+fn cli_relay_credit(args: &[String]) -> Option<()> {
+    if args.iter().any(|a| a == "--credits") {
+        eprintln!("--credits requires --features relay-credits");
+        std::process::exit(2);
+    }
+    None
+}
+
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
 }
@@ -271,10 +330,25 @@ async fn serve(args: &[String]) {
         eprintln!("serve: --mode credit requires --features credits");
         std::process::exit(2);
     }
-    if mode != "echo" && mode != "relay" && mode != "raw" && mode != "credit" {
-        eprintln!("serve: unknown --mode {mode:?} (expected echo|relay|raw|credit)");
+    if mode == "relay-credit" && !cfg!(feature = "relay-credits") {
+        eprintln!("serve: --mode relay-credit requires --features relay-credits");
         std::process::exit(2);
     }
+    if mode != "echo"
+        && mode != "relay"
+        && mode != "raw"
+        && mode != "credit"
+        && mode != "relay-credit"
+    {
+        eprintln!("serve: unknown --mode {mode:?} (expected echo|relay|raw|credit|relay-credit)");
+        std::process::exit(2);
+    }
+    #[cfg(feature = "relay-credits")]
+    let relay_credit_cfg = if mode == "relay-credit" {
+        Some(relay_credit_config(args))
+    } else {
+        None
+    };
     #[cfg(feature = "credits")]
     let (credit_window, credit_timeout) = (credit_window_arg(args), credit_timeout_arg(args));
     let mut policy = crate::relay::EgressPolicy::default();
@@ -302,8 +376,11 @@ async fn serve(args: &[String]) {
     // Users mode is delegated to the library runtime (shared with
     // the integrated sstp-usernet server).
     if let Some(store) = &users_store {
-        if mode == "raw" {
-            eprintln!("serve: --mode raw is incompatible with --users");
+        if mode == "raw" || mode == "relay-credit" {
+            eprintln!(
+                "serve: --mode {} is incompatible with --users",
+                if mode == "raw" { "raw" } else { "relay-credit" }
+            );
             std::process::exit(2);
         }
         let transports = match transport.as_str() {
@@ -356,6 +433,8 @@ async fn serve(args: &[String]) {
         let acceptor = acceptor.clone();
         let policy = policy.clone();
         let mode = mode.clone();
+        #[cfg(feature = "relay-credits")]
+        let rcfg = relay_credit_cfg.clone();
         tokio::spawn(async move {
             #[cfg(feature = "raw-echo")]
             if mode == "raw" {
@@ -383,6 +462,29 @@ async fn serve(args: &[String]) {
                         "wstp-e0 serve: inner TLS established {:?}",
                         tls.get_ref().1.protocol_version()
                     );
+                    #[cfg(feature = "relay-credits")]
+                    if mode == "relay-credit" {
+                        let cfg = rcfg.as_ref().expect("relay-credit config");
+                        match tokio::time::timeout(
+                            cfg.idle_timeout,
+                            crate::relay_credit::serve_session(
+                                tls,
+                                policy,
+                                None,
+                                std::time::Duration::from_secs(10),
+                                cfg,
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                eprintln!("wstp-e0 serve: relay-credit session failed: {e}")
+                            }
+                            Err(_) => eprintln!("wstp-e0 serve: relay-credit session timeout"),
+                        }
+                        return;
+                    }
                     if mode == "credit" {
                         #[cfg(feature = "credits")]
                         {
@@ -649,11 +751,14 @@ async fn socks5_cmd(args: &[String]) {
                 .map_err(|e| std::io::Error::other(e.to_string()))
         }
     };
+    let credit = cli_relay_credit(args);
     eprintln!("wstp-e0 socks5: listening on {listen} (loopback only)");
-    let _ = crate::socks5::run_socks5(
+    let _ = crate::socks5::run_socks5_limited(
         listen,
         Arc::new(factory),
         std::time::Duration::from_secs(15),
+        crate::socks5::DEFAULT_MAX_FLOWS,
+        credit,
     )
     .await;
     std::process::exit(1);
@@ -721,12 +826,14 @@ async fn http_connect_cmd(args: &[String]) {
             .map_err(|e| std::io::Error::other(e.to_string()))
         }
     };
+    let credit = cli_relay_credit(args);
     eprintln!("wstp-e0 http-connect: listening on {listen} (loopback only)");
     let _ = crate::http_connect::run_http_connect(
         listen,
         Arc::new(factory),
         std::time::Duration::from_secs(15),
         256,
+        credit,
     )
     .await;
     std::process::exit(1);

@@ -1,0 +1,617 @@
+//! R32 — experimental, default-off credit-enabled relay over the real
+//! Engine.IO + inner TLS/RPK stack.
+//!
+//! This is NOT the production wire. The production CONNECT/STATUS bytes and
+//! the production relay/UDP paths are untouched. The experimental mode adds a
+//! versioned prelude, then frames the post-CONNECT data with independent
+//! directional byte/frame credits. Credits are granted by the receiver only
+//! after the data has been forwarded to the local raw stream (actual bounded
+//! buffer release); the downstream TCP provides backpressure. Control frames
+//! (CREDIT/FIN/RESET) are processed during DATA credit exhaustion.
+//!
+//! Direction mapping (wire-global): dir0 = client→server (upload), dir1 =
+//! server→client (download). The client bridge is dir0 = raw→credit,
+//! dir1 = credit→raw. The server bridge receives dir0 on credit and sends it
+//! raw to the target, and sends dir1 to credit from raw target, so its
+//! `dir0_outbound` is false. Credits are end-to-end between the two bridges;
+//! the raw target/app is not credit-aware and provides backpressure via TCP.
+//!
+//! Framing (big-endian), on the inner TLS stream after the prelude:
+//!   E9 ver u16 caps u32 rx_capacity u64 tx_max_frame u32
+//!     tx_max_frames u32 tx_max_total u64        PRELUDE (client first)
+//!   01 dir u8 len u32 payload                   DATA
+//!   ED dir u8 cumulative u64                    CREDIT
+//!   F1 dir u8                                   FIN
+//!   EE reason u32                               RESET
+
+use std::io;
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const OP_PRELUDE: u8 = 0xE9;
+pub const OP_DATA: u8 = 0x01;
+pub const OP_CREDIT: u8 = 0xED;
+pub const OP_FIN: u8 = 0xF1;
+pub const OP_RESET: u8 = 0xEE;
+pub const RELAY_VERSION: u16 = 1;
+pub const CAP_CREDIT: u32 = 1;
+pub const CAP_HALF_CLOSE: u32 = 2;
+pub const DIR0: u8 = 0; // client→server
+pub const DIR1: u8 = 1; // server→client
+
+#[derive(Debug)]
+pub enum CreditError {
+    Io(io::Error),
+    Eof,
+    Protocol(&'static str),
+    Violation(&'static str),
+    FrameTooLarge,
+    FrameBudget,
+    Overflow,
+    Timeout,
+    Unsupported(&'static str),
+}
+
+impl From<io::Error> for CreditError {
+    fn from(e: io::Error) -> Self {
+        if e.kind() == io::ErrorKind::UnexpectedEof {
+            CreditError::Eof
+        } else {
+            CreditError::Io(e)
+        }
+    }
+}
+
+impl std::fmt::Display for CreditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CreditError::Io(e) => write!(f, "io error: {e}"),
+            CreditError::Eof => write!(f, "unexpected EOF"),
+            CreditError::Protocol(r) => write!(f, "protocol error: {r}"),
+            CreditError::Violation(r) => write!(f, "credit violation: {r}"),
+            CreditError::FrameTooLarge => write!(f, "frame too large"),
+            CreditError::FrameBudget => write!(f, "frame budget exceeded"),
+            CreditError::Overflow => write!(f, "total overflow"),
+            CreditError::Timeout => write!(f, "timeout"),
+            CreditError::Unsupported(r) => write!(f, "unsupported: {r}"),
+        }
+    }
+}
+impl std::error::Error for CreditError {}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub rx_capacity: u64,
+    pub tx_max_frame: u32,
+    pub tx_max_frames: u32,
+    pub tx_max_total: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub rx_capacity: u64,
+    pub max_frame: u32,
+    pub max_frames: u32,
+    pub max_total: u64,
+    pub idle_timeout: Duration,
+}
+
+impl Config {
+    pub fn new(
+        rx_capacity: u64,
+        max_frame: u32,
+        max_frames: u32,
+        max_total: u64,
+        idle_timeout: Duration,
+    ) -> Self {
+        Self {
+            rx_capacity,
+            max_frame,
+            max_frames,
+            max_total,
+            idle_timeout,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Prelim {
+    pub our: Limits,
+    pub peer: Limits,
+    pub caps: u32,
+}
+
+fn encode_prelude(l: Limits, caps: u32) -> Vec<u8> {
+    let mut v = Vec::with_capacity(31);
+    v.push(OP_PRELUDE);
+    v.extend_from_slice(&RELAY_VERSION.to_be_bytes());
+    v.extend_from_slice(&caps.to_be_bytes());
+    v.extend_from_slice(&l.rx_capacity.to_be_bytes());
+    v.extend_from_slice(&l.tx_max_frame.to_be_bytes());
+    v.extend_from_slice(&l.tx_max_frames.to_be_bytes());
+    v.extend_from_slice(&l.tx_max_total.to_be_bytes());
+    v
+}
+
+async fn read_prelude<S>(s: &mut S) -> Result<(Limits, u32), CreditError>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut b = [0u8; 31];
+    s.read_exact(&mut b).await?;
+    if b[0] != OP_PRELUDE {
+        return Err(CreditError::Protocol("expected PRELUDE"));
+    }
+    let version = u16::from_be_bytes([b[1], b[2]]);
+    if version != RELAY_VERSION {
+        return Err(CreditError::Unsupported("relay prelude version"));
+    }
+    let caps = u32::from_be_bytes(b[3..7].try_into().expect("slice"));
+    if caps & CAP_CREDIT == 0 {
+        return Err(CreditError::Unsupported("peer lacks credit capability"));
+    }
+    let rx_capacity = u64::from_be_bytes(b[7..15].try_into().expect("slice"));
+    let tx_max_frame = u32::from_be_bytes(b[15..19].try_into().expect("slice"));
+    let tx_max_frames = u32::from_be_bytes(b[19..23].try_into().expect("slice"));
+    let tx_max_total = u64::from_be_bytes(b[23..31].try_into().expect("slice"));
+    if rx_capacity == 0 || tx_max_frame == 0 || tx_max_frames == 0 || tx_max_total == 0 {
+        return Err(CreditError::Protocol("zero prelude limit"));
+    }
+    Ok((
+        Limits {
+            rx_capacity,
+            tx_max_frame,
+            tx_max_frames,
+            tx_max_total,
+        },
+        caps,
+    ))
+}
+
+async fn write_frame<S>(s: &mut S, frame: &[u8]) -> Result<(), CreditError>
+where
+    S: AsyncWrite + Unpin,
+{
+    s.write_all(frame).await?;
+    s.flush().await?;
+    Ok(())
+}
+
+fn encode_data(dir: u8, payload: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(5 + payload.len());
+    v.push(OP_DATA);
+    v.push(dir);
+    v.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    v.extend_from_slice(payload);
+    v
+}
+
+fn encode_credit(dir: u8, cumulative: u64) -> Vec<u8> {
+    let mut v = Vec::with_capacity(11);
+    v.push(OP_CREDIT);
+    v.push(dir);
+    v.extend_from_slice(&cumulative.to_be_bytes());
+    v
+}
+
+fn encode_fin(dir: u8) -> Vec<u8> {
+    let mut v = Vec::with_capacity(3);
+    v.push(OP_FIN);
+    v.push(dir);
+    v
+}
+
+enum Frame {
+    Data { dir: u8, payload: Vec<u8> },
+    Credit { dir: u8, cumulative: u64 },
+    Fin { dir: u8 },
+    Reset { reason: u32 },
+}
+
+async fn read_frame<S>(
+    s: &mut S,
+    peer_tx: &Limits,
+    rx_state: &mut RxState,
+) -> Result<Frame, CreditError>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut op = [0u8; 1];
+    s.read_exact(&mut op).await?;
+    match op[0] {
+        OP_DATA => {
+            let mut b = [0u8; 5];
+            s.read_exact(&mut b).await?;
+            let dir = b[0];
+            let len = u32::from_be_bytes(b[1..5].try_into().expect("slice")) as u64;
+            if len > peer_tx.tx_max_frame as u64 {
+                return Err(CreditError::Violation("DATA exceeds peer max_frame"));
+            }
+            if rx_state.frames + 1 > peer_tx.tx_max_frames as u64 {
+                return Err(CreditError::FrameBudget);
+            }
+            if rx_state.total > peer_tx.tx_max_total || len > peer_tx.tx_max_total - rx_state.total
+            {
+                return Err(CreditError::Overflow);
+            }
+            let mut payload = vec![0u8; len as usize];
+            s.read_exact(&mut payload).await?;
+            rx_state.total += len;
+            rx_state.frames += 1;
+            Ok(Frame::Data { dir, payload })
+        }
+        OP_CREDIT => {
+            let mut b = [0u8; 9];
+            s.read_exact(&mut b).await?;
+            let dir = b[0];
+            let cumulative = u64::from_be_bytes(b[1..9].try_into().expect("slice"));
+            Ok(Frame::Credit { dir, cumulative })
+        }
+        OP_FIN => {
+            let mut b = [0u8; 1];
+            s.read_exact(&mut b).await?;
+            Ok(Frame::Fin { dir: b[0] })
+        }
+        OP_RESET => {
+            let mut b = [0u8; 4];
+            s.read_exact(&mut b).await?;
+            Ok(Frame::Reset {
+                reason: u32::from_be_bytes(b),
+            })
+        }
+        _ => Err(CreditError::Protocol("unknown frame opcode (fail closed)")),
+    }
+}
+
+struct RxState {
+    total: u64,
+    frames: u64,
+}
+
+impl RxState {
+    fn new() -> Self {
+        Self {
+            total: 0,
+            frames: 0,
+        }
+    }
+}
+
+struct Tx {
+    window: u64,
+    max_frame: u32,
+    max_frames: u32,
+    max_total: u64,
+    sent: u64,
+    acked: u64,
+    frames: u64,
+}
+
+impl Tx {
+    fn new(window: u64, max_frame: u32, max_frames: u32, max_total: u64) -> Self {
+        Self {
+            window,
+            max_frame,
+            max_frames,
+            max_total,
+            sent: 0,
+            acked: 0,
+            frames: 0,
+        }
+    }
+    fn available(&self) -> u64 {
+        self.window.saturating_sub(self.sent - self.acked)
+    }
+    fn try_send(&mut self, n: u64) -> Result<bool, CreditError> {
+        if n == 0 {
+            return Ok(true);
+        }
+        if n > self.max_frame as u64 {
+            return Err(CreditError::FrameTooLarge);
+        }
+        if self.frames + 1 > self.max_frames as u64 {
+            return Err(CreditError::FrameBudget);
+        }
+        if self.sent > self.max_total || n > self.max_total - self.sent {
+            return Err(CreditError::Overflow);
+        }
+        if n > self.available() {
+            return Ok(false);
+        }
+        self.sent += n;
+        self.frames += 1;
+        Ok(true)
+    }
+    fn grant(&mut self, cumulative: u64) -> Result<bool, CreditError> {
+        if cumulative < self.acked {
+            return Ok(false);
+        }
+        let effective = cumulative.min(self.sent);
+        if effective < self.acked {
+            return Ok(false);
+        }
+        self.acked = effective;
+        Ok(true)
+    }
+}
+
+/// Run the experimental credit bridge between a credit-framed stream and a
+/// raw stream. `dir0_outbound` selects the role:
+///   true  (client): dir0 = raw→credit, dir1 = credit→raw.
+///   false (server): dir0 = credit→raw, dir1 = raw→credit.
+/// Credits are granted to the peer for the inbound direction only after the
+/// data is written to the raw stream (actual buffer release); the peer grants
+/// credits for the outbound direction. FIN is sent for the outbound direction
+/// when the raw stream EOFs, and FIN for the inbound direction is received
+/// from the peer and half-closes the raw write side. The idle deadline is
+/// refreshed on progress; outbound reads stop at a high-water mark so the raw
+/// stream applies backpressure instead of growing an unbounded buffer.
+pub async fn credit_bridge<C, R>(
+    credit: C,
+    raw: R,
+    dir0_outbound: bool,
+    cfg: &Config,
+    pre: &Prelim,
+) -> Result<(), CreditError>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    R: AsyncRead + AsyncWrite + Unpin,
+{
+    let outbound = if dir0_outbound { DIR0 } else { DIR1 };
+    let inbound = if dir0_outbound { DIR1 } else { DIR0 };
+
+    let (mut cr, mut cw) = tokio::io::split(credit);
+    let (mut rr, mut rw) = tokio::io::split(raw);
+
+    let mut tx = Tx::new(
+        pre.peer.rx_capacity,
+        cfg.max_frame,
+        cfg.max_frames,
+        cfg.max_total,
+    );
+    let rx_cap = pre.our.rx_capacity;
+    let mut rx_received = 0u64;
+    let mut rx_granted = 0u64;
+    let mut buf_in: Vec<u8> = Vec::new();
+    let mut buf_out: Vec<u8> = Vec::new();
+    let mut fin_out_sent = false;
+    let mut fin_in_seen = false;
+    let mut out_eof = false;
+    let mut rw_write_shutdown = false;
+    let mut last_progress = tokio::time::Instant::now();
+    let mut tmp = [0u8; 64 * 1024];
+    let mut rx_state = RxState::new();
+    // Bound outbound buffering: stop reading raw past the credit window plus
+    // one max frame so the app/target sees TCP backpressure instead of an
+    // unbounded local queue.
+    let out_high_water = tx.window.saturating_add(tx.max_frame as u64);
+
+    loop {
+        // Forward inbound data from buf_in to raw and grant credits exactly
+        // when the bounded buffer has been released to the raw stream.
+        let drain_had_work = !buf_in.is_empty() || !buf_out.is_empty();
+        while !buf_in.is_empty() {
+            let n = buf_in.len().min(tmp.len());
+            let chunk = &buf_in[..n];
+            rw.write_all(chunk).await.map_err(CreditError::Io)?;
+            buf_in.drain(..n);
+            rx_granted += n as u64;
+            write_frame(&mut cw, &encode_credit(inbound, rx_granted)).await?;
+        }
+        if fin_in_seen && buf_in.is_empty() && !rw_write_shutdown {
+            // Inbound half-close: signal EOF to the raw write side after the
+            // buffer drains, then stop accepting inbound data.
+            rw.shutdown().await.map_err(CreditError::Io)?;
+            rw_write_shutdown = true;
+        }
+        // Queue outbound raw data for sending when credits allow.
+        while !buf_out.is_empty() {
+            let n = (buf_out.len() as u64)
+                .min(tx.available())
+                .min(tx.max_frame as u64) as usize;
+            if n == 0 {
+                break;
+            }
+            let chunk: Vec<u8> = buf_out.drain(..n).collect();
+            if !tx.try_send(n as u64)? {
+                buf_out.splice(0..0, chunk.iter().copied());
+                break;
+            }
+            write_frame(&mut cw, &encode_data(outbound, &chunk)).await?;
+        }
+        // Outbound FIN only after every outbound byte has been written as a
+        // DATA frame (buf_out drained); an early FIN would truncate the stream.
+        if out_eof && buf_out.is_empty() && !fin_out_sent {
+            write_frame(&mut cw, &encode_fin(outbound)).await?;
+            fin_out_sent = true;
+        }
+        if out_eof
+            && fin_out_sent
+            && fin_in_seen
+            && buf_in.is_empty()
+            && buf_out.is_empty()
+            && tx.acked == tx.sent
+        {
+            return Ok(());
+        }
+        if drain_had_work {
+            last_progress = tokio::time::Instant::now();
+        }
+
+        let deadline = last_progress + cfg.idle_timeout;
+        let sleep = tokio::time::sleep_until(deadline);
+        tokio::pin!(sleep);
+        // Read raw only while not EOF and outbound buffering is below the
+        // high-water mark; otherwise apply backpressure (pending future).
+        let read_raw = async {
+            if !out_eof && (buf_out.len() as u64) < out_high_water {
+                rr.read(&mut tmp).await
+            } else {
+                std::future::pending::<io::Result<usize>>().await
+            }
+        };
+        let progressed = tokio::select! {
+            _ = &mut sleep => return Err(CreditError::Timeout),
+            framed = read_frame(&mut cr, &pre.peer, &mut rx_state) => {
+                match framed? {
+                    Frame::Credit { dir, cumulative } if dir == outbound => {
+                        tx.grant(cumulative)?;
+                    }
+                    Frame::Credit { .. } => {
+                        return Err(CreditError::Protocol("unexpected credit direction"));
+                    }
+                    Frame::Data { dir, payload } if dir == inbound => {
+                        if fin_in_seen {
+                            return Err(CreditError::Violation("data after FIN"));
+                        }
+                        let n = payload.len() as u64;
+                        if rx_received - rx_granted + n > rx_cap {
+                            return Err(CreditError::Violation("inbound capacity exceeded"));
+                        }
+                        rx_received += n;
+                        buf_in.extend_from_slice(&payload);
+                    }
+                    Frame::Data { .. } => {
+                        return Err(CreditError::Protocol("unexpected data direction"));
+                    }
+                    Frame::Fin { dir } if dir == inbound => {
+                        fin_in_seen = true;
+                    }
+                    Frame::Fin { .. } => {
+                        return Err(CreditError::Protocol("unexpected FIN direction"));
+                    }
+                    Frame::Reset { reason } => {
+                        // Fail closed on peer reset; log the non-secret code.
+                        eprintln!("wstp relay-credit: peer reset reason={reason}");
+                        return Err(CreditError::Violation("peer reset"));
+                    }
+                }
+                true
+            }
+            read = read_raw => {
+                match read {
+                    Ok(0) => {
+                        // Outbound raw EOF: remember it, but send FIN only
+                        // after buf_out is drained (see above).
+                        out_eof = true;
+                    }
+                    Ok(n) => {
+                        buf_out.extend_from_slice(&tmp[..n]);
+                    }
+                    Err(e) => return Err(CreditError::Io(e)),
+                }
+                true
+            }
+        };
+        if progressed {
+            last_progress = tokio::time::Instant::now();
+        }
+    }
+}
+
+/// Client-side prelude + CONNECT + STATUS_OK. Returns the stream and the
+/// prelude; the caller then runs `credit_bridge(stream, raw, true, cfg, &pre)`.
+pub async fn prelude_connect<S>(
+    s: &mut S,
+    cfg: &Config,
+    addr: &str,
+    port: u16,
+) -> Result<Prelim, CreditError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let pre = exchange_prelude(true, s, cfg).await?;
+    write_frame(s, &crate::relay::encode_connect(addr, port)).await?;
+    let mut st = [0u8; 1];
+    s.read_exact(&mut st).await?;
+    if st[0] != crate::relay::STATUS_OK {
+        return Err(CreditError::Violation("CONNECT not ok"));
+    }
+    Ok(pre)
+}
+
+/// Server-side experimental session: prelude, then CONNECT (credit relay) or
+/// UDP (existing raw UDP handler, preserved after the prelude).
+pub async fn serve_session<S>(
+    mut tls: S,
+    policy: crate::relay::EgressPolicy,
+    gateway: Option<crate::relay::GatewayConfig>,
+    connect_timeout: Duration,
+    cfg: &Config,
+) -> Result<(), CreditError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let pre = exchange_prelude(false, &mut tls, cfg).await?;
+    let opcode = crate::relay::read_opcode(&mut tls)
+        .await
+        .map_err(CreditError::Io)?;
+    if opcode == crate::relay::CONTROL_UDP {
+        tls.write_all(&[crate::relay::STATUS_OK])
+            .await
+            .map_err(CreditError::Io)?;
+        tls.flush().await.map_err(CreditError::Io)?;
+        crate::relay::handle_udp_stream_with_gateway(tls, policy, gateway.unwrap_or_default())
+            .await;
+        return Ok(());
+    }
+    let (addr, port) = crate::relay::read_connect_rest(&mut tls, opcode, 255)
+        .await
+        .map_err(CreditError::Io)?;
+    let upstream = match crate::relay::connect_egress_with_gateway(
+        &addr,
+        port,
+        &policy,
+        gateway.as_ref(),
+        connect_timeout,
+    )
+    .await
+    {
+        Ok(u) => u,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let _ = tls.write_all(&[crate::relay::STATUS_DENIED]).await;
+            let _ = tls.flush().await;
+            return Err(CreditError::Io(e));
+        }
+        Err(e) => {
+            let _ = tls.write_all(&[crate::relay::STATUS_FAILED]).await;
+            let _ = tls.flush().await;
+            return Err(CreditError::Io(e));
+        }
+    };
+    tls.write_all(&[crate::relay::STATUS_OK])
+        .await
+        .map_err(CreditError::Io)?;
+    tls.flush().await.map_err(CreditError::Io)?;
+    // Server: dir0 is inbound (client→server→target), dir1 is outbound
+    // (target→server→client), so dir0_outbound = false.
+    credit_bridge(tls, upstream, false, cfg, &pre).await
+}
+
+/// Exchange the prelude (client sends first) and return the limits/caps.
+pub async fn exchange_prelude<S>(
+    client_first: bool,
+    s: &mut S,
+    cfg: &Config,
+) -> Result<Prelim, CreditError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let our = Limits {
+        rx_capacity: cfg.rx_capacity,
+        tx_max_frame: cfg.max_frame,
+        tx_max_frames: cfg.max_frames,
+        tx_max_total: cfg.max_total,
+    };
+    let caps = CAP_CREDIT | CAP_HALF_CLOSE;
+    if client_first {
+        write_frame(s, &encode_prelude(our, caps)).await?;
+        let (peer, caps) = read_prelude(s).await?;
+        Ok(Prelim { our, peer, caps })
+    } else {
+        let (peer, caps) = read_prelude(s).await?;
+        write_frame(s, &encode_prelude(our, caps)).await?;
+        Ok(Prelim { our, peer, caps })
+    }
+}

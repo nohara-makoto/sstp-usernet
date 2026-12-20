@@ -22,3 +22,6 @@ pub mod engine_client;
 
 #[cfg(feature = "credits")]
 pub mod credit;
+
+#[cfg(feature = "relay-credits")]
+pub mod relay_credit;

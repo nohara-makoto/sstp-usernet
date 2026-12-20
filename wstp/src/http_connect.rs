@@ -13,6 +13,16 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::socks5::{open_tunnel, SessionFactory};
 
+#[cfg(feature = "relay-credits")]
+use crate::socks5::open_tunnel_credits;
+
+/// Credit-relay configuration for the HTTP CONNECT front, when the optional
+/// `relay-credits` feature is enabled.
+#[cfg(feature = "relay-credits")]
+type CreditCfg = crate::relay_credit::Config;
+#[cfg(not(feature = "relay-credits"))]
+type CreditCfg = ();
+
 const MAX_HEADER: usize = 16 * 1024;
 
 pub async fn run_http_connect<S, F>(
@@ -20,6 +30,7 @@ pub async fn run_http_connect<S, F>(
     factory: Arc<F>,
     handshake_timeout: Duration,
     max_flows: usize,
+    credit: Option<CreditCfg>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -43,9 +54,10 @@ where
             }
         };
         let factory = factory.clone();
+        let credit = credit.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = handle_conn(stream, factory, handshake_timeout).await;
+            let _ = handle_conn(stream, factory, handshake_timeout, credit).await;
         });
     }
 }
@@ -54,11 +66,14 @@ async fn handle_conn<S, F>(
     mut app: TcpStream,
     factory: Arc<F>,
     handshake_timeout: Duration,
+    credit: Option<CreditCfg>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     F: SessionFactory<S>,
 {
+    #[cfg(not(feature = "relay-credits"))]
+    let _ = credit;
     // Read request header block (bounded, timed).
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
@@ -118,6 +133,41 @@ where
             return Ok(());
         }
     };
+    #[cfg(feature = "relay-credits")]
+    let (tls, pre_opt) = if let Some(cfg) = credit.as_ref() {
+        match open_tunnel_credits(
+            factory.as_ref(),
+            &host,
+            port,
+            handshake_timeout,
+            cfg.clone(),
+        )
+        .await
+        {
+            Ok((tls, pre)) => (tls, Some(pre)),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                respond(&mut app, 403, "Forbidden").await?;
+                return Ok(());
+            }
+            Err(_) => {
+                respond(&mut app, 502, "Bad Gateway").await?;
+                return Ok(());
+            }
+        }
+    } else {
+        match open_tunnel(factory.as_ref(), &host, port, handshake_timeout).await {
+            Ok(s) => (s, None),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                respond(&mut app, 403, "Forbidden").await?;
+                return Ok(());
+            }
+            Err(_) => {
+                respond(&mut app, 502, "Bad Gateway").await?;
+                return Ok(());
+            }
+        }
+    };
+    #[cfg(not(feature = "relay-credits"))]
     let tls = match open_tunnel(factory.as_ref(), &host, port, handshake_timeout).await {
         Ok(s) => s,
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
@@ -131,10 +181,29 @@ where
     };
     app.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await?;
-    if let Err(e) =
-        crate::relay::relay_bidirectional_half_close(app, tls, Duration::from_secs(300)).await
+    #[cfg(feature = "relay-credits")]
+    match (credit, pre_opt) {
+        (Some(cfg), Some(pre)) => {
+            if let Err(e) = crate::relay_credit::credit_bridge(tls, app, true, &cfg, &pre).await {
+                eprintln!("wstp-http-connect: credit relay ended: {e}");
+            }
+        }
+        _ => {
+            if let Err(e) =
+                crate::relay::relay_bidirectional_half_close(tls, app, Duration::from_secs(300))
+                    .await
+            {
+                eprintln!("wstp-http-connect: relay ended: {e}");
+            }
+        }
+    }
+    #[cfg(not(feature = "relay-credits"))]
     {
-        eprintln!("wstp-http-connect: relay ended: {e}");
+        if let Err(e) =
+            crate::relay::relay_bidirectional_half_close(tls, app, Duration::from_secs(300)).await
+        {
+            eprintln!("wstp-http-connect: relay ended: {e}");
+        }
     }
     Ok(())
 }
