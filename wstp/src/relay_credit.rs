@@ -25,6 +25,8 @@
 //!   EE reason u32                               RESET
 
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -111,6 +113,52 @@ impl Config {
             max_frames,
             max_total,
             idle_timeout,
+        }
+    }
+}
+
+/// Optional bridge metrics for coexistence/latency instrumentation. Cheap
+/// atomics; the default-off production path passes `None` (no overhead).
+#[derive(Default)]
+pub struct Metrics {
+    pub data_frames: AtomicU64,
+    pub data_bytes: AtomicU64,
+    pub credit_frames: AtomicU64,
+    pub fin_frames: AtomicU64,
+    /// Cumulative time the bridge had a non-empty outbound buffer with no
+    /// credits available (blocked waiting for credit), in nanoseconds.
+    pub credit_wait_ns: AtomicU64,
+    pub max_credit_wait_ns: AtomicU64,
+}
+
+impl Metrics {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    fn note_data(&self, n: u64) {
+        self.data_frames.fetch_add(1, Ordering::Relaxed);
+        self.data_bytes.fetch_add(n, Ordering::Relaxed);
+    }
+    fn note_credit(&self) {
+        self.credit_frames.fetch_add(1, Ordering::Relaxed);
+    }
+    fn note_fin(&self) {
+        self.fin_frames.fetch_add(1, Ordering::Relaxed);
+    }
+    fn note_credit_wait(&self, d: Duration) {
+        let ns = d.as_nanos() as u64;
+        self.credit_wait_ns.fetch_add(ns, Ordering::Relaxed);
+        let mut prev = self.max_credit_wait_ns.load(Ordering::Relaxed);
+        while ns > prev {
+            match self.max_credit_wait_ns.compare_exchange_weak(
+                prev,
+                ns,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(c) => prev = c,
+            }
         }
     }
 }
@@ -347,17 +395,19 @@ impl Tx {
 /// from the peer and half-closes the raw write side. The idle deadline is
 /// refreshed on progress; outbound reads stop at a high-water mark so the raw
 /// stream applies backpressure instead of growing an unbounded buffer.
-pub async fn credit_bridge<C, R>(
+pub async fn credit_inner<C, R>(
     credit: C,
     raw: R,
     dir0_outbound: bool,
     cfg: &Config,
     pre: &Prelim,
+    metrics: Option<Arc<Metrics>>,
 ) -> Result<(), CreditError>
 where
     C: AsyncRead + AsyncWrite + Unpin,
     R: AsyncRead + AsyncWrite + Unpin,
 {
+    let m = metrics.as_deref();
     let outbound = if dir0_outbound { DIR0 } else { DIR1 };
     let inbound = if dir0_outbound { DIR1 } else { DIR0 };
 
@@ -380,6 +430,7 @@ where
     let mut out_eof = false;
     let mut rw_write_shutdown = false;
     let mut last_progress = tokio::time::Instant::now();
+    let mut credit_wait_mark: Option<tokio::time::Instant> = None;
     let mut tmp = [0u8; 64 * 1024];
     let mut rx_state = RxState::new();
     // Bound outbound buffering: stop reading raw past the credit window plus
@@ -419,6 +470,9 @@ where
                 break;
             }
             write_frame(&mut cw, &encode_data(outbound, &chunk)).await?;
+            if let Some(mm) = m {
+                mm.note_data(n as u64);
+            }
         }
         // Outbound FIN only after every outbound byte has been written as a
         // DATA frame (buf_out drained); an early FIN would truncate the stream.
@@ -434,6 +488,17 @@ where
             && tx.acked == tx.sent
         {
             return Ok(());
+        }
+        // Credit-wait instrumentation: a non-empty outbound buffer with no
+        // credits available means we are blocked waiting for the peer.
+        if !buf_out.is_empty() && tx.available() == 0 {
+            if credit_wait_mark.is_none() {
+                credit_wait_mark = Some(tokio::time::Instant::now());
+            }
+        } else if let Some(mark) = credit_wait_mark.take() {
+            if let Some(mm) = m {
+                mm.note_credit_wait(tokio::time::Instant::now() - mark);
+            }
         }
         if drain_had_work {
             last_progress = tokio::time::Instant::now();
@@ -457,6 +522,9 @@ where
                 match framed? {
                     Frame::Credit { dir, cumulative } if dir == outbound => {
                         tx.grant(cumulative)?;
+                        if let Some(mm) = m {
+                            mm.note_credit();
+                        }
                     }
                     Frame::Credit { .. } => {
                         return Err(CreditError::Protocol("unexpected credit direction"));
@@ -471,12 +539,18 @@ where
                         }
                         rx_received += n;
                         buf_in.extend_from_slice(&payload);
+                        if let Some(mm) = m {
+                            mm.note_data(n);
+                        }
                     }
                     Frame::Data { .. } => {
                         return Err(CreditError::Protocol("unexpected data direction"));
                     }
                     Frame::Fin { dir } if dir == inbound => {
                         fin_in_seen = true;
+                        if let Some(mm) = m {
+                            mm.note_fin();
+                        }
                     }
                     Frame::Fin { .. } => {
                         return Err(CreditError::Protocol("unexpected FIN direction"));
@@ -508,6 +582,37 @@ where
             last_progress = tokio::time::Instant::now();
         }
     }
+}
+
+/// Run the credit bridge without metrics (default-off production path).
+pub async fn credit_bridge<C, R>(
+    credit: C,
+    raw: R,
+    dir0_outbound: bool,
+    cfg: &Config,
+    pre: &Prelim,
+) -> Result<(), CreditError>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    R: AsyncRead + AsyncWrite + Unpin,
+{
+    credit_inner(credit, raw, dir0_outbound, cfg, pre, None).await
+}
+
+/// Run the credit bridge with optional metrics (coexistence/latency tests).
+pub async fn credit_bridge_measured<C, R>(
+    credit: C,
+    raw: R,
+    dir0_outbound: bool,
+    cfg: &Config,
+    pre: &Prelim,
+    metrics: Arc<Metrics>,
+) -> Result<(), CreditError>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    R: AsyncRead + AsyncWrite + Unpin,
+{
+    credit_inner(credit, raw, dir0_outbound, cfg, pre, Some(metrics)).await
 }
 
 /// Client-side prelude + CONNECT + STATUS_OK. Returns the stream and the
