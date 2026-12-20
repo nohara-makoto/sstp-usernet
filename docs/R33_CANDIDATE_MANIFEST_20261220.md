@@ -100,7 +100,7 @@ Build: `cargo build --release --features client-bin,engineio-client,relay-credit
 | resource recovery / isolation | **GO (experimental)** | mass-disconnect recovery, IP-reuse isolation, 40 cycles |
 | security negatives | **GO (experimental)** | direction/budget/oversize/reset fail-closed, exact boundaries |
 | default-off behavior | **GO** | no-feature build compiles; `--mode relay-credit` exits 2; production paths untouched |
-| TLS hot reload (R32 5.1.1) | **GO (core local; T31 container/K8s not re-run)** | local test 5/5: swap cert → new connection uses new cert after reload interval (no restart); invalid/garbage update rejected keeping last valid cert (`local_hotreload.sh`). Container read-only mount + K8s Secret propagation (T31 OCI) not re-run here |
+| TLS hot reload (R32 5.1.1) | **GO (core + OCI T31; K8s NOT RUN)** | local 5/5 + OCI T31 7/7 (24b7fce-era): swap cert → new connection uses new cert after reload, no restart (PID unchanged); invalid update rejected keeping last valid. OCI read-only mount, non-root 65532 caps-dropped, container PID unchanged across reload. K8s Secret propagation NOT RUN (no cluster) |
 | init / hash-password / check-config | **CONDITIONAL GO** | implemented; Windows-hardware SSTP end-to-end (T21/T26) not run here |
 | 4-transport correctness (ws/wss/polling/https-polling) | **CONDITIONAL GO** | matrix_big.sh covers 4 transports; sustained-bulk extension (P2) in progress |
 | rc97/par16 curl-front SOCKS5 anomaly | **NO-GO / OPEN (pre-existing, separate)** | pre-existing WSTP-client curl-front par16 intermittent rc97; NOT the relay-credit path; bounded repro running; not root-caused here |
