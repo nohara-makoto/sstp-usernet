@@ -381,6 +381,45 @@ fn process_frame(
     Ok(())
 }
 
+/// Flush any still-buffered inbound data to the raw target, honoring the
+/// offset-retained `rw_inflight` so a partially-written chunk is resumed
+/// (never re-sent -> no duplication). Used on teardown (credit-stream EOF)
+/// so a frame already handed to the bridge is not dropped before the bridge
+/// returns. Bounded by the caller's timeout so a backpressured/dead raw target
+/// cannot hang teardown.
+async fn flush_buf_in_to_raw<W: AsyncWrite + Unpin>(
+    rw: &mut W,
+    buf_in: &mut Vec<u8>,
+    rw_inflight: &mut Option<(usize, usize)>,
+    rx_granted: &mut u64,
+    tmp_len: usize,
+) -> Result<(), CreditError> {
+    loop {
+        if rw_inflight.is_none() && !buf_in.is_empty() {
+            *rw_inflight = Some((buf_in.len().min(tmp_len), 0));
+        }
+        match *rw_inflight {
+            None => break,
+            Some((end, pos)) if pos >= end => {
+                buf_in.drain(..end);
+                *rx_granted += end as u64;
+                *rw_inflight = None;
+            }
+            Some((end, pos)) => {
+                let k = rw.write(&buf_in[pos..end]).await.map_err(CreditError::Io)?;
+                if k == 0 {
+                    return Err(CreditError::Io(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "raw write side closed before flush",
+                    )));
+                }
+                *rw_inflight = Some((end, pos + k));
+            }
+        }
+    }
+    Ok(())
+}
+
 struct RxState {
     total: u64,
     frames: u64,
@@ -511,26 +550,31 @@ where
     // cancellation-safe (read_buf retains bytes in the BytesMut), so a read
     // future dropped mid-frame by another branch cannot lose partial frames.
     let mut rx_buf: BytesMut = BytesMut::new();
+    let tmp_len = tmp.len();
+    // rw-drain inflight: (chunk_end, pos) into buf_in. The rw drain runs as a
+    // select branch (see loop): it writes buf_in->rw with this offset, commits
+    // a chunk (drain buf_in + rx_granted) when fully written, and blocks (Pending,
+    // waker-registered) only on target backpressure so the select can still service
+    // cr/rr (full-duplex) or wake and commit/grant when the target reads
+    // (slow-receiver). Offset retained across branch drops -> no partial-write dup.
+    let mut rw_inflight: Option<(usize, usize)> = None;
+    let mut last_sent_grant: u64 = 0;
 
     loop {
-        // Forward inbound data from buf_in to raw and grant credits exactly
-        // when the bounded buffer has been released to the raw stream.
         let drain_had_work = !buf_in.is_empty() || !buf_out.is_empty();
-        while !buf_in.is_empty() {
-            let n = buf_in.len().min(tmp.len());
-            let chunk = &buf_in[..n];
-            rw.write_all(chunk).await.map_err(CreditError::Io)?;
-            buf_in.drain(..n);
-            rx_granted += n as u64;
-            write_frame(&mut cw, &encode_credit(inbound, rx_granted)).await?;
-        }
-        if fin_in_seen && buf_in.is_empty() && !rw_write_shutdown {
-            // Inbound half-close: signal EOF to the raw write side after the
-            // buffer drains, then stop accepting inbound data.
-            rw.shutdown().await.map_err(CreditError::Io)?;
-            rw_write_shutdown = true;
-        }
-        // Queue outbound raw data for sending when credits allow.
+
+        // rw drain as a select branch: forward buf_in to the target, committing
+        // chunks (drain buf_in + rx_granted) when fully written. It blocks on rw
+        // only under target backpressure but stays waker-registered so the select
+        // wakes and commits/grants when the target reads (slow-receiver progress)
+        // while still servicing cr/rr (full-duplex). This replaces the old
+        // blocking rw.write_all-before-select that deadlocked full-duplex
+        // (circular wait) and the non-blocking pump that regressed slow-receiver.
+        // Drain pending outbound (dir0/dir1 -> credit) before the select: client
+        // reads cw so these blocking writes do not deadlock, and sending pending
+        // outbound first prevents an idle-close with buf_out pending. The
+        // cumulative DIR0 grant is emitted AFTER the select (below) so it
+        // reflects rw commits made this iteration (no one-iteration lag).
         while !buf_out.is_empty() {
             let n = (buf_out.len() as u64)
                 .min(tx.available())
@@ -548,35 +592,39 @@ where
                 mm.note_data(n as u64);
             }
         }
-        // Outbound FIN only after every outbound byte has been written as a
-        // DATA frame (buf_out drained); an early FIN would truncate the stream.
-        if out_eof && buf_out.is_empty() && !fin_out_sent {
-            write_frame(&mut cw, &encode_fin(outbound)).await?;
-            fin_out_sent = true;
-        }
-        if out_eof
-            && fin_out_sent
-            && fin_in_seen
-            && buf_in.is_empty()
-            && buf_out.is_empty()
-            && tx.acked == tx.sent
-        {
-            return Ok(());
-        }
-        // Credit-wait instrumentation: a non-empty outbound buffer with no
-        // credits available means we are blocked waiting for the peer.
-        if !buf_out.is_empty() && tx.available() == 0 {
-            if credit_wait_mark.is_none() {
-                credit_wait_mark = Some(tokio::time::Instant::now());
+
+        // rw drain as a select branch: forward buf_in to the target, committing
+        // chunks (drain buf_in + rx_granted) when fully written. It blocks on rw
+        // only under target backpressure but stays waker-registered so the select
+        // wakes and commits/grants when the target reads (slow-receiver progress)
+        // while still servicing cr/rr (full-duplex). When there is no rw work and
+        // nothing in flight it is Pending (never spuriously Ready) so the select
+        // relies on cr/rr + the idle timeout (a truly idle session still closes).
+        let rw_drain = async {
+            if buf_in.is_empty() && rw_inflight.is_none() {
+                std::future::pending::<Result<(), CreditError>>().await;
             }
-        } else if let Some(mark) = credit_wait_mark.take() {
-            if let Some(mm) = m {
-                mm.note_credit_wait(tokio::time::Instant::now() - mark);
+            loop {
+                if rw_inflight.is_none() && !buf_in.is_empty() {
+                    rw_inflight = Some((buf_in.len().min(tmp_len), 0));
+                }
+                match rw_inflight {
+                    None => return Ok::<(), CreditError>(()),
+                    Some((end, pos)) if pos >= end => {
+                        buf_in.drain(..end);
+                        rx_granted += end as u64;
+                        rw_inflight = None;
+                    }
+                    Some((end, pos)) => {
+                        let k = rw.write(&buf_in[pos..end]).await.map_err(CreditError::Io)?;
+                        if k == 0 {
+                            return Ok::<(), CreditError>(());
+                        }
+                        rw_inflight = Some((end, pos + k));
+                    }
+                }
             }
-        }
-        if drain_had_work {
-            last_progress = tokio::time::Instant::now();
-        }
+        };
 
         let deadline = last_progress + cfg.idle_timeout;
         let sleep = tokio::time::sleep_until(deadline);
@@ -599,7 +647,26 @@ where
             n = cr.read_buf(&mut rx_buf) => {
                 match n {
                     Ok(0) => {
-                        // Credit stream EOF (peer closed the read side): fail closed.
+                        // Credit stream EOF (peer closed the read side): fail
+                        // closed, but first flush any inbound data still buffered
+                        // to the raw target so a frame already handed to the
+                        // bridge is not dropped by teardown. Honors the
+                        // offset-retained rw_inflight (resumable, no dup) and is
+                        // bounded so a backpressured/dead raw target cannot hang
+                        // shutdown. (The pre-select blocking rw_drain used to
+                        // guarantee this implicitly; rw-in-select can reach EOF
+                        // with dirty buf_in.)
+                        let _ = tokio::time::timeout(
+                            cfg.idle_timeout,
+                            flush_buf_in_to_raw(
+                                &mut rw,
+                                &mut buf_in,
+                                &mut rw_inflight,
+                                &mut rx_granted,
+                                tmp_len,
+                            ),
+                        )
+                        .await;
                         return Err(CreditError::Io(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "credit stream EOF",
@@ -624,7 +691,15 @@ where
                 }
                 true
             }
+            r = rw_drain => {
+                r?;
+                true
+            }
         };
+        if progressed {
+            last_progress = tokio::time::Instant::now();
+        }
+
         // Parse and process all complete frames from the persistent buffer.
         // Partial frames stay in rx_buf across iterations; processing is not
         // inside a cancellable read future, so it cannot be dropped mid-frame.
@@ -648,7 +723,42 @@ where
                 Err(e) => return Err(e),
             }
         }
-        if progressed {
+
+        // Cumulative DIR0 grant after the select/rw-drain committed this
+        // iteration, so the grant reflects commits made this pass (no lag).
+        if rx_granted > last_sent_grant {
+            write_frame(&mut cw, &encode_credit(inbound, rx_granted)).await?;
+            last_sent_grant = rx_granted;
+        }
+
+        if fin_in_seen && buf_in.is_empty() && rw_inflight.is_none() && !rw_write_shutdown {
+            rw.shutdown().await.map_err(CreditError::Io)?;
+            rw_write_shutdown = true;
+        }
+        if out_eof && buf_out.is_empty() && !fin_out_sent {
+            write_frame(&mut cw, &encode_fin(outbound)).await?;
+            fin_out_sent = true;
+        }
+        if out_eof
+            && fin_out_sent
+            && fin_in_seen
+            && buf_in.is_empty()
+            && buf_out.is_empty()
+            && rw_inflight.is_none()
+            && tx.acked == tx.sent
+        {
+            return Ok(());
+        }
+        if !buf_out.is_empty() && tx.available() == 0 {
+            if credit_wait_mark.is_none() {
+                credit_wait_mark = Some(tokio::time::Instant::now());
+            }
+        } else if let Some(mark) = credit_wait_mark.take() {
+            if let Some(mm) = m {
+                mm.note_credit_wait(tokio::time::Instant::now() - mark);
+            }
+        }
+        if drain_had_work {
             last_progress = tokio::time::Instant::now();
         }
     }
