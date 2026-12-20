@@ -70,6 +70,7 @@ passes 40/40 + 20/20 on the fix. Compiles empty (0 tests) under the Windows
 | real-binary early-download win 1 MiB 2 MiB | — | 3/3 |
 | p32 large matrix (13 cases, w64K/2MiB/1K) | — | 13/13 |
 | sustained bulk e2e (fixed, window 2 MiB) | — | clean to 16 MiB (full-duplex 16 MiB PASS; early-download 8/16 MiB PASS); 24/32 MiB cap at exactly 16 MiB identically old==fixed (pre-existing harness cap, not the 65536 truncation, not the fix) |
+| TLS hot reload (local, 5.1.1) | — | 5/5 PASS: swap cert → new connection uses new cert after reload interval (no restart); invalid/garbage update rejected keeping last valid cert (`local_hotreload.sh`) |
 | full wstp suite (feature) | — | all green, exit 0 |
 | clippy `-D warnings` / fmt | — | clean |
 | default-off (no feature) relay-credit | exit 2 | exit 2 (preserved) |
@@ -99,7 +100,7 @@ Build: `cargo build --release --features client-bin,engineio-client,relay-credit
 | resource recovery / isolation | **GO (experimental)** | mass-disconnect recovery, IP-reuse isolation, 40 cycles |
 | security negatives | **GO (experimental)** | direction/budget/oversize/reset fail-closed, exact boundaries |
 | default-off behavior | **GO** | no-feature build compiles; `--mode relay-credit` exits 2; production paths untouched |
-| TLS hot reload (R32 5.1.1) | **CONDITIONAL GO** | implemented per spec; T27–T31 real-cluster/K8s Secret-refresh not executed here |
+| TLS hot reload (R32 5.1.1) | **GO (core local; T31 container/K8s not re-run)** | local test 5/5: swap cert → new connection uses new cert after reload interval (no restart); invalid/garbage update rejected keeping last valid cert (`local_hotreload.sh`). Container read-only mount + K8s Secret propagation (T31 OCI) not re-run here |
 | init / hash-password / check-config | **CONDITIONAL GO** | implemented; Windows-hardware SSTP end-to-end (T21/T26) not run here |
 | 4-transport correctness (ws/wss/polling/https-polling) | **CONDITIONAL GO** | matrix_big.sh covers 4 transports; sustained-bulk extension (P2) in progress |
 | rc97/par16 curl-front SOCKS5 anomaly | **NO-GO / OPEN (pre-existing, separate)** | pre-existing WSTP-client curl-front par16 intermittent rc97; NOT the relay-credit path; bounded repro running; not root-caused here |
@@ -117,9 +118,13 @@ NO-GO / OPEN = pre-existing separate issue or not run, not claimed.
   16-parallel repro attempted (`/tmp/opencode/par16_curl.sh`) but flaky/inconclusive
   in this environment (10 MiB×16×2 too slow; 1 MiB bounded run killed by
   cleanup interference) — **not root-caused here, not fixed, not claimed**.
-- **TLS hot reload (T27–T31)**: code implemented per 5.1.1, but the real
-  Kubernetes-Secret / directory-mount refresh under read-only non-root with all
-  caps dropped was not executed here (needs a cluster/runtime).
+- **TLS hot reload (5.1.1)**: reload MECHANISM locally validated (T27 core +
+  T28 invalid-rejection) 5/5 via `local_hotreload.sh`: new connections use the
+  swapped cert after the reload interval with no restart, and an invalid/garbage
+  update is rejected keeping the last valid cert. Remaining: T31 container
+  read-only directory mount + K8s Secret propagation (OCI T31 / cluster) not
+  re-run here — podman is available but the containerized/K8s refresh path was
+  not executed in this pass.
 - **Windows-hardware SSTP** (T21/T26): native Windows standard-client interop,
   test-CA trust/revocation, MPPE-optional behavior — not run (no Windows).
 - **Sustained-bulk coexistence extension (P2)**: fixed binary is clean e2e to
