@@ -150,9 +150,16 @@ pub async fn handle_users_stream(
             }
             return Ok(());
         }
-        let (addr, port) = crate::relay::read_connect_rest(&mut tls, opcode, 255)
-            .await
-            .map_err(|_| ())?;
+        let (addr, port) = match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            crate::relay::read_connect_rest(&mut tls, opcode, 255),
+        )
+        .await
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err(_)) => return Err(()),
+            Err(_) => return Err(()),
+        };
         let snap2 = rt.store.snapshot();
         let user2 = match snap2.authenticate(&spki) {
             Some(u)

@@ -829,9 +829,11 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let pre = exchange_prelude(false, &mut tls, cfg).await?;
-    let opcode = crate::relay::read_opcode(&mut tls)
-        .await
-        .map_err(CreditError::Io)?;
+    let opcode = match tokio::time::timeout(connect_timeout, crate::relay::read_opcode(&mut tls)).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return Err(CreditError::Io(e)),
+        Err(_) => return Err(CreditError::Timeout),
+    };
     if opcode == crate::relay::CONTROL_UDP {
         tls.write_all(&[crate::relay::STATUS_OK])
             .await
@@ -841,9 +843,16 @@ where
             .await;
         return Ok(());
     }
-    let (addr, port) = crate::relay::read_connect_rest(&mut tls, opcode, 255)
-        .await
-        .map_err(CreditError::Io)?;
+    let (addr, port) = match tokio::time::timeout(
+        connect_timeout,
+        crate::relay::read_connect_rest(&mut tls, opcode, 255),
+    )
+    .await
+    {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return Err(CreditError::Io(e)),
+        Err(_) => return Err(CreditError::Timeout),
+    };
     let upstream = match crate::relay::connect_egress_with_gateway(
         &addr,
         port,
@@ -890,13 +899,23 @@ where
         tx_max_total: cfg.max_total,
     };
     let caps = CAP_CREDIT | CAP_HALF_CLOSE;
-    if client_first {
-        write_frame(s, &encode_prelude(our, caps)).await?;
-        let (peer, caps) = read_prelude(s).await?;
-        Ok(Prelim { our, peer, caps })
-    } else {
-        let (peer, caps) = read_prelude(s).await?;
-        write_frame(s, &encode_prelude(our, caps)).await?;
-        Ok(Prelim { our, peer, caps })
+    // Connection-setup only: bound the prelude exchange so a peer that never
+    // completes the prelude cannot hang the session forever (P4). The ongoing
+    // data path (credit_inner) is NOT absolutely timed - it uses progress-based
+    // idle (last_progress + idle_timeout) so continuous traffic never ends.
+    let setup = async {
+        if client_first {
+            write_frame(s, &encode_prelude(our, caps)).await?;
+            let (peer, caps) = read_prelude(s).await?;
+            Ok(Prelim { our, peer, caps })
+        } else {
+            let (peer, caps) = read_prelude(s).await?;
+            write_frame(s, &encode_prelude(our, caps)).await?;
+            Ok(Prelim { our, peer, caps })
+        }
+    };
+    match tokio::time::timeout(cfg.idle_timeout, setup).await {
+        Ok(r) => r,
+        Err(_) => Err(CreditError::Timeout),
     }
 }

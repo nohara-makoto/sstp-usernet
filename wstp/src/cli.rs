@@ -454,6 +454,10 @@ async fn serve(args: &[String]) {
             .expect("serve users");
         return;
     }
+    #[cfg(feature = "credits")]
+    // Hoisted to an owned value so the spawned task below captures a 'static
+    // value instead of the `args` borrow (which would not outlive 'static).
+    let credit_max_total_owned = credit_max_total(args, "--credit-max-total");
     let on_stream = Arc::new(move |stream: crate::adapter::PipeStream| {
         let acceptor = acceptor.clone();
         let policy = policy.clone();
@@ -521,7 +525,7 @@ async fn serve(args: &[String]) {
                                 credit_window,
                                 65536,
                                 4096,
-                                credit_max_total(args, "--credit-max-total"),
+                                credit_max_total_owned,
                                 credit_timeout,
                             );
                             match tokio::time::timeout(
