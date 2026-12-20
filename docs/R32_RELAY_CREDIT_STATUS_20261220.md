@@ -151,13 +151,24 @@ over the credit bridge, not a claim about the production SEPARATE front path.
   - `isolation_under_load_no_cross_contamination`: 24 concurrent sessions × 256 KiB distinct payloads — all correct, zero cross-contamination.
   - `mass_disconnect_recovery_no_stale_state`: 16 sessions × 1 MiB, 8 abruptly aborted mid-transfer; the 8 survivors complete correctly and 8 fresh sessions after recover correctly (no stale-state leakage, resource recycling).
   - `repeated_connect_disconnect_cycles_recycle`: 40 connect/disconnect cycles + a post-churn session, all correct.
-- Honest note: the in-process rust harness shows a large *early-banner +
-  upload* truncation at max_frame=64 KiB / window 1 MiB+ that the real binary
-  does NOT exhibit (verified: real binary passes the identical banner+upload
-  and 2/5 MiB early-download cases). The harness property therefore caps at
-  300 KiB (reliable) and large-transfer E2E is gated by the real-binary
-  matrix above; this is a harness in-process plumbing artifact, not a relay
-  defect. Documented to avoid over-claiming either way.
+- **R33 P1 correction (reverses the R32 "harness artifact" classification):** the
+  in-process large early-banner + upload truncation at max_frame=64 KiB / window
+  1 MiB+ is a REAL relay-credit defect, not a harness artifact — the real binary
+  exhibits it too (intermittent, full-duplex, window 1 MiB, mf 65536, early
+  upload FIN). Root cause: `credit_inner` drove a multi-step `read_frame` future
+  inside a `tokio::select!` that was dropped mid-frame when another branch
+  (read_raw/EOF or sleep) completed first, consuming partial frame bytes and
+  losing the frame state (the next parse read a payload byte as an opcode, and
+  the stream desynced at 65536). Every in-process truncation showed the
+  `read_frame` future abandoned with +32768 bytes consumed and no completed
+  frame; successes never did. Fixed in commit 44bb89e by replacing the stream
+  `read_frame` with a persistent `BytesMut` reassembly buffer plus
+  cancellation-safe `read_buf`, and parsing/processing frames outside any
+  cancellable read future, so partial frame state survives. Covered by
+  `tests/relay_credit_fix_regression.rs` (in-process, content-verified; fails
+  ~40%/iter on the old code, passes 40/40 download + 20/20 full-duplex on the
+  fix) and by the real-binary full-duplex matrix (window 1 MiB: pre-fix
+  7/8 intermittent, fixed 8/8). Large-transfer E2E is no longer capped.
 
 ## Remaining (NOT RUN — per the plan, do not claim)
 
