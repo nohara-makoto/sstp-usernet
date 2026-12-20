@@ -69,7 +69,7 @@ passes 40/40 + 20/20 on the fix. Compiles empty (0 tests) under the Windows
 | real-binary full-duplex win 1 MiB 2 MiB | 7/8 (intermittent) | 8/8 (earlier 6/6) |
 | real-binary early-download win 1 MiB 2 MiB | — | 3/3 |
 | p32 large matrix (13 cases, w64K/2MiB/1K) | — | 13/13 |
-| sustained bulk e2e (fixed, window 2 MiB) | — | clean to 16 MiB (full-duplex 16 MiB PASS; early-download 8/16 MiB PASS); 24/32 MiB cap at exactly 16 MiB identically old==fixed (pre-existing harness cap, not the 65536 truncation, not the fix) |
+| sustained bulk e2e (fixed, window 2 MiB) | — | 16 MiB download cap was the default `max_total` (R34 P1, fixed in 24b7fce: default 1 GiB + `--relay-credit-max-total` flag). With the fix: early/download 32 MiB PASS; full-duplex 16 MiB PASS. Full-duplex ≥24 MiB shows intermittent corruption/timeout with varying byte counts — a SEPARATE observation from the 16 MiB download cap, not fixed here, needs isolated re-test |
 | TLS hot reload (local, 5.1.1) | — | 5/5 PASS: swap cert → new connection uses new cert after reload interval (no restart); invalid/garbage update rejected keeping last valid cert (`local_hotreload.sh`) |
 | full wstp suite (feature) | — | all green, exit 0 |
 | clippy `-D warnings` / fmt | — | clean |
@@ -127,14 +127,18 @@ NO-GO / OPEN = pre-existing separate issue or not run, not claimed.
   not executed in this pass.
 - **Windows-hardware SSTP** (T21/T26): native Windows standard-client interop,
   test-CA trust/revocation, MPPE-optional behavior — not run (no Windows).
-- **Sustained-bulk coexistence extension (P2)**: fixed binary is clean e2e to
-  **16 MiB** (full-duplex 16 MiB PASS; early-download 8 MiB and 16 MiB PASS;
-  p32 large matrix 5 MiB 13/13). At 24/32 MiB the e2e path caps at exactly
-  16 MiB (**identically for old and fixed** — a pre-existing harness/path cap,
-  NOT the 65536 truncation and NOT caused by the fix; proven by old==fixed==16 MiB
-  with no truncation signature). 32/128/256 MiB sustained therefore needs the
-  e2e harness cap removed (or a non-16MiB-capped client/target) plus a separate
-  look at any pre-existing >16 MiB path limit; not claimed as passed here.
+- **Sustained-bulk / 16 MiB limitation (P1, fixed in 24b7fce; P2 partial)**: the
+  16 MiB e2e cap was the experimental credit relay's default per-session
+  `max_total` budget (16 MiB, hardcoded in cli.rs), NOT the fixture and NOT the
+  R33 cancellation bug — confirmed via in-process (16 caps / 64 allows at
+  32 MiB) and e2e (32 MiB early-download passes with the raised default; caps
+  at 16 MiB when `--relay-credit-max-total 16MiB` is set). Fixed: default
+  max_total raised to 1 GiB + override flags (24b7fce); maxtotal regression
+  added. Now: early/download 32 MiB PASS, full-duplex 16 MiB PASS. SEPARATE
+  open observation: full-duplex ≥24 MiB shows intermittent corruption/timeout
+  with varying byte counts (not the 16 MiB cap, not fixed here) — needs
+  isolated re-test and fixture-vs-impl isolation. 32/128/256 MiB sustained and
+  the full-duplex large path remain to be re-validated cleanly.
 - **e2e bounded-buffering/resource accounting**: to be quantified per P2/P5.
 
 ## 7. Reproducible commands
