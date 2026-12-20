@@ -140,6 +140,10 @@ over the credit bridge, not a claim about the production SEPARATE front path.
   (pre-upload) large downloads 2 MiB/5 MiB via `recv`, and a 1 MiB early
   banner + 81499 concurrent upload combo — all at w65536/w2MiB/w1024, exact
   bytes. These combos are NOT in the base 16-case matrix.
+- `tests/relay_credit_recovery.rs` (3 tests, passing, clippy/fmt clean):
+  - `isolation_under_load_no_cross_contamination`: 24 concurrent sessions × 256 KiB distinct payloads — all correct, zero cross-contamination.
+  - `mass_disconnect_recovery_no_stale_state`: 16 sessions × 1 MiB, 8 abruptly aborted mid-transfer; the 8 survivors complete correctly and 8 fresh sessions after recover correctly (no stale-state leakage, resource recycling).
+  - `repeated_connect_disconnect_cycles_recycle`: 40 connect/disconnect cycles + a post-churn session, all correct.
 - Honest note: the in-process rust harness shows a large *early-banner +
   upload* truncation at max_frame=64 KiB / window 1 MiB+ that the real binary
   does NOT exhibit (verified: real binary passes the identical banner+upload
@@ -151,7 +155,8 @@ over the credit bridge, not a claim about the production SEPARATE front path.
 ## Remaining (NOT RUN — per the plan, do not claim)
 
 - Security negatives beyond the bridge unit tests + the deterministic
-  prelude/framer fuzz above; resource recovery/session isolation under load.
+  prelude/framer fuzz above; SSTP 846-case runner discovery/execution;
+  rc97/preflight isolation re-run.
 - SSTP 846-case runner discovery/execution.
 - rc97/preflight isolation re-run.
 
