@@ -569,7 +569,10 @@ async fn serve(args: &[String]) {
             }
         });
     }) as crate::engine_server::StreamHandler;
-    let handler = Arc::new(crate::engine_server::WstpHandler::new(on_stream));
+    let handler = Arc::new(
+        crate::engine_server::WstpHandler::new(on_stream)
+            .with_limits(queue_capacity_arg(args), crate::adapter::DEFAULT_MAX_MESSAGE),
+    );
     let transports = match transport.as_str() {
         "ws" | "websocket" => vec![engineioxide::TransportType::Websocket],
         "polling" => vec![engineioxide::TransportType::Polling],
