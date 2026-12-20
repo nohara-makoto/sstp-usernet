@@ -93,3 +93,16 @@ WSTP sidecar deployment shapes.
   Master merge/tag/release/deployment not performed. TUN UDP is on
   `research/tun-udp`, separate. See
   `docs/RELEASE_ADDENDUM_20261216.md` for full evidence.
+
+## 2026-12-21 (R40) — ローカル配布候補（公開なし）
+
+- WSTP experimental リリースバイナリ（host, engineio-client+relay-credits）:
+  `target/release/wstp-e0`（8.7MB）
+  sha256 `d84482f06760f5e1e9c408b6eaa70954fd3ff6b4354c61748278d87fb78097bd`
+- 状態: Credit Relay は GO（非対称 Window 修正・R33 suite・P8 16/16 並列・clean
+  full 32MiB PASS）。P0 queue-capacity 反映・P4 build/timeout・P5 ハーネス FIXED。
+- non-credit 大容量 upload/full-duplex は P1/P2 NO-GO（engineioxide 同期 on_binary
+  のバックプレッシャ制約）— v0.2.0-rc1 のブロッカー。upstream async-ingestion か
+  承認済み設計変更が前提。
+- 正式リリース操作（tag/Release/GHCR/デプロイ）は未実施・禁止範囲。Windows EXE /
+  musl 静的 / OCI 画像は P9/P12 で別途（OCI ビルド可否は環境依存、未検証）。

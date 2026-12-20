@@ -106,15 +106,14 @@ Release・GHCR 公開・本番デプロイは禁止／未実施）。正式リ�
   upstream async-ingestion か承認済み設計変更が前提。
 - 本 R40 で non-credit が新規に悪化した証拠はない（元 fixture でも 20MiB 失敗）。
 
-## 7. 継続中の作業（翌朝までの予定）
-- P7 夜間耐久（credit パス中心、non-credit は小容量/制約付き）を背景実行。
-- P8 並列（1–32、credit）/ 資源回収。
-- P12 ローカル配布候補（release ビルド + SHA256SUMS + ビルド/インストール手順、
-  公開なし）。
-- P11 4096 フレーム / max_total 1GiB の整合性設計メモ（411ef23 の R38 P5 設計を
-  更新）。
-- P10 SSTP 846 試験の実行と PASS/FAIL/HARNESS_ERROR/BLOCKED/NOT RUN の正確な
-  分離（実行可能範囲で）。
+## 7. P7/P8 — 耐久・並列（clean 結果とスクリプトバグの切り分け）
+- clean credit full 32MiB full-duplex: **PASS**（ok=True, 32MiB, 38s、debug/alt ports）。
+- P8 並列 credit: **16/16 OK**（16MiB full-duplex ×16、セッション独立・資源回収OK）。
+- 注意: 初期の `dur_credit.sh` は FAIL を出したが、原因は**スクリプト**（front
+  restart の readiness 未確認・即時 rc=1/diag ビルド・ポート残留）でありサーバー
+  回帰ではない（clean full 32MiB PASS と P8 16/16 で裏付け）。clean な
+  `dur_clean.sh`（robust restart + readiness、~20min）を背景実行中。
+- non-credit 大容量は P1/P2 NO-GO（§6）のため耐久の対象外（小容量のみ）。
 
 ## 8. 承認待ち／禁止（未実施）
 - master マージ、正式タグ、GitHub Release、GHCR 公開、本番デプロイ/本番変更、
