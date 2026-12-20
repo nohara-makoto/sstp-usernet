@@ -69,6 +69,7 @@ passes 40/40 + 20/20 on the fix. Compiles empty (0 tests) under the Windows
 | real-binary full-duplex win 1 MiB 2 MiB | 7/8 (intermittent) | 8/8 (earlier 6/6) |
 | real-binary early-download win 1 MiB 2 MiB | — | 3/3 |
 | p32 large matrix (13 cases, w64K/2MiB/1K) | — | 13/13 |
+| sustained bulk e2e (fixed, window 2 MiB) | — | clean to 16 MiB (full-duplex 16 MiB PASS; early-download 8/16 MiB PASS); 24/32 MiB cap at exactly 16 MiB identically old==fixed (pre-existing harness cap, not the 65536 truncation, not the fix) |
 | full wstp suite (feature) | — | all green, exit 0 |
 | clippy `-D warnings` / fmt | — | clean |
 | default-off (no feature) relay-credit | exit 2 | exit 2 (preserved) |
@@ -110,18 +111,25 @@ NO-GO / OPEN = pre-existing separate issue or not run, not claimed.
 
 ## 6. Remaining defects / limitations (honest)
 
-- **rc97/par16 curl-front SOCKS5**: pre-existing intermittent rc97 (proxy-class)
-  under full pars1–16 all-size q4096 on the WSTP client front. Separate from the
-  relay-credit path. Bounded 16-parallel-10MiB repro (`/tmp/opencode/par16_curl.sh`)
-  running; not root-caused in this pass. Not fixed, not claimed.
+- **rc97/par16 curl-front SOCKS5 anomaly**: pre-existing intermittent rc97
+  (proxy-class) under full pars1–16 all-size q4096 on the WSTP client front.
+  Separate from the relay-credit path (which this fix addresses). Bounded
+  16-parallel repro attempted (`/tmp/opencode/par16_curl.sh`) but flaky/inconclusive
+  in this environment (10 MiB×16×2 too slow; 1 MiB bounded run killed by
+  cleanup interference) — **not root-caused here, not fixed, not claimed**.
 - **TLS hot reload (T27–T31)**: code implemented per 5.1.1, but the real
   Kubernetes-Secret / directory-mount refresh under read-only non-root with all
   caps dropped was not executed here (needs a cluster/runtime).
 - **Windows-hardware SSTP** (T21/T26): native Windows standard-client interop,
   test-CA trust/revocation, MPPE-optional behavior — not run (no Windows).
-- **Sustained-bulk coexistence extension (P2)**: 32/128/256 MiB, 60/120 Hz,
-  RTT matrix — in progress; the fix is validated at 2 MiB and 5 MiB, not yet at
-  multi-hundred-MiB sustained.
+- **Sustained-bulk coexistence extension (P2)**: fixed binary is clean e2e to
+  **16 MiB** (full-duplex 16 MiB PASS; early-download 8 MiB and 16 MiB PASS;
+  p32 large matrix 5 MiB 13/13). At 24/32 MiB the e2e path caps at exactly
+  16 MiB (**identically for old and fixed** — a pre-existing harness/path cap,
+  NOT the 65536 truncation and NOT caused by the fix; proven by old==fixed==16 MiB
+  with no truncation signature). 32/128/256 MiB sustained therefore needs the
+  e2e harness cap removed (or a non-16MiB-capped client/target) plus a separate
+  look at any pre-existing >16 MiB path limit; not claimed as passed here.
 - **e2e bounded-buffering/resource accounting**: to be quantified per P2/P5.
 
 ## 7. Reproducible commands
