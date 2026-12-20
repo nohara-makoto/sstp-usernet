@@ -28,6 +28,10 @@ rust-engineio-repro = ["dep:rust_engineio", "dep:url"]
 # TLS/RPK stack. Additive framed control on the inner TLS stream; the
 # production relay/CONNECT paths are untouched. Not enabled by default.
 credits = []
+# R39 P9: test-only diagnostic (default-off): on_binary Full/Closed + channel
+# capacity + cumulative bytes, and engine_max_buffer/max_payload logging. Not a
+# product behavior change; enables reproducible R39 P1-A/B/C measurement.
+wstp-diagnostics = []
 # R32: experimental, default-off credit-enabled relay over the real
 # Engine.IO + inner TLS/RPK stack. Versioned prelude + directional credits;
 # production CONNECT/STATUS/relay/UDP paths untouched. Not enabled by default.

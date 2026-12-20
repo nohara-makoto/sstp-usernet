@@ -43,6 +43,9 @@ pub struct SessionData {
 
 pub type StreamHandler = Arc<dyn Fn(PipeStream) + Send + Sync>;
 
+#[cfg(feature = "wstp-diagnostics")]
+static DIAG_BYTES: AtomicUsize = AtomicUsize::new(0);
+
 #[derive(Clone)]
 pub struct WstpHandler {
     on_stream: StreamHandler,
@@ -124,6 +127,9 @@ impl EngineIoHandler for WstpHandler {
         // before closing (W8: the old separate task closed the socket on
         // notify, dropping queued frames).
         let stream = PipeStream::new(in_rx, out_tx, self.max_message);
+        #[cfg(feature = "wstp-diagnostics")]
+        eprintln!("[DIAG] session queue_capacity={} max_message={} (engine buffers set at router: max_buffer_size=128, max_payload=1MiB)",
+                 self.queue_capacity, self.max_message);
         let shutdown = stream.shutdown_notify();
 
         // Outbound pump: adapter writes -> engineioxide binary emit.
@@ -271,6 +277,8 @@ impl EngineIoHandler for WstpHandler {
             socket.close(DisconnectReason::PacketParsingError);
             return;
         }
+        #[cfg(feature = "wstp-diagnostics")]
+        let _ = DIAG_BYTES.fetch_add(data.len(), Ordering::Relaxed);
         let guard = socket
             .data
             .inbound
@@ -279,9 +287,19 @@ impl EngineIoHandler for WstpHandler {
         match guard.as_ref() {
             Some(tx) => match tx.try_send(data) {
                 Ok(()) => {}
-                Err(_) => {
-                    // Backpressure cannot be applied from this sync
-                    // callback: fail closed instead of dropping bytes.
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    #[cfg(feature = "wstp-diagnostics")]
+                    eprintln!("[DIAG on_binary] FULL queue_capacity={} cum_bytes={}",
+                             self.queue_capacity,
+                             DIAG_BYTES.load(Ordering::Relaxed));
+                    drop(guard);
+                    socket.close(DisconnectReason::TransportError);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    #[cfg(feature = "wstp-diagnostics")]
+                    eprintln!("[DIAG on_binary] CLOSED queue_capacity={} cum_bytes={}",
+                             self.queue_capacity,
+                             DIAG_BYTES.load(Ordering::Relaxed));
                     drop(guard);
                     socket.close(DisconnectReason::TransportError);
                 }
