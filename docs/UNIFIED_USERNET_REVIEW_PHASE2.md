@@ -214,3 +214,8 @@ SSTP側だけで成立/検証可能な項目（先行・実施/計画）と、U3
   P6 rc1 NO-GO（P1/P2 修正と Wine/Windows 環境が前提）。
 - 非claimed: production/master/タグ/Release/デプロイなし、緩和/unsafe/SSTPデータパス変更/
   Engine.IOフォーク/ホストネットワーク変更なし、queue 256 維持、WSTP 実験デフォルト無効。
+
+## 9. 2026-12-20 R38 P0/P3 進捗
+- P0-A/B: fixtures (`wstp/tests/fixtures/{sink,sender,echo_target,fd_async2,drip_upload,idle_probe}.py`) と robust harness (`wstp/tests/p1_regressions.sh`) をGit管理。exit code/timeout/error/mismatch/startup 区別、content+count検証、非credit upload(P1)・credit asymmetric full-duplex(P2)回帰、--selftest no-false-PASS。pre-fix で正しく FAIL することを検証（commit 91147f6）。
+- P3 (relay-credit 300s 絶対タイムアウト): cli.rs:493 の絶対外側 timeout(idle_timeout)を除去し、credit_bridge の進捗更新型アイドル(last_progress+idle)に依存するよう修正。回帰 `wstp/tests/p3_timeout_regressions.sh`（連続が3x idle_sec生存 + アイドルが~idle_secで閉じる）POST-FIX PASS。PRE-FIX は40MiB drip(~16s, idle-sec5)が~5.7sで打ち切り（"relay-credit session timeout"）。
+- 注: `crate::credit` モード(`credits` feature)は cli.rs:463 の args escaping で pre-existing にビルド不能（clean HEAD でも再現）で、同種の絶対タイムアウト(credit.rs:366)を持つが本R38では未修正/未テスト（別途。ビルド可能な relay-credit 経路を修正・回帰済み）。

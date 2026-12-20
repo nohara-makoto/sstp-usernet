@@ -490,23 +490,27 @@ async fn serve(args: &[String]) {
                     #[cfg(feature = "relay-credits")]
                     if mode == "relay-credit" {
                         let cfg = rcfg.as_ref().expect("relay-credit config");
-                        match tokio::time::timeout(
-                            cfg.idle_timeout,
-                            crate::relay_credit::serve_session(
-                                tls,
-                                policy,
-                                None,
-                                std::time::Duration::from_secs(10),
-                                cfg,
-                            ),
+                        // R38 P3: do NOT wrap the session in an ABSOLUTE
+                        // timeout == idle_timeout; that killed continuous-traffic
+                        // sessions at idle_sec (pre-fix: 40MiB drip killed ~5.7s
+                        // with idle-sec 5 despite no 5s idle gap). Rely on the
+                        // inner credit_bridge PROGRESS-BASED idle
+                        // (last_progress + idle_timeout) instead; the 10s arg is
+                        // the connect/read timeout. Truly-idle sessions still
+                        // close via the inner progress-based idle.
+                        match crate::relay_credit::serve_session(
+                            tls,
+                            policy,
+                            None,
+                            std::time::Duration::from_secs(10),
+                            cfg,
                         )
                         .await
                         {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => {
-                                eprintln!("wstp-e0 serve: relay-credit session failed: {e}")
+                            Ok(()) => {}
+                            Err(e) => {
+                                eprintln!("wstp-e0 serve: relay-credit session ended: {e}")
                             }
-                            Err(_) => eprintln!("wstp-e0 serve: relay-credit session timeout"),
                         }
                         return;
                     }
