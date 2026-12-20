@@ -1,3 +1,4 @@
+#![cfg(feature = "relay-credits")]
 //! R32 security-negative boundary tests for the experimental credit relay
 //! bridge: exact frame-count / total-byte budgets (ok at limit, rejected at
 //! limit+1), oversize DATA rejection, and fail-closed on peer limit violations.

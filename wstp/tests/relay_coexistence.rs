@@ -1,3 +1,4 @@
+#![cfg(feature = "relay-credits")]
 //! R32 coexistence/latency harness: interactive (120 Hz ping/pong) multiplexed
 //! with bulk upload over the credit relay, measuring interactive RTT
 //! percentiles/jitter and bridge credit-wait/control-frame metrics.

@@ -1,3 +1,4 @@
+#![cfg(feature = "relay-credits")]
 //! R32 resource-recovery / session-isolation-under-load tests for the
 //! experimental credit relay bridge. Each session is an independent client/server
 //! bridge pair over its own TCP streams; these tests verify:

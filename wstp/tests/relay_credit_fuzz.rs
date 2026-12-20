@@ -1,3 +1,4 @@
+#![cfg(feature = "relay-credits")]
 //! R32 deterministic fuzz/property tests for the experimental credit relay
 //! (`relay_credit`): prelude parsing acceptance/rejection, framer/state-machine
 //! termination after peer EOF (no hang, no panic), and full-duplex round-trip

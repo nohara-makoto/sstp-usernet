@@ -1,3 +1,4 @@
+#![cfg(feature = "relay-credits")]
 //! R32 integration tests for the experimental credit relay bridge
 //! (`relay_credit`). These exercise the framed prelude, directional byte/frame
 //! credits, FIN/half-close, idle timeout, fail-closed negatives, and concurrent
