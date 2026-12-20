@@ -1,0 +1,27 @@
+# Wine test container for WSTP/SSTP Linux client (R38 P6).
+# Build: podman build -t sstp-usernet-wine -f Containerfile.wine .
+# Run a command (e.g. the Windows client EXE under Wine, Linux native server on loopback):
+#   podman run --rm -it --cap-drop=ALL --security-opt=no-new-privileges \
+#     -v "$PWD/config:/config:ro" -v "$PWD/dist:/dist:ro" sstp-usernet-wine \
+#     wineserver -p; wine /dist/MyClient.exe
+# NOTE: This container is for TESTING only. The server runs Linux-native on the
+# host/loopback; the Windows client EXE runs under Wine inside this container.
+# Windows-native behavior is NOT proven by Wine (distinguish clearly).
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      wine64 wine32 fonts-wine \
+      ca-certificates xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+# Non-root user matching the host UID mapping convention; no caps.
+RUN useradd -m -u 65532 tester
+USER 65532:65532
+WORKDIR /home/tester
+
+# Wine prefix prep (run once; WINEPREFIX writable). No host changes.
+ENV WINEPREFIX=/home/tester/.wine WINEDEBUG=-all
+RUN wineboot --init || true
+
+# Artifacts (client EXE, Linux native server binaries, config) are bind-mounted.
+ENTRYPOINT ["/usr/bin/wine"]
