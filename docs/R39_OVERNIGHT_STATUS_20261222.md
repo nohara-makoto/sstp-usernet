@@ -232,11 +232,12 @@ parent-drop cancellation (ct07 failed).
 - Valid rerun (`-p wstp-experimental`, `--locked`, proc_f8eae9ebc3f2 exit 0):
   relay_cancel 13/13 pass and yamux_poc_smoke 4/4 pass, both logs ending in
   exit=0 (logs/r39/relay_cancel_valid.log, yamux_valid.log).
-- Full `cargo test --offline --all-targets` (proc_30bca684beb1) is still
-  running; at last check it was in tests/idle_long.rs
-  `idle_30min_tcp_still_works` (a 30-minute idle test).  10 ok test-result
-  lines, no FAILED/errors in the log.  Result recorded when the process
-  exits; not claimed green until then.
+- Full `cargo test --offline --all-targets` (proc_30bca684beb1) exit 0:
+  40 ok test-result suites, no FAILED/errors/panics.  The long
+  `idle_30min_tcp_still_works` case passed in 1801.99s (30 min).  The valid
+  relay_cancel/yamux rerun is green (13/13, 4/4, both exit=0).
+  Full-suite result is therefore GREEN and recorded here (previously marked
+  pending).
 
 ### Not claimed
 - The >20MiB WSTP (X0/X3) tunnel reset and the plain EOF limitation are
