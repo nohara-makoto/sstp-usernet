@@ -126,3 +126,58 @@ approval).
    credit/Yamux regression; timestamps/reason/counters; only then judge B/C.
 6. Rebase the upstream patch, run upstream CI/features, finalize Issue/PR
    drafts; external submission only after separate approval.
+## 8. R38 additional instruction — X0–X3 independent comparison (plain relay)
+
+追加指示（毎PacketBuf flush の実効ペーシング交絡を排除する独立比較）の
+実装と結果。単体PASSを実通信PASSにしない。plain relay の共通停止により、
+20MiB の X0–X3 判定はこの run では INVALID/INCONCLUSIVE。
+
+### 8.1 Builds / linkage / P0 tests
+
+- X0: official crates.io engineioxide 0.18.1,
+  `/home/makoto/sstp-client/target/release/wstp-e0`
+  (`cargo tree -i engineioxide` = crates.io 0.18.1, no patch).
+- X1: clone r38-heartbeat, heartbeat priority OFF + per-PacketBuf flush
+  (`x1m`).
+- X2: priority ON + conventional batch (drain-to-empty then one flush;
+  final `x2m`).
+- X3: priority ON + per-PacketBuf flush (`x3m`).
+- Harness `/tmp/opencode/r38-harness` (copy of wstp + `[patch.crates-io]
+  engineioxide = path`), features x1m/x2m/x3m/x3c2m. `cargo tree -i
+  engineioxide` shows the clone path for X1–X3 and crates.io for X0.
+  Binaries `/tmp/opencode/r38-bin/wstp-e0-x{1,2,3}m`, X0 official.
+- P0 HB-03: HB-03-B polling persistent-full bounded wait + multiple cycles
+  PASS. HB-02-D direct-read unit kept. HB-03-D real-writer integration
+  (`hb03d_real_writer.rs`) PASS with priority (first Ping 18.7ms, 120 Pong,
+  ~23MiB, 57k Full, no disconnect) and FAIL with HeartbeatTimeout without
+  priority (first_ping=None, 19k Full). Flush/feed errors now propagate and
+  close the writer/session; comments aligned with per-packet vs batch features.
+  The clone diff (including metrics/experiment switches and the real-writer
+  test) is `patches/R38-engineioxide-control-priority.patch`; the upstream
+  candidate must filter these experiment-only items.
+
+### 8.2 Plain relay FD result (20/24/32/64MiB)
+
+Plain WSTP relay (`--mode relay`) + SOCKS5 front + echo target,
+`fd_async2.py` full-duplex, 1 rep per size, default/qcap 4096.
+X0–X3 at 1MiB and 20MiB all stall/reset below 1MiB. Server metrics show
+`hb_ok=1` then no heartbeat, `normal_full=0` (X1/X3), `normal_max` ~70–132,
+`flushes` 6–135; X2 batch also stalls. 64KiB/256KiB show early
+"message channel closed"/reset in some runs (flaky/setup). The official X0
+stalls identically, so the plain-relay 20MiB failure is not caused or fixed
+by the engineioxide priority/flush changes in this harness. The X0–X3
+comparison is INVALID/INCONCLUSIVE for the 20MiB question because of a
+common plain-relay stall (WSTP plain relay/SOCKS5/target or harness), not a
+variant result. The credit-mode control with the harness x3c2m also failed
+(BrokenPipe at 20MiB); the known-good `maxtotalfix`/credit baseline is not
+available in this harness, so the credit control is not conclusive either.
+
+### 8.3 Required next step
+
+Repair/validate the plain-relay harness (restore known-good `maxtotalfix`/
+source fix; verify the 64KiB/1MiB threshold; investigate the
+`hb_ok=1`-then-stop / "message channel closed" path — likely WSTP plain
+relay/SOCKS5/target, not the engineioxide queue). Then rerun X0–X3
+20/24/32/64MiB FD with metrics/strace and judge B/C only then. Do not
+record D as resolving the plain-relay 20MiB failure from this run. The
+common stall must be fixed/attributed before the X0–X3 matrix is meaningful.

@@ -1,5 +1,154 @@
+diff --git a/crates/engineioxide/Cargo.toml b/crates/engineioxide/Cargo.toml
+index 9b81ad7..649eb4c 100644
+--- a/crates/engineioxide/Cargo.toml
++++ b/crates/engineioxide/Cargo.toml
+@@ -52,6 +52,11 @@ tokio-util.workspace = true
+ [features]
+ v3 = ["engineioxide-core/v3"]
+ __test_harness = []
++# R38 experiment switches (not enabled by default; the product build uses
++# crates.io 0.18.1 and never applies this patch).
++ws-control-priority = []
++ws-flush-batch = []
++ws-metrics = []
+ 
+ [[bench]]
+ name = "packet_encode"
+diff --git a/crates/engineioxide/src/lib.rs b/crates/engineioxide/src/lib.rs
+index 94cb84d..e62744c 100644
+--- a/crates/engineioxide/src/lib.rs
++++ b/crates/engineioxide/src/lib.rs
+@@ -24,4 +24,6 @@ pub mod sid {
+ mod body;
+ mod engine;
+ mod errors;
++#[cfg(feature = "ws-metrics")]
++mod metrics;
+ mod transport;
+diff --git a/crates/engineioxide/src/metrics.rs b/crates/engineioxide/src/metrics.rs
+new file mode 100644
+index 0000000..8961159
+--- /dev/null
++++ b/crates/engineioxide/src/metrics.rs
+@@ -0,0 +1,116 @@
++//! R38 experiment-only diagnostics (feature `ws-metrics`).
++//!
++//! Not product code and not enabled by default. Aggregate counters are written
++//! as JSON lines to `$R38_METRICS_PATH` once per second so a relay harness can
++//! compare flush/write/heartbeat/queue behaviour across builds. Counters are
++//! deliberately atomic-only to keep the hot path cheap; the snapshot is for
++//! experiments, not for precise per-socket accounting.
++
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::Once;
++use std::time::{SystemTime, UNIX_EPOCH};
++
++static FLUSHES: AtomicU64 = AtomicU64::new(0);
++static NORMAL_IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
++static NORMAL_MAX: AtomicU64 = AtomicU64::new(0);
++static NORMAL_FULL: AtomicU64 = AtomicU64::new(0);
++static CONTROL_IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
++static CONTROL_MAX: AtomicU64 = AtomicU64::new(0);
++static CONTROL_FULL: AtomicU64 = AtomicU64::new(0);
++static HB_OK: AtomicU64 = AtomicU64::new(0);
++static HB_ERR: AtomicU64 = AtomicU64::new(0);
++static HB_DELAY_SUM_NS: AtomicU64 = AtomicU64::new(0);
++static HB_DELAY_MAX_NS: AtomicU64 = AtomicU64::new(0);
++static PONG_WAIT_SUM_NS: AtomicU64 = AtomicU64::new(0);
++static PONG_WAIT_MAX_NS: AtomicU64 = AtomicU64::new(0);
++static PONG_CYCLES: AtomicU64 = AtomicU64::new(0);
++
++pub fn record_flush() {
++    FLUSHES.fetch_add(1, Relaxed);
++}
++
++pub fn normal_sent() {
++    let now = NORMAL_IN_FLIGHT.fetch_add(1, Relaxed) + 1;
++    NORMAL_MAX.fetch_max(now, Relaxed);
++}
++
++pub fn normal_recv() {
++    NORMAL_IN_FLIGHT.fetch_sub(1, Relaxed);
++}
++
++pub fn normal_full() {
++    NORMAL_FULL.fetch_add(1, Relaxed);
++}
++
++pub fn control_enqueued() {
++    let now = CONTROL_IN_FLIGHT.fetch_add(1, Relaxed) + 1;
++    CONTROL_MAX.fetch_max(now, Relaxed);
++}
++
++pub fn control_recv() {
++    CONTROL_IN_FLIGHT.fetch_sub(1, Relaxed);
++}
++
++pub fn control_full() {
++    CONTROL_FULL.fetch_add(1, Relaxed);
++}
++
++pub fn heartbeat_insert(ok: bool, delay: std::time::Duration) {
++    let ns = delay.as_nanos() as u64;
++    if ok {
++        HB_OK.fetch_add(1, Relaxed);
++    } else {
++        HB_ERR.fetch_add(1, Relaxed);
++    }
++    HB_DELAY_SUM_NS.fetch_add(ns, Relaxed);
++    HB_DELAY_MAX_NS.fetch_max(ns, Relaxed);
++}
++
++pub fn pong_wait(delay: std::time::Duration) {
++    let ns = delay.as_nanos() as u64;
++    PONG_WAIT_SUM_NS.fetch_add(ns, Relaxed);
++    PONG_WAIT_MAX_NS.fetch_max(ns, Relaxed);
++    PONG_CYCLES.fetch_add(1, Relaxed);
++}
++
++pub fn snapshot() -> String {
++    let now = SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .map(|d| d.as_secs_f64())
++        .unwrap_or(0.0);
++    format!(
++        "{{\"ts\":{now:.3},\"flushes\":{},\"normal_in_flight\":{},\"normal_max\":{},\"normal_full\":{},\"control_in_flight\":{},\"control_max\":{},\"control_full\":{},\"hb_ok\":{},\"hb_err\":{},\"hb_delay_sum_ns\":{},\"hb_delay_max_ns\":{},\"pong_wait_sum_ns\":{},\"pong_wait_max_ns\":{},\"pong_cycles\":{}}}",
++        FLUSHES.load(Relaxed),
++        NORMAL_IN_FLIGHT.load(Relaxed),
++        NORMAL_MAX.load(Relaxed),
++        NORMAL_FULL.load(Relaxed),
++        CONTROL_IN_FLIGHT.load(Relaxed),
++        CONTROL_MAX.load(Relaxed),
++        CONTROL_FULL.load(Relaxed),
++        HB_OK.load(Relaxed),
++        HB_ERR.load(Relaxed),
++        HB_DELAY_SUM_NS.load(Relaxed),
++        HB_DELAY_MAX_NS.load(Relaxed),
++        PONG_WAIT_SUM_NS.load(Relaxed),
++        PONG_WAIT_MAX_NS.load(Relaxed),
++        PONG_CYCLES.load(Relaxed),
++    )
++}
++
++static STARTED: Once = Once::new();
++
++pub fn maybe_start() {
++    STARTED.call_once(|| {
++        let Ok(path) = std::env::var("R38_METRICS_PATH") else {
++            return;
++        };
++        std::thread::spawn(move || loop {
++            std::thread::sleep(std::time::Duration::from_secs(1));
++            let line = snapshot();
++            if std::fs::write(&path, format!("{line}\n")).is_err() {
++                break;
++            }
++        });
++    });
++}
++
 diff --git a/crates/engineioxide/src/socket.rs b/crates/engineioxide/src/socket.rs
-index 788c08d..561590c 100644
+index 788c08d..da68060 100644
 --- a/crates/engineioxide/src/socket.rs
 +++ b/crates/engineioxide/src/socket.rs
 @@ -161,17 +161,22 @@ pub(crate) struct InternalRx {
@@ -66,7 +215,36 @@ index 788c08d..561590c 100644
  
              volatile_tx,
  
-@@ -330,6 +345,31 @@ where
+@@ -289,13 +304,21 @@ where
+     pub(crate) fn send(&self, packet: Packet) -> Result<(), TrySendError<Packet>> {
+         tracing::debug!(sid = %self.id, ?packet, "sending packet");
+ 
+-        self.internal_tx
+-            .try_send(smallvec![packet])
+-            .map_err(|p| match p {
+-                TrySendError::Full(mut p) => TrySendError::Full(p.pop().unwrap()),
+-                TrySendError::Closed(mut p) => TrySendError::Closed(p.pop().unwrap()),
+-            })?;
+-        Ok(())
++        match self.internal_tx.try_send(smallvec![packet]) {
++            Ok(()) => {
++                #[cfg(feature = "ws-metrics")]
++                crate::metrics::normal_sent();
++                Ok(())
++            }
++            Err(p) => {
++                #[cfg(feature = "ws-metrics")]
++                crate::metrics::normal_full();
++                Err(match p {
++                    TrySendError::Full(mut p) => TrySendError::Full(p.pop().unwrap()),
++                    TrySendError::Closed(mut p) => TrySendError::Closed(p.pop().unwrap()),
++                })
++            }
++        }
+     }
+     pub(crate) fn is_upgrading(&self) -> bool {
+         self.upgrading.load(Ordering::Relaxed)
+@@ -330,6 +353,46 @@ where
          );
      }
  
@@ -79,7 +257,9 @@ index 788c08d..561590c 100644
 +        // independence). Polling keeps the shared queue with a bounded wait.
 +        let use_control = self.transport.load(std::sync::atomic::Ordering::Relaxed) == TransportType::Websocket as u8;
 +        let tx = if use_control { &self.control_tx } else { &self.internal_tx };
-+        match timeout(HEARTBEAT_INSERT_WAIT, tx.reserve()).await {
++        #[cfg(feature = "ws-metrics")]
++        let started = std::time::Instant::now();
++        let result = match timeout(HEARTBEAT_INSERT_WAIT, tx.reserve()).await {
 +            Ok(Ok(permit)) => {
 +                permit.send(smallvec![packet]);
 +                Ok(())
@@ -92,13 +272,26 @@ index 788c08d..561590c 100644
 +                tracing::trace!(sid = %self.id, "heartbeat insert full wait deadline");
 +                Err(Error::HeartbeatTimeout)
 +            }
++        };
++        #[cfg(feature = "ws-metrics")]
++        {
++            let ok = result.is_ok();
++            crate::metrics::heartbeat_insert(ok, started.elapsed());
++            if use_control {
++                if ok {
++                    crate::metrics::control_enqueued();
++                } else {
++                    crate::metrics::control_full();
++                }
++            }
 +        }
++        result
 +    }
 +
      /// Heartbeat is sent every `interval` milliseconds by the client and the server `is` expected to respond within `timeout` milliseconds.
      ///
      /// If the client or server does not respond within the timeout, the connection is closed.
-@@ -373,9 +413,7 @@ where
+@@ -373,16 +436,19 @@ where
  
              tracing::trace!(sid = %self.id, "emitting ping");
  
@@ -108,8 +301,21 @@ index 788c08d..561590c 100644
 +            self.heartbeat_insert(Packet::Ping).await?;
  
              tracing::trace!(sid = %self.id, "waiting for pong");
++            #[cfg(feature = "ws-metrics")]
++            let pong_started = std::time::Instant::now();
  
-@@ -406,9 +444,7 @@ where
+-            tokio::time::timeout(timeout, heartbeat_rx.recv())
++            let pong = tokio::time::timeout(timeout, heartbeat_rx.recv())
+                 .await
+                 .map_err(|_| Error::HeartbeatTimeout)?
+                 .ok_or(Error::HeartbeatTimeout)?;
++            #[cfg(feature = "ws-metrics")]
++            crate::metrics::pong_wait(pong_started.elapsed());
++            let _ = pong;
+ 
+             tracing::trace!(sid = %self.id, "pong received");
+ 
+@@ -406,9 +472,7 @@ where
                  .ok_or(Error::HeartbeatTimeout)?;
  
              tracing::trace!(sid = %self.id, "ping received, sending pong");
@@ -120,7 +326,7 @@ index 788c08d..561590c 100644
          }
      }
  
-@@ -604,6 +640,7 @@ where
+@@ -604,6 +668,7 @@ where
          buffer_size: usize,
      ) -> (Arc<Socket<D>>, tokio::sync::mpsc::Receiver<Packet>) {
          let (internal_tx, internal_rx) = mpsc::channel(buffer_size);
@@ -128,7 +334,7 @@ index 788c08d..561590c 100644
          let (heartbeat_tx, heartbeat_rx) = mpsc::channel(1);
          let (volatile_tx, volatile_rx) = watch::channel(None);
  
-@@ -613,8 +650,9 @@ where
+@@ -613,8 +678,9 @@ where
              transport: AtomicU8::new(TransportType::Websocket as u8),
              upgrading: AtomicBool::new(false),
  
@@ -139,7 +345,7 @@ index 788c08d..561590c 100644
  
              volatile_tx,
  
-@@ -644,3 +682,134 @@ where
+@@ -644,3 +710,146 @@ where
          (sock, rx)
      }
  }
@@ -149,7 +355,7 @@ index 788c08d..561590c 100644
 +    use super::*;
 +    use std::time::Instant;
 +    use tokio::sync::mpsc::error::TrySendError;
-+    fn test_socket(cap: usize) -> Arc<Socket<()>> {
++    fn test_socket_with_transport(cap: usize, transport: TransportType) -> Arc<Socket<()>> {
 +        let config = EngineIoConfig::builder()
 +            .max_buffer_size(cap)
 +            .ping_interval(Duration::from_millis(50))
@@ -158,13 +364,17 @@ index 788c08d..561590c 100644
 +        let close_fn = Box::new(|_: Sid, _: DisconnectReason| {});
 +        let sock = Socket::<()>::new(
 +            ProtocolVersion::V4,
-+            TransportType::Websocket,
++            transport,
 +            &config,
 +            http::Request::<()>::default().into_parts().0,
 +            close_fn,
 +            true,
 +        );
 +        Arc::new(sock)
++    }
++
++    fn test_socket(cap: usize) -> Arc<Socket<()>> {
++        test_socket_with_transport(cap, TransportType::Websocket)
 +    }
 +
 +    fn fill(sock: &Socket<()>, n: usize) {
@@ -174,38 +384,43 @@ index 788c08d..561590c 100644
 +        }
 +    }
 +
-+    /// HB-03: the internal send queue is full, then drains (writer makes room).
-+    /// The heartbeat must wait for a bounded slot and insert the Ping instead of
-+    /// failing immediately. Pre-fix: immediate HeartbeatTimeout (test fails).
++    /// HB-03-B: polling uses the shared internal queue. When it is full, the
++    /// heartbeat must wait for a bounded slot and insert the Ping instead of
++    /// failing immediately; multiple cycles with Pong replies must survive well
++    /// beyond ping_timeout. The writer drains the normal queue continuously and
++    /// keeps it full, so this exercises the bounded wait under persistent
++    /// normal-full (not just a one-off drain).
 +    #[tokio::test]
-+    async fn hb03_transient_full_insert_waits_then_succeeds() {
-+        let sock = test_socket(2);
-+        fill(&sock, 2);
-+        assert!(matches!(
-+            sock.send(Packet::Binary(Bytes::from_static(b"c"))),
-+            Err(TrySendError::Full(_))
-+        ));
-+
++    async fn hb03b_polling_persistent_full_bounded_wait_survives() {
++        let sock = test_socket_with_transport(2, TransportType::Polling);
 +        let heartbeat_tx = sock.heartbeat_tx.clone();
-+        let drain_sock = sock.clone();
-+        let drain = tokio::spawn(async move {
-+            tokio::time::sleep(Duration::from_millis(150)).await;
-+            let mut guard = drain_sock.internal_rx.lock().await;
-+            let deadline = Instant::now() + Duration::from_millis(400);
-+            let mut got_ping = false;
++
++        let writer_sock = sock.clone();
++        let writer_heartbeat_tx = heartbeat_tx.clone();
++        let writer = tokio::spawn(async move {
++            let mut got_pings = 0u64;
++            let deadline = Instant::now() + Duration::from_secs(3);
++            let mut guard = writer_sock.internal_rx.lock().await;
 +            while Instant::now() < deadline {
-+                match tokio::time::timeout(Duration::from_millis(20), guard.control_rx.recv()).await {
-+                    Ok(Some(packets)) => {
-+                        if packets.iter().any(|p| matches!(p, Packet::Ping)) {
-+                            got_ping = true;
-+                            break;
-+                        }
++                // Keep the shared queue full, then make room for the writer.
++                for _ in 0..2 {
++                    if writer_sock
++                        .send(Packet::Binary(Bytes::from_static(b"n")))
++                        .is_err()
++                    {
++                        break;
 +                    }
-+                    Ok(None) => break,
-+                    Err(_) => continue,
 +                }
++                if let Ok(buf) = guard.buffered_rx.try_recv() {
++                    if buf.iter().any(|p| matches!(p, Packet::Ping)) {
++                        got_pings += 1;
++                    }
++                }
++                // Answer the heartbeat so the ping/pong cycle can repeat.
++                let _ = writer_heartbeat_tx.try_send(());
++                tokio::time::sleep(Duration::from_millis(10)).await;
 +            }
-+            got_ping
++            got_pings
 +        });
 +
 +        let job_sock = sock.clone();
@@ -215,13 +430,16 @@ index 788c08d..561590c 100644
 +            job_sock.heartbeat_job_v4(Duration::from_millis(50), Duration::from_secs(2)).await
 +        });
 +
-+        let drained = drain.await.unwrap();
++        let pings = writer.await.unwrap();
 +        tokio::time::sleep(Duration::from_millis(300)).await;
 +        assert!(
 +            !job.is_finished(),
-+            "heartbeat should stay alive while waiting for bounded room"
++            "polling heartbeat must survive persistent normal-full via bounded wait"
 +        );
-+        assert!(drained, "Ping should be inserted after the queue drained");
++        assert!(
++            pings >= 4,
++            "expected several heartbeat cycles, observed {pings} Ping(s)"
++        );
 +        job.abort();
 +    }
 +
@@ -287,10 +505,47 @@ index f08699c..e3d31e5 100644
  
          // Prepend the packet peeked during the previous
 diff --git a/crates/engineioxide/src/transport/ws.rs b/crates/engineioxide/src/transport/ws.rs
-index 4ccda25..f7fc716 100644
+index 4ccda25..333769b 100644
 --- a/crates/engineioxide/src/transport/ws.rs
 +++ b/crates/engineioxide/src/transport/ws.rs
-@@ -302,20 +302,45 @@ async fn run_forward_task<H: EngineIoHandler, S>(
+@@ -30,6 +30,8 @@ use crate::{
+     DisconnectReason, Socket, body::ResponseBody, config::EngineIoConfig, engine::EngineIo,
+     errors::Error, handler::EngineIoHandler, socket::InternalRx, transport::make_open_packet,
+ };
++#[cfg(feature = "ws-metrics")]
++use crate::metrics as engineioxide_metrics;
+ 
+ /// The time given to a client to read the last packets and the close frame of its connection.
+ const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+@@ -274,12 +276,16 @@ async fn forward_to_socket<H: EngineIoHandler, S>(
+     };
+ 
+     // Forward buffered packets until the channel is closed or the session is cancelled.
+-    if run_forward_task::<H, S>(&mut internal_rx, &socket, &mut tx)
++    match run_forward_task::<H, S>(&mut internal_rx, &socket, &mut tx)
+         .with_cancellation_token(&socket.cancellation_token)
+         .await
+-        .is_none()
+     {
+-        tracing::trace!(sid = %socket.id, "forward to ws task is being closed forcefully");
++        None => tracing::trace!(sid = %socket.id, "forward to ws task is being closed forcefully"),
++        Some(Ok(())) => {}
++        Some(Err(e)) => {
++            tracing::warn!(sid = %socket.id, %e, "ws forward task failed; closing session");
++            socket.close(DisconnectReason::TransportError);
++        }
+     }
+ 
+     tracing::trace!(sid = %socket.id, "ws closing flush");
+@@ -296,25 +302,80 @@ async fn run_forward_task<H: EngineIoHandler, S>(
+     internal_rx: &mut InternalRx,
+     socket: &Socket<H::Data>,
+     tx: &mut SplitSink<WebSocketStream<S>, Message>,
+-) where
++) -> Result<(), Error>
++where
+     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+ {
      let InternalRx {
          buffered_rx,
          volatile_rx,
@@ -298,57 +553,463 @@ index 4ccda25..f7fc716 100644
          ..
      } = internal_rx;
  
-+    // Single writer. Control is checked first at every iteration; normal data
-+    // is limited to ONE PacketBuf per iteration (no drain-to-empty), so a
-+    // continuously replenished queue cannot starve the control channel. Normal
-+    // FIFO and PacketBuf atomicity are preserved; control is only inserted
-+    // between PacketBufs, never inside one. Flush after control; normal batches
-+    // are flushed every N to avoid excessive flushing.
++    // Single writer. Normal data is limited to ONE PacketBuf per iteration
++    // (no drain-to-empty), so a continuously replenished queue cannot starve
++    // the control channel. Normal FIFO and PacketBuf atomicity are preserved;
++    // control is only inserted between PacketBufs, never inside one.
++    //
++    // `ws-control-priority` selects whether control is polled first. The flush
++    // policy is independent: `ws-flush-batch` flushes after a bounded number
++    // of normal PacketBufs (and on control/volatile), otherwise every normal
++    // PacketBuf. Flush errors are observed and terminate the writer instead of
++    // being silently ignored.
++    #[cfg(feature = "ws-metrics")]
++    crate::metrics::maybe_start();
++    let mut normal_since_flush = 0usize;
++    #[allow(dead_code)]
++    const WS_NORMAL_FLUSH_BATCH: usize = 16;
++
++    #[cfg(feature = "ws-control-priority")]
      loop {
          tokio::select! {
              biased;
 +            maybe_control = control_rx.recv() => {
 +                match maybe_control {
 +                    Some(packets) => {
++                        #[cfg(feature = "ws-metrics")]
++                        crate::metrics::control_recv();
 +                        for packet in packets {
-+                            emit_ws_message::<S, H>(tx, packet, socket).await;
++                            emit_ws_message::<S, H>(tx, packet, socket).await?;
 +                        }
 +                        tracing::trace!(sid = %socket.id, "ws control flush");
-+                        tx.flush().await.ok();
++                        flush_ws::<S, H>(tx, socket).await?;
++                        normal_since_flush = 0;
 +                    }
-+                    None => break,
++                    None => break Ok(()),
 +                }
 +            }
              items = buffered_rx.recv() => {
                  let Some(packets) = items else {
-                     break;  // buffered_rx is closed, breaking the task
+-                    break;  // buffered_rx is closed, breaking the task
++                    break Ok(());  // buffered_rx is closed, breaking the task
                  };
 -                let rem = std::iter::from_fn(|| buffered_rx.try_recv().ok()).flatten();
 -                for packet in packets.into_iter().chain(rem) {
+-                    emit_ws_message::<S, H>(tx, packet, socket).await;
++                #[cfg(feature = "ws-metrics")]
++                crate::metrics::normal_recv();
 +                // One PacketBuf per iteration; its packets are sent as the
 +                // existing atomic batch. No try_recv drain-to-empty here.
-+                // Prototype flush policy: flush after each batch so low-rate /
-+                // single-packet traffic is delivered promptly (FL-10). The
-+                // optimized bounded-drain + idle/timer flush is a separate
-+                // variant to measure; per-batch flushing is not assumed final.
-+                for packet in packets {
-                     emit_ws_message::<S, H>(tx, packet, socket).await;
++                normal_since_flush += 1;
++                #[cfg(feature = "ws-flush-batch")]
++                {
++                    // Conventional batch baseline (X2): drain the normal queue
++                    // to empty at this boundary, then flush once. X3 instead
++                    // processes one PacketBuf and flushes per packet/idle.
++                    let rem = std::iter::from_fn(|| buffered_rx.try_recv().ok()).flatten();
++                    for packet in packets.into_iter().chain(rem) {
++                        emit_ws_message::<S, H>(tx, packet, socket).await?;
++                    }
++                    flush_ws::<S, H>(tx, socket).await?;
++                    normal_since_flush = 0;
++                }
++                #[cfg(not(feature = "ws-flush-batch"))]
++                {
++                    for packet in packets {
++                        emit_ws_message::<S, H>(tx, packet, socket).await?;
++                    }
++                    flush_ws::<S, H>(tx, socket).await?;
++                    normal_since_flush = 0;
                  }
-+                tx.flush().await.ok();
              }
              Ok(()) = volatile_rx.changed() => {
-                 let val = volatile_rx.borrow_and_update().clone();
-@@ -325,11 +350,9 @@ async fn run_forward_task<H: EngineIoHandler, S>(
-                         emit_ws_message::<S, H>(tx, item, socket).await;
+@@ -322,14 +383,97 @@ async fn run_forward_task<H: EngineIoHandler, S>(
+                 if let Some(packets) = val {
+                     tracing::debug!(sid = %socket.id, packets = packets.len(), "ws volatile flush");
+                     for item in packets {
+-                        emit_ws_message::<S, H>(tx, item, socket).await;
++                        emit_ws_message::<S, H>(tx, item, socket).await?;
                      }
                  }
 -            },
-+                tx.flush().await.ok();
++                flush_ws::<S, H>(tx, socket).await?;
++                normal_since_flush = 0;
 +            }
          }
--
++    }
+ 
 -        tracing::trace!(sid = %socket.id, "internal buffer is now empty, parking task and flushing ws");
 -        tx.flush().await.ok();
++    #[cfg(not(feature = "ws-control-priority"))]
++    loop {
++        tokio::select! {
++            biased;
++            items = buffered_rx.recv() => {
++                let Some(packets) = items else {
++                    break Ok(());  // buffered_rx is closed, breaking the task
++                };
++                #[cfg(feature = "ws-metrics")]
++                crate::metrics::normal_recv();
++                // One PacketBuf per iteration; its packets are sent as the
++                // existing atomic batch. No try_recv drain-to-empty here.
++                normal_since_flush += 1;
++                #[cfg(feature = "ws-flush-batch")]
++                {
++                    // Conventional batch baseline (X2): drain the normal queue
++                    // to empty at this boundary, then flush once. X3 instead
++                    // processes one PacketBuf and flushes per packet/idle.
++                    let rem = std::iter::from_fn(|| buffered_rx.try_recv().ok()).flatten();
++                    for packet in packets.into_iter().chain(rem) {
++                        emit_ws_message::<S, H>(tx, packet, socket).await?;
++                    }
++                    flush_ws::<S, H>(tx, socket).await?;
++                    normal_since_flush = 0;
++                }
++                #[cfg(not(feature = "ws-flush-batch"))]
++                {
++                    for packet in packets {
++                        emit_ws_message::<S, H>(tx, packet, socket).await?;
++                    }
++                    flush_ws::<S, H>(tx, socket).await?;
++                    normal_since_flush = 0;
++                }
++            }
++            maybe_control = control_rx.recv() => {
++                match maybe_control {
++                    Some(packets) => {
++                        #[cfg(feature = "ws-metrics")]
++                        crate::metrics::control_recv();
++                        for packet in packets {
++                            emit_ws_message::<S, H>(tx, packet, socket).await?;
++                        }
++                        tracing::trace!(sid = %socket.id, "ws control flush");
++                        flush_ws::<S, H>(tx, socket).await?;
++                        normal_since_flush = 0;
++                    }
++                    None => break Ok(()),
++                }
++            }
++            Ok(()) = volatile_rx.changed() => {
++                let val = volatile_rx.borrow_and_update().clone();
++                if let Some(packets) = val {
++                    tracing::debug!(sid = %socket.id, packets = packets.len(), "ws volatile flush");
++                    for item in packets {
++                        emit_ws_message::<S, H>(tx, item, socket).await?;
++                    }
++                }
++                flush_ws::<S, H>(tx, socket).await?;
++                normal_since_flush = 0;
++            }
++        }
++    }
++}
++
++/// Flush the websocket sink, recording and surfacing failures instead of
++/// discarding them. A failed flush means the peer/transport is gone; the
++/// caller terminates the writer and closes the session.
++async fn flush_ws<S, H: EngineIoHandler>(
++    tx: &mut SplitSink<WebSocketStream<S>, Message>,
++    socket: &Socket<H::Data>,
++) -> Result<(), Error>
++where
++    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
++{
++    #[cfg(feature = "ws-metrics")]
++    engineioxide_metrics::record_flush();
++    match tx.flush().await {
++        Ok(()) => Ok(()),
++        Err(e) => {
++            tracing::warn!(sid = %socket.id, error = %e, "ws flush failed");
++            Err(Error::WsTransport(Box::new(e)))
++        }
      }
  }
  
+@@ -337,10 +481,11 @@ async fn emit_ws_message<S, H: EngineIoHandler>(
+     tx: &mut SplitSink<WebSocketStream<S>, Message>,
+     item: Packet,
+     socket: &Socket<H::Data>,
+-) where
++) -> Result<(), Error>
++where
+     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+ {
+-    let res = match item {
++    let res: Result<(), tungstenite::Error> = match item {
+         Packet::Binary(bin) | Packet::BinaryV3(bin) => {
+             if socket.protocol == ProtocolVersion::V3 {
+                 // v3 protocol requires packet type as the first byte.
+@@ -363,9 +508,10 @@ async fn emit_ws_message<S, H: EngineIoHandler>(
+         }
+     };
+ 
+-    if let Err(e) = res {
++    res.map_err(|e| {
+         tracing::debug!(sid = %socket.id, %e, "error sending packet");
+-    }
++        Error::WsTransport(Box::new(e))
++    })
+ }
+ 
+ /// Send a Engine.IO [`OpenPacket`] to initiate a websocket connection
+diff --git a/crates/engineioxide/tests/hb03d_real_writer.rs b/crates/engineioxide/tests/hb03d_real_writer.rs
+new file mode 100644
+index 0000000..19c7015
+--- /dev/null
++++ b/crates/engineioxide/tests/hb03d_real_writer.rs
+@@ -0,0 +1,255 @@
++//! HB-03-D / FL-02/03/04: real WebSocket writer, continuously replenished
++//! normal queue, heartbeat control insertion and multiple cycles.
++//!
++//! The server emits normal binary packets faster than the client drains them,
++//! so the normal queue stays Full while the real writer is running. The test
++//! measures the first Ping latency and requires the writer to select the
++//! dedicated control queue between PacketBufs. This is not a direct
++//! `control_rx` read: the Ping must travel through the production writer and
++//! the websocket, and the client must answer Pong to keep multiple cycles.
++
++use std::{
++    sync::{
++        atomic::{AtomicU64, Ordering},
++        Arc, Mutex,
++    },
++    time::{Duration, Instant},
++};
++
++use engineioxide::{
++    ProtocolVersion,
++    config::EngineIoConfig,
++    handler::EngineIoHandler,
++    service::EngineIoService,
++    socket::{DisconnectReason, Socket},
++};
++use bytes::Bytes;
++use futures_util::{SinkExt, StreamExt};
++use tokio::{
++    io::DuplexStream,
++    sync::mpsc,
++    time::timeout,
++};
++use tokio_tungstenite::{
++    WebSocketStream,
++    tungstenite::{Message, handshake::client::generate_key, protocol::Role},
++};
++
++const MSG: usize = 4096;
++const READ_INTERVAL: Duration = Duration::from_micros(200); // ~20 MiB/s client drain
++const TOTAL_BUDGET: usize = 32 * 1024 * 1024;
++const FIRST_PING_DEADLINE: Duration = Duration::from_secs(1_500);
++const RUN_TIME: Duration = Duration::from_secs(6);
++
++#[derive(Debug)]
++struct Burst {
++    pump_full: Arc<AtomicU64>,
++    emitted: Arc<AtomicU64>,
++    stop: Arc<AtomicU64>, // 0 = running, 1 = stop
++    reason: Arc<Mutex<Option<DisconnectReason>>>,
++    disconnect_count: Arc<AtomicU64>,
++    connected: Arc<Mutex<Option<Arc<Socket<()>>>>>,
++}
++
++impl EngineIoHandler for Burst {
++    type Data = ();
++
++    fn on_connect(self: Arc<Self>, socket: Arc<Socket<()>>) {
++        *self.connected.lock().unwrap_or_else(|p| p.into_inner()) = Some(socket.clone());
++        let sock = socket.clone();
++        let stats = self.clone();
++        tokio::spawn(async move {
++            let mut sent = 0u64;
++            let max_msgs = (TOTAL_BUDGET / MSG) as u64;
++            while stats.stop.load(Ordering::Relaxed) == 0 && sent < max_msgs {
++                let data: Vec<u8> = (0..MSG)
++                    .map(|i| ((sent as usize + i) % 251) as u8)
++                    .collect();
++                match sock.emit_binary(Bytes::from(data)) {
++                    Ok(()) => {
++                        sent += 1;
++                        stats.emitted.store(sent, Ordering::Relaxed);
++                    }
++                    Err(mpsc::error::TrySendError::Full(_)) => {
++                        stats.pump_full.fetch_add(1, Ordering::Relaxed);
++                        tokio::task::yield_now().await;
++                    }
++                    Err(mpsc::error::TrySendError::Closed(_)) => break,
++                }
++            }
++        });
++    }
++
++    fn on_disconnect(&self, _socket: Arc<Socket<()>>, reason: DisconnectReason) {
++        self.disconnect_count.fetch_add(1, Ordering::Relaxed);
++        *self.reason.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason);
++    }
++
++    fn on_message(self: &Arc<Self>, _m: engineioxide::Str, _socket: Arc<Socket<()>>) {}
++    fn on_binary(self: &Arc<Self>, _data: bytes::Bytes, _socket: Arc<Socket<()>>) {}
++}
++
++struct Server {
++    socket: Arc<Socket<()>>,
++    stats: Arc<Burst>,
++    client: WebSocketStream<DuplexStream>,
++}
++
++async fn connect(config: EngineIoConfig) -> Server {
++    let handler = Arc::new(Burst {
++        pump_full: Arc::new(AtomicU64::new(0)),
++        emitted: Arc::new(AtomicU64::new(0)),
++        stop: Arc::new(AtomicU64::new(0)),
++        reason: Arc::new(Mutex::new(None)),
++        disconnect_count: Arc::new(AtomicU64::new(0)),
++        connected: Arc::new(Mutex::new(None)),
++    });
++    // Keep handles to the counters in the handler for the test.
++    let stats = handler.clone();
++    let stats = handler.clone();
++    let svc = EngineIoService::with_config(stats.clone(), config);
++
++    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
++    let parts = http::Request::builder()
++        .method("GET")
++        .header("Host", "127.0.0.1")
++        .header("Connection", "Upgrade")
++        .header("Upgrade", "websocket")
++        .header("Sec-WebSocket-Version", "13")
++        .header("Sec-WebSocket-Key", generate_key())
++        .uri("ws://127.0.0.1/engine.io/?EIO=4&transport=websocket")
++        .body(())
++        .unwrap()
++        .into_parts()
++        .0;
++    tokio::spawn(svc.ws_init(server_io, ProtocolVersion::V4, None, parts));
++
++    let client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
++    let socket = {
++        let deadline = Instant::now() + Duration::from_secs(3);
++        loop {
++            if let Some(sock) = handler.connected.lock().unwrap_or_else(|p| p.into_inner()).clone() {
++                break sock;
++            }
++            assert!(Instant::now() < deadline, "server did not report a connected socket");
++            tokio::time::sleep(Duration::from_millis(10)).await;
++        }
++    };
++    Server {
++        socket,
++        stats,
++        client,
++    }
++}
++
++fn pattern_byte(off: usize) -> u8 {
++    (off % 251) as u8
++}
++
++#[tokio::test]
++async fn hb03d_real_writer_control_survives_persistent_normal_full() {
++    let config = EngineIoConfig::builder()
++        .max_buffer_size(16)
++        .ping_interval(Duration::from_millis(50))
++        .ping_timeout(Duration::from_secs(2))
++        .build();
++    let mut server = connect(config).await;
++
++    let started = Instant::now();
++    let mut first_ping: Option<Instant> = None;
++    let mut pong_count = 0u64;
++    let mut client_bytes = 0u64;
++    let mut saw_close = false;
++    let mut close_reason = String::new();
++
++    let read_deadline = started + RUN_TIME;
++    let ping_deadline = started + FIRST_PING_DEADLINE;
++    while Instant::now() < read_deadline {
++        match timeout(Duration::from_millis(200), server.client.next()).await {
++            Ok(Some(Ok(Message::Text(text)))) => {
++                // Engine.IO v4: "2" ping, "3" pong. Answer every ping.
++                if let Some(rest) = text.strip_prefix('2') {
++                    if first_ping.is_none() {
++                        first_ping = Some(Instant::now());
++                    }
++                    pong_count += 1;
++                    let pong = format!("3{rest}");
++                    if server.client.send(Message::Text(pong.into())).await.is_err() {
++                        saw_close = true;
++                        close_reason = "client send error".into();
++                        break;
++                    }
++                }
++                // Rate-limit control traffic too; normal data is binary.
++                tokio::time::sleep(READ_INTERVAL).await;
++            }
++            Ok(Some(Ok(Message::Binary(data)))) => {
++                client_bytes += data.len() as u64;
++                // Keep the writer progressing, but slower than the producer.
++                tokio::time::sleep(READ_INTERVAL).await;
++            }
++            Ok(Some(Ok(Message::Close(_)))) => {
++                saw_close = true;
++                close_reason = "close frame".into();
++                break;
++            }
++            Ok(Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)))) => {
++                tokio::time::sleep(READ_INTERVAL).await;
++            }
++            Ok(Some(Err(e))) => {
++                saw_close = true;
++                close_reason = format!("receive error: {e:?}");
++                break;
++            }
++            Ok(None) => {
++                saw_close = true;
++                close_reason = "stream ended".into();
++                break;
++            }
++            Err(_) => {
++                if first_ping.is_none() && Instant::now() > ping_deadline {
++                    close_reason = "timed out waiting for first Ping".into();
++                    break;
++                }
++            }
++        }
++        if first_ping.is_some() && client_bytes >= TOTAL_BUDGET as u64 {
++            break;
++        }
++    }
++
++    server.stats.stop.store(1, Ordering::Relaxed);
++    let pump_full = server.stats.pump_full.load(Ordering::Relaxed);
++    let emitted = server.stats.emitted.load(Ordering::Relaxed);
++    let reason = server.stats.reason.lock().unwrap_or_else(|p| p.into_inner()).clone();
++
++    let ping_latency = first_ping.map(|t| t.duration_since(started));
++    println!(
++        "HB03D first_ping={ping_latency:?} pong_count={pong_count} client_bytes={client_bytes} emitted={emitted} pump_full={pump_full} disconnect_count={} reason={reason:?} saw_close={saw_close} close_reason={close_reason}",
++        server.stats.disconnect_count.load(Ordering::Relaxed)
++    );
++
++    assert!(
++        first_ping.is_some(),
++        "real writer must enqueue a heartbeat Ping while the normal queue is persistently Full; got no Ping within {FIRST_PING_DEADLINE:?}"
++    );
++    assert!(
++        pump_full > 0,
++        "the normal queue must actually have been Full; pump_full=0"
++    );
++    assert!(
++        ping_latency.map(|d| d <= FIRST_PING_DEADLINE).unwrap_or(true),
++        "Ping latency {ping_latency:?} exceeds deadline"
++    );
++    // The D writer must not let the persistent normal queue close the session.
++    // Allow the test run window; a heartbeat timeout would close it earlier.
++    assert!(
++        !saw_close || first_ping.is_some(),
++        "connection closed before any heartbeat Ping: {close_reason}"
++    );
++    assert!(
++        reason.is_none(),
++        "server disconnected unexpectedly: {reason:?}"
++    );
++    let _ = pattern_byte;
++}
