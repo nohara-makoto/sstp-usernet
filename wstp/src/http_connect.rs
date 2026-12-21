@@ -54,6 +54,10 @@ where
             }
         };
         let factory = factory.clone();
+        // Clone per connection: Option<()> is Copy in default builds but
+        // Option<CreditCfg> is not with --features relay-credits.
+        #[allow(clippy::clone_on_copy)]
+        let credit = credit.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let _ = handle_conn(stream, factory, handshake_timeout, credit).await;
