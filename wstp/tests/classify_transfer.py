@@ -142,6 +142,31 @@ def main():
             data_complete = "PASS" if data_ok and got == size else "FAIL"
             eof_received = "PASS" if "DOWNLOAD_EOF received=True" in client else "FAIL"
             write_eof_ok = True
+        if mode == "full-ab":
+            line = [l for l in client.splitlines() if l.startswith("ASYNC_FULL_AB ")]
+            data_ok = bool(line and "ok=True" in line[-1])
+            got = None
+            got_a = None
+            if line:
+                for part in line[-1].split():
+                    if part.startswith("got="):
+                        try:
+                            got = int(part.split("=", 1)[1])
+                        except ValueError:
+                            pass
+                    if part.startswith("got_a="):
+                        try:
+                            got_a = int(part.split("=", 1)[1])
+                        except ValueError:
+                            pass
+            data_integrity = "PASS" if data_ok else "FAIL"
+            data_complete = (
+                "PASS"
+                if data_ok and got == size and got_a == size
+                else "FAIL"
+            )
+            eof_received = "PASS" if "FULL_AB_EOF received=True" in client else "FAIL"
+            write_eof_ok = "FULL_AB_WRITE_EOF ok=True" in client
         else:  # full
             line = [l for l in client.splitlines() if l.startswith("ASYNC_FULL ")]
             data_ok = bool(line and "ok=True" in line[-1])
