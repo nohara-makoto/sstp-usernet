@@ -218,6 +218,20 @@ parent-drop cancellation (ct07 failed).
   entry; result recorded on completion.  Focused suites are green and the
   fix is committed/pushed.
 
+### Background jobs and push
+- `relay_cancel_p4.log` was INVALID as launched: the command omitted
+  `-p wstp-experimental`, so cargo reported "no test target named relay_cancel
+  in default-run packages" (exit 101).  A valid rerun with `-p` is in
+  `logs/r39/relay_cancel_valid.log` + `yamux_valid.log` (background
+  proc_f8eae9ebc3f2).
+- `x3_build.log`: `cargo build --locked --release -p wstp-experimental
+  --features yamux-poc` exit 0 (1m47s) — X3/Yamux release build verified.
+- `clippy_p4.log` and `clippy_fixed.log`: exit 0, `-D warnings` clean.
+- Pushed to origin/feature/unified-client: 0fb550e (fix) and fe72173 (doc),
+  range 10a226c..fe72173.
+- Full `cargo test --offline --all-targets` was still running when this entry
+  was written; its result is recorded when it exits.
+
 ### Not claimed
 - The >20MiB WSTP (X0/X3) tunnel reset and the plain EOF limitation are
   unrelated to this relay fix and remain open (status doc sections 2/3/5).
