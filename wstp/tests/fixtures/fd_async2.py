@@ -78,71 +78,144 @@ async def socks5_connect(front, tport):
         raise ConnectionError("socks5 connect failed")
     return r, w
 
-async def run_size(front, tport, size, mode, tmo=120):
+async def run_size(front, tport, size, mode, timeout=120.0):
     t0 = time.monotonic()
+
+    async def do_write_eof():
+        t = time.monotonic()
+        try:
+            w.write_eof()
+            try:
+                await w.drain()
+            except Exception:
+                pass
+            return True, None, time.monotonic() - t
+        except BaseException as e:  # noqa: BLE001 - record, do not swallow
+            return False, e, time.monotonic() - t
+
+    async def read_eof_grace(seconds):
+        try:
+            while True:
+                b = await asyncio.wait_for(r.read(65536), timeout=seconds)
+                if not b:
+                    return True, None
+        except asyncio.TimeoutError:
+            return False, "timeout"
+        except Exception as e:  # noqa: BLE001
+            return False, repr(e)
+
     try:
-        r, w = await asyncio.wait_for(socks5_connect(front, tport), tmo)
-    except Exception as e:
-        print(f"ASYNC_{mode.upper()} size={size} ERROR connect: {e}")
-        return 1
-    try:
+        r, w = await asyncio.wait_for(socks5_connect(front, tport), timeout)
         if mode == "upload":
-            # stream pattern to wire, half-close, read until EOF (clean completion).
-            # Integrity is verified by the harness sink sha256 (same pattern).
+            info = {}
+
             async def sender():
-                gen = pattern_gen(size); buf = bytearray()
+                gen = pattern_gen(size)
+                buf = bytearray()
                 for b in gen:
                     buf.append(b)
                     if len(buf) >= 65536:
-                        w.write(buf); await w.drain(); buf.clear()
-                if buf: w.write(buf); await w.drain()
-                try: w.write_eof()
-                except Exception: pass
+                        w.write(buf)
+                        await w.drain()
+                        buf.clear()
+                if buf:
+                    w.write(buf)
+                    await w.drain()
+                ok, err, dt = await do_write_eof()
+                info.update(ok=ok, err=repr(err) if err else None, elapsed=dt)
+
             sender_task = asyncio.create_task(sender())
-            while True:
-                b = await r.read(65536)
-                if not b: break
+            eof = False
+            eof_time = None
+            read_err = None
+            try:
+                while True:
+                    b = await asyncio.wait_for(
+                        r.read(65536),
+                        timeout=max(0.1, timeout - (time.monotonic() - t0)),
+                    )
+                    if not b:
+                        eof = True
+                        eof_time = time.monotonic()
+                        break
+            except asyncio.TimeoutError:
+                read_err = "timeout"
+            except Exception as e:  # noqa: BLE001
+                read_err = repr(e)
             await sender_task
-            print(f"ASYNC_UPLOAD size={size} ok=True elapsed={time.monotonic()-t0:.2f}s")
-            return 0
+            print(
+                f"UPLOAD_WRITE_EOF ok={info.get('ok')} err={info.get('err')} "
+                f"elapsed={info.get('elapsed', 0):.2f}"
+            )
+            print(
+                f"UPLOAD_EOF received={eof} eof_time="
+                f"{None if eof_time is None else round(eof_time - t0, 2)} "
+                f"read_error={read_err} elapsed={time.monotonic() - t0:.2f}"
+            )
+            return 0 if (eof and info.get("ok")) else 1
         elif mode == "download":
             ok, got, note = await recv_verify(r, size)
-            print(f"ASYNC_DOWNLOAD size={size} ok={ok} got={got} elapsed={time.monotonic()-t0:.2f}s {note}")
+            eof, err = await read_eof_grace(2.0)
+            print(f"DOWNLOAD_EOF received={eof} error={err} elapsed={time.monotonic() - t0:.2f}")
+            print(f"ASYNC_DOWNLOAD size={size} ok={ok} got={got} elapsed={time.monotonic() - t0:.2f} {note}")
             return 0 if ok else 1
         else:  # full: upload pattern AND download echo==pattern concurrently
             exp_sha, _ = await stream_sha_of_gen(size)
+            info = {}
+
             async def sender():
-                gen = pattern_gen(size); buf = bytearray()
+                gen = pattern_gen(size)
+                buf = bytearray()
                 for b in gen:
                     buf.append(b)
                     if len(buf) >= 65536:
-                        w.write(buf); await w.drain(); buf.clear()
-                if buf: w.write(buf); await w.drain()
-                try: w.write_eof()
-                except Exception: pass
+                        w.write(buf)
+                        await w.drain()
+                        buf.clear()
+                if buf:
+                    w.write(buf)
+                    await w.drain()
+                ok, err, dt = await do_write_eof()
+                info.update(ok=ok, err=repr(err) if err else None, elapsed=dt)
+
             sender_task = asyncio.create_task(sender())
-            # download the echo and compare to expected pattern (streaming)
-            h = hashlib.sha256(); total = 0; ok = True; note = ""
+            h = hashlib.sha256()
+            total = 0
+            ok = True
+            note = ""
             while total < size:
                 b = await r.read(min(65536, size - total))
                 if not b:
-                    ok = False; note = f"EOF at {total}/{size} (truncated/missing)"; break
-                h.update(b); total += len(b)
+                    ok = False
+                    note = f"EOF at {total}/{size} (truncated/missing)"
+                    break
+                h.update(b)
+                total += len(b)
             if ok and total != size:
-                ok = False; note = f"length {total} != {size}"
+                ok = False
+                note = f"length {total} != {size}"
             if ok and h.hexdigest() != exp_sha:
-                ok = False; note = "content mismatch (dup/reorder/positional/extra)"
+                ok = False
+                note = "content mismatch (dup/reorder/positional/extra)"
             await sender_task
-            print(f"ASYNC_FULL size={size} ok={ok} got={total} elapsed={time.monotonic()-t0:.2f}s {note}")
+            eof, err = await read_eof_grace(2.0)
+            print(
+                f"FULL_WRITE_EOF ok={info.get('ok')} err={info.get('err')} "
+                f"elapsed={info.get('elapsed', 0):.2f}"
+            )
+            print(f"FULL_EOF received={eof} error={err} elapsed={time.monotonic() - t0:.2f}")
+            print(
+                f"ASYNC_FULL size={size} ok={ok} got={total} "
+                f"elapsed={time.monotonic() - t0:.2f}s {note}"
+            )
             return 0 if ok else 1
     except (ConnectionError, asyncio.TimeoutError) as e:
         print(f"ASYNC_{mode.upper()} size={size} ERROR {e}")
         return 1
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         print(f"ASYNC_{mode.upper()} size={size} ERROR {type(e).__name__}: {e}")
         return 1
 
-# ---- self-test: the verification must DETECT corruption (no false PASS) ----
 async def selftest():
     size = 4096
     exp_sha, _ = await stream_sha_of_gen(size)
@@ -183,7 +256,8 @@ def main():
         sys.exit(asyncio.run(selftest()))
     front = int(sys.argv[1]); tport = int(sys.argv[2])
     size = int(sys.argv[3]); mode = sys.argv[4] if len(sys.argv) > 4 else "full"
-    sys.exit(asyncio.run(run_size(front, tport, size, mode)))
+    timeout = float(sys.argv[5]) if len(sys.argv) > 5 else 120.0
+    sys.exit(asyncio.run(run_size(front, tport, size, mode, timeout)))
 
 if __name__ == "__main__":
     main()

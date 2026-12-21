@@ -87,7 +87,7 @@ prepare_certs() { # $1 = tag
 
 start_targets() { # echo/sink/sender on independent ports; sink count in $PWD/sink.count
   python3 "$FIXTURES/echo_target.py" "$ECHO_PORT" > echo.log 2>&1 & TP=$!
-  python3 "$FIXTURES/sink.py" "$SINK_PORT" "$PWD/sink.count" > sink.log 2>&1 & SK=$!
+  python3 "$FIXTURES/sink.py" "$SINK_PORT" "$PWD/sink.count" "$SIZE" > sink.log 2>&1 & SK=$!
   python3 "$FIXTURES/sender.py" "$SENDER_PORT" "$SIZE" > sender.log 2>&1 & SE=$!
   sleep 0.3
 }
@@ -108,14 +108,14 @@ except Exception:
 start_front() { # $1 = relay|relay-credit
   local mode="$1"
   if [ "$mode" = "relay-credit" ]; then
-    "$BIN" serve --mode relay-credit --listen "127.0.0.1:$SRV_PORT" --transport ws \
+    R38_METRICS_PATH="$PWD/srv.jsonl" "$BIN" serve --mode relay-credit --listen "127.0.0.1:$SRV_PORT" --transport ws \
       --key srv --peer-spki cli.spki.der --allow-cidr 127.0.0.1/32 \
       --relay-credit-window "$CRED_WIN" --queue-capacity "$QCAP" > srv.log 2>&1 & SP=$!
     "$BIN" socks5 --listen "127.0.0.1:$FRONT_PORT" --url "ws://127.0.0.1:$SRV_PORT/" \
       --transport ws --key cli --peer-spki srv.spki.der --credits \
       --queue-capacity "$QCAP" > front.log 2>&1 & FP=$!
   else
-    "$BIN" serve --mode relay --listen "127.0.0.1:$SRV_PORT" --transport ws \
+    R38_METRICS_PATH="$PWD/srv.jsonl" "$BIN" serve --mode relay --listen "127.0.0.1:$SRV_PORT" --transport ws \
       --key srv --peer-spki cli.spki.der --allow-cidr 127.0.0.1/32 \
       --queue-capacity "$QCAP" > srv.log 2>&1 & SP=$!
     "$BIN" socks5 --listen "127.0.0.1:$FRONT_PORT" --url "ws://127.0.0.1:$SRV_PORT/" \
@@ -158,7 +158,7 @@ run_one() { # <name> <mode> <size> <cmode> <expect:pass|fail> <is_upload:0|1> <t
     log "  [FAIL] $name: STARTUP FAIL (front not listening)"; tail -3 front.log 2>/dev/null | sed 's/^/      /'
     stop_all; FAILED=$((FAILED+1)); FAILED_NAMES+=("$name (startup)"); return 1
   fi
-  timeout "$TMO" python3 -u "$FIXTURES/fd_async2.py" "$FRONT_PORT" "$TARGET_PORT" "$size" "$cmode" >"$out" 2>&1
+  timeout "$TMO" python3 -u "$FIXTURES/fd_async2.py" "$FRONT_PORT" "$TARGET_PORT" "$size" "$cmode" "$(( TMO > 5 ? TMO - 5 : 5 ))" >"$out" 2>&1
   rc=$?
   if [ "$is_upload" = "1" ]; then
     [ -f "$PWD/sink.count" ] && read got sha < "$PWD/sink.count" 2>/dev/null
@@ -167,12 +167,18 @@ run_one() { # <name> <mode> <size> <cmode> <expect:pass|fail> <is_upload:0|1> <t
     grep -q 'ok=True' "$out" && content_ok=1
   fi
   stop_all
+  local cls_line="" cls_ok=0
+  if [ "$is_upload" = "1" ]; then
+    cls_line=$(python3 "$HERE/classify_upload.py" "$PWD/sink.log" "$out" "$PWD/srv.log" "$PWD/front.log" "$PWD/srv.jsonl" "$size" "$rc" 2>/dev/null)
+    printf '%s\n' "$cls_line" | sed 's/^/  [upload-classification] /'
+    cls_ok=$(printf '%s\n' "$cls_line" | grep -c 'UPLOAD_CLASSIFICATION=PASS')
+  fi
   local verdict reason
   if [ "$rc" -eq 124 ]; then verdict="FAIL"; reason="TIMEOUT (no completion in ${TMO}s)"
   elif [ "$rc" -ne 0 ]; then verdict="FAIL"; reason="ERROR exit=$rc: $(tail -1 "$out" | cut -c1-120)"
   elif [ "$is_upload" = "1" ]; then
-    if [ "$upload_ok" = "1" ]; then verdict="PASS"; reason="upload ok (got=$size sha match)"
-    else verdict="FAIL"; reason="UPLOAD MISMATCH (got=${got:-?} sha=${sha:-?})"; fi
+    if [ "$upload_ok" = "1" ] && [ "$cls_ok" = "1" ]; then verdict="PASS"; reason="upload ok + classification PASS (got=$size sha match)"
+    else verdict="FAIL"; reason="upload FAIL classification=$([ "$cls_ok" = "1" ] && echo PASS || echo FAIL) got=${got:-?} sha=${sha:-?} rc=$rc"; fi
   else
     if [ "$content_ok" = "1" ]; then verdict="PASS"; reason="content ok"
     else verdict="FAIL"; reason="MISMATCH: $(tail -1 "$out" | cut -c1-120)"; fi
