@@ -1,8 +1,28 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index c08e3b9..6d13c33 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -828,6 +828,7 @@ dependencies = [
+  "pin-project-lite",
+  "serde",
+  "serde_json",
++ "sha2 0.10.9",
+  "smallvec",
+  "thiserror",
+  "tokio",
 diff --git a/crates/engineioxide/Cargo.toml b/crates/engineioxide/Cargo.toml
-index 9b81ad7..649eb4c 100644
+index 9b81ad7..fb93a0f 100644
 --- a/crates/engineioxide/Cargo.toml
 +++ b/crates/engineioxide/Cargo.toml
-@@ -52,6 +52,11 @@ tokio-util.workspace = true
+@@ -42,6 +42,7 @@ hyper-util = { workspace = true, features = ["tokio"] }
+ tracing.workspace = true
+ 
+ [dev-dependencies]
++sha2 = "0.10"
+ tokio = { workspace = true, features = ["macros", "parking_lot"] }
+ tracing-subscriber.workspace = true
+ criterion.workspace = true
+@@ -52,6 +53,11 @@ tokio-util.workspace = true
  [features]
  v3 = ["engineioxide-core/v3"]
  __test_harness = []
@@ -754,28 +774,34 @@ index 4ccda25..333769b 100644
  /// Send a Engine.IO [`OpenPacket`] to initiate a websocket connection
 diff --git a/crates/engineioxide/tests/hb03d_real_writer.rs b/crates/engineioxide/tests/hb03d_real_writer.rs
 new file mode 100644
-index 0000000..19c7015
+index 0000000..db84e08
 --- /dev/null
 +++ b/crates/engineioxide/tests/hb03d_real_writer.rs
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,641 @@
 +//! HB-03-D / FL-02/03/04: real WebSocket writer, continuously replenished
-+//! normal queue, heartbeat control insertion and multiple cycles.
++//! normal queue, heartbeat control insertion, multiple cycles, and **normal
++//! data integrity** (position-dependent pattern, streaming SHA-256, sequential
++//! comparison, control excluded, drain before compare).
 +//!
-+//! The server emits normal binary packets faster than the client drains them,
-+//! so the normal queue stays Full while the real writer is running. The test
-+//! measures the first Ping latency and requires the writer to select the
-+//! dedicated control queue between PacketBufs. This is not a direct
-+//! `control_rx` read: the Ping must travel through the production writer and
-+//! the websocket, and the client must answer Pong to keep multiple cycles.
++//! Downstream (server -> client) is the primary HB-03-D direction. A separate
++//! bidirectional test uses independent patterns/counters/SHA-256 per direction:
++//! the server sends pattern A to the client while the client sends pattern B
++//! to the server; the server counts/compares B and the client counts/compares A.
++//! Ping/Pong control frames are never hashed. Full retries do not double-count.
++//!
++//! No new runtime dependencies are introduced by the product; the test uses
++//! sha2 as a dev-dependency for streaming SHA-256. The upstream regression can
++//! use the same position-dependent sequential comparison without SHA-256.
 +
 +use std::{
 +    sync::{
-+        atomic::{AtomicU64, Ordering},
++        atomic::{AtomicBool, AtomicU64, Ordering},
 +        Arc, Mutex,
 +    },
 +    time::{Duration, Instant},
 +};
 +
++use bytes::Bytes;
 +use engineioxide::{
 +    ProtocolVersion,
 +    config::EngineIoConfig,
@@ -783,8 +809,8 @@ index 0000000..19c7015
 +    service::EngineIoService,
 +    socket::{DisconnectReason, Socket},
 +};
-+use bytes::Bytes;
 +use futures_util::{SinkExt, StreamExt};
++use sha2::{Digest, Sha256};
 +use tokio::{
 +    io::DuplexStream,
 +    sync::mpsc,
@@ -796,19 +822,161 @@ index 0000000..19c7015
 +};
 +
 +const MSG: usize = 4096;
-+const READ_INTERVAL: Duration = Duration::from_micros(200); // ~20 MiB/s client drain
-+const TOTAL_BUDGET: usize = 32 * 1024 * 1024;
++const MASK: u64 = 0xFFFF_FFFF_FFFF_FFFF;
++const SEED_A: u64 = 0x9E37_79B9_7F4A_7C15;
++const SEED_B: u64 = 0xD1B5_4A32_D1B5_4A32;
++const READ_INTERVAL: Duration = Duration::from_micros(400); // ~10 MiB/s client drain
++const RUN_TIME: Duration = Duration::from_secs(20);
++const DRAIN_GRACE: Duration = Duration::from_secs(2);
 +const FIRST_PING_DEADLINE: Duration = Duration::from_secs(1_500);
-+const RUN_TIME: Duration = Duration::from_secs(6);
++const MIN_HEARTBEATS: u64 = 20;
 +
-+#[derive(Debug)]
++/// Position-dependent deterministic stream. Both endpoints start at offset 0 and
++/// advance in lockstep with the bytes they generate/receive, so a lost, duplicated,
++/// reordered, or flipped byte changes the expected sequence and is detected.
++struct Pattern {
++    x: u64,
++}
++
++impl Pattern {
++    fn new(seed: u64) -> Self {
++        Self { x: seed }
++    }
++    fn next(&mut self) -> u8 {
++        self.x ^= (self.x << 13) & MASK;
++        self.x ^= self.x >> 7;
++        self.x ^= (self.x << 17) & MASK;
++        (self.x >> 24) as u8
++    }
++    fn fill(&mut self, buf: &mut [u8]) {
++        for b in buf {
++            *b = self.next();
++        }
++    }
++}
++
++/// Sender side: generates chunks and records only successful enqueues.
++struct Sender {
++    sha: Sha256,
++    count: u64,
++    msgs: u64,
++    pattern: Pattern,
++}
++
++impl Sender {
++    fn new(seed: u64) -> Self {
++        Self {
++            sha: Sha256::new(),
++            count: 0,
++            msgs: 0,
++            pattern: Pattern::new(seed),
++        }
++    }
++    /// Fill the caller's buffer with the next chunk and advance the pattern.
++    /// The buffer is retried unchanged on Full; only Ok() records it.
++    fn next_chunk(&mut self, buf: &mut [u8]) {
++        self.pattern.fill(buf);
++    }
++    fn record(&mut self, chunk: &[u8]) {
++        self.sha.update(chunk);
++        self.count += chunk.len() as u64;
++        self.msgs += 1;
++    }
++    fn finish(&self) -> ([u8; 32], u64, u64) {
++        let h = self.sha.clone();
++        (h.finalize().into(), self.count, self.msgs)
++    }
++}
++
++/// Record an enqueue result; Full/Closed do not advance the sender totals.
++fn record_enqueue(s: &mut Sender, ok: bool, chunk: &[u8]) {
++    if ok {
++        s.record(chunk);
++    }
++}
++
++/// Receiver side: hashes and sequentially compares only normal binary data.
++struct Integrity {
++    sha: Sha256,
++    count: u64,
++    msgs: u64,
++    expected: Pattern,
++    first_mismatch: Option<(u64, usize, u8)>, // (absolute offset, index, expected byte)
++}
++
++impl Integrity {
++    fn new(seed: u64) -> Self {
++        Self {
++            sha: Sha256::new(),
++            count: 0,
++            msgs: 0,
++            expected: Pattern::new(seed),
++            first_mismatch: None,
++        }
++    }
++    fn feed(&mut self, chunk: &[u8]) -> bool {
++        for (i, b) in chunk.iter().enumerate() {
++            let exp = self.expected.next();
++            if self.first_mismatch.is_none() && *b != exp {
++                self.first_mismatch = Some((self.count + i as u64, i, exp));
++            }
++        }
++        self.sha.update(chunk);
++        self.count += chunk.len() as u64;
++        self.msgs += 1;
++        self.first_mismatch.is_none()
++    }
++    fn finish(&self) -> ([u8; 32], u64, u64, Option<(u64, usize, u8)>) {
++        let h = self.sha.clone();
++        (h.finalize().into(), self.count, self.msgs, self.first_mismatch)
++    }
++}
++
++#[derive(Clone, Copy, PartialEq, Debug)]
++enum Mode {
++    Downstream,
++    Bidirectional,
++}
++
++#[allow(clippy::debug_assert_with_mut_call)]
 +struct Burst {
++    mode: Mode,
++    total_a: usize,
++    total_b: usize,
++    stop: Arc<AtomicBool>,
 +    pump_full: Arc<AtomicU64>,
-+    emitted: Arc<AtomicU64>,
-+    stop: Arc<AtomicU64>, // 0 = running, 1 = stop
++    a: Mutex<Sender>,
++    b: Mutex<Integrity>,
 +    reason: Arc<Mutex<Option<DisconnectReason>>>,
-+    disconnect_count: Arc<AtomicU64>,
 +    connected: Arc<Mutex<Option<Arc<Socket<()>>>>>,
++    disconnect_count: Arc<AtomicU64>,
++}
++
++impl Burst {
++    fn new(mode: Mode, total_a: usize, total_b: usize) -> Arc<Self> {
++        Arc::new(Self {
++            mode,
++            total_a,
++            total_b,
++            stop: Arc::new(AtomicBool::new(false)),
++            pump_full: Arc::new(AtomicU64::new(0)),
++            a: Mutex::new(Sender::new(SEED_A)),
++            b: Mutex::new(Integrity::new(SEED_B)),
++            reason: Arc::new(Mutex::new(None)),
++            connected: Arc::new(Mutex::new(None)),
++            disconnect_count: Arc::new(AtomicU64::new(0)),
++        })
++    }
++}
++
++impl std::fmt::Debug for Burst {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("Burst")
++            .field("mode", &self.mode)
++            .field("total_a", &self.total_a)
++            .field("total_b", &self.total_b)
++            .finish()
++    }
 +}
 +
 +impl EngineIoHandler for Burst {
@@ -816,28 +984,42 @@ index 0000000..19c7015
 +
 +    fn on_connect(self: Arc<Self>, socket: Arc<Socket<()>>) {
 +        *self.connected.lock().unwrap_or_else(|p| p.into_inner()) = Some(socket.clone());
-+        let sock = socket.clone();
 +        let stats = self.clone();
++        let sock = socket.clone();
 +        tokio::spawn(async move {
-+            let mut sent = 0u64;
-+            let max_msgs = (TOTAL_BUDGET / MSG) as u64;
-+            while stats.stop.load(Ordering::Relaxed) == 0 && sent < max_msgs {
-+                let data: Vec<u8> = (0..MSG)
-+                    .map(|i| ((sent as usize + i) % 251) as u8)
-+                    .collect();
-+                match sock.emit_binary(Bytes::from(data)) {
-+                    Ok(()) => {
-+                        sent += 1;
-+                        stats.emitted.store(sent, Ordering::Relaxed);
++            let mut buf = vec![0u8; MSG];
++            let mut sent = 0usize;
++            while sent < stats.total_a && !stats.stop.load(Ordering::Relaxed) {
++                // Generate one chunk; on Full retry the same chunk (no pattern
++                // advance, no double count) until it is accepted.
++                stats.a.lock().unwrap_or_else(|p| p.into_inner()).next_chunk(&mut buf);
++                loop {
++                    match sock.emit_binary(Bytes::copy_from_slice(&buf)) {
++                        Ok(()) => {
++                            record_enqueue(
++                                &mut stats.a.lock().unwrap_or_else(|p| p.into_inner()),
++                                true,
++                                &buf,
++                            );
++                            sent += MSG;
++                            break;
++                        }
++                        Err(mpsc::error::TrySendError::Full(_)) => {
++                            stats.pump_full.fetch_add(1, Ordering::Relaxed);
++                            tokio::task::yield_now().await;
++                        }
++                        Err(mpsc::error::TrySendError::Closed(_)) => return,
 +                    }
-+                    Err(mpsc::error::TrySendError::Full(_)) => {
-+                        stats.pump_full.fetch_add(1, Ordering::Relaxed);
-+                        tokio::task::yield_now().await;
-+                    }
-+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
 +                }
 +            }
 +        });
++    }
++
++    fn on_binary(self: &Arc<Self>, data: Bytes, _socket: Arc<Socket<()>>) {
++        if self.mode == Mode::Bidirectional {
++            let mut b = self.b.lock().unwrap_or_else(|p| p.into_inner());
++            b.feed(&data);
++        }
 +    }
 +
 +    fn on_disconnect(&self, _socket: Arc<Socket<()>>, reason: DisconnectReason) {
@@ -846,29 +1028,15 @@ index 0000000..19c7015
 +    }
 +
 +    fn on_message(self: &Arc<Self>, _m: engineioxide::Str, _socket: Arc<Socket<()>>) {}
-+    fn on_binary(self: &Arc<Self>, _data: bytes::Bytes, _socket: Arc<Socket<()>>) {}
 +}
 +
 +struct Server {
-+    socket: Arc<Socket<()>>,
 +    stats: Arc<Burst>,
 +    client: WebSocketStream<DuplexStream>,
 +}
 +
-+async fn connect(config: EngineIoConfig) -> Server {
-+    let handler = Arc::new(Burst {
-+        pump_full: Arc::new(AtomicU64::new(0)),
-+        emitted: Arc::new(AtomicU64::new(0)),
-+        stop: Arc::new(AtomicU64::new(0)),
-+        reason: Arc::new(Mutex::new(None)),
-+        disconnect_count: Arc::new(AtomicU64::new(0)),
-+        connected: Arc::new(Mutex::new(None)),
-+    });
-+    // Keep handles to the counters in the handler for the test.
-+    let stats = handler.clone();
-+    let stats = handler.clone();
-+    let svc = EngineIoService::with_config(stats.clone(), config);
-+
++async fn connect(config: EngineIoConfig, handler: Arc<Burst>) -> Server {
++    let svc = EngineIoService::with_config(handler.clone(), config);
 +    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
 +    let parts = http::Request::builder()
 +        .method("GET")
@@ -883,74 +1051,68 @@ index 0000000..19c7015
 +        .into_parts()
 +        .0;
 +    tokio::spawn(svc.ws_init(server_io, ProtocolVersion::V4, None, parts));
-+
 +    let client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
-+    let socket = {
-+        let deadline = Instant::now() + Duration::from_secs(3);
-+        loop {
-+            if let Some(sock) = handler.connected.lock().unwrap_or_else(|p| p.into_inner()).clone() {
-+                break sock;
-+            }
-+            assert!(Instant::now() < deadline, "server did not report a connected socket");
-+            tokio::time::sleep(Duration::from_millis(10)).await;
++    let deadline = Instant::now() + Duration::from_secs(3);
++    loop {
++        if handler.connected.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
++            break;
 +        }
-+    };
-+    Server {
-+        socket,
-+        stats,
-+        client,
++        assert!(Instant::now() < deadline, "server did not report a connected socket");
++        tokio::time::sleep(Duration::from_millis(10)).await;
 +    }
-+}
-+
-+fn pattern_byte(off: usize) -> u8 {
-+    (off % 251) as u8
++    Server { stats: handler, client }
 +}
 +
 +#[tokio::test]
-+async fn hb03d_real_writer_control_survives_persistent_normal_full() {
++async fn hb03d_real_writer_data_integrity_downstream() {
++    let total = 32 * 1024 * 1024; // multiple of MSG
 +    let config = EngineIoConfig::builder()
 +        .max_buffer_size(16)
 +        .ping_interval(Duration::from_millis(50))
 +        .ping_timeout(Duration::from_secs(2))
 +        .build();
-+    let mut server = connect(config).await;
++    let handler = Burst::new(Mode::Downstream, total, 0);
++    let mut server = connect(config, handler.clone()).await;
 +
-+    let started = Instant::now();
++    let mut client = server.client;
++    let mut ig = Integrity::new(SEED_A);
++    let mut pings = 0u64;
++    let mut pongs = 0u64;
 +    let mut first_ping: Option<Instant> = None;
-+    let mut pong_count = 0u64;
-+    let mut client_bytes = 0u64;
++    let started = Instant::now();
++    let deadline = started + RUN_TIME;
 +    let mut saw_close = false;
-+    let mut close_reason = String::new();
++    let mut close_note = String::new();
 +
-+    let read_deadline = started + RUN_TIME;
-+    let ping_deadline = started + FIRST_PING_DEADLINE;
-+    while Instant::now() < read_deadline {
-+        match timeout(Duration::from_millis(200), server.client.next()).await {
++    let mut drain_deadline: Option<Instant> = None;
++    while Instant::now() < deadline {
++        if ig.count >= total as u64 {
++            let dl = drain_deadline.get_or_insert_with(|| Instant::now() + DRAIN_GRACE);
++            if Instant::now() >= *dl {
++                break;
++            }
++        }
++        match timeout(Duration::from_millis(200), client.next()).await {
 +            Ok(Some(Ok(Message::Text(text)))) => {
-+                // Engine.IO v4: "2" ping, "3" pong. Answer every ping.
 +                if let Some(rest) = text.strip_prefix('2') {
-+                    if first_ping.is_none() {
-+                        first_ping = Some(Instant::now());
-+                    }
-+                    pong_count += 1;
-+                    let pong = format!("3{rest}");
-+                    if server.client.send(Message::Text(pong.into())).await.is_err() {
++                    pings += 1;
++                    first_ping.get_or_insert(Instant::now());
++                    pongs += 1;
++                    if client.send(Message::Text(format!("3{rest}").into())).await.is_err() {
 +                        saw_close = true;
-+                        close_reason = "client send error".into();
++                        close_note = "client pong send error".into();
 +                        break;
 +                    }
 +                }
-+                // Rate-limit control traffic too; normal data is binary.
 +                tokio::time::sleep(READ_INTERVAL).await;
 +            }
 +            Ok(Some(Ok(Message::Binary(data)))) => {
-+                client_bytes += data.len() as u64;
-+                // Keep the writer progressing, but slower than the producer.
++                ig.feed(&data);
 +                tokio::time::sleep(READ_INTERVAL).await;
 +            }
 +            Ok(Some(Ok(Message::Close(_)))) => {
 +                saw_close = true;
-+                close_reason = "close frame".into();
++                close_note = "close frame".into();
 +                break;
 +            }
 +            Ok(Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)))) => {
@@ -958,58 +1120,303 @@ index 0000000..19c7015
 +            }
 +            Ok(Some(Err(e))) => {
 +                saw_close = true;
-+                close_reason = format!("receive error: {e:?}");
++                close_note = format!("receive error: {e:?}");
 +                break;
 +            }
 +            Ok(None) => {
 +                saw_close = true;
-+                close_reason = "stream ended".into();
++                close_note = "stream ended".into();
 +                break;
 +            }
 +            Err(_) => {
-+                if first_ping.is_none() && Instant::now() > ping_deadline {
-+                    close_reason = "timed out waiting for first Ping".into();
++                if ig.count >= total as u64 {
 +                    break;
 +                }
 +            }
 +        }
-+        if first_ping.is_some() && client_bytes >= TOTAL_BUDGET as u64 {
++    }
++
++    // The producer stopped at the total and the client drained/responded through
++    // the drain phase. Compare before closing so a final close is not mistaken
++    // for an unexpected disconnect.
++    handler.stop.store(true, Ordering::Relaxed);
++
++    let (a_sha, a_count, a_msgs) = handler.a.lock().unwrap_or_else(|p| p.into_inner()).finish();
++    let (c_sha, c_count, c_msgs, mismatch) = ig.finish();
++    let reason = handler.reason.lock().unwrap_or_else(|p| p.into_inner()).clone();
++    let pump_full = handler.pump_full.load(Ordering::Relaxed);
++    let elapsed = started.elapsed();
++
++    println!(
++        "HB03D-DOWN total={total} elapsed={elapsed:?} pings={pings} pongs={pongs} \
++         first_ping={first_ping:?} pump_full={pump_full} client={c_count}/{c_msgs} \
++         server={a_count}/{a_msgs} mismatch={mismatch:?} close={saw_close}/{close_note} reason={reason:?}"
++    );
++
++    assert!(first_ping.is_some(), "heartbeat Ping was not observed");
++    assert!(pings >= MIN_HEARTBEATS, "expected >= {MIN_HEARTBEATS} heartbeat cycles, got {pings}");
++    assert!(!saw_close || close_note.is_empty(), "connection closed: {close_note}");
++    assert!(reason.is_none(), "server disconnect reason: {reason:?}");
++    assert!(pump_full > 0, "normal queue should have been persistently Full");
++    assert_eq!(c_count, total as u64, "client received {}/{}", c_count, total);
++    assert_eq!(a_count, total as u64, "server enqueued {}/{}", a_count, total);
++    assert_eq!(a_count, c_count, "byte count mismatch server/client");
++    assert_eq!(a_msgs, c_msgs, "message count mismatch server/client");
++    assert_eq!(a_sha, c_sha, "SHA-256 mismatch server/client");
++    assert!(mismatch.is_none(), "sequential mismatch: {mismatch:?}");
++
++    drop(client);
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn hb03d_real_writer_data_integrity_bidirectional() {
++    let total_a = 24 * 1024 * 1024;
++    let total_b = 24 * 1024 * 1024;
++    let config = EngineIoConfig::builder()
++        .max_buffer_size(16)
++        .ping_interval(Duration::from_millis(50))
++        .ping_timeout(Duration::from_secs(2))
++        .build();
++    let handler = Burst::new(Mode::Bidirectional, total_a, total_b);
++    let server = connect(config, handler.clone()).await;
++    let (mut tx, mut rx) = server.client.split();
++
++    // Client uplink B sender (independent pattern/counter/SHA from A). A single
++    // writer task owns the sink; control Pongs from the read loop are drained
++    // before each B chunk so control is not starved by normal data.
++    let b_sender = Arc::new(Mutex::new(Sender::new(SEED_B)));
++    let b_stop = Arc::new(AtomicBool::new(false));
++    let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
++    let write_handle = {
++        let b_sender = b_sender.clone();
++        let b_stop = b_stop.clone();
++        tokio::spawn(async move {
++            let mut buf = vec![0u8; MSG];
++            let mut sent = 0usize;
++            loop {
++                if b_stop.load(Ordering::Relaxed) {
++                    break;
++                }
++                // Control (Pong) first, then at most one B chunk per iteration.
++                while let Ok(msg) = out_rx.try_recv() {
++                    if tx.send(msg).await.is_err() {
++                        return;
++                    }
++                }
++                if sent < total_b {
++                    b_sender.lock().unwrap_or_else(|p| p.into_inner()).next_chunk(&mut buf);
++                    if tx.send(Message::Binary(Bytes::copy_from_slice(&buf))).await.is_err() {
++                        return;
++                    }
++                    record_enqueue(
++                        &mut b_sender.lock().unwrap_or_else(|p| p.into_inner()),
++                        true,
++                        &buf,
++                    );
++                    sent += MSG;
++                } else {
++                    tokio::select! {
++                        maybe = out_rx.recv() => match maybe {
++                            Some(msg) => {
++                                if tx.send(msg).await.is_err() {
++                                    return;
++                                }
++                            }
++                            None => return,
++                        },
++                        _ = tokio::time::sleep(Duration::from_millis(5)) => {}
++                    }
++                }
++            }
++        })
++    };
++
++    let mut ig = Integrity::new(SEED_A);
++    let mut pings = 0u64;
++    let mut pongs = 0u64;
++    let mut first_ping: Option<Instant> = None;
++    let started = Instant::now();
++    let mut saw_close = false;
++    let mut close_note = String::new();
++
++    let mut drain_deadline: Option<Instant> = None;
++    loop {
++        if started.elapsed() > RUN_TIME {
++            close_note = "runtime deadline".into();
 +            break;
++        }
++        let b_recv = handler.b.lock().unwrap_or_else(|p| p.into_inner()).count;
++        if ig.count >= total_a as u64 && b_recv >= total_b as u64 {
++            let dl = drain_deadline.get_or_insert_with(|| Instant::now() + DRAIN_GRACE);
++            if Instant::now() >= *dl {
++                break;
++            }
++        }
++        match timeout(Duration::from_millis(200), rx.next()).await {
++            Ok(Some(Ok(Message::Text(text)))) => {
++                if let Some(rest) = text.strip_prefix('2') {
++                    pings += 1;
++                    first_ping.get_or_insert(Instant::now());
++                    pongs += 1;
++                    if out_tx.send(Message::Text(format!("3{rest}").into())).await.is_err() {
++                        saw_close = true;
++                        close_note = "pong channel send error".into();
++                        break;
++                    }
++                }
++                tokio::time::sleep(READ_INTERVAL).await;
++            }
++            Ok(Some(Ok(Message::Binary(data)))) => {
++                ig.feed(&data);
++                tokio::time::sleep(READ_INTERVAL).await;
++            }
++            Ok(Some(Ok(Message::Close(_)))) => {
++                saw_close = true;
++                close_note = "close frame".into();
++                break;
++            }
++            Ok(Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)))) => {
++                tokio::time::sleep(READ_INTERVAL).await;
++            }
++            Ok(Some(Err(e))) => {
++                saw_close = true;
++                close_note = format!("receive error: {e:?}");
++                break;
++            }
++            Ok(None) => {
++                saw_close = true;
++                close_note = "stream ended".into();
++                break;
++            }
++            Err(_) => {}
 +        }
 +    }
 +
-+    server.stats.stop.store(1, Ordering::Relaxed);
-+    let pump_full = server.stats.pump_full.load(Ordering::Relaxed);
-+    let emitted = server.stats.emitted.load(Ordering::Relaxed);
-+    let reason = server.stats.reason.lock().unwrap_or_else(|p| p.into_inner()).clone();
++    // Compare while the client is still open/responding (after the drain phase),
++    // then stop the writer and close. This avoids counting the final close as an
++    // unexpected disconnect.
++    let (a_sha, a_count, a_msgs) = handler.a.lock().unwrap_or_else(|p| p.into_inner()).finish();
++    let (b_sha, b_count, b_msgs, b_mismatch) = handler.b.lock().unwrap_or_else(|p| p.into_inner()).finish();
++    let (c_sha, c_count, c_msgs, mismatch) = ig.finish();
++    let (cb_sha, cb_count, cb_msgs) = b_sender.lock().unwrap_or_else(|p| p.into_inner()).finish();
++    let reason = handler.reason.lock().unwrap_or_else(|p| p.into_inner()).clone();
++    let pump_full = handler.pump_full.load(Ordering::Relaxed);
++    let elapsed = started.elapsed();
 +
-+    let ping_latency = first_ping.map(|t| t.duration_since(started));
 +    println!(
-+        "HB03D first_ping={ping_latency:?} pong_count={pong_count} client_bytes={client_bytes} emitted={emitted} pump_full={pump_full} disconnect_count={} reason={reason:?} saw_close={saw_close} close_reason={close_reason}",
-+        server.stats.disconnect_count.load(Ordering::Relaxed)
++        "HB03D-BIDIR total_a={total_a} total_b={total_b} elapsed={elapsed:?} pings={pings} pongs={pongs} \
++         first_ping={first_ping:?} pump_full={pump_full} \
++         A client={c_count}/{c_msgs} server={a_count}/{a_msgs} mismatch={mismatch:?} | \
++         B client_sent={cb_count}/{cb_msgs} server_recv={b_count}/{b_msgs} mismatch={b_mismatch:?} \
++         close={saw_close}/{close_note} reason={reason:?}"
 +    );
 +
-+    assert!(
-+        first_ping.is_some(),
-+        "real writer must enqueue a heartbeat Ping while the normal queue is persistently Full; got no Ping within {FIRST_PING_DEADLINE:?}"
-+    );
-+    assert!(
-+        pump_full > 0,
-+        "the normal queue must actually have been Full; pump_full=0"
-+    );
-+    assert!(
-+        ping_latency.map(|d| d <= FIRST_PING_DEADLINE).unwrap_or(true),
-+        "Ping latency {ping_latency:?} exceeds deadline"
-+    );
-+    // The D writer must not let the persistent normal queue close the session.
-+    // Allow the test run window; a heartbeat timeout would close it earlier.
-+    assert!(
-+        !saw_close || first_ping.is_some(),
-+        "connection closed before any heartbeat Ping: {close_reason}"
-+    );
-+    assert!(
-+        reason.is_none(),
-+        "server disconnected unexpectedly: {reason:?}"
-+    );
-+    let _ = pattern_byte;
++    assert!(first_ping.is_some(), "heartbeat Ping was not observed");
++    assert!(pings >= MIN_HEARTBEATS, "expected >= {MIN_HEARTBEATS} heartbeat cycles, got {pings}");
++    assert!(!saw_close || close_note.is_empty(), "connection closed: {close_note}");
++    assert!(reason.is_none(), "server disconnect reason: {reason:?}");
++    assert!(pump_full > 0, "normal queue should have been persistently Full");
++    // A (server -> client)
++    assert_eq!(c_count, total_a as u64, "client A received {}/{}", c_count, total_a);
++    assert_eq!(a_count, total_a as u64, "server A enqueued {}/{}", a_count, total_a);
++    assert_eq!(a_count, c_count, "A byte count mismatch server/client");
++    assert_eq!(a_msgs, c_msgs, "A message count mismatch server/client");
++    assert_eq!(a_sha, c_sha, "A SHA-256 mismatch server/client");
++    assert!(mismatch.is_none(), "A sequential mismatch: {mismatch:?}");
++    // B (client -> server), independent pattern/counter/SHA
++    assert_eq!(cb_count, total_b as u64, "client B sent {}/{}", cb_count, total_b);
++    assert_eq!(b_count, total_b as u64, "server B received {}/{}", b_count, total_b);
++    assert_eq!(cb_count, b_count, "B byte count mismatch client/server");
++    assert_eq!(cb_msgs, b_msgs, "B message count mismatch client/server");
++    assert_eq!(cb_sha, b_sha, "B SHA-256 mismatch client/server");
++    assert!(b_mismatch.is_none(), "B sequential mismatch: {b_mismatch:?}");
++
++    handler.stop.store(true, Ordering::Relaxed);
++    b_stop.store(true, Ordering::Relaxed);
++    drop(out_tx);
++    let _ = tokio::time::timeout(DRAIN_GRACE, write_handle).await;
++    drop(rx);
 +}
++
++#[test]
++fn hb03d_integrity_selftest_detects_corruption() {
++    // Build a small deterministic expected stream.
++    let mut expected = Vec::new();
++    let mut p = Pattern::new(SEED_A);
++    for _ in 0..6 {
++        let mut c = [0u8; 64];
++        p.fill(&mut c);
++        expected.extend_from_slice(&c);
++    }
++
++    let clean = {
++        let mut ig = Integrity::new(SEED_A);
++        for chunk in expected.chunks(64) {
++            ig.feed(chunk);
++        }
++        ig
++    };
++    assert!(clean.first_mismatch.is_none());
++    assert_eq!(clean.count, expected.len() as u64);
++    let (clean_sha, clean_count, clean_msgs, _) = clean.finish();
++    assert_eq!(clean_count, expected.len() as u64);
++    assert_eq!(clean_msgs, 6);
++
++    let check = |name: &str, corrupted: Vec<u8>| {
++        let mut ig = Integrity::new(SEED_A);
++        for chunk in corrupted.chunks(64) {
++            ig.feed(chunk);
++        }
++        let (_, count, _, mismatch) = ig.finish();
++        assert!(
++            mismatch.is_some() || count != expected.len() as u64,
++            "{name} was not detected"
++        );
++    };
++
++    // Missing a 64-byte chunk.
++    let mut missing = Vec::new();
++    missing.extend_from_slice(&expected[..64]);
++    missing.extend_from_slice(&expected[128..]);
++    check("missing chunk", missing);
++
++    // Duplicate a chunk.
++    let mut duplicate = Vec::new();
++    duplicate.extend_from_slice(&expected[..64]);
++    duplicate.extend_from_slice(&expected[..64]);
++    duplicate.extend_from_slice(&expected[64..]);
++    check("duplicate chunk", duplicate);
++
++    // Reorder two chunks.
++    let mut reordered = Vec::new();
++    reordered.extend_from_slice(&expected[64..128]);
++    reordered.extend_from_slice(&expected[..64]);
++    reordered.extend_from_slice(&expected[128..]);
++    check("reordered chunks", reordered);
++
++    // Single-byte flip.
++    let mut flipped = expected.clone();
++    flipped[100] ^= 0xFF;
++    check("one-byte flip", flipped);
++
++    // Extra trailing byte (length mismatch / content mismatch).
++    let mut extra = expected.clone();
++    extra.push(0);
++    check("extra trailing byte", extra);
++
++    // Sender: Full retries must not double-count; only Ok records.
++    let mut s = Sender::new(SEED_A);
++    let chunk = &expected[..64];
++    record_enqueue(&mut s, false, chunk);
++    record_enqueue(&mut s, false, chunk);
++    assert_eq!(s.count, 0, "Full/retry must not increment sender count");
++    assert_eq!(s.msgs, 0);
++    record_enqueue(&mut s, true, chunk);
++    assert_eq!(s.count, 64);
++    assert_eq!(s.msgs, 1);
++    let (_, count, msgs) = s.finish();
++    assert_eq!(count, 64);
++    assert_eq!(msgs, 1);
++    let _ = clean_sha;
++}
+\ No newline at end of file

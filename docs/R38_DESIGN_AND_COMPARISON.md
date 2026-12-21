@@ -181,3 +181,58 @@ relay/SOCKS5/target, not the engineioxide queue). Then rerun X0–X3
 20/24/32/64MiB FD with metrics/strace and judge B/C only then. Do not
 record D as resolving the plain-relay 20MiB failure from this run. The
 common stall must be fixed/attributed before the X0–X3 matrix is meaningful.
+
+## 9. HB-03-D data integrity (R38 additional) — PASS (experimental clone)
+
+New tests in `crates/engineioxide/tests/hb03d_real_writer.rs` (clone
+`/tmp/opencode/socketioxide-r38`, branch `r38-heartbeat`). They require
+`--features ws-control-priority` (method D). Without priority the downstream
+test fails with HeartbeatTimeout (negative control), confirming the priority
+path is exercised.
+
+- Downstream (server -> client): 32 MiB / 8192 messages, 220 heartbeat
+  cycles, `pump_full` ~909k, client/server SHA-256/count/message-count equal,
+  sequential mismatch `None`, no close/disconnect reason, 10.9 s.
+- Bidirectional: 24 MiB A (server -> client) + 24 MiB B (client -> server),
+  independent seeds/patterns/counters/SHA-256 per direction, 193 heartbeat
+  cycles, `pump_full` ~288k, both directions equal/SHA/mismatch `None`,
+  no close/disconnect reason, 9.6 s. A is sent by the server while B is sent
+  by the client; the server counts/compares B and the client counts/compares A.
+- Selftest: missing chunk, duplicate chunk, reordered chunks, one-byte flip,
+  and extra trailing byte are all detected; two Full retries then one Ok leave
+  the sender count at 0 then 64 (no double-count).
+- Implementation: position-dependent xorshift pattern, streaming SHA-256
+  (test dev-dependency `sha2`; the upstream regression can use the same
+  position-dependent sequential comparison without adding a dependency per
+  item 12), Ping/Pong control excluded from hashes, Full retry records only
+  on Ok, drain phase before comparison, comparison before the final close,
+  multi-thread runtime for the bidirectional writer/read loop.
+- The patch `patches/R38-engineioxide-control-priority.patch` includes the
+  sha2 dev-dependency; the upstream candidate must filter it and use the
+  sequential-only variant for the upstream regression.
+
+## 10. WSTP harness restoration / portable copy (supporting; not the HB-03-D focus)
+
+The existing Git-managed harness was reused. A portable copy,
+`wstp/tests/p1_regressions_portable.sh`, uses independent ports and per-test
+PID management (no fixed ports/`fuser -k`) while keeping the essential
+conditions (defaults 20 MiB / TMO 40 / qcap 256 / CRED_WIN 2 MiB, credit +
+noncredit suites, strict `fd_async2`, content/sha verification, selftest).
+
+- Credit control 20 MiB with the current-source credit binary (official
+  engineioxide + `relay-credits,credits`): credit full/upload/download all
+  PASS.
+- Non-credit 20 MiB with the current-source credit binary and with the
+  official X0 binary: download PASS and full-duplex PASS; upload (half-close/
+  EOF read-until-EOF) TIMEOUTs at 40 s. This is the pre-existing noncredit
+  large/half-close issue, not a <1 MiB stall. X0 official is plain-only (no
+  `relay-credits`), so the credit control uses the credit-capable
+  current-source binary.
+- The old `/tmp/opencode/r38-harness` <1 MiB stall was not reproduced with
+  the portable harness + strict `fd_async2` + dynamic ports; it was associated
+  with the old `/tmp` client/fixture, fixed ports/stale processes, and the old
+  x3m runner. The existing harness is authoritative.
+- 414d2d0 vs aaa6cae binary comparison, P3 measurement fixes (per-SID,
+  Full/Closed split, heartbeat stage counters), X4/C reservation, and the
+  256 MiB/1 GiB matrices are NOT RUN / pending; the latest instruction
+  prioritized HB-03-D integrity independently of the WSTP harness.
