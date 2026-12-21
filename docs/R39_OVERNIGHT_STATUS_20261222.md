@@ -229,13 +229,14 @@ parent-drop cancellation (ct07 failed).
 - `clippy_p4.log` and `clippy_fixed.log`: exit 0, `-D warnings` clean.
 - Pushed to origin/feature/unified-client: 0fb550e (fix), fe72173 (doc),
   ad8a667 (background results), ranges 10a226c..fe72173 and ..ad8a667.
-- Valid rerun (`-p wstp-experimental`, `--locked`): relay_cancel 13/13 pass,
-  exit 0 (logs/r39/relay_cancel_valid.log).  Yamux valid rerun was still
-  compiling at last check (proc_f8eae9ebc3f2).
+- Valid rerun (`-p wstp-experimental`, `--locked`, proc_f8eae9ebc3f2 exit 0):
+  relay_cancel 13/13 pass and yamux_poc_smoke 4/4 pass, both logs ending in
+  exit=0 (logs/r39/relay_cancel_valid.log, yamux_valid.log).
 - Full `cargo test --offline --all-targets` (proc_30bca684beb1) is still
   running; at last check it was in tests/idle_long.rs
-  `idle_30min_tcp_still_works` (>60s, a 30-minute idle test).  Result recorded
-  when it exits.  No failure seen so far (10 ok test-result lines, no FAILED).
+  `idle_30min_tcp_still_works` (a 30-minute idle test).  10 ok test-result
+  lines, no FAILED/errors in the log.  Result recorded when the process
+  exits; not claimed green until then.
 
 ### Not claimed
 - The >20MiB WSTP (X0/X3) tunnel reset and the plain EOF limitation are
