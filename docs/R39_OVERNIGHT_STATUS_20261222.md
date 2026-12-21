@@ -154,6 +154,14 @@ with P4 (CancellationToken) and P5 (long tests).  Do not revert commits
   Not a regression from the relay rewrite; possibly debug-vs-release.  The
   1GiB drop remains unexplained and is not attributed to the rewrite.
 
+### yamux PoC half-close (current tree)
+- `yamux_poc_smoke`: yamux_half_close_small fails consistently (3/3 runs):
+  "half-close mismatch (1)" with a 64KiB write + write shutdown, i.e. the
+  reader sees a 1-byte difference / no clean EOF through the yamux PoC path.
+  tcp_plain_relay_fd_32mib and yamux_fd_20mib/32mib pass.  CT12 (plain relay
+  half-close with reverse alive) passes.  This is a real failure, not hidden;
+  cause not isolated (yamux stream FIN vs relay half-close vs the PoC bridge).
+
 ### Next actions (in order)
 1. Fix/verify the FD_RATE_MIB path (call fd_async3.py directly with the env and
    time a 20MiB run; expect ~20s at 1MiB/s).
