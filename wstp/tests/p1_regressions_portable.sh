@@ -39,14 +39,24 @@ PY
 
 SELFTEST=0
 SUITE=all
+ONLY=all
 POS=()
-need_val=0
+pending=""
 for a in "$@"; do
-  if [ "$need_val" = "1" ]; then SUITE="$a"; need_val=0; continue; fi
+  if [ -n "$pending" ]; then
+    case "$pending" in
+      --suite) case "$a" in credit|noncredit|all) SUITE="$a" ;; *) die "--suite value must be credit|noncredit|all" ;; esac ;;
+      --only) case "$a" in full|download|upload|all) ONLY="$a" ;; *) die "--only value must be full|download|upload|all" ;; esac ;;
+    esac
+    pending=""
+    continue
+  fi
   case "$a" in
-    --suite) need_val=1 ;;
     --selftest) SELFTEST=1 ;;
+    --suite) pending="--suite" ;;
     --suite=*) SUITE="${a#*=}" ;;
+    --only) pending="--only" ;;
+    --only=*) ONLY="${a#*=}" ;;
     *) POS+=("$a") ;;
   esac
 done
@@ -181,16 +191,22 @@ run_one() { # <name> <mode> <size> <cmode> <expect:pass|fail> <is_upload:0|1> <t
 run_suite() {
   local want="$1"
   if [ "$want" = "credit" ] || [ "$want" = "all" ]; then
-    log "=== Suite: credit asymmetric-window (front default, server ${CRED_WIN}, qcap ${QCAP}) size=${SIZE} ==="
-    run_one "credit-full-duplex" relay-credit "$SIZE" full pass 0 echo || true
-    run_one "credit-upload" relay-credit "$SIZE" upload pass 1 sink || true
-    run_one "credit-download" relay-credit "$SIZE" download pass 0 sender || true
+    log "=== Suite: credit asymmetric-window (front default, server ${CRED_WIN}, qcap ${QCAP}) size=${SIZE} only=${ONLY} ==="
+    [ "$ONLY" = "all" ] || [ "$ONLY" = "upload" ] && \
+      run_one "credit-upload" relay-credit "$SIZE" upload pass 1 sink || true
+    [ "$ONLY" = "all" ] || [ "$ONLY" = "download" ] && \
+      run_one "credit-download" relay-credit "$SIZE" download pass 0 sender || true
+    [ "$ONLY" = "all" ] || [ "$ONLY" = "full" ] && \
+      run_one "credit-full-duplex" relay-credit "$SIZE" full pass 0 echo || true
   fi
   if [ "$want" = "noncredit" ] || [ "$want" = "all" ]; then
-    log "=== Suite: non-credit (relay, qcap ${QCAP}) size=${SIZE} ==="
-    run_one "noncredit-upload" relay "$SIZE" upload pass 1 sink || true
-    run_one "noncredit-download" relay "$SIZE" download pass 0 sender || true
-    run_one "noncredit-full-duplex" relay "$SIZE" full pass 0 echo || true
+    log "=== Suite: non-credit (relay, qcap ${QCAP}) size=${SIZE} only=${ONLY} ==="
+    [ "$ONLY" = "all" ] || [ "$ONLY" = "upload" ] && \
+      run_one "noncredit-upload" relay "$SIZE" upload pass 1 sink || true
+    [ "$ONLY" = "all" ] || [ "$ONLY" = "download" ] && \
+      run_one "noncredit-download" relay "$SIZE" download pass 0 sender || true
+    [ "$ONLY" = "all" ] || [ "$ONLY" = "full" ] && \
+      run_one "noncredit-full-duplex" relay "$SIZE" full pass 0 echo || true
   fi
 }
 
