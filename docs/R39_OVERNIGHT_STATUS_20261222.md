@@ -2,7 +2,7 @@
 
 branch: feature/unified-client
 HEAD at start of shift: c323598 (2026-12-21 21:10)
-HEAD now:               b60932d (P4 relay token + CT tests, pushed)
+HEAD now:               d5eae7c (P4 + relay-credits clone fix + fixture rate option, pushed)
 worktree: /home/makoto/sstp-client
 master worktree (/home/makoto/project/sstp-usernet): untouched, no changes.
 
@@ -96,3 +96,66 @@ master worktree (/home/makoto/project/sstp-usernet): untouched, no changes.
 Read this file, confirm `git status` clean and HEAD a001646, then continue
 with P4 (CancellationToken) and P5 (long tests).  Do not revert commits
 266fd78 / a001646.  Do not touch master or other worktrees.
+
+## 7. Shift log 2 (2026-12-22 ~03:00-05:00 JST)
+
+### P3: uncommitted work built, verified, committed
+- relay.rs: session CancellationToken API (relay_bidirectional_with_token /
+  relay_bidirectional_half_close_with_token), wait_both_futures (owned pinned
+  futures, no detached tasks, no double poll), idle uses shared max progress,
+  idle_arm/token_arm converted to async fn (clippy).
+- Cargo.toml: tokio-util is now a regular dependency (compat); its sync module
+  (CancellationToken) is unconditional, so no extra feature.
+- wstp/tests/relay_cancel.rs: CT01-CT15, 13/13 pass (see above for the
+  duplex shutdown() note).
+- Fixes found while verifying: idle used min() (per-direction) -> now max()
+  (shared); relay-credits build broke after the clone removal -> clone restored
+  with a scoped allow (commit d57a1b0).
+- Build matrix green: default, relay-credits, yamux-poc, adapter-split;
+  clippy --all-targets -D warnings clean; 26 lib tests + 13 CT tests pass.
+- Commits pushed: b60932d (P4 token+CT+shared idle), d57a1b0 (relay-credits
+  clone), d5eae7c (FD_RATE_MIB fixture option).
+
+### P3 product-path regression after the relay rewrite
+- 1MiB upload via WSTP (default release, engineio-client): DATA_INTEGRITY PASS,
+  DATA_COMPLETE PASS, EOF/SESSION_CLOSE FAIL (known plain EOF limitation).
+- 20MiB upload: DATA_INTEGRITY PASS, DATA_COMPLETE FAIL, "Connection lost"
+  (known X0 large-size reset; HEAD behaves the same class).
+
+### P3 timeout regressions (p3_timeout_regressions.sh)
+- [PASS] relay-credit idle session CLOSED after ~idle_sec (progress-based idle
+  works in the product path).
+- [FAIL/INVALID] relay-credit continuous: 0/41943040, exit=0, and the harness
+  reports a missing sink.count under /tmp/opencode.  Not a confirmed product
+  failure; the sink artifact/harness setup needs fixing before this result is
+  used.  Recorded as INVALID, not PASS.
+
+### P8/P9 X3 build
+- Built X3+Yamux (Y1) release with the existing fork:
+  --config 'patch.crates-io.engineioxide.path="/home/makoto/wstp-work/forks/socketioxide-r38/crates/engineioxide"'
+  plus --features engineio-client,yamux-poc, target builds/target-x3.
+  Binary: builds/target-x3/release/wstp-e0
+- X3 20MiB upload via WSTP: DATA_INTEGRITY PASS, DATA_COMPLETE PASS, EOF FAIL
+  (known).  X3 20MiB bidir: reset (known full-ab issue, not fixed).
+- 1GiB X3 upload: "Connection lost" (large-size tunnel drop; same class as the
+  20MiB bidir reset).  Not a PASS; cause not isolated.
+
+### P5 long tests
+- NOT RUN for the 660s/1000s protocol: (a) the WSTP tunnel drops >20MiB
+  (bidir and 1GiB upload), so a 1GiB run cannot complete; (b) the new
+  FD_RATE_MIB throttle is implemented in fd_async3.py but did not slow the
+  harness path (20MiB still ~3s), so the duration mechanism is unverified.
+- L01/L02 (raw TCP direct) are unaffected by the tunnel and can start once the
+  throttle is verified; not started yet.
+
+### Next actions (in order)
+1. Fix/verify the FD_RATE_MIB path (call fd_async3.py directly with the env and
+   time a 20MiB run; expect ~20s at 1MiB/s).
+2. Isolate the >20MiB WSTP drop (X0 and X3+Yamux): chunk/sleep, queue capacity,
+   x3m vs x3c2m, srv.jsonl stalls; this blocks all 1GiB L-series and Y2.
+3. Isolate the X3 full-ab (bidir) reset with the true bidir harness (20MiB,
+   reps 10) — the independent harness is committed and works on direct TCP.
+4. Wire the CancellationToken into engine_client/engine_server/yamux_poc
+   session lifecycles (P4 remaining step) and run CT05/CT04 at the engine level.
+5. Fix the p3 harness sink.count artifact and rerun the continuous relay-credit
+   case before calling it PASS/FAIL.
