@@ -57,6 +57,7 @@ where
         DEFAULT_MAX_FLOWS,
         None,
         false,
+        crate::relay::RelayLimits::disabled(),
     )
     .await
 }
@@ -70,6 +71,7 @@ pub async fn run_socks5_limited<S, F>(
     max_flows: usize,
     credit: Option<CreditCfg>,
     yamux: bool,
+    limits: crate::relay::RelayLimits,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -100,7 +102,8 @@ where
         let credit = credit.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = handle_socks5_conn(stream, factory, handshake_timeout, credit, yamux).await;
+            let _ =
+                handle_socks5_conn(stream, factory, handshake_timeout, credit, yamux, limits).await;
         });
     }
 }
@@ -114,6 +117,7 @@ async fn handle_socks5_conn<S, F>(
     handshake_timeout: Duration,
     credit: Option<CreditCfg>,
     yamux: bool,
+    limits: crate::relay::RelayLimits,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -195,7 +199,7 @@ where
             }
         };
         reply(&mut app, 0x00).await?;
-        if let Err(e) = crate::yamux_poc::run_session(tls, app, false).await {
+        if let Err(e) = crate::yamux_poc::run_session(tls, app, false, limits).await {
             eprintln!("wstp-socks5: yamux relay ended: {e}");
         }
         return Ok(());
@@ -248,14 +252,7 @@ where
     };
     reply(&mut app, 0x00).await?;
     // Raw relay with half-close propagation and idle timeouts.
-    if let Err(e) =
-        crate::relay::relay_bidirectional_half_close(
-        app,
-        tls,
-        crate::relay::RelayLimits::disabled(),
-    )
-    .await
-    {
+    if let Err(e) = crate::relay::relay_bidirectional_half_close(app, tls, limits).await {
         eprintln!("wstp-socks5: relay ended: {e}");
     }
     Ok(())

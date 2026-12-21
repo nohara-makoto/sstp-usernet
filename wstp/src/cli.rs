@@ -219,6 +219,16 @@ fn relay_limits_from_args(args: &[String]) -> crate::relay::RelayLimits {
     )
 }
 
+fn relay_option_present(args: &[String]) -> bool {
+    [
+        "--relay-idle-sec",
+        "--relay-write-stall-sec",
+        "--relay-flush-stall-sec",
+    ]
+    .iter()
+    .any(|f| arg(args, f).is_some())
+}
+
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
 }
@@ -496,6 +506,10 @@ async fn serve(args: &[String]) {
     // value instead of the `args` borrow (which would not outlive 'static).
     let credit_max_total_owned = credit_max_total(args, "--credit-max-total");
     let relay_limits = relay_limits_from_args(args);
+    if (mode == "credit" || mode == "relay-credit") && relay_option_present(args) {
+        eprintln!("--relay-idle-sec/--relay-write-stall-sec/--relay-flush-stall-sec are not applied to --mode credit/relay-credit; that path uses its own credit idle config");
+        std::process::exit(2);
+    }
     let on_stream = Arc::new(move |stream: crate::adapter::PipeStream| {
         let acceptor = acceptor.clone();
         let policy = policy.clone();
@@ -623,8 +637,10 @@ async fn serve(args: &[String]) {
         });
     }) as crate::engine_server::StreamHandler;
     let handler = Arc::new(
-        crate::engine_server::WstpHandler::new(on_stream)
-            .with_limits(queue_capacity_arg(args), crate::adapter::DEFAULT_MAX_MESSAGE),
+        crate::engine_server::WstpHandler::new(on_stream).with_limits(
+            queue_capacity_arg(args),
+            crate::adapter::DEFAULT_MAX_MESSAGE,
+        ),
     );
     let transports = match transport.as_str() {
         "ws" | "websocket" => vec![engineioxide::TransportType::Websocket],
@@ -837,6 +853,11 @@ async fn socks5_cmd(args: &[String]) {
         }
     };
     let credit = cli_relay_credit(args);
+    let relay_limits = relay_limits_from_args(args);
+    if credit.is_some() && relay_option_present(args) {
+        eprintln!("--relay-idle-sec/--relay-write-stall-sec/--relay-flush-stall-sec are not applied to the credit bridge; remove them or use the plain/Yamux relay");
+        std::process::exit(2);
+    }
     let yamux = args.iter().any(|a| a == "--yamux");
     #[cfg(not(feature = "yamux-poc"))]
     if yamux {
@@ -851,6 +872,7 @@ async fn socks5_cmd(args: &[String]) {
         crate::socks5::DEFAULT_MAX_FLOWS,
         if yamux { None } else { credit },
         yamux,
+        relay_limits,
     )
     .await;
     std::process::exit(1);
@@ -919,6 +941,11 @@ async fn http_connect_cmd(args: &[String]) {
         }
     };
     let credit = cli_relay_credit(args);
+    let relay_limits = relay_limits_from_args(args);
+    if credit.is_some() && relay_option_present(args) {
+        eprintln!("--relay-idle-sec/--relay-write-stall-sec/--relay-flush-stall-sec are not applied to the credit bridge; remove them or use the plain/Yamux relay");
+        std::process::exit(2);
+    }
     eprintln!("wstp-e0 http-connect: listening on {listen} (loopback only)");
     let _ = crate::http_connect::run_http_connect(
         listen,
@@ -926,6 +953,7 @@ async fn http_connect_cmd(args: &[String]) {
         std::time::Duration::from_secs(15),
         256,
         credit,
+        relay_limits,
     )
     .await;
     std::process::exit(1);

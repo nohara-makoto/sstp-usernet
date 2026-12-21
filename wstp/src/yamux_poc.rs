@@ -16,13 +16,9 @@
 #![forbid(unsafe_code)]
 
 use std::io;
-use std::time::Duration;
-
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
-use crate::relay::{relay_bidirectional, relay_bidirectional_half_close};
-
-const IDLE: Duration = Duration::from_secs(300);
+use crate::relay::{relay_bidirectional, relay_bidirectional_half_close, RelayLimits};
 
 /// Finite, deliberate connection budgets (no 512 streams / 1 GiB defaults).
 fn yamux_config() -> yamux::Config {
@@ -37,7 +33,12 @@ fn yamux_config() -> yamux::Config {
 /// Run one Yamux connection over `io` (the WSTP post-CONNECT byte stream) and
 /// bridge the single stream to `peer` (upstream TCP on the server, local SOCKS5
 /// / HTTP CONNECT socket on the client). `server` selects the yamux role.
-pub async fn run_session<Io, Peer>(io: Io, peer: Peer, server: bool) -> io::Result<()>
+pub async fn run_session<Io, Peer>(
+    io: Io,
+    peer: Peer,
+    server: bool,
+    limits: RelayLimits,
+) -> io::Result<()>
 where
     Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     Peer: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -91,19 +92,9 @@ where
     };
     let yamux_io = <yamux::Stream as FuturesAsyncReadCompatExt>::compat(stream);
     let res = if server {
-        relay_bidirectional(
-            yamux_io,
-            peer,
-            crate::relay::RelayLimits::idle_after(IDLE),
-        )
-        .await
+        relay_bidirectional(yamux_io, peer, limits).await
     } else {
-        relay_bidirectional_half_close(
-            yamux_io,
-            peer,
-            crate::relay::RelayLimits::idle_after(IDLE),
-        )
-        .await
+        relay_bidirectional_half_close(yamux_io, peer, limits).await
     };
     let _ = stop_tx.send(());
     let _ = driver.await;

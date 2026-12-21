@@ -31,6 +31,7 @@ pub async fn run_http_connect<S, F>(
     handshake_timeout: Duration,
     max_flows: usize,
     credit: Option<CreditCfg>,
+    limits: crate::relay::RelayLimits,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -60,7 +61,7 @@ where
         let credit = credit.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = handle_conn(stream, factory, handshake_timeout, credit).await;
+            let _ = handle_conn(stream, factory, handshake_timeout, credit, limits).await;
         });
     }
 }
@@ -70,6 +71,7 @@ async fn handle_conn<S, F>(
     factory: Arc<F>,
     handshake_timeout: Duration,
     credit: Option<CreditCfg>,
+    limits: crate::relay::RelayLimits,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -192,28 +194,14 @@ where
             }
         }
         _ => {
-            if let Err(e) =
-                crate::relay::relay_bidirectional_half_close(
-                tls,
-                app,
-                crate::relay::RelayLimits::disabled(),
-            )
-                    .await
-            {
+            if let Err(e) = crate::relay::relay_bidirectional_half_close(tls, app, limits).await {
                 eprintln!("wstp-http-connect: relay ended: {e}");
             }
         }
     }
     #[cfg(not(feature = "relay-credits"))]
     {
-        if let Err(e) =
-            crate::relay::relay_bidirectional_half_close(
-                tls,
-                app,
-                crate::relay::RelayLimits::disabled(),
-            )
-                    .await
-        {
+        if let Err(e) = crate::relay::relay_bidirectional_half_close(tls, app, limits).await {
             eprintln!("wstp-http-connect: relay ended: {e}");
         }
     }

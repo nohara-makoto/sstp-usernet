@@ -118,6 +118,7 @@ async fn http_connect_garbage_then_valid_still_serves() {
         Duration::from_secs(5),
         16,
         None,
+        crate::relay::RelayLimits::disabled(),
     ));
     tokio::time::sleep(Duration::from_millis(200)).await;
 
