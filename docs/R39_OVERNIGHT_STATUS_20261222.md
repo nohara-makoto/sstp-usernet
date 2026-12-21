@@ -182,3 +182,43 @@ with P4 (CancellationToken) and P5 (long tests).  Do not revert commits
    session lifecycles (P4 remaining step) and run CT05/CT04 at the engine level.
 5. Fix the p3 harness sink.count artifact and rerun the continuous relay-credit
    case before calling it PASS/FAIL.
+
+## 8. Shift log 3 (2026-12-22 ~04:00-05:30 JST) — yamux half-close regression fixed
+
+### Root cause
+The no-spawn `wait_both_futures` retained completed direction futures in
+`Pin<Box>` until both directions finished.  The yamux PoC half-close path
+therefore kept the peer write half open after the app EOF and truncated the
+stream ("half-close mismatch (1)", and 20/32MiB failures in the same run).
+The old spawned path dropped completed tasks and passed, but had no
+parent-drop cancellation (ct07 failed).
+
+### Fix (commit 0fb550e, feature/unified-client)
+- Plain and non-token half-close: spawned new `copy_direction` + old
+  `wait_both`/`wait_both_token`, wrapped in `RelayAbortGuard` (two
+  `AbortHandle`s).  The guard aborts both tasks on parent future drop or
+  early return, so ct07 parent-drop cancellation still holds.
+- Token plain: kept the no-spawn `run_relay_with` path (ct01-ct15 token
+  cancellation semantics).
+- Token half-close: spawned new `copy_direction` + `wait_both_token` +
+  abort guard.
+- Legacy `copy_direction_task`/`copy_idle_legacy` kept with `#[allow(dead_code)]`
+  (the new `copy_direction` carries the idle/write-stall behaviour used by
+  the spawned paths).
+
+### Verification (after the fix)
+- `cargo test -p wstp-experimental --test relay_cancel -- --test-threads=1`:
+  13/13 pass (ct01-ct15, including ct07 parent drop, ct12 half-close reverse,
+  ct13 idle, ct15 write stall).
+- `cargo test --features yamux-poc -p wstp-experimental --test yamux_poc_smoke
+  -- --test-threads=1`: 4/4 pass (tcp_plain 32MiB, yamux 20/32MiB,
+  yamux_half_close_small).
+- `cargo clippy --offline --locked --all-targets -- -D warnings`: rc=0.
+- Full `cargo test --offline --all-targets` was running at the time of this
+  entry; result recorded on completion.  Focused suites are green and the
+  fix is committed/pushed.
+
+### Not claimed
+- The >20MiB WSTP (X0/X3) tunnel reset and the plain EOF limitation are
+  unrelated to this relay fix and remain open (status doc sections 2/3/5).
+- Full all-targets result and any soak are not claimed until the run exits.
