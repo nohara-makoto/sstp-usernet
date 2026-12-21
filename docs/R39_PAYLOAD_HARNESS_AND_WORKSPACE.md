@@ -122,22 +122,59 @@ Preliminary runs (20 MiB, X3/X0, improved payload harness vs legacy portable):
   relaxed; the old sequential harness is preserved as the slow-receiver/CPU
   stress test.
 
-First re-comparison lines (X0/X3, 20/24 MiB, improved vs legacy; full matrix
-continuing in the same file):
+Re-comparison completed (improved payload harness vs legacy sequential
+harness; X3M = X3 engineioxide D + metrics/instrumented front, X0 = official
+engineioxide; all noncredit, Full Duplex echo unless noted; TMO 100, 1 rep per
+cell; `/home/makoto/wstp-work/results/r39/recomparison.txt`):
 
-* X0 20 MiB improved full: reset in ~3 s (`Connection reset`, loop gap
-  ~101 ms); X0 20 MiB legacy full: ~41 s, DATA_INTEGRITY/COMPLETE PASS,
-  EOF/SESSION_CLOSE FAIL, HEARTBEAT INFERRED, DATA_ONLY PASS.
-* X0 24 MiB improved full: reset in ~3 s (loop gap ~101 ms).
-The pattern is consistent: the improved, non-starved client resets the WSTP
-message channel quickly, while the legacy starved client completes the data
-but not EOF. The full matrix (X0/X3/X4 x 20/24/32/64 improved vs legacy,
-plus X3 full-ab) is running in
-`/home/makoto/wstp-work/results/r39/recomparison.txt`.
-If an improved transfer completes faster than the Engine.IO heartbeat period,
-a separate durability test crossing multiple heartbeats is required (P5); the
-current improved WSTP 20 MiB resets, so the heartbeat-crossing durability
-needs a passing configuration/size or a controlled rate first.
+| case | improved result | legacy result |
+|---|---|---|
+| X0 20 MiB full | reset ~3 s, DATA/COMPLETE FAIL, loop gap ~101 ms | ~41 s, DATA/COMPLETE PASS, EOF/SESSION_CLOSE FAIL, HEARTBEAT INFERRED, DATA_ONLY PASS |
+| X0 24 MiB full | reset ~3 s | reset, data FAIL |
+| X0 32 MiB full | reset ~3 s | reset, data FAIL |
+| X0 64 MiB full | reset ~3 s | reset, data FAIL |
+| X3 20 MiB full | DATA/COMPLETE PASS, EOF FAIL (data ~2.7 s incl. 2 s EOF grace), HEARTBEAT PASS, loop gap ~102 ms | ~41 s, DATA/COMPLETE PASS, EOF FAIL, HEARTBEAT PASS, DATA_ONLY PASS |
+| X3 24 MiB full | DATA/COMPLETE PASS, EOF FAIL (~2.7 s), HEARTBEAT PASS, loop gap ~101 ms | truncated at 8,560,640 B (EOF), data FAIL |
+| X3 32 MiB full | DATA/COMPLETE PASS, EOF FAIL (~2.9 s), HEARTBEAT PASS, loop gap ~101 ms | reset, data FAIL |
+| X3 64 MiB full | DATA/COMPLETE PASS, EOF FAIL (~3.7 s), HEARTBEAT PASS, loop gap ~101 ms | reset, data FAIL |
+| X3 20/24/32 MiB full-ab | reset (`ASYNC_FULL-AB`), data FAIL | not run (legacy harness has no full-ab) |
+
+Interpretation:
+
+* The 11.5 s inbound-pump stalls were the old Python sender/reader starvation:
+  the improved loop max gap is ~101 ms (the 0.1 s heartbeat tick), the direct
+  improved echo is ~0.10 s for 20 MiB, and the improved X3 echo full data
+  completes at 20-64 MiB. The improved harness removes that artifact.
+* Improved X3 echo full: **data passes 20-64 MiB**, eliminating the legacy
+  24 MiB truncation and 32/64 MiB resets. The remaining X3 full failure is the
+  known plain EOF non-propagation (data complete, then the 2 s EOF grace
+  times out; `FULL_EOF received=False`). This is a positive data result for
+  engineioxide D through 64 MiB under the improved load.
+* Improved X0 echo full resets 20-64 MiB under non-starved load, while the
+  legacy X0 20 MiB passes data but not EOF and 24+ MiB resets. The official
+  engineioxide (X0) + improved load resets; D (X3) completes the data. This
+  is the A/B signal for the D priority/flush, but the X0 reset and the plain
+  EOF both need isolation before a product conclusion.
+* Improved X3 full-ab (independent bidirectional) resets at 20-32 MiB, while
+  the echo full passes data. The full-ab reset needs isolation
+  (bidirectional target/flow/fullab mode); the independent bidirectional
+  result is not passing and is not treated as a product conclusion.
+* The plain EOF non-propagation is the known half-close limitation (the
+  client FIN is not propagated; the data is complete). It is separate from
+  the X0/fullab resets and from Heartbeat.
+* Do not conclude WSTP/engineioxide normal from the legacy data pass (masked
+  by starvation) or from the improved X3 data pass alone. The X0 improved
+  reset, the X3 fullab reset, and the plain EOF need isolation/investigation.
+  The existing Heartbeat Full Duplex problem remains a separate real issue.
+  Pass conditions are not relaxed. No socketio-next FIFO/writer/Pong change
+  (0 violations, microsecond-to-ms Pong latencies) is justified.
+
+P5 durability: the improved X3 echo full 64 MiB data is ~1.3 s plus a 2 s EOF
+grace, faster than the Engine.IO heartbeat period, so a separate durability
+test crossing multiple heartbeats is required. The follow-up runs improved X3
+echo full 1 GiB (payload available), X3 full-ab 64 MiB, and an X4 improved
+retry, logging engineioxide metrics (hb_ok/pong_cycles) and the client timing.
+The plain EOF may still fail, but the data/heartbeat crossings are recorded.
 
 ## 4. Next steps
 
