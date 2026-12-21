@@ -169,14 +169,37 @@ Interpretation:
   Pass conditions are not relaxed. No socketio-next FIFO/writer/Pong change
   (0 violations, microsecond-to-ms Pong latencies) is justified.
 
-P5 durability: the improved X3 echo full 64 MiB data is ~1.3 s plus a 2 s EOF
-grace, faster than the Engine.IO heartbeat period, so a separate durability
-test crossing multiple heartbeats is required. The follow-up runs improved X3
-echo full 1 GiB (payload available), X3 full-ab 64 MiB, and an X4 improved
-retry, logging engineioxide metrics (hb_ok/pong_cycles) and the client timing.
-The plain EOF may still fail, but the data/heartbeat crossings are recorded.
+P5 durability follow-up (completed): improved X3 echo full **1 GiB** completed
+the data (1,073,741,824 B, receiver ok) in ~22.7 s plus the 2 s EOF grace
+(~26.7 s total), with **2 heartbeats** (hb_ok=2, pong_cycles=2), HEARTBEAT
+PASS, loop max gap ~102 ms, engineioxide normal_full=0 (normal_max=128), and
+the known plain EOF FAIL (`FULL_EOF received=False`, data complete). Thus the
+heartbeat-crossing durability for the X3 improved echo path is satisfied for
+data/heartbeat (2 crossings, 1 GiB), while the session EOF remains the known
+plain half-close limitation. X3 improved full-ab 64 MiB reset
+(`ASYNC_FULL-AB`, data FAIL), confirming the full-ab reset at 64 MiB. X4
+improved full 20/24 MiB failed at `socks5 connect failed` (server saw 1 hb but
+the client could not complete the SOCKS5 front connect), i.e. BLOCKED at the
+harness/binary layer, not a transfer data result; the X4 needs isolation (the
+re-comparison matrix did not include X4).
 
-## 4. Next steps
+## 4. Follow-up results (P5 durability / full-ab / X4)
+
+* X3 improved echo full 1 GiB (P5 durability): data PASS (1 GiB, receiver ok),
+  sender ~22.7 s, total ~26.7 s incl. the 2 s EOF grace, **2 heartbeats**
+  (hb_ok=2/pong_cycles=2), HEARTBEAT PASS, loop max gap ~102 ms,
+  normal_full=0/normal_max=128, EOF FAIL (known plain half-close; data
+  complete). The heartbeat-crossing durability requirement is met for data and
+  heartbeat; the strict full verdict remains FAIL only because of the known
+  plain EOF (pass conditions not relaxed).
+* X3 improved full-ab 64 MiB: reset (`ASYNC_FULL-AB`), data FAIL — the
+  independent-bidirectional full-ab reset is confirmed at 64 MiB (20/24/32/64).
+* X4 improved full 20/24 MiB: `socks5 connect failed` with the server seeing
+  1 hb; BLOCKED at the harness/binary layer (the re-comparison matrix did not
+  include X4). This is not a transfer data result; isolate the X4 binary/
+  harness/feature (and try the legacy path) before any X4 conclusion.
+
+## 5. Next steps
 
 1. Collect the re-comparison results; isolate the improved WSTP reset
    (pattern/chunk/sleep, X0/X3/X4, queue/occupancy, metrics) without relaxing
