@@ -162,6 +162,7 @@ async def run_size(front, tport, size, mode, timeout=120.0):
         else:  # full: upload pattern AND download echo==pattern concurrently
             exp_sha, _ = await stream_sha_of_gen(size)
             info = {}
+            upload_finished = asyncio.Event()
 
             async def sender():
                 gen = pattern_gen(size)
@@ -175,6 +176,12 @@ async def run_size(front, tport, size, mode, timeout=120.0):
                 if buf:
                     w.write(buf)
                     await w.drain()
+                # Delay the upload FIN until the download has completed (or
+                # failed). Sending it early lets a half-close limitation
+                # truncate the download and conflate DATA_COMPLETE with the
+                # separate EOF/close question. The FIN is then observed as a
+                # distinct EOF event after the data is complete.
+                await upload_finished.wait()
                 ok, err, dt = await do_write_eof()
                 info.update(ok=ok, err=repr(err) if err else None, elapsed=dt)
 
@@ -197,7 +204,23 @@ async def run_size(front, tport, size, mode, timeout=120.0):
             if ok and h.hexdigest() != exp_sha:
                 ok = False
                 note = "content mismatch (dup/reorder/positional/extra)"
-            await sender_task
+            # Complete/fail the upload after the data transfer, then observe
+            # EOF/close independently. A full-duplex data result must not
+            # depend on when the peer closes its upload side.
+            upload_finished.set()
+            try:
+                await asyncio.wait_for(
+                    sender_task,
+                    timeout=max(1.0, min(10.0, timeout - (time.monotonic() - t0))),
+                )
+            except asyncio.TimeoutError:
+                sender_task.cancel()
+                try:
+                    await sender_task
+                except BaseException:
+                    pass
+                info.setdefault("ok", False)
+                info.setdefault("err", "sender timeout after FIN")
             eof, err = await read_eof_grace(2.0)
             print(
                 f"FULL_WRITE_EOF ok={info.get('ok')} err={info.get('err')} "
@@ -209,6 +232,7 @@ async def run_size(front, tport, size, mode, timeout=120.0):
                 f"elapsed={time.monotonic() - t0:.2f}s {note}"
             )
             return 0 if ok else 1
+
     except (ConnectionError, asyncio.TimeoutError) as e:
         print(f"ASYNC_{mode.upper()} size={size} ERROR {e}")
         return 1
