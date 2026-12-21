@@ -148,6 +148,12 @@ with P4 (CancellationToken) and P5 (long tests).  Do not revert commits
 - L01/L02 (raw TCP direct) are unaffected by the tunnel and can start once the
   throttle is verified; not started yet.
 
+### A/B: 20MiB upload, HEAD vs current
+- HEAD debug (target_head): DATA_INTEGRITY PASS, DATA_COMPLETE FAIL, reset.
+- Current release: DATA_INTEGRITY PASS, DATA_COMPLETE PASS, EOF FAIL (known).
+  Not a regression from the relay rewrite; possibly debug-vs-release.  The
+  1GiB drop remains unexplained and is not attributed to the rewrite.
+
 ### Next actions (in order)
 1. Fix/verify the FD_RATE_MIB path (call fd_async3.py directly with the env and
    time a 20MiB run; expect ~20s at 1MiB/s).
