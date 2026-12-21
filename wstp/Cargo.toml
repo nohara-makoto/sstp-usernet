@@ -39,6 +39,9 @@ relay-credits = ["engineio-client"]
 # R35: Yamux 0.14.1 direct-integration PoC (default-off, experimental).
 # 1 Engine.IO session == 1 TLS == 1 Yamux connection == 1 stream == 1 app TCP.
 yamux-poc = ["dep:yamux", "dep:tokio-util", "engineio-client"]
+# R37b: experimental SplitWriter adapter (default-off, unused by product paths).
+# Implies engineio-client: the adapter test exercises the real Engine.IO path.
+adapter-split = ["engineio-client"]
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
@@ -70,4 +73,5 @@ required-features = ["client-bin", "engineio-client"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "test-util"] }
+tracing-subscriber = "0.3"
 

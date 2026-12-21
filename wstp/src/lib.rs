@@ -28,3 +28,6 @@ pub mod relay_credit;
 
 #[cfg(feature = "yamux-poc")]
 pub mod yamux_poc;
+
+#[cfg(feature = "adapter-split")]
+pub mod adapter_split;
