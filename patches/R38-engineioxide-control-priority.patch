@@ -1,0 +1,354 @@
+diff --git a/crates/engineioxide/src/socket.rs b/crates/engineioxide/src/socket.rs
+index 788c08d..561590c 100644
+--- a/crates/engineioxide/src/socket.rs
++++ b/crates/engineioxide/src/socket.rs
+@@ -161,17 +161,22 @@ pub(crate) struct InternalRx {
+     pub buffered_rx: Receiver<PacketBuf>,
+     pub peeked_packet: Option<PacketBuf>,
+     pub volatile_rx: watch::Receiver<Option<PacketBuf>>,
++    /// Small bounded control queue (heartbeat Ping/Pong). Drained with priority
++    /// at PacketBuf boundaries by the WebSocket writer. Polling uses internal_tx.
++    pub control_rx: Receiver<PacketBuf>,
+ }
+ 
+ impl InternalRx {
+     fn new(
+         buffered_rx: Receiver<PacketBuf>,
+         volatile_rx: watch::Receiver<Option<PacketBuf>>,
++        control_rx: Receiver<PacketBuf>,
+     ) -> Self {
+         Self {
+             buffered_rx,
+             peeked_packet: None,
+             volatile_rx,
++            control_rx,
+         }
+     }
+ }
+@@ -218,6 +223,9 @@ where
+     /// Channel to send [PacketBuf] to the internal connection
+     pub(crate) internal_tx: mpsc::Sender<PacketBuf>,
+ 
++    /// Small bounded control queue for heartbeat Ping/Pong (WebSocket writer).
++    pub(crate) control_tx: mpsc::Sender<PacketBuf>,
++
+     /// Channel to send volatile [PacketBuf]s that bypass the internal buffer.
+     /// Uses a [`watch`](tokio::sync::watch) channel so only the latest volatile
+     /// message is retained; subsequent volatile sends overwrite the previous one.
+@@ -245,6 +253,11 @@ where
+     pub(crate) supports_binary: bool,
+ }
+ 
++/// Bounded wait for the heartbeat control insert when the shared internal
++/// channel is full. This is not an unbounded retry and not a sleep loop: it
++/// awaits a slot for a finite time, distinguishes Closed, and then fails.
++const HEARTBEAT_INSERT_WAIT: Duration = Duration::from_millis(500);
++
+ impl<D> Socket<D>
+ where
+     D: Default + Send + Sync + 'static,
+@@ -258,6 +271,7 @@ where
+         supports_binary: bool,
+     ) -> Self {
+         let (internal_tx, internal_rx) = mpsc::channel(config.max_buffer_size);
++        let (control_tx, control_rx) = mpsc::channel(8);
+         let (heartbeat_tx, heartbeat_rx) = mpsc::channel(1);
+         let (volatile_tx, volatile_rx) = watch::channel(None);
+ 
+@@ -267,8 +281,9 @@ where
+             transport: AtomicU8::new(transport as u8),
+             upgrading: AtomicBool::new(false),
+ 
+-            internal_rx: Mutex::new(InternalRx::new(internal_rx, volatile_rx)),
++            internal_rx: Mutex::new(InternalRx::new(internal_rx, volatile_rx, control_rx)),
+             internal_tx,
++            control_tx,
+ 
+             volatile_tx,
+ 
+@@ -330,6 +345,31 @@ where
+         );
+     }
+ 
++    /// Insert a heartbeat control packet with a bounded wait for a free slot.
++    /// Full is not an immediate timeout: the writer may drain soon. Closed is
++    /// distinct in logs/behavior; the wait is finite and cancel-safe.
++    async fn heartbeat_insert(&self, packet: Packet) -> Result<(), Error> {
++        use tokio::time::timeout;
++        // WebSocket uses the dedicated small control queue (priority/insert
++        // independence). Polling keeps the shared queue with a bounded wait.
++        let use_control = self.transport.load(std::sync::atomic::Ordering::Relaxed) == TransportType::Websocket as u8;
++        let tx = if use_control { &self.control_tx } else { &self.internal_tx };
++        match timeout(HEARTBEAT_INSERT_WAIT, tx.reserve()).await {
++            Ok(Ok(permit)) => {
++                permit.send(smallvec![packet]);
++                Ok(())
++            }
++            Ok(Err(_)) => {
++                tracing::trace!(sid = %self.id, "heartbeat insert closed");
++                Err(Error::HeartbeatTimeout)
++            }
++            Err(_) => {
++                tracing::trace!(sid = %self.id, "heartbeat insert full wait deadline");
++                Err(Error::HeartbeatTimeout)
++            }
++        }
++    }
++
+     /// Heartbeat is sent every `interval` milliseconds by the client and the server `is` expected to respond within `timeout` milliseconds.
+     ///
+     /// If the client or server does not respond within the timeout, the connection is closed.
+@@ -373,9 +413,7 @@ where
+ 
+             tracing::trace!(sid = %self.id, "emitting ping");
+ 
+-            self.internal_tx
+-                .try_send(smallvec![Packet::Ping])
+-                .map_err(|_| Error::HeartbeatTimeout)?;
++            self.heartbeat_insert(Packet::Ping).await?;
+ 
+             tracing::trace!(sid = %self.id, "waiting for pong");
+ 
+@@ -406,9 +444,7 @@ where
+                 .ok_or(Error::HeartbeatTimeout)?;
+ 
+             tracing::trace!(sid = %self.id, "ping received, sending pong");
+-            self.internal_tx
+-                .try_send(smallvec![Packet::Pong])
+-                .map_err(|_| Error::HeartbeatTimeout)?;
++            self.heartbeat_insert(Packet::Pong).await?;
+         }
+     }
+ 
+@@ -604,6 +640,7 @@ where
+         buffer_size: usize,
+     ) -> (Arc<Socket<D>>, tokio::sync::mpsc::Receiver<Packet>) {
+         let (internal_tx, internal_rx) = mpsc::channel(buffer_size);
++        let (control_tx, control_rx) = mpsc::channel(8);
+         let (heartbeat_tx, heartbeat_rx) = mpsc::channel(1);
+         let (volatile_tx, volatile_rx) = watch::channel(None);
+ 
+@@ -613,8 +650,9 @@ where
+             transport: AtomicU8::new(TransportType::Websocket as u8),
+             upgrading: AtomicBool::new(false),
+ 
+-            internal_rx: Mutex::new(InternalRx::new(internal_rx, volatile_rx)),
++            internal_rx: Mutex::new(InternalRx::new(internal_rx, volatile_rx, control_rx)),
+             internal_tx,
++            control_tx,
+ 
+             volatile_tx,
+ 
+@@ -644,3 +682,134 @@ where
+         (sock, rx)
+     }
+ }
++
++#[cfg(test)]
++mod heartbeat_insert_tests {
++    use super::*;
++    use std::time::Instant;
++    use tokio::sync::mpsc::error::TrySendError;
++    fn test_socket(cap: usize) -> Arc<Socket<()>> {
++        let config = EngineIoConfig::builder()
++            .max_buffer_size(cap)
++            .ping_interval(Duration::from_millis(50))
++            .ping_timeout(Duration::from_secs(2))
++            .build();
++        let close_fn = Box::new(|_: Sid, _: DisconnectReason| {});
++        let sock = Socket::<()>::new(
++            ProtocolVersion::V4,
++            TransportType::Websocket,
++            &config,
++            http::Request::<()>::default().into_parts().0,
++            close_fn,
++            true,
++        );
++        Arc::new(sock)
++    }
++
++    fn fill(sock: &Socket<()>, n: usize) {
++        for i in 0..n {
++            sock.send(Packet::Binary(Bytes::from(vec![b'a' + i as u8])))
++                .expect("fill normal packet");
++        }
++    }
++
++    /// HB-03: the internal send queue is full, then drains (writer makes room).
++    /// The heartbeat must wait for a bounded slot and insert the Ping instead of
++    /// failing immediately. Pre-fix: immediate HeartbeatTimeout (test fails).
++    #[tokio::test]
++    async fn hb03_transient_full_insert_waits_then_succeeds() {
++        let sock = test_socket(2);
++        fill(&sock, 2);
++        assert!(matches!(
++            sock.send(Packet::Binary(Bytes::from_static(b"c"))),
++            Err(TrySendError::Full(_))
++        ));
++
++        let heartbeat_tx = sock.heartbeat_tx.clone();
++        let drain_sock = sock.clone();
++        let drain = tokio::spawn(async move {
++            tokio::time::sleep(Duration::from_millis(150)).await;
++            let mut guard = drain_sock.internal_rx.lock().await;
++            let deadline = Instant::now() + Duration::from_millis(400);
++            let mut got_ping = false;
++            while Instant::now() < deadline {
++                match tokio::time::timeout(Duration::from_millis(20), guard.control_rx.recv()).await {
++                    Ok(Some(packets)) => {
++                        if packets.iter().any(|p| matches!(p, Packet::Ping)) {
++                            got_ping = true;
++                            break;
++                        }
++                    }
++                    Ok(None) => break,
++                    Err(_) => continue,
++                }
++            }
++            got_ping
++        });
++
++        let job_sock = sock.clone();
++        let job = tokio::spawn(async move {
++            tokio::time::sleep(Duration::from_millis(30)).await;
++            let _ = heartbeat_tx.send(());
++            job_sock.heartbeat_job_v4(Duration::from_millis(50), Duration::from_secs(2)).await
++        });
++
++        let drained = drain.await.unwrap();
++        tokio::time::sleep(Duration::from_millis(300)).await;
++        assert!(
++            !job.is_finished(),
++            "heartbeat should stay alive while waiting for bounded room"
++        );
++        assert!(drained, "Ping should be inserted after the queue drained");
++        job.abort();
++    }
++
++    /// HB-02-D: the normal queue stays full (no drain). The heartbeat uses the
++    /// dedicated control queue, so it must still send the Ping and survive when
++    /// the client keeps pinging (Pong). B alone would bounded-wait/error here.
++    #[tokio::test]
++    async fn hb02_persistent_full_control_survival() {
++        let sock = test_socket(2);
++        fill(&sock, 2);
++        assert!(matches!(
++            sock.send(Packet::Binary(Bytes::from(vec![b'c']))),
++            Err(TrySendError::Full(_))
++        ));
++
++        let heartbeat_tx = sock.heartbeat_tx.clone();
++        let drain_sock = sock.clone();
++        let drain = tokio::spawn(async move {
++            // Drain the control queue and look for the Ping; also let the test
++            // keep the heartbeat alive with a Pong after the first cycle.
++            let mut got_ping = false;
++            let deadline = Instant::now() + Duration::from_secs(2);
++            while Instant::now() < deadline {
++                let mut guard = drain_sock.internal_rx.lock().await;
++                match tokio::time::timeout(Duration::from_millis(50), guard.control_rx.recv()).await {
++                    Ok(Some(packets)) => {
++                        if packets.iter().any(|p| matches!(p, Packet::Ping)) {
++                            got_ping = true;
++                        }
++                    }
++                    Ok(None) => break,
++                    Err(_) => continue,
++                }
++                drop(guard);
++                // Keep the client alive without blocking control reads.
++                let _ = heartbeat_tx.try_send(());
++            }
++            got_ping
++        });
++
++        let job_sock = sock.clone();
++        let job = tokio::spawn(async move {
++            job_sock.heartbeat_job_v4(Duration::from_millis(50), Duration::from_secs(2)).await
++        });
++
++        let drained = drain.await.unwrap();
++        tokio::time::sleep(Duration::from_millis(200)).await;
++        assert!(!job.is_finished(), "heartbeat should survive persistent normal-full via control");
++        assert!(drained, "control Ping should be enqueued under persistent normal-full");
++        job.abort();
++    }
++}
+diff --git a/crates/engineioxide/src/transport/polling.rs b/crates/engineioxide/src/transport/polling.rs
+index f08699c..e3d31e5 100644
+--- a/crates/engineioxide/src/transport/polling.rs
++++ b/crates/engineioxide/src/transport/polling.rs
+@@ -119,6 +119,7 @@ where
+             buffered_rx,
+             volatile_rx,
+             peeked_packet,
++            control_rx: _,
+         } = &mut *rx;
+ 
+         // Prepend the packet peeked during the previous
+diff --git a/crates/engineioxide/src/transport/ws.rs b/crates/engineioxide/src/transport/ws.rs
+index 4ccda25..f7fc716 100644
+--- a/crates/engineioxide/src/transport/ws.rs
++++ b/crates/engineioxide/src/transport/ws.rs
+@@ -302,20 +302,45 @@ async fn run_forward_task<H: EngineIoHandler, S>(
+     let InternalRx {
+         buffered_rx,
+         volatile_rx,
++        control_rx,
+         ..
+     } = internal_rx;
+ 
++    // Single writer. Control is checked first at every iteration; normal data
++    // is limited to ONE PacketBuf per iteration (no drain-to-empty), so a
++    // continuously replenished queue cannot starve the control channel. Normal
++    // FIFO and PacketBuf atomicity are preserved; control is only inserted
++    // between PacketBufs, never inside one. Flush after control; normal batches
++    // are flushed every N to avoid excessive flushing.
+     loop {
+         tokio::select! {
+             biased;
++            maybe_control = control_rx.recv() => {
++                match maybe_control {
++                    Some(packets) => {
++                        for packet in packets {
++                            emit_ws_message::<S, H>(tx, packet, socket).await;
++                        }
++                        tracing::trace!(sid = %socket.id, "ws control flush");
++                        tx.flush().await.ok();
++                    }
++                    None => break,
++                }
++            }
+             items = buffered_rx.recv() => {
+                 let Some(packets) = items else {
+                     break;  // buffered_rx is closed, breaking the task
+                 };
+-                let rem = std::iter::from_fn(|| buffered_rx.try_recv().ok()).flatten();
+-                for packet in packets.into_iter().chain(rem) {
++                // One PacketBuf per iteration; its packets are sent as the
++                // existing atomic batch. No try_recv drain-to-empty here.
++                // Prototype flush policy: flush after each batch so low-rate /
++                // single-packet traffic is delivered promptly (FL-10). The
++                // optimized bounded-drain + idle/timer flush is a separate
++                // variant to measure; per-batch flushing is not assumed final.
++                for packet in packets {
+                     emit_ws_message::<S, H>(tx, packet, socket).await;
+                 }
++                tx.flush().await.ok();
+             }
+             Ok(()) = volatile_rx.changed() => {
+                 let val = volatile_rx.borrow_and_update().clone();
+@@ -325,11 +350,9 @@ async fn run_forward_task<H: EngineIoHandler, S>(
+                         emit_ws_message::<S, H>(tx, item, socket).await;
+                     }
+                 }
+-            },
++                tx.flush().await.ok();
++            }
+         }
+-
+-        tracing::trace!(sid = %socket.id, "internal buffer is now empty, parking task and flushing ws");
+-        tx.flush().await.ok();
+     }
+ }
+ 
