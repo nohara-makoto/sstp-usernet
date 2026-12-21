@@ -902,14 +902,20 @@ where
     handle_stream_with_gateway(tls, policy, GatewayConfig::default(), timeout, idle).await
 }
 
+enum RelayKind {
+    Raw,
+    Yamux,
+}
+
 /// Handle one inner-TLS stream: read CONNECT/UDP (with timeout), enforce
 /// policy/gateway, connect (total deadline), relay with idle timeouts.
-pub async fn handle_stream_with_gateway<S>(
+async fn handle_stream_with_gateway_kind<S>(
     mut tls: S,
     policy: EgressPolicy,
     gateway: GatewayConfig,
     timeout: Duration,
     idle: Duration,
+    kind: RelayKind,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -936,10 +942,20 @@ pub async fn handle_stream_with_gateway<S>(
                 return;
             }
             let _ = tls.flush().await;
-            if let Err(e) = relay_bidirectional(tls, upstream, idle).await {
-                // The relay result is deliberately surfaced diagnostically;
-                // the connection is closed either way. No payload is logged.
-                eprintln!("wstp-relay: relay ended: {e}");
+            match kind {
+                RelayKind::Raw => {
+                    if let Err(e) = relay_bidirectional(tls, upstream, idle).await {
+                        eprintln!("wstp-relay: relay ended: {e}");
+                    }
+                }
+                RelayKind::Yamux => {
+                    #[cfg(feature = "yamux-poc")]
+                    if let Err(e) = crate::yamux_poc::run_session(tls, upstream, true).await {
+                        eprintln!("wstp-relay: yamux relay ended: {e}");
+                    }
+                    #[cfg(not(feature = "yamux-poc"))]
+                    eprintln!("wstp-relay: yamux requested without feature");
+                }
             }
         }
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
@@ -951,6 +967,36 @@ pub async fn handle_stream_with_gateway<S>(
             let _ = tls.flush().await;
         }
     }
+}
+
+/// Handle one inner-TLS stream using the raw byte relay (default).
+pub async fn handle_stream_with_gateway<S>(
+    tls: S,
+    policy: EgressPolicy,
+    gateway: GatewayConfig,
+    timeout: Duration,
+    idle: Duration,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    handle_stream_with_gateway_kind(tls, policy, gateway, timeout, idle, RelayKind::Raw).await
+}
+
+/// R35 PoC: same CONNECT/dial/policy, but bridge one Yamux stream to upstream.
+#[cfg(feature = "yamux-poc")]
+pub async fn handle_stream_yamux<S>(tls: S, policy: EgressPolicy, timeout: Duration, idle: Duration)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    handle_stream_with_gateway_kind(
+        tls,
+        policy,
+        GatewayConfig::default(),
+        timeout,
+        idle,
+        RelayKind::Yamux,
+    )
+    .await
 }
 
 /// One UDP datagram frame over the inner TLS byte stream:

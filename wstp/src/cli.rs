@@ -359,13 +359,18 @@ async fn serve(args: &[String]) {
         eprintln!("serve: --mode relay-credit requires --features relay-credits");
         std::process::exit(2);
     }
+    if mode == "relay-yamux" && !cfg!(feature = "yamux-poc") {
+        eprintln!("serve: --mode relay-yamux requires --features yamux-poc");
+        std::process::exit(2);
+    }
     if mode != "echo"
         && mode != "relay"
         && mode != "raw"
         && mode != "credit"
         && mode != "relay-credit"
+        && mode != "relay-yamux"
     {
-        eprintln!("serve: unknown --mode {mode:?} (expected echo|relay|raw|credit|relay-credit)");
+        eprintln!("serve: unknown --mode {mode:?} (expected echo|relay|raw|credit|relay-credit|relay-yamux)");
         std::process::exit(2);
     }
     #[cfg(feature = "relay-credits")]
@@ -543,6 +548,17 @@ async fn serve(args: &[String]) {
                         }
                         #[cfg(not(feature = "credits"))]
                         eprintln!("wstp-e0 serve: --mode credit requires --features credits");
+                        return;
+                    }
+                    #[cfg(feature = "yamux-poc")]
+                    if mode == "relay-yamux" {
+                        crate::relay::handle_stream_yamux(
+                            tls,
+                            policy,
+                            std::time::Duration::from_secs(10),
+                            std::time::Duration::from_secs(300),
+                        )
+                        .await;
                         return;
                     }
                     if mode == "relay" {
@@ -788,13 +804,20 @@ async fn socks5_cmd(args: &[String]) {
         }
     };
     let credit = cli_relay_credit(args);
+    let yamux = args.iter().any(|a| a == "--yamux");
+    #[cfg(not(feature = "yamux-poc"))]
+    if yamux {
+        eprintln!("socks5 --yamux requires --features yamux-poc");
+        std::process::exit(2);
+    }
     eprintln!("wstp-e0 socks5: listening on {listen} (loopback only)");
     let _ = crate::socks5::run_socks5_limited(
         listen,
         Arc::new(factory),
         std::time::Duration::from_secs(15),
         crate::socks5::DEFAULT_MAX_FLOWS,
-        credit,
+        if yamux { None } else { credit },
+        yamux,
     )
     .await;
     std::process::exit(1);

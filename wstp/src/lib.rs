@@ -25,3 +25,6 @@ pub mod credit;
 
 #[cfg(feature = "relay-credits")]
 pub mod relay_credit;
+
+#[cfg(feature = "yamux-poc")]
+pub mod yamux_poc;

@@ -50,7 +50,15 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     F: SessionFactory<S>,
 {
-    run_socks5_limited(listen, factory, handshake_timeout, DEFAULT_MAX_FLOWS, None).await
+    run_socks5_limited(
+        listen,
+        factory,
+        handshake_timeout,
+        DEFAULT_MAX_FLOWS,
+        None,
+        false,
+    )
+    .await
 }
 
 /// Loopback-only SOCKS5 server with a global in-flight flow cap.
@@ -61,6 +69,7 @@ pub async fn run_socks5_limited<S, F>(
     handshake_timeout: Duration,
     max_flows: usize,
     credit: Option<CreditCfg>,
+    yamux: bool,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -88,7 +97,7 @@ where
         let credit = credit.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = handle_socks5_conn(stream, factory, handshake_timeout, credit).await;
+            let _ = handle_socks5_conn(stream, factory, handshake_timeout, credit, yamux).await;
         });
     }
 }
@@ -101,6 +110,7 @@ async fn handle_socks5_conn<S, F>(
     factory: ArcOk<F>,
     handshake_timeout: Duration,
     credit: Option<CreditCfg>,
+    yamux: bool,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -167,6 +177,31 @@ where
         return handle_udp_associate(app, factory, handshake_timeout, credit).await;
     }
 
+    // R35 PoC: Yamux direct integration (one stream per CONNECT, no credit prelude).
+    #[cfg(feature = "yamux-poc")]
+    if yamux {
+        let tls = match open_tunnel(factory.as_ref(), &addr, port, handshake_timeout).await {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                reply(&mut app, 0x02).await?;
+                return Ok(());
+            }
+            Err(_) => {
+                reply(&mut app, 0x01).await?;
+                return Ok(());
+            }
+        };
+        reply(&mut app, 0x00).await?;
+        if let Err(e) = crate::yamux_poc::run_session(tls, app, false).await {
+            eprintln!("wstp-socks5: yamux relay ended: {e}");
+        }
+        return Ok(());
+    }
+    #[cfg(not(feature = "yamux-poc"))]
+    if yamux {
+        reply(&mut app, 0x01).await?;
+        return Ok(());
+    }
     // Fresh inner-TLS session for this flow.
     #[cfg(feature = "relay-credits")]
     if let Some(cfg) = credit {
