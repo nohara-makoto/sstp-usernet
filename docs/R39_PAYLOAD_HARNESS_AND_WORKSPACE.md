@@ -122,8 +122,18 @@ Preliminary runs (20 MiB, X3/X0, improved payload harness vs legacy portable):
   relaxed; the old sequential harness is preserved as the slow-receiver/CPU
   stress test.
 
-The full matrix (X0/X3/X4 × 20/24/32/64 MiB improved vs legacy, plus X3
-full-ab) is running in `/home/makoto/wstp-work/results/r39/recomparison.txt`.
+First re-comparison lines (X0/X3, 20/24 MiB, improved vs legacy; full matrix
+continuing in the same file):
+
+* X0 20 MiB improved full: reset in ~3 s (`Connection reset`, loop gap
+  ~101 ms); X0 20 MiB legacy full: ~41 s, DATA_INTEGRITY/COMPLETE PASS,
+  EOF/SESSION_CLOSE FAIL, HEARTBEAT INFERRED, DATA_ONLY PASS.
+* X0 24 MiB improved full: reset in ~3 s (loop gap ~101 ms).
+The pattern is consistent: the improved, non-starved client resets the WSTP
+message channel quickly, while the legacy starved client completes the data
+but not EOF. The full matrix (X0/X3/X4 x 20/24/32/64 improved vs legacy,
+plus X3 full-ab) is running in
+`/home/makoto/wstp-work/results/r39/recomparison.txt`.
 If an improved transfer completes faster than the Engine.IO heartbeat period,
 a separate durability test crossing multiple heartbeats is required (P5); the
 current improved WSTP 20 MiB resets, so the heartbeat-crossing durability
