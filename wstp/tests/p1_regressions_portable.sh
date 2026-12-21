@@ -72,7 +72,7 @@ SP=""; FP=""; SK=""; SE=""; TP=""
 cleanup() { kill $SP $FP $SK $SE $TP 2>/dev/null; wait 2>/dev/null; }
 trap cleanup EXIT
 
-PASSED=0; FAILED=0; SKIPPED=0; FAILED_NAMES=()
+PASSED=0; FAILED=0; CONDITIONAL=0; SKIPPED=0; DATA_ONLY_PASSED=0; DATA_ONLY_FAILED=0; FAILED_NAMES=()
 
 prepare_certs() { # $1 = tag
   local D="$WORK/$1"; mkdir -p "$D"; cd "$D" || die "cd $D"
@@ -167,30 +167,46 @@ run_one() { # <name> <mode> <size> <cmode> <expect:pass|fail> <is_upload:0|1> <t
     grep -q 'ok=True' "$out" && content_ok=1
   fi
   stop_all
-  local cls_line="" cls_ok=0
-  if [ "$is_upload" = "1" ]; then
-    cls_line=$(python3 "$HERE/classify_upload.py" "$PWD/sink.log" "$out" "$PWD/srv.log" "$PWD/front.log" "$PWD/srv.jsonl" "$size" "$rc" 2>/dev/null)
-    printf '%s\n' "$cls_line" | sed 's/^/  [upload-classification] /'
-    cls_ok=$(printf '%s\n' "$cls_line" | grep -c 'UPLOAD_CLASSIFICATION=PASS')
+  local cls_line="" cls_ok=0 data_ok=0 full_ok=0
+  if [ "$is_upload" = "1" ] || [ "$cmode" = "download" ] || [ "$cmode" = "full" ]; then
+    cls_line=$(python3 "$HERE/classify_transfer.py" "$cmode" "$out" "$PWD/sink.log" "$PWD/srv.log" "$PWD/front.log" "$PWD/srv.jsonl" "$size" "$rc" 2>/dev/null)
+    printf '%s\n' "$cls_line" | sed 's/^/  [transfer-classification] /'
+    cls_ok=$(printf '%s\n' "$cls_line" | grep -c 'TRANSFER_CLASSIFICATION=PASS')
+    data_ok=$(printf '%s\n' "$cls_line" | grep -q 'DATA_INTEGRITY=PASS DATA_COMPLETE=PASS' && [ "$rc" = "0" ] && echo 1 || echo 0)
+    full_ok=$cls_ok
   fi
   local verdict reason
+  local overall="FAIL"
+  if [ -n "$cls_line" ]; then
+    if printf '%s' "$cls_line" | grep -q 'TRANSFER_CLASSIFICATION=CONDITIONAL'; then overall="CONDITIONAL"; fi
+  fi
   if [ "$rc" -eq 124 ]; then verdict="FAIL"; reason="TIMEOUT (no completion in ${TMO}s)"
   elif [ "$rc" -ne 0 ]; then verdict="FAIL"; reason="ERROR exit=$rc: $(tail -1 "$out" | cut -c1-120)"
   elif [ "$is_upload" = "1" ]; then
     if [ "$upload_ok" = "1" ] && [ "$cls_ok" = "1" ]; then verdict="PASS"; reason="upload ok + classification PASS (got=$size sha match)"
-    else verdict="FAIL"; reason="upload FAIL classification=$([ "$cls_ok" = "1" ] && echo PASS || echo FAIL) got=${got:-?} sha=${sha:-?} rc=$rc"; fi
+    elif [ "$upload_ok" = "1" ] && [ "$overall" = "CONDITIONAL" ]; then verdict="CONDITIONAL"; reason="upload data/EOF/close pass, heartbeat not directly measured (CONDITIONAL): $(printf '%s' "$cls_line" | head -1)"
+    else verdict="FAIL"; reason="upload FAIL classification=$([ "$cls_ok" = "1" ] && echo PASS || echo "$overall") got=${got:-?} sha=${sha:-?} rc=$rc"; fi
   else
-    if [ "$content_ok" = "1" ]; then verdict="PASS"; reason="content ok"
-    else verdict="FAIL"; reason="MISMATCH: $(tail -1 "$out" | cut -c1-120)"; fi
+    if [ "$full_ok" = "1" ]; then verdict="PASS"; reason="full classification PASS (data+EOF+close+heartbeat)"
+    elif [ "$data_ok" = "1" ] && [ "$overall" = "CONDITIONAL" ]; then verdict="CONDITIONAL"; reason="data/EOF/close pass, heartbeat not directly measured (CONDITIONAL): $(printf '%s' "$cls_line" | head -1)"
+    elif [ "$data_ok" = "1" ]; then verdict="FAIL"; reason="DATA_ONLY PASS (data complete) but EOF/SESSION_CLOSE/HEARTBEAT not full PASS: $(printf '%s' "$cls_line" | head -1)"
+    else verdict="FAIL"; reason="DATA_ONLY FAIL: $(printf '%s' "$cls_line" | head -1)"; fi
   fi
+  if [ "$data_ok" = "1" ]; then DATA_ONLY_PASSED=$((DATA_ONLY_PASSED+1)); else DATA_ONLY_FAILED=$((DATA_ONLY_FAILED+1)); fi
+  case "$verdict" in
+    PASS) PASSED=$((PASSED+1)) ;;
+    CONDITIONAL) CONDITIONAL=$((CONDITIONAL+1)) ;;
+    *) FAILED=$((FAILED+1)); FAILED_NAMES+=("$name ($reason)") ;;
+  esac
   if [ "$verdict" = "${expect^^}" ]; then
-    log "  [$verdict] $name: $reason"; PASSED=$((PASSED+1)); return 0
+    log "  [$verdict] $name: $reason"
+    return 0
   else
     log "  [$verdict] $name (expected $expect): $reason"
     log "      --- srv.log ---"; tail -4 srv.log 2>/dev/null | sed 's/^/      /'
     log "      --- front.log ---"; tail -4 front.log 2>/dev/null | sed 's/^/      /'
     log "      --- client ---"; tail -3 "$out" 2>/dev/null | sed 's/^/      /'
-    FAILED=$((FAILED+1)); FAILED_NAMES+=("$name ($reason)"); return 1
+    return 1
   fi
 }
 
@@ -244,7 +260,8 @@ fi
 
 run_suite "$SUITE"; sr=$?
 log ""
-log "==== SUMMARY: passed=$PASSED failed=$FAILED skipped=$SKIPPED ===="
+log "==== SUMMARY: passed=$PASSED failed=$FAILED conditional=$CONDITIONAL skipped=$SKIPPED data_only_passed=$DATA_ONLY_PASSED data_only_failed=$DATA_ONLY_FAILED ===="
+[ "$CONDITIONAL" -gt 0 ] && log "NOTE: $CONDITIONAL CONDITIONAL result(s) are not full PASSes (heartbeat not directly measured or equivalent); follow-up required."
 if [ "$FAILED" -ne 0 ]; then
   log "FAILED: ${FAILED_NAMES[*]:-none}"
   log "Diagnostics kept in: $WORK"

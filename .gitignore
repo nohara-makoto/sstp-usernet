@@ -12,3 +12,6 @@ Cargo.lock.orig
 
 __pycache__/
 *.pyc
+
+# R39 payload cache: large generated test data (regenerate with gen_payload.py)
+wstp/tests/cache/
