@@ -94,7 +94,6 @@ where
             }
         };
         let factory = factory.clone();
-        let credit = credit.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let _ = handle_socks5_conn(stream, factory, handshake_timeout, credit, yamux).await;
@@ -246,7 +245,12 @@ where
     reply(&mut app, 0x00).await?;
     // Raw relay with half-close propagation and idle timeouts.
     if let Err(e) =
-        crate::relay::relay_bidirectional_half_close(app, tls, Duration::from_secs(300)).await
+        crate::relay::relay_bidirectional_half_close(
+        app,
+        tls,
+        crate::relay::RelayLimits::disabled(),
+    )
+    .await
     {
         eprintln!("wstp-socks5: relay ended: {e}");
     }

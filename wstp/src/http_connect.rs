@@ -54,7 +54,6 @@ where
             }
         };
         let factory = factory.clone();
-        let credit = credit.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let _ = handle_conn(stream, factory, handshake_timeout, credit).await;
@@ -190,7 +189,11 @@ where
         }
         _ => {
             if let Err(e) =
-                crate::relay::relay_bidirectional_half_close(tls, app, Duration::from_secs(300))
+                crate::relay::relay_bidirectional_half_close(
+                tls,
+                app,
+                crate::relay::RelayLimits::disabled(),
+            )
                     .await
             {
                 eprintln!("wstp-http-connect: relay ended: {e}");
@@ -200,7 +203,12 @@ where
     #[cfg(not(feature = "relay-credits"))]
     {
         if let Err(e) =
-            crate::relay::relay_bidirectional_half_close(tls, app, Duration::from_secs(300)).await
+            crate::relay::relay_bidirectional_half_close(
+                tls,
+                app,
+                crate::relay::RelayLimits::disabled(),
+            )
+                    .await
         {
             eprintln!("wstp-http-connect: relay ended: {e}");
         }
