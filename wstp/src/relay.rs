@@ -22,6 +22,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
 pub const CONTROL_CONNECT: u8 = 0x01;
 pub const CONTROL_UDP: u8 = 0x02;
@@ -777,7 +778,10 @@ impl RelayLimits {
 async fn idle_wait(tracker: &IdleTracker, idle: Duration) -> io::Result<()> {
     loop {
         let (f, b) = tracker.snapshot();
-        let both_idle_until = match f.min(b).checked_add(idle) {
+        // Shared progress: the session is idle only when BOTH directions have
+        // been silent.  Using min() would disconnect a session whose reverse
+        // direction is idle while the forward direction still carries data.
+        let both_idle_until = match f.max(b).checked_add(idle) {
             Some(t) => t,
             None => {
                 return Err(io::Error::new(
@@ -931,7 +935,7 @@ where
     }
 }
 
-async fn copy_direction_task<R, W>(
+async fn copy_direction<R, W>(
     r: R,
     w: W,
     limits: RelayLimits,
@@ -940,8 +944,8 @@ async fn copy_direction_task<R, W>(
     shutdown_on_eof: bool,
 ) -> io::Result<()>
 where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
 {
     let (mut r, mut w) = (r, w);
     let cfg = DirectionCfg::new(limits, Some(&progress), dir, shutdown_on_eof);
@@ -963,32 +967,21 @@ where
     copy_direction_impl(r, w, &cfg).await
 }
 
-/// Abort and reap a direction that is still running.  A handle that already
-/// completed must not be polled again (`JoinHandle` panics on a second poll),
-/// so completed directions are skipped via their `done` flag.
-async fn reap(
-    h: tokio::task::JoinHandle<io::Result<()>>,
-    done: &mut bool,
-) {
-    if *done {
-        return;
-    }
-    if h.is_finished() {
-        // Completed but not yet observed: this is its first poll.
-        let _ = h.await;
-    } else {
-        h.abort();
-        let _ = h.await;
-    }
-    *done = true;
-}
-
-async fn wait_both(
-    mut fwd: tokio::task::JoinHandle<io::Result<()>>,
-    mut bwd: tokio::task::JoinHandle<io::Result<()>>,
+/// Wait for both direction futures.  The futures are owned and pinned by the
+/// caller, so returning from this function drops them: an error, an explicit
+/// session cancellation or a dropped parent future cancels both directions
+/// with no detached tasks.
+async fn wait_both_futures<F1, F2>(
+    mut fwd: Pin<Box<F1>>,
+    mut bwd: Pin<Box<F2>>,
     tracker: &IdleTracker,
     idle: Option<Duration>,
-) -> io::Result<()> {
+    token: Option<&CancellationToken>,
+) -> io::Result<()>
+where
+    F1: Future<Output = io::Result<()>>,
+    F2: Future<Output = io::Result<()>>,
+{
     let mut fwd_done = false;
     let mut bwd_done = false;
     loop {
@@ -996,53 +989,73 @@ async fn wait_both(
             break;
         }
         tokio::select! {
-            res = &mut fwd, if !fwd_done => {
-                match res {
-                    Ok(Ok(())) => {
-                        fwd_done = true;
-                    }
-                    Ok(Err(e)) => {
-                        // Only the opposite direction is reaped here; `fwd`
-                        // has already completed and must not be polled again.
-                        reap(bwd, &mut bwd_done).await;
-                        return Err(e);
-                    }
-                    Err(j) => {
-                        reap(bwd, &mut bwd_done).await;
-                        return Err(io::Error::other(j));
-                    }
-                }
-            }
-            res = &mut bwd, if !bwd_done => {
-                match res {
-                    Ok(Ok(())) => {
-                        bwd_done = true;
-                    }
-                    Ok(Err(e)) => {
-                        reap(fwd, &mut fwd_done).await;
-                        return Err(e);
-                    }
-                    Err(j) => {
-                        reap(fwd, &mut fwd_done).await;
-                        return Err(io::Error::other(j));
-                    }
-                }
-            }
-            res = async {
-                match idle {
-                    Some(id) => idle_wait(tracker, id).await,
-                    None => std::future::pending::<io::Result<()>>().await,
-                }
-            } => {
-                reap(fwd, &mut fwd_done).await;
-                reap(bwd, &mut bwd_done).await;
-                return res;
-            }
+            res = fwd.as_mut(), if !fwd_done => match res {
+                Ok(()) => fwd_done = true,
+                Err(e) => return Err(e),
+            },
+            res = bwd.as_mut(), if !bwd_done => match res {
+                Ok(()) => bwd_done = true,
+                Err(e) => return Err(e),
+            },
+            res = idle_arm(tracker, idle), if idle.is_some() => return res,
+            res = token_arm(token), if token.is_some() => return res,
         }
     }
-    // Any error or task panic above returns immediately after reaping the
-    // opposite task, so reaching here means both directions completed Ok.
     Ok(())
+}
+
+async fn idle_arm(tracker: &IdleTracker, idle: Option<Duration>) -> io::Result<()> {
+    match idle {
+        Some(id) => idle_wait(tracker, id).await,
+        None => std::future::pending::<io::Result<()>>().await,
+    }
+}
+
+async fn token_arm(token: Option<&CancellationToken>) -> io::Result<()> {
+    match token {
+        Some(t) => {
+            t.cancelled().await;
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "session cancelled",
+            ))
+        }
+        None => std::future::pending::<io::Result<()>>().await,
+    }
+}
+
+async fn run_relay_with<A, B>(
+    a: A,
+    b: B,
+    limits: RelayLimits,
+    token: Option<CancellationToken>,
+    fwd_shutdown_on_eof: bool,
+    bwd_shutdown_on_eof: bool,
+) -> io::Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (ar, aw) = tokio::io::split(a);
+    let (br, bw) = tokio::io::split(b);
+    let tracker = Arc::new(IdleTracker::new());
+    let fwd = copy_direction(
+        ar,
+        bw,
+        limits,
+        Arc::clone(&tracker),
+        RelayDir::Fwd,
+        fwd_shutdown_on_eof,
+    );
+    let bwd = copy_direction(
+        br,
+        aw,
+        limits,
+        Arc::clone(&tracker),
+        RelayDir::Bwd,
+        bwd_shutdown_on_eof,
+    );
+    wait_both_futures(Box::pin(fwd), Box::pin(bwd), &tracker, limits.idle, token.as_ref()).await
 }
 
 /// Bidirectional relay.  With default `RelayLimits::disabled()` there is no
@@ -1055,31 +1068,29 @@ where
     A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (ar, aw) = tokio::io::split(a);
-    let (br, bw) = tokio::io::split(b);
-    let tracker = Arc::new(IdleTracker::new());
-    let fwd = tokio::spawn(copy_direction_task(
-        ar,
-        bw,
-        limits,
-        Arc::clone(&tracker),
-        RelayDir::Fwd,
-        true,
-    ));
-    let bwd = tokio::spawn(copy_direction_task(
-        br,
-        aw,
-        limits,
-        Arc::clone(&tracker),
-        RelayDir::Bwd,
-        true,
-    ));
-    wait_both(fwd, bwd, &tracker, limits.idle).await
+    run_relay_with(a, b, limits, None, true, true).await
+}
+
+/// Same as [`relay_bidirectional`] but cancels both directions when `token`
+/// fires.  The token is fired by the session owner (heartbeat timeout,
+/// transport error, explicit close, parent cancellation, ...), never by the
+/// relay itself.
+pub async fn relay_bidirectional_with_token<A, B>(
+    a: A,
+    b: B,
+    limits: RelayLimits,
+    token: CancellationToken,
+) -> io::Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    run_relay_with(a, b, limits, Some(token), true, true).await
 }
 
 /// Half-close variant: the first stream's read EOF does not terminate the
 /// transport stream; the reverse direction stays open.  Same idle/write-stall
-/// semantics and defaults as `relay_bidirectional`.
+/// semantics and defaults as [`relay_bidirectional`].
 pub async fn relay_bidirectional_half_close<A, B>(
     a: A,
     b: B,
@@ -1089,27 +1100,24 @@ where
     A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (ar, aw) = tokio::io::split(a);
-    let (br, bw) = tokio::io::split(b);
-    let tracker = Arc::new(IdleTracker::new());
-    let fwd = tokio::spawn(copy_direction_task(
-        ar,
-        bw,
-        limits,
-        Arc::clone(&tracker),
-        RelayDir::Fwd,
-        false, // app EOF: keep the transport/session open
-    ));
-    let bwd = tokio::spawn(copy_direction_task(
-        br,
-        aw,
-        limits,
-        Arc::clone(&tracker),
-        RelayDir::Bwd,
-        true, // transport EOF: half-close the app writer
-    ));
-    wait_both(fwd, bwd, &tracker, limits.idle).await
+    run_relay_with(a, b, limits, None, false, true).await
 }
+
+/// Half-close variant with session cancellation.  A normal application EOF
+/// keeps the reverse direction open; only `token` tears both directions down.
+pub async fn relay_bidirectional_half_close_with_token<A, B>(
+    a: A,
+    b: B,
+    limits: RelayLimits,
+    token: CancellationToken,
+) -> io::Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    run_relay_with(a, b, limits, Some(token), false, true).await
+}
+
 /// Handle one inner-TLS stream with a disabled gateway (backward-compatible
 /// entry point for tests/tools that do not configure the virtual gateway).
 pub async fn handle_stream<S>(tls: S, policy: EgressPolicy, timeout: Duration, limits: RelayLimits)
