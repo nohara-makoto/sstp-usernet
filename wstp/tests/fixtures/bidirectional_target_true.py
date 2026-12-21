@@ -81,16 +81,26 @@ async def send_b(reader_writer, file_b, size, conn, res, expected_sha, expected_
     h = hashlib.sha256()
     last_mib = -1
     t0 = time.monotonic()
-    res.ev(conn, "send_start", file=os.path.basename(file_b), bytes=size)
+    rate = float(os.environ.get("FD_RATE_MIB_B",
+                               os.environ.get("FD_RATE_MIB", "0")) or 0) * 1024 * 1024
+    chunk = 16 * 1024 if rate > 0 else CHUNK
+    res.ev(conn, "send_start", file=os.path.basename(file_b), bytes=size,
+           rate_mib_s=(rate / 1024 / 1024) if rate else 0)
     with open(file_b, "rb") as f:
         while sent < size:
-            buf = f.read(min(CHUNK, size - sent))
+            buf = f.read(min(chunk, size - sent))
             if not buf:
                 break
             w.write(buf)
             await w.drain()
             sent += len(buf)
             h.update(buf)
+            if rate > 0:
+                # Independent download-direction pacing from this task's start.
+                target = t0 + sent / rate
+                now = time.monotonic()
+                if now < target:
+                    await asyncio.sleep(target - now)
             mib = sent // PROGRESS
             if mib != last_mib:
                 last_mib = mib
