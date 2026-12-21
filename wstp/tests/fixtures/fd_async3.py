@@ -110,6 +110,7 @@ def verify_payload(m, payload_dir, key, size):
 
 
 async def send_file(w, path, size, timing, label, stats):
+    rate = float(os.environ.get("FD_RATE_MIB", "0") or 0) * 1024 * 1024
     sent = 0
     next_mib = 0
     h = hashlib.sha256()
@@ -133,6 +134,13 @@ async def send_file(w, path, size, timing, label, stats):
                 max_gap = gap
             sent += len(buf)
             h.update(buf)
+            if rate > 0:
+                # Sustained sender rate so long runs cross the 300s/660s
+                # boundaries without regenerating payloads.
+                target = sent / rate
+                now = time.monotonic()
+                if now < target:
+                    await asyncio.sleep(target - now)
             mib = sent // PROGRESS
             if mib >= next_mib and sent > 0:
                 while next_mib <= mib:
