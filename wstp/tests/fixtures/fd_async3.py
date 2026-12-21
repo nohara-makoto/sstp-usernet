@@ -375,6 +375,68 @@ async def run_size(front, target, size, mode, timeout, payload_dir, timing_path,
                   f"eof={res['eof']} {res['read_error'] or 'ok'}")
             return 0 if res["ok"] else 1
 
+        if mode == "bidir":
+            # True independent bidirectional: sender A and receiver B start
+            # concurrently (no send-first, no A echo).  The sender half-closes
+            # after A is sent while B is still being received; the target
+            # validates A and sends B.  B data and EOF are judged separately.
+            async def sender_bidir():
+                sent, sha = await send_file(w, path_a, size, timing, "bidir_a", stats)
+                info["sent"] = sent
+                info["sent_sha"] = sha
+                if os.environ.get("FD_NO_HALFCLOSE") == "1":
+                    # Keep the upload direction open until the peer closes, so
+                    # the test does not depend on WSTP half-close propagation.
+                    # Both directions are still concurrent from the start.
+                    info["write_eof_ok"] = None
+                    info["write_eof_err"] = "skipped (FD_NO_HALFCLOSE)"
+                    timing.ev("bidir_skip_write_eof", reason="FD_NO_HALFCLOSE",
+                              wall_us=time.time() * 1_000_000)
+                else:
+                    ok, err, dt = await do_write_eof()
+                    info.update(write_eof_ok=ok, write_eof_err=repr(err) if err else None,
+                                write_eof_elapsed=dt)
+                    timing.ev("bidir_write_eof", ok=ok, err=repr(err) if err else None,
+                              elapsed=dt, wall_us=time.time() * 1_000_000)
+
+            async def receiver_bidir():
+                res = await recv_verify(
+                    r, path_b, size, sha_b, progress_b, timing, "bidir_b", stats)
+                info["rcv"] = res
+                return res
+
+            sender_task = asyncio.create_task(sender_bidir())
+            receiver_task = asyncio.create_task(receiver_bidir())
+            rcv = await receiver_task
+            try:
+                await asyncio.wait_for(
+                    sender_task,
+                    timeout=max(1.0, min(15.0, timeout - (time.monotonic() - t0))),
+                )
+            except asyncio.TimeoutError:
+                sender_task.cancel()
+                try:
+                    await sender_task
+                except BaseException:
+                    pass
+                info["write_eof_ok"] = False
+                info["write_eof_err"] = "sender timeout"
+            eof, eerr = await read_eof_grace(r, 2.0, timing, "bidir")
+            print(f"BIDIR_WRITE_EOF ok={info.get('write_eof_ok')} "
+                  f"err={info.get('write_eof_err')} "
+                  f"elapsed={info.get('write_eof_elapsed',0):.2f}")
+            print(f"BIDIR_EOF received={eof} error={eerr} "
+                  f"elapsed={time.monotonic()-t0:.2f}")
+            print(f"BIDIR_SENT bytes={info.get('sent')} sha256={info.get('sent_sha')} "
+                  f"expected={sha_a}")
+            print(f"ASYNC_BIDIR size={size} ok={rcv['ok']} got={rcv['got']} "
+                  f"sha256={rcv['sha256']} expected_sha256={sha_b} "
+                  f"first_mismatch={rcv['first_mismatch']} last_good={rcv['last_good']} "
+                  f"eof={rcv['eof']} sent_a_bytes={info.get('sent')} "
+                  f"sent_a_sha256={info.get('sent_sha')} "
+                  f"elapsed={time.monotonic()-t0:.2f}s {rcv['read_error'] or 'ok'}")
+            return 0 if rcv["ok"] else 1
+
         # full / full-ab: sender A and receiver B concurrently.
         sender_task = asyncio.create_task(sender_a())
         receiver_task = asyncio.create_task(receiver())
@@ -453,7 +515,7 @@ def main():
     payload_dir = sys.argv[6]
     timing_path = sys.argv[7]
     direct = "--direct" in sys.argv[8:]
-    if mode not in ("upload", "download", "full", "full-ab"):
+    if mode not in ("upload", "download", "full", "full-ab", "bidir"):
         print(f"unknown mode {mode}")
         return 2
     sys.exit(asyncio.run(run_size(front, target, size, mode, timeout,

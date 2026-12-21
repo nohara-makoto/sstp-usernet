@@ -9,7 +9,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use wstp_experimental::adapter::PipeStream;
 use wstp_experimental::keys::generate_identity;
-use wstp_experimental::relay::{handle_stream, AllowList, EgressPolicy};
+use wstp_experimental::relay::{handle_stream, AllowList, EgressPolicy, RelayLimits};
 use wstp_experimental::rpk::{client_config, server_config, server_name};
 use wstp_experimental::socks5::run_socks5;
 
@@ -53,7 +53,7 @@ async fn setup(allow_loopback: bool) -> Harness {
             let policy = policy.clone();
             tokio::spawn(async move {
                 if let Ok(tls) = acceptor.accept(server_half).await {
-                    handle_stream(tls, policy, Duration::from_secs(5), Duration::from_secs(30))
+                    handle_stream(tls, policy, Duration::from_secs(5), RelayLimits::idle_after(Duration::from_secs(30)))
                         .await;
                 }
             });

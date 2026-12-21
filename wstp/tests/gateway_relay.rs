@@ -20,7 +20,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use wstp_experimental::adapter::PipeStream;
 use wstp_experimental::keys::generate_identity;
 use wstp_experimental::relay::{
-    handle_stream_with_gateway, AllowList, EgressPolicy, GatewayConfig,
+    handle_stream_with_gateway, AllowList, EgressPolicy, GatewayConfig, RelayLimits,
 };
 use wstp_experimental::rpk::{client_config, server_config, server_name};
 use wstp_experimental::socks5::run_socks5;
@@ -64,7 +64,7 @@ async fn spawn_server(policy: EgressPolicy, gateway: GatewayConfig) -> SocketAdd
                         policy,
                         gateway,
                         Duration::from_secs(5),
-                        Duration::from_secs(30),
+                        RelayLimits::idle_after(Duration::from_secs(30)),
                     )
                     .await;
                 }

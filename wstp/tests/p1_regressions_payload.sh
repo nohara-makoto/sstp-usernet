@@ -2,7 +2,13 @@
 # R39 payload-based (pre-generated payload-a/b + manifest) WSTP transfer test.
 #
 # Usage: p1_regressions_payload.sh <wstp-binary> <size> <mode> [--reps N] [--tmo S]
-#   mode: full | fullab | upload | download
+#   mode: full | full-ab | bidir | bidir-direct | bidir-keepopen |
+#         bidir-direct-keepopen | upload | download
+#
+# bidir/bidir-direct use the true concurrent target (no send-first/echo);
+# bidir-direct talks to the target without the WSTP+socks5 front.
+# bidir-keepopen/bidir-direct-keepopen do not half-close the upload after the
+# client sends it, so the result does not depend on WSTP half-close propagation.
 #
 # Uses PAYLOAD_DIR (default /home/makoto/wstp-work/payloads) with
 # payload-a.bin/payload-b.bin/payload-manifest.json.  The client is
@@ -35,11 +41,12 @@ while [ $# -gt 0 ]; do
        shift ;;
   esac
 done
-[ -n "$BIN" ] && [ -n "$SIZE" ] && [ -n "$MODE" ] || die "usage: $0 <bin> <size> <full|fullab|upload|download> [--reps N] [--tmo S]"
+[ -n "$BIN" ] && [ -n "$SIZE" ] && [ -n "$MODE" ] || die "usage: $0 <bin> <size> <full|full-ab|bidir|bidir-direct|upload|download> [--reps N] [--tmo S]"
 case "$MODE" in
   full|full-ab|fullab) MODE="$([[ "$MODE" = "fullab" ]] && echo full-ab || echo "$MODE")" ;;
+  bidir|bidir-direct|bidir-keepopen|bidir-direct-keepopen) ;;
   upload|download) ;;
-  *) die "mode must be full|full-ab|upload|download" ;;
+  *) die "mode must be full|full-ab|bidir|bidir-direct|upload|download" ;;
 esac
 case "$SIZE" in ''|*[!0-9]*) die "size must be bytes" ;; esac
 [ -x "$BIN" ] || die "binary not executable: $BIN"
@@ -70,7 +77,7 @@ cd "$RUN" || die "cd $RUN"
 "$BIN" genkey --out srv >/dev/null 2>&1 || die "genkey srv"
 "$BIN" genkey --out cli >/dev/null 2>&1 || die "genkey cli"
 openssl req -x509 -newkey rsa:2048 -keyout ca.key -out ca.crt -days 2 -nodes -subj "/CN=T" >/dev/null 2>&1
-openssl req -newkey rsa:2048 -out srv.key -out srv.csr -nodes -subj "/CN=srv" >/dev/null 2>&1
+openssl req -newkey rsa:2048 -keyout srv.key -out srv.csr -nodes -subj "/CN=srv" >/dev/null 2>&1
 openssl x509 -req -in srv.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out srv.crt -days 2 \
   -extfile <(printf "subjectAltName=DNS:srv\nextendedKeyUsage=serverAuth\n") >/dev/null 2>&1
 cat srv.crt srv.key > fullchain.pem; mv srv.key privkey.pem
@@ -83,6 +90,10 @@ case "$MODE" in
   full-ab|fullab) python3 "$FIXTURES/bidirectional_target.py" "$BIDI_PORT" \
              "$PAYLOAD_DIR/payload-b.bin" "$PAYLOAD_DIR/payload-a.bin" "$SIZE" \
              > bidi.log 2>&1 & TP=$! ;;
+  bidir|bidir-direct|bidir-keepopen|bidir-direct-keepopen)
+             python3 "$FIXTURES/bidirectional_target_true.py" "$BIDI_PORT" \
+               "$PAYLOAD_DIR/payload-b.bin" "$PAYLOAD_DIR/payload-a.bin" "$SIZE" \
+               "$RUN/target.jsonl" > bidi_true.log 2>&1 & TP=$! ;;
   upload)  python3 "$FIXTURES/sink_file.py" "$SINK_PORT" \
              "$PAYLOAD_DIR/payload-a.bin" "$SIZE" "$RUN/sink.count" \
              > sink.log 2>&1 & SK=$! ;;
@@ -91,38 +102,57 @@ case "$MODE" in
 esac
 sleep 0.3
 
-R38_METRICS_PATH="$RUN/srv.jsonl" "$BIN" serve --mode relay --listen "127.0.0.1:$SRV_PORT" \
-  --transport ws --key srv --peer-spki cli.spki.der --allow-cidr 127.0.0.1/32 \
-  --queue-capacity "$QCAP" > srv.log 2>&1 & SP=$!
-"$BIN" socks5 --listen "127.0.0.1:$FRONT_PORT" --url "ws://127.0.0.1:$SRV_PORT/" \
-  --transport ws --key cli --peer-spki srv.spki.der \
-  --queue-capacity "$QCAP" > front.log 2>&1 & FP=$!
+DIRECT=0
+if [ "$MODE" = "bidir-direct" ] || [ "$MODE" = "bidir-direct-keepopen" ]; then
+  DIRECT=1
+else
+  R38_METRICS_PATH="$RUN/srv.jsonl" "$BIN" serve --mode relay --listen "127.0.0.1:$SRV_PORT" \
+    --transport ws --key srv --peer-spki cli.spki.der --allow-cidr 127.0.0.1/32 \
+    --queue-capacity "$QCAP" > srv.log 2>&1 & SP=$!
+  "$BIN" socks5 --listen "127.0.0.1:$FRONT_PORT" --url "ws://127.0.0.1:$SRV_PORT/" \
+    --transport ws --key cli --peer-spki srv.spki.der \
+    --queue-capacity "$QCAP" > front.log 2>&1 & FP=$!
 
-# Wait for the front port.
-i=0
-while [ $i -lt 50 ]; do
-  if python3 -c "import socket,sys; s=socket.socket(); s.settimeout(0.2);
+  # Wait for the front port.
+  i=0
+  while [ $i -lt 50 ]; do
+    if python3 -c "import socket,sys; s=socket.socket(); s.settimeout(0.2);
 try:
     s.connect(('127.0.0.1', int(sys.argv[1]))); s.close()
 except Exception:
     sys.exit(1)" "$FRONT_PORT" 2>/dev/null; then break; fi
-  i=$((i+1)); sleep 0.1
-done
-sleep 0.2
+    i=$((i+1)); sleep 0.1
+  done
+  sleep 0.2
+fi
 
 TARGET_PORT="$ECHO_PORT"
 [ "$MODE" = "full-ab" ] && TARGET_PORT="$BIDI_PORT"
+{ [ "$MODE" = "bidir" ] || [ "$MODE" = "bidir-direct" ] || \
+    [ "$MODE" = "bidir-keepopen" ] || [ "$MODE" = "bidir-direct-keepopen" ]; } \
+  && TARGET_PORT="$BIDI_PORT"
 [ "$MODE" = "upload" ] && TARGET_PORT="$SINK_PORT"
 [ "$MODE" = "download" ] && TARGET_PORT="$SENDER_PORT"
 
 for rep in $(seq 1 "$REPS"); do
   TIMING="$RUN/timing-$rep.jsonl"
-  timeout "$TMO" python3 -u "$FIXTURES/fd_async3.py" "$FRONT_PORT" "$TARGET_PORT" \
-    "$SIZE" "$MODE" "$(( TMO > 5 ? TMO - 5 : 5 ))" "$PAYLOAD_DIR" "$TIMING" \
-    > "$RUN/client-$rep.out" 2>&1
+  CLIENT_MODE="$MODE"
+  DIRECT_ARG=""
+  FD_ENV=""
+  case "$MODE" in
+    bidir-direct|bidir-direct-keepopen) CLIENT_MODE="bidir"; DIRECT_ARG="--direct" ;;
+    bidir-keepopen) CLIENT_MODE="bidir" ;;
+  esac
+  case "$MODE" in
+    bidir-keepopen|bidir-direct-keepopen) FD_ENV="FD_NO_HALFCLOSE=1" ;;
+  esac
+  timeout "$TMO" env $FD_ENV python3 -u "$FIXTURES/fd_async3.py" "$FRONT_PORT" "$TARGET_PORT" \
+    "$SIZE" "$CLIENT_MODE" "$(( TMO > 5 ? TMO - 5 : 5 ))" "$PAYLOAD_DIR" "$TIMING" \
+    $DIRECT_ARG > "$RUN/client-$rep.out" 2>&1
   rc=$?
   case "$MODE" in
     upload) SINK_LOG="$RUN/sink.log" ;;
+    bidir|bidir-direct|bidir-keepopen|bidir-direct-keepopen) SINK_LOG="$RUN/target.jsonl" ;;
     *)      SINK_LOG=/dev/null ;;
   esac
   python3 "$HERE/classify_transfer.py" "$MODE" "$RUN/client-$rep.out" "$SINK_LOG" \
@@ -130,7 +160,7 @@ for rep in $(seq 1 "$REPS"); do
     > "$RUN/classify-$rep.txt" 2>/dev/null
   echo "=== $MODE size=$SIZE rep=$rep rc=$rc run=$RUN ==="
   cat "$RUN/classify-$rep.txt"
-  grep -E '^(ASYNC_|FULL_|_EOF|_SENT|UPLOAD_)' "$RUN/client-$rep.out" 2>/dev/null | head -20
+  grep -E '^(ASYNC_|FULL_|_EOF|_SENT|UPLOAD_|BIDIR_)' "$RUN/client-$rep.out" 2>/dev/null | head -20
   if [ "$MODE" = "fullab" ] || [ "$MODE" = "full" ] || [ "$MODE" = "download" ]; then
     echo "--- timing summary ---"
     python3 - "$TIMING" <<'PY' 2>/dev/null

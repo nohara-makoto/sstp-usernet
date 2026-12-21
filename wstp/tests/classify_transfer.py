@@ -142,7 +142,54 @@ def main():
             data_complete = "PASS" if data_ok and got == size else "FAIL"
             eof_received = "PASS" if "DOWNLOAD_EOF received=True" in client else "FAIL"
             write_eof_ok = True
-        if mode == "full-ab":
+        if mode in ("bidir", "bidir-direct", "bidir-keepopen", "bidir-direct-keepopen"):
+            # Independent bidirectional: client sends A / receives B; the true
+            # target sends B / validates A.  The target JSONL (sink_log arg)
+            # contains manifest_expected, per-connection send/recv/end/fatal.
+            trows = read_jsonl(sink_log)
+            expected = {}
+            for r in trows:
+                if r.get("ev") == "manifest_expected":
+                    expected = {"a": r.get("file_a_sha"), "b": r.get("file_b_sha")}
+                    break
+            # Pick the data connection: one with conn_end and both directions
+            # at the expected size (ignore probe/zero-byte connections).
+            data_conn = None
+            for r in trows:
+                if r.get("ev") == "conn_end" and r.get("recv_bytes") == size \
+                        and r.get("sent_bytes") == size:
+                    data_conn = r.get("conn")
+                    break
+            data_rows = [r for r in trows if r.get("conn") == data_conn] if data_conn is not None else []
+            fatal = [r for r in data_rows if r.get("ev") == "conn_fatal"]
+            recv_end = [r for r in data_rows if r.get("ev") == "recv_end"]
+            send_end = [r for r in data_rows if r.get("ev") == "send_end"]
+            a_ok = bool(recv_end and recv_end[-1].get("bytes") == size
+                        and recv_end[-1].get("sha256") == expected.get("a")
+                        and recv_end[-1].get("first_mismatch") is None
+                        and not fatal)
+            b_sent = bool(send_end and send_end[-1].get("bytes") == size
+                          and send_end[-1].get("sha256") == expected.get("b")
+                          and send_end[-1].get("match"))
+            line = [l for l in client.splitlines() if l.startswith("ASYNC_BIDIR ")]
+            data_ok = bool(line and "ok=True" in line[-1])
+            got = got_a = None
+            if line:
+                for part in line[-1].split():
+                    if part.startswith("got="):
+                        try: got = int(part.split("=", 1)[1])
+                        except ValueError: pass
+                    if part.startswith("sent_a_bytes="):
+                        try: got_a = int(part.split("=", 1)[1])
+                        except ValueError: pass
+            data_integrity = "PASS" if (data_ok and a_ok and b_sent and not fatal) else "FAIL"
+            data_complete = "PASS" if (data_ok and got == size and got_a == size
+                                       and a_ok and b_sent) else "FAIL"
+            eof_received = "PASS" if "BIDIR_EOF received=True" in client else "FAIL"
+            write_eof_ok = ("BIDIR_WRITE_EOF ok=True" in client
+                          or ("BIDIR_WRITE_EOF ok=None" in client
+                              and mode in ("bidir-keepopen", "bidir-direct-keepopen")))
+        elif mode == "full-ab":
             line = [l for l in client.splitlines() if l.startswith("ASYNC_FULL_AB ")]
             data_ok = bool(line and "ok=True" in line[-1])
             got = None
