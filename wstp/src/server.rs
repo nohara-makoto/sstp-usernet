@@ -227,7 +227,7 @@ pub async fn handle_users_stream(
         let relay_fut = crate::relay::relay_bidirectional(
             tls,
             upstream,
-            std::time::Duration::from_secs(300),
+            crate::relay::RelayLimits::disabled(),
         );
         tokio::pin!(relay_fut);
         tokio::select! {

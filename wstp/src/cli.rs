@@ -3,13 +3,18 @@
 //! Entry point: `run(args)` where args[0] is the program name and
 //! args[1] the subcommand (same convention as the standalone bin).
 
+#[cfg(feature = "engineio-client")]
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::keys::{generate_identity, identity_from_der, IdentityKey};
-use crate::rpk::{client_config, server_config, server_name};
+use crate::rpk::server_config;
+#[cfg(feature = "engineio-client")]
+use crate::rpk::{client_config, server_name};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_rustls::TlsAcceptor;
+#[cfg(feature = "engineio-client")]
+use tokio_rustls::TlsConnector;
 
 #[cfg(feature = "engineio-client")]
 async fn engine_connect(
@@ -48,6 +53,7 @@ fn queue_capacity_arg(args: &[String]) -> usize {
     }
 }
 
+#[cfg(feature = "engineio-client")]
 fn apply_cli_path(url: String, args: &[String]) -> String {
     match arg(args, "--path") {
         Some(p) => match crate::engine_client::apply_path(&url, &p) {
@@ -61,6 +67,7 @@ fn apply_cli_path(url: String, args: &[String]) -> String {
     }
 }
 
+#[cfg(feature = "engineio-client")]
 fn outer_ca_arg(args: &[String]) -> Option<Vec<u8>> {
     arg(args, "--outer-ca").map(|p| std::fs::read(&p).expect("--outer-ca file readable"))
 }
@@ -179,12 +186,37 @@ fn cli_relay_credit(args: &[String]) -> Option<crate::relay_credit::Config> {
 }
 
 #[cfg(not(feature = "relay-credits"))]
+#[allow(dead_code)] // stub for builds without the credit client paths
 fn cli_relay_credit(args: &[String]) -> Option<()> {
     if args.iter().any(|a| a == "--credits") {
         eprintln!("--credits requires --features relay-credits");
         std::process::exit(2);
     }
     None
+}
+
+fn relay_limits_from_args(args: &[String]) -> crate::relay::RelayLimits {
+    let parse = |flag: &str, name: &str| -> Option<std::time::Duration> {
+        match arg(args, flag) {
+            Some(s) => match s.parse::<u64>() {
+                Ok(v) if (1..=3600).contains(&v) => Some(std::time::Duration::from_secs(v)),
+                Ok(_) => {
+                    eprintln!("{name} must be 1..=3600");
+                    std::process::exit(2);
+                }
+                Err(_) => {
+                    eprintln!("{name} must be an integer");
+                    std::process::exit(2);
+                }
+            },
+            None => None,
+        }
+    };
+    crate::relay::RelayLimits::with_limits(
+        parse("--relay-idle-sec", "--relay-idle-sec"),
+        parse("--relay-write-stall-sec", "--relay-write-stall-sec"),
+        parse("--relay-flush-stall-sec", "--relay-flush-stall-sec"),
+    )
 }
 
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -463,6 +495,7 @@ async fn serve(args: &[String]) {
     // Hoisted to an owned value so the spawned task below captures a 'static
     // value instead of the `args` borrow (which would not outlive 'static).
     let credit_max_total_owned = credit_max_total(args, "--credit-max-total");
+    let relay_limits = relay_limits_from_args(args);
     let on_stream = Arc::new(move |stream: crate::adapter::PipeStream| {
         let acceptor = acceptor.clone();
         let policy = policy.clone();
@@ -556,7 +589,7 @@ async fn serve(args: &[String]) {
                             tls,
                             policy,
                             std::time::Duration::from_secs(10),
-                            std::time::Duration::from_secs(300),
+                            relay_limits,
                         )
                         .await;
                         return;
@@ -566,7 +599,7 @@ async fn serve(args: &[String]) {
                             tls,
                             policy,
                             std::time::Duration::from_secs(10),
-                            std::time::Duration::from_secs(300),
+                            relay_limits,
                         )
                         .await;
                         return;

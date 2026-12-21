@@ -15,11 +15,13 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
+use tokio::time::timeout;
 
 pub const CONTROL_CONNECT: u8 = 0x01;
 pub const CONTROL_UDP: u8 = 0x02;
@@ -665,37 +667,232 @@ pub async fn connect_egress_with_internal(
     Ok(Box::pin(upstream))
 }
 
-async fn shutdown_after_eof<W>(w: &mut W, idle: Duration) -> io::Result<()>
-where
-    W: AsyncWrite + Unpin,
-{
-    // EOF must still flush buffered data and propagate a failed/hung
-    // flush/shutdown; silently returning Ok here would lose the half-close.
-    match tokio::time::timeout(idle, w.flush()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return Err(e),
-        Err(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "relay flush timeout on EOF (stalled peer)",
-            ))
+// ---------------------------------------------------------------------------
+// Relay backpressure / idle design (R39 timeout correction).
+//
+// WSTP is a generic TCP relay.  A direction that has no application data for
+// a long time is not an error: SSH idle, long result waits, slow downloads and
+// one-way streams all look like this.  The old per-direction read idle timer
+// aborted the whole session (and could abort the healthy reverse direction)
+// in that case.  The product default is therefore no application-idle timer
+// at all (None); optional timers are both-directions progress based.
+// ---------------------------------------------------------------------------
+
+const EOF_FLUSH_SHUTDOWN: Duration = Duration::from_secs(30);
+
+/// Per-direction application progress for the optional both-directions idle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayDir {
+    Fwd,
+    Bwd,
+}
+
+/// Shared monotonic progress tracker.  `tick` is called only after a positive
+/// application read or a successful forwarded write/flush.  Engine.IO
+/// Ping/Pong, TCP ACKs, Yamux control frames and timer wakeups never tick.
+pub struct IdleTracker {
+    fwd: Mutex<Instant>,
+    bwd: Mutex<Instant>,
+    notify: Notify,
+}
+
+impl IdleTracker {
+    pub fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            fwd: Mutex::new(now),
+            bwd: Mutex::new(now),
+            notify: Notify::new(),
         }
     }
-    match tokio::time::timeout(idle, w.shutdown()).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(e),
-        Err(_) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "relay shutdown timeout on EOF (stalled peer)",
-        )),
+
+    pub fn tick(&self, dir: RelayDir) {
+        let slot = match dir {
+            RelayDir::Fwd => &self.fwd,
+            RelayDir::Bwd => &self.bwd,
+        };
+        if let Ok(mut g) = slot.lock() {
+            *g = Instant::now();
+        }
+        self.notify.notify_one();
+    }
+
+    pub fn snapshot(&self) -> (Instant, Instant) {
+        let lock = |m: &Mutex<Instant>| {
+            m.lock()
+                .map(|g| *g)
+                .unwrap_or_else(|e| *e.into_inner())
+        };
+        (lock(&self.fwd), lock(&self.bwd))
     }
 }
 
-async fn copy_idle_mode<R, W>(
+/// Relay limits.  Both are disabled by default: a connection must not be
+/// cut merely because application data is not flowing.  Explicit limits are
+/// progress-based (see IdleTracker), not per-direction absolute timers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RelayLimits {
+    /// Abort only when BOTH directions have no application progress for this
+    /// duration.  `None` = disabled (true infinite, not a large duration).
+    pub idle: Option<Duration>,
+    /// Abort one direction when writes make no positive progress for this
+    /// duration.  `None` = disabled.  Normal TCP backpressure / Yamux window
+    /// wait is not an error by default.
+    pub write_stall: Option<Duration>,
+    /// Bounded flush during data transfer.  `None` (default) = disabled:
+    /// normal backpressure must not be cut by a flush deadline.  Shutdown
+    /// after EOF remains separately bounded (`EOF_FLUSH_SHUTDOWN`).
+    pub flush_stall: Option<Duration>,
+}
+
+impl RelayLimits {
+    pub fn disabled() -> Self {
+        Self::default()
+    }
+
+    pub fn with_limits(
+        idle: Option<Duration>,
+        write_stall: Option<Duration>,
+        flush_stall: Option<Duration>,
+    ) -> Self {
+        Self {
+            idle,
+            write_stall,
+            flush_stall,
+        }
+    }
+
+    pub fn idle_after(idle: Duration) -> Self {
+        Self {
+            idle: Some(idle),
+            write_stall: None,
+            flush_stall: None,
+        }
+    }
+}
+
+/// Wait until both directions have been silent for `idle`, or until a
+/// progress notification arrives.  Returns an error when the both-idle
+/// deadline passes.  Monotonic clock only.
+async fn idle_wait(tracker: &IdleTracker, idle: Duration) -> io::Result<()> {
+    loop {
+        let (f, b) = tracker.snapshot();
+        let both_idle_until = match f.min(b).checked_add(idle) {
+            Some(t) => t,
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "relay both-directions idle timeout",
+                ))
+            }
+        };
+        let now = Instant::now();
+        if now >= both_idle_until {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "relay both-directions idle timeout",
+            ));
+        }
+        let wait = both_idle_until - now;
+        match tokio::time::timeout(wait, tracker.notify.notified()).await {
+            Ok(_) => continue,
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "relay both-directions idle timeout",
+                ))
+            }
+        }
+    }
+}
+
+/// Write the whole buffer, resetting the stall deadline on every positive
+/// write.  A zero-progress write after `stall` (when enabled) is an error;
+/// normal partial writes/backpressure are not.
+async fn write_all_progress<W>(
+    w: &mut W,
+    buf: &[u8],
+    stall: Option<Duration>,
+    progress: Option<&IdleTracker>,
+    dir: RelayDir,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut off = 0;
+    let mut last = Instant::now();
+    while off < buf.len() {
+        let n = match stall {
+            Some(d) => {
+                let wait = d.saturating_sub(last.elapsed());
+                match tokio::time::timeout(wait, w.write(&buf[off..])).await {
+                    Ok(r) => r?,
+                    Err(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "relay write stall (no positive progress)",
+                        ))
+                    }
+                }
+            }
+            None => w.write(&buf[off..]).await?,
+        };
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "relay write zero progress",
+            ));
+        }
+        off += n;
+        last = Instant::now();
+        if let Some(t) = progress {
+            t.tick(dir);
+        }
+    }
+    Ok(())
+}
+
+impl Default for IdleTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Per-direction copy configuration.  Bundled so the copy loop stays within
+/// clippy's argument limit and the EOF/half-close policy stays visible at the
+/// call site.  `progress` is shared with the opposite direction through the
+/// `IdleTracker` when a both-directions idle limit is configured.
+struct DirectionCfg<'a> {
+    write_stall: Option<Duration>,
+    flush_stall: Option<Duration>,
+    progress: Option<&'a IdleTracker>,
+    dir: RelayDir,
+    shutdown_on_eof: bool,
+    eof_bound: Duration,
+}
+
+impl<'a> DirectionCfg<'a> {
+    fn new(
+        limits: RelayLimits,
+        progress: Option<&'a IdleTracker>,
+        dir: RelayDir,
+        shutdown_on_eof: bool,
+    ) -> Self {
+        Self {
+            write_stall: limits.write_stall,
+            flush_stall: limits.flush_stall,
+            progress,
+            dir,
+            shutdown_on_eof,
+            eof_bound: EOF_FLUSH_SHUTDOWN,
+        }
+    }
+}
+
+async fn copy_direction_impl<R, W>(
     r: &mut R,
     w: &mut W,
-    idle: Duration,
-    shutdown_on_eof: bool,
+    cfg: &DirectionCfg<'_>,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -703,76 +900,43 @@ where
 {
     let mut buf = [0u8; 8192];
     loop {
-        let n = match tokio::time::timeout(idle, r.read(&mut buf)).await {
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "relay read idle timeout",
-                ));
-            }
-        };
+        // No per-direction read idle timer: a silent peer is not an error.
+        let n = r.read(&mut buf).await?;
         if n == 0 {
-            if shutdown_on_eof {
-                // EOF: propagate half-close to the peer writer, including flush/
-                // shutdown errors and timeouts (fail closed, do not report Ok).
-                return shutdown_after_eof(w, idle).await;
+            if cfg.shutdown_on_eof {
+                // EOF cleanup keeps a bounded flush/shutdown timeout, but it
+                // is an EOF/half-close bound, not an application-idle timer.
+                timeout(cfg.eof_bound, w.flush())
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "relay flush timeout on EOF (stalled peer)"))??;
+                timeout(cfg.eof_bound, w.shutdown())
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "relay shutdown timeout on EOF (stalled peer)"))??;
             }
-            // App half-close without terminating the transport: the message
-            // transport cannot represent a TCP FIN without ending the session
-            // (closing it truncated large uploads). Stop this direction and
-            // keep the reverse direction open so a response can still be
-            // delivered. The upstream FIN is not propagated in this mode; a
-            // faithful FIN needs the separate protocol-FIN design.
             return Ok(());
         }
-        match tokio::time::timeout(idle, w.write_all(&buf[..n])).await {
-            Ok(r) => r?,
-            Err(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "relay write timeout (stalled peer)",
-                ));
-            }
+        if let Some(t) = cfg.progress {
+            t.tick(cfg.dir);
         }
-        match tokio::time::timeout(idle, w.flush()).await {
-            Ok(r) => r?,
-            Err(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "relay flush timeout (stalled peer)",
-                ));
-            }
+        write_all_progress(w, &buf[..n], cfg.write_stall, cfg.progress, cfg.dir).await?;
+        match cfg.flush_stall {
+            Some(d) => timeout(d, w.flush())
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "relay flush timeout (stalled peer)"))??,
+            None => w.flush().await?,
+        }
+        if let Some(t) = cfg.progress {
+            t.tick(cfg.dir);
         }
     }
 }
 
-async fn copy_idle<R, W>(r: &mut R, w: &mut W, idle: Duration) -> io::Result<()>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    copy_idle_mode(r, w, idle, true).await
-}
-
-/// Bidirectional relay with per-direction idle/write timeouts and
-/// half-close propagation (EOF in one direction shuts down the
-/// opposite writer while the reverse direction continues).
-/// Owned-halves wrapper so each direction can run in its own task (W10).
-async fn copy_idle_owned<R, W>(r: R, w: W, idle: Duration) -> io::Result<()>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut r, mut w) = (r, w);
-    copy_idle(&mut r, &mut w, idle).await
-}
-
-async fn copy_idle_mode_owned<R, W>(
+async fn copy_direction_task<R, W>(
     r: R,
     w: W,
-    idle: Duration,
+    limits: RelayLimits,
+    progress: Arc<IdleTracker>,
+    dir: RelayDir,
     shutdown_on_eof: bool,
 ) -> io::Result<()>
 where
@@ -780,128 +944,182 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let (mut r, mut w) = (r, w);
-    copy_idle_mode(&mut r, &mut w, idle, shutdown_on_eof).await
+    let cfg = DirectionCfg::new(limits, Some(&progress), dir, shutdown_on_eof);
+    copy_direction_impl(&mut r, &mut w, &cfg).await
 }
 
-pub async fn relay_bidirectional<A, B>(a: A, b: B, idle: Duration) -> io::Result<()>
+/// Compatibility wrapper for low-level unit tests: reads/writes are
+/// unbounded; only the EOF flush/shutdown is bounded.  Product paths take
+/// `RelayLimits` instead, so this is test-only and allowed to be unused.
+#[allow(dead_code)]
+async fn copy_idle<R, W>(r: &mut R, w: &mut W, idle: Duration) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut cfg = DirectionCfg::new(RelayLimits::disabled(), None, RelayDir::Fwd, true);
+    // Low-level compatibility path: only the EOF flush/shutdown is bounded.
+    cfg.eof_bound = idle;
+    copy_direction_impl(r, w, &cfg).await
+}
+
+/// Abort and reap a direction that is still running.  A handle that already
+/// completed must not be polled again (`JoinHandle` panics on a second poll),
+/// so completed directions are skipped via their `done` flag.
+async fn reap(
+    h: tokio::task::JoinHandle<io::Result<()>>,
+    done: &mut bool,
+) {
+    if *done {
+        return;
+    }
+    if h.is_finished() {
+        // Completed but not yet observed: this is its first poll.
+        let _ = h.await;
+    } else {
+        h.abort();
+        let _ = h.await;
+    }
+    *done = true;
+}
+
+async fn wait_both(
+    mut fwd: tokio::task::JoinHandle<io::Result<()>>,
+    mut bwd: tokio::task::JoinHandle<io::Result<()>>,
+    tracker: &IdleTracker,
+    idle: Option<Duration>,
+) -> io::Result<()> {
+    let mut fwd_done = false;
+    let mut bwd_done = false;
+    loop {
+        if fwd_done && bwd_done {
+            break;
+        }
+        tokio::select! {
+            res = &mut fwd, if !fwd_done => {
+                match res {
+                    Ok(Ok(())) => {
+                        fwd_done = true;
+                    }
+                    Ok(Err(e)) => {
+                        // Only the opposite direction is reaped here; `fwd`
+                        // has already completed and must not be polled again.
+                        reap(bwd, &mut bwd_done).await;
+                        return Err(e);
+                    }
+                    Err(j) => {
+                        reap(bwd, &mut bwd_done).await;
+                        return Err(io::Error::other(j));
+                    }
+                }
+            }
+            res = &mut bwd, if !bwd_done => {
+                match res {
+                    Ok(Ok(())) => {
+                        bwd_done = true;
+                    }
+                    Ok(Err(e)) => {
+                        reap(fwd, &mut fwd_done).await;
+                        return Err(e);
+                    }
+                    Err(j) => {
+                        reap(fwd, &mut fwd_done).await;
+                        return Err(io::Error::other(j));
+                    }
+                }
+            }
+            res = async {
+                match idle {
+                    Some(id) => idle_wait(tracker, id).await,
+                    None => std::future::pending::<io::Result<()>>().await,
+                }
+            } => {
+                reap(fwd, &mut fwd_done).await;
+                reap(bwd, &mut bwd_done).await;
+                return res;
+            }
+        }
+    }
+    // Any error or task panic above returns immediately after reaping the
+    // opposite task, so reaching here means both directions completed Ok.
+    Ok(())
+}
+
+/// Bidirectional relay.  With default `RelayLimits::disabled()` there is no
+/// application-idle timer; each direction runs independently and clean EOF
+/// half-closes keep the reverse direction open.  An explicit `idle` is a
+/// both-directions, progress-based supervisor (never a per-direction read
+/// timeout); `write_stall` is an optional positive-write-progress guard.
+pub async fn relay_bidirectional<A, B>(a: A, b: B, limits: RelayLimits) -> io::Result<()>
 where
     A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (ar, aw) = tokio::io::split(a);
     let (br, bw) = tokio::io::split(b);
-    // Run each direction in its own task so an abnormal error in one can
-    // cancel the other promptly (W10: `join` previously waited for the
-    // reverse direction to its idle timeout, holding resources/delaying).
-    // Clean EOF/half-close keeps the reverse direction running and waits
-    // for both to settle (existing half-close semantics).
-    let mut fwd = tokio::spawn(copy_idle_owned(ar, bw, idle));
-    let mut bwd = tokio::spawn(copy_idle_owned(br, aw, idle));
-    // Exactly one direction completes; every arm returns (no loop needed).
-    // On Err the survivor is aborted and awaited (W10: no idle-timeout hold);
-    // on clean EOF the reverse is awaited to settle (half-close semantics).
-    tokio::select! {
-        res = &mut fwd => match res {
-            Ok(Ok(())) => match bwd.await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => Err(e),
-                Err(j) => Err(io::Error::other(j)),
-            },
-            Ok(Err(e)) => {
-                bwd.abort();
-                let _ = bwd.await;
-                Err(e)
-            }
-            Err(j) => {
-                bwd.abort();
-                let _ = bwd.await;
-                Err(io::Error::other(j))
-            }
-        },
-        res = &mut bwd => match res {
-            Ok(Ok(())) => match fwd.await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => Err(e),
-                Err(j) => Err(io::Error::other(j)),
-            },
-            Ok(Err(e)) => {
-                fwd.abort();
-                let _ = fwd.await;
-                Err(e)
-            }
-            Err(j) => {
-                fwd.abort();
-                let _ = fwd.await;
-                Err(io::Error::other(j))
-            }
-        },
-    }
+    let tracker = Arc::new(IdleTracker::new());
+    let fwd = tokio::spawn(copy_direction_task(
+        ar,
+        bw,
+        limits,
+        Arc::clone(&tracker),
+        RelayDir::Fwd,
+        true,
+    ));
+    let bwd = tokio::spawn(copy_direction_task(
+        br,
+        aw,
+        limits,
+        Arc::clone(&tracker),
+        RelayDir::Bwd,
+        true,
+    ));
+    wait_both(fwd, bwd, &tracker, limits.idle).await
 }
 
-/// Bidirectional relay that treats the first stream's read EOF as a
-/// half-close that does NOT terminate the second (transport/TLS) stream.
-/// The message transport cannot represent a TCP FIN without ending the
-/// session, and terminating on app EOF truncated large uploads (the peer
-/// never received the response). The reverse direction stays open so a
-/// response can be delivered; the inner/upstream FIN is not propagated in
-/// this mode (faithful FIN needs the separate protocol-FIN design, no wire
-/// change here). Used by the client fronts for HTTP/HTTP-CONNECT uploads.
-pub async fn relay_bidirectional_half_close<A, B>(a: A, b: B, idle: Duration) -> io::Result<()>
+/// Half-close variant: the first stream's read EOF does not terminate the
+/// transport stream; the reverse direction stays open.  Same idle/write-stall
+/// semantics and defaults as `relay_bidirectional`.
+pub async fn relay_bidirectional_half_close<A, B>(
+    a: A,
+    b: B,
+    limits: RelayLimits,
+) -> io::Result<()>
 where
     A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (ar, aw) = tokio::io::split(a);
     let (br, bw) = tokio::io::split(b);
-    let mut fwd = tokio::spawn(copy_idle_mode_owned(ar, bw, idle, false)); // app EOF: keep session
-    let mut bwd = tokio::spawn(copy_idle_owned(br, aw, idle)); // transport EOF: half-close app write
-    tokio::select! {
-        res = &mut fwd => match res {
-            Ok(Ok(())) => match bwd.await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => Err(e),
-                Err(j) => Err(io::Error::other(j)),
-            },
-            Ok(Err(e)) => {
-                bwd.abort();
-                let _ = bwd.await;
-                Err(e)
-            }
-            Err(j) => {
-                bwd.abort();
-                let _ = bwd.await;
-                Err(io::Error::other(j))
-            }
-        },
-        res = &mut bwd => match res {
-            Ok(Ok(())) => match fwd.await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => Err(e),
-                Err(j) => Err(io::Error::other(j)),
-            },
-            Ok(Err(e)) => {
-                fwd.abort();
-                let _ = fwd.await;
-                Err(e)
-            }
-            Err(j) => {
-                fwd.abort();
-                let _ = fwd.await;
-                Err(io::Error::other(j))
-            }
-        },
-    }
+    let tracker = Arc::new(IdleTracker::new());
+    let fwd = tokio::spawn(copy_direction_task(
+        ar,
+        bw,
+        limits,
+        Arc::clone(&tracker),
+        RelayDir::Fwd,
+        false, // app EOF: keep the transport/session open
+    ));
+    let bwd = tokio::spawn(copy_direction_task(
+        br,
+        aw,
+        limits,
+        Arc::clone(&tracker),
+        RelayDir::Bwd,
+        true, // transport EOF: half-close the app writer
+    ));
+    wait_both(fwd, bwd, &tracker, limits.idle).await
 }
-
 /// Handle one inner-TLS stream with a disabled gateway (backward-compatible
 /// entry point for tests/tools that do not configure the virtual gateway).
-pub async fn handle_stream<S>(tls: S, policy: EgressPolicy, timeout: Duration, idle: Duration)
+pub async fn handle_stream<S>(tls: S, policy: EgressPolicy, timeout: Duration, limits: RelayLimits)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    handle_stream_with_gateway(tls, policy, GatewayConfig::default(), timeout, idle).await
+    handle_stream_with_gateway(tls, policy, GatewayConfig::default(), timeout, limits).await
 }
 
+#[allow(dead_code)] // `Yamux` is constructed only under the `yamux-poc` feature
 enum RelayKind {
     Raw,
     Yamux,
@@ -914,7 +1132,7 @@ async fn handle_stream_with_gateway_kind<S>(
     policy: EgressPolicy,
     gateway: GatewayConfig,
     timeout: Duration,
-    idle: Duration,
+    limits: RelayLimits,
     kind: RelayKind,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -944,7 +1162,7 @@ async fn handle_stream_with_gateway_kind<S>(
             let _ = tls.flush().await;
             match kind {
                 RelayKind::Raw => {
-                    if let Err(e) = relay_bidirectional(tls, upstream, idle).await {
+                    if let Err(e) = relay_bidirectional(tls, upstream, limits).await {
                         eprintln!("wstp-relay: relay ended: {e}");
                     }
                 }
@@ -975,16 +1193,16 @@ pub async fn handle_stream_with_gateway<S>(
     policy: EgressPolicy,
     gateway: GatewayConfig,
     timeout: Duration,
-    idle: Duration,
+    limits: RelayLimits,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    handle_stream_with_gateway_kind(tls, policy, gateway, timeout, idle, RelayKind::Raw).await
+    handle_stream_with_gateway_kind(tls, policy, gateway, timeout, limits, RelayKind::Raw).await
 }
 
 /// R35 PoC: same CONNECT/dial/policy, but bridge one Yamux stream to upstream.
 #[cfg(feature = "yamux-poc")]
-pub async fn handle_stream_yamux<S>(tls: S, policy: EgressPolicy, timeout: Duration, idle: Duration)
+pub async fn handle_stream_yamux<S>(tls: S, policy: EgressPolicy, timeout: Duration, limits: RelayLimits)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -993,7 +1211,7 @@ where
         policy,
         GatewayConfig::default(),
         timeout,
-        idle,
+        limits,
         RelayKind::Yamux,
     )
     .await
@@ -1761,7 +1979,7 @@ mod tests {
         let (mut dc_read, mut dc_write) = tokio::io::split(dc);
 
         let relay =
-            tokio::spawn(async move { relay_bidirectional(ab, cd, Duration::from_secs(5)).await });
+            tokio::spawn(async move { relay_bidirectional(ab, cd, RelayLimits::idle_after(Duration::from_secs(5))).await });
 
         // a -> b: write on the peer, read on the other side of the pair.
         ba_write.write_all(b"ping").await.unwrap();
@@ -1882,7 +2100,7 @@ mod tests {
         let start = std::time::Instant::now();
         let res = tokio::time::timeout(
             Duration::from_secs(2),
-            relay_bidirectional(a, b, Duration::from_secs(30)),
+            relay_bidirectional(a, b, RelayLimits::idle_after(Duration::from_secs(30))),
         )
         .await;
         let elapsed = start.elapsed();

@@ -91,9 +91,19 @@ where
     };
     let yamux_io = <yamux::Stream as FuturesAsyncReadCompatExt>::compat(stream);
     let res = if server {
-        relay_bidirectional(yamux_io, peer, IDLE).await
+        relay_bidirectional(
+            yamux_io,
+            peer,
+            crate::relay::RelayLimits::idle_after(IDLE),
+        )
+        .await
     } else {
-        relay_bidirectional_half_close(yamux_io, peer, IDLE).await
+        relay_bidirectional_half_close(
+            yamux_io,
+            peer,
+            crate::relay::RelayLimits::idle_after(IDLE),
+        )
+        .await
     };
     let _ = stop_tx.send(());
     let _ = driver.await;

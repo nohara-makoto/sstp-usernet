@@ -13,6 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::net::TcpStream as TokioTcpStream;
 
+use wstp_experimental::relay::RelayLimits;
 use wstp_experimental::yamux_poc;
 
 async fn spawn_echo() -> std::net::SocketAddr {
@@ -70,7 +71,7 @@ fn spawn_front_plain(transport_addr: std::net::SocketAddr, app_listener: TcpList
         let _ = wstp_experimental::relay::relay_bidirectional_half_close(
             app_conn,
             cli_io,
-            Duration::from_secs(300),
+            RelayLimits::idle_after(Duration::from_secs(300)),
         )
         .await;
     });
@@ -82,7 +83,11 @@ async fn spawn_backend_plain(echo: std::net::SocketAddr) -> std::net::SocketAddr
     tokio::spawn(async move {
         let (srv_io, _) = listener.accept().await.unwrap();
         let upstream = TokioTcpStream::connect(echo).await.unwrap();
-        let _ = wstp_experimental::relay::relay_bidirectional(srv_io, upstream, Duration::from_secs(300))
+        let _ = wstp_experimental::relay::relay_bidirectional(
+                srv_io,
+                upstream,
+                RelayLimits::idle_after(Duration::from_secs(300)),
+            )
             .await;
     });
     addr
