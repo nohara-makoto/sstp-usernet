@@ -24,7 +24,7 @@ longer used by the Yamux PoC.
 | Path | Relay option support | Actual value / behavior |
 | --- | --- | --- |
 | `cli.rs` server `--mode relay` | parses the three options | Passes `relay_limits` to `relay::handle_stream`; default unlimited, explicit values applied. |
-| `cli.rs` server `--mode relay-yamux` | parses the three options | Passes `relay_limits` to `relay::handle_stream_yamux` → `yamux_poc::run_session`; default unlimited, explicit values applied. The fixed 300s is gone. |
+| `cli.rs` server `--mode relay-yamux` | parses the three options | Passes `relay_limits` to `relay::handle_stream_yamux` → `yamux_poc::run_session`; the fixed 300s is gone. **Known gap:** the Yamux data bridge has no polled idle timer, so a fully idle Yamux session does not close at an explicit idle (the plain relay does). Short test `yamux_idle3_close` = FAIL/CONDITIONAL; default unlimited survives. Fix follow-up: add a periodic idle tick/task to the Yamux bridge. |
 | `relay.rs` raw/yamux session | uses the passed `limits` | `handle_stream_with_gateway_kind` passes `limits` to `relay_bidirectional` / `yamux_poc::run_session`. |
 | `socks5` front plain | parses the three options | `run_socks5_limited` receives `relay_limits`; the plain half-close relay uses it. Default unlimited. |
 | `socks5` front `--yamux` | parses the three options | `run_socks5_limited` passes `limits` to `yamux_poc::run_session`; default unlimited. |
@@ -46,8 +46,25 @@ relay options.
 - `cargo fmt` on the changed Rust files; `cargo fmt --all -- --check` still
   reports a pre-existing formatting diff in `engine_server.rs` (not changed
   here).  The changed files are formatted.
+- P2 short idle results with `wstp-e0-p2` (sink target, no echo, idle_diag):
+  plain idle3 close PASS (final EOF), plain default10 open PASS (TIMEOUT,
+  no post-idle send so resume is not proven), yamux idle3 close FAIL/CONDITIONAL
+  (TIMEOUT both; the Yamux bridge has no polled idle timer, the limits are
+  passed but not enforced on a quiet connection), yamux default10 open PASS
+  (no resume send).  The relay lib tests (21) cover the idle/write-stall logic;
+  the Yamux quiet-idle enforcement is a remaining defect/fix follow-up.
 - The P2 short/long idle and write-stall runs are recorded in
   `docs/R39_LONG_DURATION_RESULTS.md` and the R39 status doc when complete.
+
+## Known gap (R40)
+
+The plain relay enforces an explicit idle/write-stall on a quiet connection
+(short plain idle3 close PASS).  The Yamux bridge forwards the limits but
+does not poll an idle timer when both directions are quiet, so an explicit
+`--relay-idle-sec` does not close it (yamux idle3 close FAIL/CONDITIONAL).
+This is a silent non-enforcement on one configurable path and must be fixed
+with a periodic tick/idle task in the Yamux bridge before the Yamux idle
+requirement can be called met.
 
 ## Cancellation/API note
 
