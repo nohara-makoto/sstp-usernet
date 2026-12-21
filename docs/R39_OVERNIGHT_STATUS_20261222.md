@@ -162,6 +162,15 @@ with P4 (CancellationToken) and P5 (long tests).  Do not revert commits
   half-close with reverse alive) passes.  This is a real failure, not hidden;
   cause not isolated (yamux stream FIN vs relay half-close vs the PoC bridge).
 
+### Working-tree anomaly (2026-12-22 02:31 JST)
+- wstp/src/relay.rs was modified repeatedly from outside this session with an
+  intermediate `RelayHandles` version (adds two spawned direction handles) that
+  does not compile.  No process held the file (lsof/fuser empty).  The tree was
+  restored from HEAD (b60932d) and re-verified green: build OK, clippy clean,
+  26 lib + 13 CT pass.  If the modification recurs, do not commit it; HEAD is
+  the verified state.  This looks like a leftover background editor, not an
+  intentional change.
+
 ### Next actions (in order)
 1. Fix/verify the FD_RATE_MIB path (call fd_async3.py directly with the env and
    time a 20MiB run; expect ~20s at 1MiB/s).
