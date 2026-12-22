@@ -505,42 +505,333 @@ mod tests {
             4096 - 512 + 7,
             "new item charged, old released"
         );
+        assert_eq!(
+            budget.used_entries(),
+            8,
+            "one slot freed and one re-acquired; the cancelled parked send held no entry permit"
+        );
         assert_eq!(budget.max_used_bytes(), 4096);
+        // Release order is bytes-then-entries: the queued 512-byte message
+        // held both permits; dropping it released both, and the 7-byte send
+        // reacquired 7 bytes + 1 entry with no leftovers.
+    }
+
+    /// Drain with a hard deadline and diagnostic accounting on timeout.
+    async fn drain_with_deadline(
+        rx: &mut mpsc::Receiver<QueuedBytes>,
+        budget: &Budget,
+        stage: &str,
+    ) -> Vec<u8> {
+        let mut got = Vec::new();
+        let res = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(item) = rx.recv().await {
+                got.extend_from_slice(item.bytes());
+            }
+        })
+        .await;
+        match res {
+            Ok(()) => got,
+            Err(_) => panic!(
+                "{stage}: drain deadline exceeded (used_bytes={} used_entries={} max_used_bytes={} budget={} max_entries={} over_bytes={} over_entries={})",
+                budget.used_bytes(),
+                budget.used_entries(),
+                budget.max_used_bytes(),
+                budget.budget_bytes(),
+                budget.max_entries(),
+                budget.over_budget_bytes(),
+                budget.over_budget_entries()
+            ),
+        }
     }
 
     #[tokio::test]
     async fn try_send_full_is_not_a_loss_and_retry_preserves_order() {
+        // 200-byte messages: ten fill 2000/2048, so the eleventh
+        // deterministically hits Full (2200 > 2048).  Full must be observable,
+        // must not enqueue or charge, and retry after one consumer slot is
+        // freed must preserve FIFO order, absence of loss/duplication, and
+        // exact accounting.
         let budget = Budget::new(2048, 64);
         let (tx, mut rx) = mpsc::channel::<QueuedBytes>(64);
         let tx = Tx::new(budget.clone(), tx);
 
         let mut sent = Vec::new();
-        for i in 0..10 {
+        for i in 0..10usize {
             let data = Bytes::from(vec![i as u8; 200]);
-            loop {
-                match tx.try_send(data.clone()) {
-                    Ok(()) => {
-                        sent.extend_from_slice(&data);
-                        break;
+            tx.try_send(data.clone()).expect("first ten fit");
+            sent.extend_from_slice(&data);
+        }
+        assert_eq!(budget.used_bytes(), 2000);
+        assert_eq!(budget.used_entries(), 10);
+
+        let blocked = Bytes::from(vec![0xA5u8; 200]);
+        let mut full_count = 0u32;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match tx.try_send(blocked.clone()) {
+                Ok(()) => panic!("11th message unexpectedly fit"),
+                Err(TrySendError::Full) => {
+                    full_count += 1;
+                    if tokio::time::Instant::now() >= deadline {
+                        panic!(
+                            "Full retry deadline: full_count={full_count} used={} entries={} max={}",
+                            budget.used_bytes(),
+                            budget.used_entries(),
+                            budget.max_used_bytes()
+                        );
                     }
-                    Err(TrySendError::Full) => {
-                        tokio::time::sleep(Duration::from_millis(1)).await
-                    }
-                    Err(e) => panic!("unexpected {e:?}"),
+                    // The buffer is deterministically full and there is no
+                    // consumer yet, so one Full observation is sufficient;
+                    // the loop only guards against an unexpected transition.
+                    break;
                 }
+                Err(e) => panic!("unexpected {e:?}"),
             }
         }
-        drop(tx);
-        assert_eq!(sent.len(), 2000);
-        assert!(budget.used_bytes() <= 2048);
-        assert!(budget.max_used_bytes() <= 2048);
+        assert!(full_count >= 1, "Full must occur at least once");
+        assert_eq!(budget.used_bytes(), 2000, "Full must not enqueue or charge");
+        assert_eq!(budget.used_entries(), 10);
 
-        // Drain everything in order and verify exact bytes.
-        let mut got = Vec::new();
-        while let Some(item) = rx.recv().await {
-            got.extend_from_slice(item.bytes());
+        // Consumer frees exactly one message (200 bytes + 1 entry).
+        let first = rx.recv().await.expect("first item");
+        assert_eq!(first.len(), 200);
+        assert_eq!(
+            first.bytes().as_ref(),
+            &sent[..200],
+            "first consumed item must be the first sent message (FIFO proof)"
+        );
+        drop(first);
+        assert_eq!(budget.used_bytes(), 1800);
+        assert_eq!(budget.used_entries(), 9);
+
+        // try_send is non-blocking and deterministic after the free.
+        let retried = tx.try_send(blocked.clone());
+        retried.expect("retry after drain must succeed");
+        sent.extend_from_slice(&blocked);
+        assert_eq!(budget.used_bytes(), 2000);
+        assert_eq!(budget.used_entries(), 10);
+
+        drop(tx);
+        let got = drain_with_deadline(&mut rx, &budget, "full retry drain").await;
+        assert_eq!(
+            got,
+            sent[200..],
+            "FIFO/no loss/duplicate across Full+retry (one item consumed)"
+        );
+        assert_eq!(budget.used_bytes(), 0);
+        assert_eq!(budget.used_entries(), 0);
+        assert!(budget.max_used_bytes() <= 2048);
+    }
+
+    #[tokio::test]
+    async fn byte_limit_reaches_before_entry_limit() {
+        // Plenty of entries, tight bytes: the 6th 200-byte message exceeds
+        // 1024 bytes while entries are still far below the cap.
+        let budget = Budget::new(1024, 1024);
+        let (tx, mut rx) = mpsc::channel::<QueuedBytes>(1024);
+        let tx = Tx::new(budget.clone(), tx);
+        for i in 0..5usize {
+            tx.try_send(Bytes::from(vec![i as u8; 200])).expect("first five fit");
         }
-        assert_eq!(got, sent);
+        assert_eq!(budget.used_bytes(), 1000);
+        assert_eq!(budget.used_entries(), 5);
+        assert!(tx.try_send(Bytes::from(vec![9u8; 200])).is_err(), "byte Full expected");
+        assert_eq!(budget.used_entries(), 5, "entry cap must not be the binding limit");
+        drop(tx);
+        let got = drain_with_deadline(&mut rx, &budget, "byte limit drain").await;
+        assert_eq!(got.len(), 1000);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn entry_limit_reaches_before_byte_limit() {
+        // Plenty of bytes, tight entries: the 5th small message hits the
+        // 4-entry cap while bytes are far below the budget.
+        let budget = Budget::new(100_000, 4);
+        let (tx, mut rx) = mpsc::channel::<QueuedBytes>(4);
+        let tx = Tx::new(budget.clone(), tx);
+        for i in 0..4usize {
+            tx.try_send(Bytes::from(vec![i as u8; 100])).expect("first four fit");
+        }
+        assert_eq!(budget.used_bytes(), 400);
+        assert_eq!(budget.used_entries(), 4);
+        assert!(tx.try_send(Bytes::from(vec![9u8; 100])).is_err(), "entry Full expected");
+        assert_eq!(budget.used_bytes(), 400, "byte budget must not be the binding limit");
+        drop(tx);
+        let got = drain_with_deadline(&mut rx, &budget, "entry limit drain").await;
+        assert_eq!(got.len(), 400);
+        assert_eq!(budget.used_entries(), 0);
+    }
+
+    #[tokio::test]
+    async fn both_limits_reject_together() {
+        let budget = Budget::new(500, 2);
+        let (tx, mut rx) = mpsc::channel::<QueuedBytes>(2);
+        let tx = Tx::new(budget.clone(), tx);
+        tx.try_send(Bytes::from(vec![1u8; 200])).expect("first fits");
+        tx.try_send(Bytes::from(vec![2u8; 200])).expect("second fits");
+        assert_eq!(budget.used_bytes(), 400);
+        assert_eq!(budget.used_entries(), 2);
+        // Third exceeds both bytes (600 > 500) and entries (3 > 2).
+        assert!(tx.try_send(Bytes::from(vec![3u8; 200])).is_err());
+        assert_eq!(budget.used_bytes(), 400);
+        assert_eq!(budget.used_entries(), 2);
+        drop(tx);
+        let got = drain_with_deadline(&mut rx, &budget, "both limits drain").await;
+        assert_eq!(got.len(), 400);
+        assert_eq!(budget.used_bytes(), 0);
+        assert_eq!(budget.used_entries(), 0);
+    }
+
+    #[tokio::test]
+    async fn held_message_keeps_budget_and_drop_releases_it() {
+        let budget = Budget::new(4096, 64);
+        let (tx, mut rx) = mpsc::channel::<QueuedBytes>(64);
+        let tx = Tx::new(budget.clone(), tx);
+        tx.try_send(Bytes::from(vec![7u8; 1000])).expect("enqueue");
+        assert_eq!(budget.used_bytes(), 1000);
+        assert_eq!(budget.used_entries(), 1);
+        let item = rx.recv().await.expect("item");
+        assert_eq!(budget.used_bytes(), 1000, "queued-but-held bytes remain charged");
+        drop(item);
+        assert_eq!(budget.used_bytes(), 0, "last byte drop releases the budget");
+        assert_eq!(budget.used_entries(), 0);
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn receiver_drop_unblocks_sender_and_sender_drop_yields_eof() {
+        // Receiver gone: a queued sender must fail closed promptly, not hang.
+        let budget = Budget::new(4096, 64);
+        let (tx, rx) = mpsc::channel::<QueuedBytes>(4);
+        let mut tx = Tx::new(budget.clone(), tx);
+        tx.try_send(Bytes::from_static(b"a")).expect("enqueue");
+        drop(rx);
+        let res = tokio::time::timeout(Duration::from_secs(2), tx.send(Bytes::from_static(b"b")))
+            .await
+            .expect("sender must not hang after receiver drop");
+        assert!(res.is_err(), "expected closed-channel error, got {res:?}");
+
+        // Sender gone: receiver sees EOF.
+        let budget2 = Budget::new(4096, 64);
+        let (tx2, mut rx2) = mpsc::channel::<QueuedBytes>(4);
+        let tx2 = Tx::new(budget2.clone(), tx2);
+        drop(tx2);
+        let eof = tokio::time::timeout(Duration::from_secs(2), async {
+            matches!(rx2.recv().await, None)
+        })
+        .await
+        .expect("EOF deadline");
+        assert!(eof, "receiver must see EOF after sender drop");
+        assert_eq!(budget2.used_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_permit_wait_does_not_leak_permits() {
+        let budget = Budget::new(1024, 64);
+        let (tx, mut rx) = mpsc::channel::<QueuedBytes>(64);
+        let mut tx = Tx::new(budget.clone(), tx);
+        tx.try_send(Bytes::from(vec![1u8; 1024])).expect("fill budget");
+        assert_eq!(budget.used_bytes(), 1024);
+
+        // Parked on the byte budget; cancel it while waiting.
+        let parked = tokio::time::timeout(Duration::from_millis(100), tx.send(Bytes::from_static(b"x")))
+            .await;
+        assert!(parked.is_err(), "send should be parked");
+        assert_eq!(budget.used_bytes(), 1024, "cancelled wait must not enqueue");
+
+        // Drain the queued message, then reuse the same budget/channel: a
+        // fresh 1024-byte send must succeed, proving the cancelled wait
+        // held no permits and nothing leaked.
+        let item = rx.recv().await.expect("item");
+        assert_eq!(item.len(), 1024);
+        drop(item);
+        assert_eq!(budget.used_bytes(), 0);
+        assert_eq!(budget.used_entries(), 0);
+        tx.try_send(Bytes::from(vec![2u8; 1024]))
+            .expect("fresh send after cancellation");
+        assert_eq!(budget.used_bytes(), 1024);
+        drop(tx);
+        let got = drain_with_deadline(&mut rx, &budget, "cancel drain").await;
+        assert_eq!(got.len(), 1024);
+        assert_eq!(budget.used_bytes(), 0);
+        assert_eq!(budget.used_entries(), 0);
+    }
+
+    #[tokio::test]
+    async fn too_large_is_finite_and_does_not_consume_budget() {
+        let budget = Budget::new(1024, 64);
+        let (tx, mut rx) = mpsc::channel::<QueuedBytes>(64);
+        let tx = Tx::new(budget.clone(), tx);
+        // try_send is synchronous and must return TooLarge immediately
+        // (no allocation, no wait).
+        let err = tx.try_send(Bytes::from(vec![0u8; 2048]));
+        assert!(matches!(err, Err(TrySendError::TooLarge)), "got {err:?}");
+        assert_eq!(budget.used_bytes(), 0, "TooLarge must not charge");
+        assert_eq!(budget.used_entries(), 0);
+        drop(tx);
+        let got = drain_with_deadline(&mut rx, &budget, "toolarge drain").await;
+        assert!(got.is_empty());
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn repeated_fill_drain_reinject_keeps_accounting_exact() {
+        let budget = Budget::new(1000, 64);
+        let (tx, mut rx) = mpsc::channel::<QueuedBytes>(64);
+        let tx = Tx::new(budget.clone(), tx);
+        for round in 0..5u32 {
+            for _ in 0..4usize {
+                tx.try_send(Bytes::from(vec![round as u8; 200])).expect("fill round");
+            }
+            assert_eq!(budget.used_bytes(), 800);
+            assert_eq!(budget.used_entries(), 4);
+            let item = rx.recv().await.expect("item");
+            drop(item);
+            assert_eq!(budget.used_bytes(), 600);
+            assert_eq!(budget.used_entries(), 3);
+            // Re-inject the same size after the free.
+            tx.try_send(Bytes::from(vec![0xEE; 200])).expect("reinject");
+            assert_eq!(budget.used_bytes(), 800);
+            assert_eq!(budget.used_entries(), 4);
+            // Drain exactly the four queued items and reset before the
+            // next round (the sender is still alive, so no EOF yet).
+            for _ in 0..4 {
+                let item = rx.recv().await.expect("round item");
+                drop(item);
+            }
+            assert_eq!(budget.used_bytes(), 0);
+            assert_eq!(budget.used_entries(), 0);
+        }
+        drop(tx);
+        let eof = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("EOF deadline after sender drop")
+            .is_none();
+        assert!(eof, "receiver must see EOF after the final sender drop");
+        assert_eq!(budget.used_bytes(), 0);
+        assert_eq!(budget.used_entries(), 0);
+    }
+
+    #[tokio::test]
+    async fn many_small_messages_hit_entry_limit_not_byte_limit() {
+        let budget = Budget::new(1024 * 1024, 8);
+        let (tx, mut rx) = mpsc::channel::<QueuedBytes>(8);
+        let tx = Tx::new(budget.clone(), tx);
+        for i in 0..8usize {
+            tx.try_send(Bytes::from(vec![i as u8; 100])).expect("first eight fit");
+        }
+        assert_eq!(budget.used_bytes(), 800);
+        assert_eq!(budget.used_entries(), 8);
+        assert!(tx.try_send(Bytes::from(vec![9u8; 100])).is_err(), "entry Full expected");
+        assert_eq!(budget.used_bytes(), 800, "byte budget must not bind");
+        // Free one entry, retry, then drain all.
+        let item = rx.recv().await.expect("item");
+        drop(item);
+        tx.try_send(Bytes::from(vec![8u8; 100])).expect("retry after entry release");
+        drop(tx);
+        let got = drain_with_deadline(&mut rx, &budget, "many small drain").await;
+        assert_eq!(got.len(), 8 * 100);
         assert_eq!(budget.used_bytes(), 0);
         assert_eq!(budget.used_entries(), 0);
     }
