@@ -52,7 +52,8 @@ def check(name, mode, client, sink, expected, rc=0, metrics=None, srv="", front=
 
 
 def hb():
-    return json.dumps({"hb_ok": 1, "hb_err": 0, "pong_cycles": 1}) + "\n"
+    # pong_cycles>=2: the fork counts the first Pong too, so 2 = first+periodic.
+    return json.dumps({"hb_ok": 1, "hb_err": 0, "pong_cycles": 2}) + "\n"
 
 
 # download: the old classifier overwrote the download result with ASYNC_FULL.
@@ -79,8 +80,13 @@ full_ok = (f"ASYNC_FULL size={SIZE} ok=True got={SIZE} eof=True ok\n"
 check("heartbeat_single_first_only_unknown", "full", full_ok, "/dev/null",
       "CONDITIONAL",
       metrics=json.dumps({"hb_ok": 1, "hb_err": 0, "pong_cycles": 0}) + "\n")
-check("heartbeat_periodic_ok", "full", full_ok, "/dev/null", "PASS",
+check("heartbeat_periodic_ok", "full", full_ok, "/dev/null", "CONDITIONAL",
       metrics=json.dumps({"hb_ok": 2, "hb_err": 0, "pong_cycles": 1}) + "\n")
+check("heartbeat_first_only_pong1_unknown", "full", full_ok, "/dev/null",
+      "CONDITIONAL",
+      metrics=json.dumps({"hb_ok": 2, "hb_err": 0, "pong_cycles": 1}) + "\n")
+check("heartbeat_periodic_two_cycles", "full", full_ok, "/dev/null", "PASS",
+      metrics=json.dumps({"hb_ok": 2, "hb_err": 0, "pong_cycles": 2}) + "\n")
 check("heartbeat_hb_err", "full", full_ok, "/dev/null", "FAIL",
       metrics=json.dumps({"hb_ok": 2, "hb_err": 1, "pong_cycles": 1}) + "\n")
 check("heartbeat_no_metrics_inferred", "full", full_ok, "/dev/null",

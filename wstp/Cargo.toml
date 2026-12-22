@@ -42,6 +42,16 @@ yamux-poc = ["dep:yamux", "engineio-client"]
 # R37b: experimental SplitWriter adapter (default-off, unused by product paths).
 # Implies engineio-client: the adapter test exercises the real Engine.IO path.
 adapter-split = ["engineio-client"]
+# R39 X3 experiment features (default-off; the harness r38 had these).
+# x3 = priority on + per-PacketBuf flush; x3m = x3 + metrics (no
+# ws-flush-batch, satisfying the X3 "flush-batch OFF" condition).
+x1 = ["engineio-client"]
+x2 = ["engineio-client", "engineioxide/ws-control-priority", "engineioxide/ws-flush-batch"]
+x3 = ["engineio-client", "engineioxide/ws-control-priority"]
+xm = ["engineioxide/ws-metrics"]
+x1m = ["x1", "engineioxide/ws-metrics"]
+x2m = ["x2", "engineioxide/ws-metrics"]
+x3m = ["x3", "engineioxide/ws-metrics"]
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }

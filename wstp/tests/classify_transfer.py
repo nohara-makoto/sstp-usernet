@@ -118,10 +118,14 @@ def heartbeat(metrics, srv, front, data_complete):
     if all_err:
         return "FAIL", "hb_err>0 during the test period"
     if (final.get("hb_ok", 0) > 0 and final.get("hb_err", 0) == 0
-            and final.get("pong_cycles", 0) > 0):
-        return "PASS", "final counters ok, all-period hb_err=0, periodic pong_cycles>0"
+            and final.get("pong_cycles", 0) >= 2):
+        # pong_cycles includes the first Pong in the engineioxide fork, so
+        # >=2 means first+periodic; pong_cycles==1 is first-only/unknown.
+        return "PASS", "final counters ok, all-period hb_err=0, periodic pong_cycles>=2"
+    if final.get("hb_ok", 0) > 0 and final.get("pong_cycles", 0) == 1:
+        return "UNKNOWN", "pong_cycles==1 (first Pong only in fork), periodic not confirmed"
     if final.get("hb_ok", 0) > 0 and final.get("pong_cycles", 0) == 0:
-        return "UNKNOWN", "only first Ping observed, no periodic pong_cycles"
+        return "UNKNOWN", "only first Ping observed, no pong_cycles"
     return "UNKNOWN", "metrics present but final counters/periodic not confirmed"
 
 

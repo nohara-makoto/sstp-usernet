@@ -41,7 +41,7 @@ Y1 = harness x3m+yamux-poc (X3+Yamux+256-entry count queue).  Full matrix
   full 20MiB  DATA/COMPLETE/EOF/SESSION PASS, HEARTBEAT INFERRED, CONDITIONAL
   full 24MiB  DATA/COMPLETE PASS, EOF/SESSION FAIL, HEARTBEAT PASS, FAIL
   full 32MiB  DATA/COMPLETE/EOF/SESSION PASS, HEARTBEAT INFERRED, CONDITIONAL
-  full 64MiB  DATA/COMPLETE/EOF/SESSION FAIL (EOF/session), HEARTBEAT PASS, FAIL
+  full 64MiB  DATA/COMPLETE PASS, EOF/SESSION FAIL, HEARTBEAT PASS, FAIL
   bidir 20MiB DATA/COMPLETE/EOF/SESSION PASS, HEARTBEAT INFERRED, CONDITIONAL
   bidir 24MiB DATA/COMPLETE/EOF/SESSION PASS, HEARTBEAT INFERRED, CONDITIONAL
   bidir 32MiB DATA/COMPLETE/EOF/SESSION PASS, HEARTBEAT INFERRED, CONDITIONAL
@@ -52,6 +52,15 @@ Y1 conclusion: the true concurrent bidir path is robust at all four sizes
 (size-dependent) has EOF/session FAIL at 24/64MiB and CONDITIONAL at 20/32MiB;
 this is separate from the bidir path.  Heartbeat INFERRED (no metrics on the
 bidir/full smaller runs) is CONDITIONAL, not PASS.
+
+Correction (reviewer, full 64MiB): the saved log re-scope shows
+DATA_INTEGRITY=PASS DATA_COMPLETE=PASS EOF_RECEIVED=FAIL SESSION_CLOSE=FAIL
+HEARTBEAT=PASS.  The earlier status line "DATA/COMPLETE/EOF/SESSION FAIL" was
+wrong; DATA/COMPLETE are PASS (only EOF/session FAIL).  The matrix above is
+corrected.  Heartbeat pong_cycles in the engineioxide fork increments on the
+first Pong too, so pong_cycles>0 is not proof of a periodic Pong; the
+classifier requires pong_cycles>=2 (first+periodic) or an explicit periodic
+counter, and pong_cycles==1 is UNKNOWN (not PASS).
 
 New classifier re-scope on the Y1 full 64/32MiB logs (metrics present):
   full 64MiB DATA/COMPLETE PASS, EOF/SESSION FAIL, HEARTBEAT PASS
@@ -107,6 +116,32 @@ P5-2 defaults (entry limit, byte cap, no silent drops, backpressure to the
 WSTP/Yamux window), default off until the budget/backpressure semantics are
 validated.  Implementation in progress; the A/B/C path above does not wait
 for it.
+
+## Latest-source re-verify (R39 continue)
+
+Latest /home/makoto/sstp-client (feature/unified-client, 2e7afe7) is the
+experiment target.  wstp/tests/x3_build.sh builds it in a separate workspace
+(/home/makoto/wstp-work/x3-latest) with the engineioxide fork
+(socketioxide-r38) and the OFFICIAL socketio-next 0.2.1 (no r39 fork by
+default; SOCKETIO_FORK only after the diff review).  The committed Cargo.lock
+(official default) is untouched; the experiment workspace has its own lock.
+
+Latest-source X3+Yamux build (features x3m,yamux-poc,client-bin):
+  binary /home/makoto/wstp-work/builds/target/release/wstp-x3yamux-latest
+  SHA-256 93dcb6fe95afbb0e30934ae3b3844a0029ab1217592d8717cb39faa01ce53b8d
+  cargo tree: ws-control-priority (x3) + ws-metrics (x3m) active,
+  ws-flush-batch OFF, socketio-next official 0.2.1.
+
+Y1 true-bidir re-verify on the latest source (1/20/64 MiB):
+  1MiB  DATA/COMPLETE/EOF/SESSION PASS, HEARTBEAT INFERRED, CONDITIONAL
+  20MiB DATA_INTEGRITY/COMPLETE/EOF/SESSION FAIL, HEARTBEAT FAIL
+        ("data incomplete"), RC=1 -> FAIL (latest-source regression to
+        separate from the old r38 harness, which passed 20MiB)
+  64MiB DATA/COMPLETE PASS, EOF/SESSION FAIL, HEARTBEAT UNKNOWN
+        (pong_cycles==1 first-Pong-only in fork -> UNKNOWN, not PASS)
+The 64MiB heartbeat UNKNOWN is the corrected pong_cycles==1 behavior (the
+fork counts the first Pong).  The 20MiB data-incomplete and 64MiB EOF/session
+are latest-source issues for the Y2/next investigation.
 
 ## Next
 
