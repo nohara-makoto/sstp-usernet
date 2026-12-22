@@ -766,6 +766,14 @@ impl RelayLimits {
             flush_stall: None,
         }
     }
+
+    /// Bounded graceful close/flush window used before the Yamux driver stops.
+    /// This is a close-completion bound, not an application idle timer: a
+    /// completed relay must not drop the Connection while its final outbound
+    /// frames/FIN are still buffered.
+    pub fn close_drain(&self) -> Duration {
+        EOF_FLUSH_SHUTDOWN
+    }
 }
 
 /// Wait until both directions have been silent for `idle`, or until a

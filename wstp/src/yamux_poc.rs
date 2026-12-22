@@ -46,6 +46,9 @@ where
     let driver_io = <Io as TokioAsyncReadCompatExt>::compat(io);
     let (stream_tx, stream_rx) = tokio::sync::oneshot::channel::<yamux::Stream>();
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    // Flush/close window before the driver stops: a completed relay must not
+    // drop the Connection with buffered outbound frames/FIN still unpublished.
+    let close_drain = limits.close_drain();
 
     let driver = tokio::spawn(async move {
         let mut conn = yamux::Connection::new(
@@ -77,7 +80,17 @@ where
         // updates / control / FIN continue even when the stream waits.
         loop {
             tokio::select! {
-                _ = &mut stop_rx => break,
+                _ = &mut stop_rx => {
+                    // Graceful close/flush before dropping the Connection.
+                    // poll_close flushes buffered outbound frames and the
+                    // stream FIN; the bound prevents an unbounded close wait.
+                    let _ = tokio::time::timeout(
+                        close_drain,
+                        std::future::poll_fn(|cx| conn.poll_close(cx)),
+                    )
+                    .await;
+                    break;
+                }
                 s = std::future::poll_fn(|cx| conn.poll_next_inbound(cx)) => match s {
                     Some(Ok(_)) => { /* extra stream: not used in 1:1 PoC */ }
                     Some(Err(_)) | None => break,
