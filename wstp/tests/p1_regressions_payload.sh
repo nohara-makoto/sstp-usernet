@@ -5,10 +5,12 @@
 #   mode: full | full-ab | bidir | bidir-direct | bidir-keepopen |
 #         bidir-direct-keepopen | upload | download
 #
-# bidir/bidir-direct use the true concurrent target (no send-first/echo);
+#   bidir/bidir-direct use the true concurrent target (no send-first/echo);
 # bidir-direct talks to the target without the WSTP+socks5 front.
 # bidir-keepopen/bidir-direct-keepopen do not half-close the upload after the
 # client sends it, so the result does not depend on WSTP half-close propagation.
+# YAMUX=1 uses the server --mode relay-yamux and the SOCKS5 front --yamux
+# (the X3/Yamux experimental build), instead of the plain relay path.
 #
 # Uses PAYLOAD_DIR (default /home/makoto/wstp-work/payloads) with
 # payload-a.bin/payload-b.bin/payload-manifest.json.  The client is
@@ -24,7 +26,7 @@ TMO="${TMO:-100}"
 QCAP="${QCAP:-256}"
 PAYLOAD_DIR="${PAYLOAD_DIR:-/home/makoto/wstp-work/payloads}"
 REPS=1
-BIN=""; SIZE=""; MODE=""
+BIN=""; SIZE=""; MODE=""; YAMUX="${YAMUX:-0}"
 
 die() { echo "ERROR: $*" >&2; exit 2; }
 
@@ -106,12 +108,21 @@ DIRECT=0
 if [ "$MODE" = "bidir-direct" ] || [ "$MODE" = "bidir-direct-keepopen" ]; then
   DIRECT=1
 else
+  if [ "$YAMUX" = 1 ]; then
+  R38_METRICS_PATH="$RUN/srv.jsonl" "$BIN" serve --mode relay-yamux --listen "127.0.0.1:$SRV_PORT" \
+    --transport ws --key srv --peer-spki cli.spki.der --allow-cidr 127.0.0.1/32 \
+    --queue-capacity "$QCAP" > srv.log 2>&1 & SP=$!
+  "$BIN" socks5 --listen "127.0.0.1:$FRONT_PORT" --url "ws://127.0.0.1:$SRV_PORT/" \
+    --transport ws --key cli --peer-spki srv.spki.der --yamux \
+    --queue-capacity "$QCAP" > front.log 2>&1 & FP=$!
+else
   R38_METRICS_PATH="$RUN/srv.jsonl" "$BIN" serve --mode relay --listen "127.0.0.1:$SRV_PORT" \
     --transport ws --key srv --peer-spki cli.spki.der --allow-cidr 127.0.0.1/32 \
     --queue-capacity "$QCAP" > srv.log 2>&1 & SP=$!
   "$BIN" socks5 --listen "127.0.0.1:$FRONT_PORT" --url "ws://127.0.0.1:$SRV_PORT/" \
     --transport ws --key cli --peer-spki srv.spki.der \
     --queue-capacity "$QCAP" > front.log 2>&1 & FP=$!
+fi
 
   # Wait for the front port.
   i=0
@@ -158,8 +169,16 @@ for rep in $(seq 1 "$REPS"); do
   esac
   python3 "$HERE/classify_transfer.py" "$MODE" "$RUN/client-$rep.out" "$SINK_LOG" \
     "$RUN/srv.log" "$RUN/front.log" "$RUN/srv.jsonl" "$SIZE" "$rc" \
-    > "$RUN/classify-$rep.txt" 2>/dev/null
+    > "$RUN/classify-$rep.txt" 2> "$RUN/classify-$rep.err"
+  crc=$?
   cls=$(sed -n 's/.*TRANSFER_CLASSIFICATION=\([A-Z]*\).*/\1/p' "$RUN/classify-$rep.txt" | head -1)
+  # A classifier crash/non-zero-unknown rc or an empty result is INVALID, never
+  # an implicit PASS.  rc 0=PASS, 1=FAIL/CONDITIONAL, 2=INVALID.
+  if { [ "$crc" -ne 0 ] && [ "$crc" -ne 1 ] && [ "$crc" -ne 2 ]; } || [ -z "$cls" ]; then
+    cls=INVALID
+    echo "CLASSIFIER_ERROR rc=$crc (empty/unknown classification)" >&2
+    ANY_INVALID=1
+  fi
   case "$cls" in
     INVALID) ANY_INVALID=1 ;;
     FAIL) ANY_FAIL=1 ;;

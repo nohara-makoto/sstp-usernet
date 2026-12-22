@@ -22,6 +22,7 @@ passed).
 """
 import json
 import os
+import re
 import sys
 
 
@@ -43,37 +44,85 @@ def read_jsonl(path):
         return []
 
 
-def abnormal(srv, front):
-    text = (srv + "\n" + front).lower()
-    needles = (
-        "connection reset",
-        "connectionlost",
-        "panic",
-        "without sending tls close_notify",
-        "unexpected eof",
-        "early eof",
-        "broken pipe",
-        "message channel closed",
-    )
-    return any(n in text for n in needles)
+ABNORMAL_NEEDLES = (
+    "connection reset",
+    "connectionlost",
+    "panic",
+    "without sending tls close_notify",
+    "unexpected eof",
+    "early eof",
+    "broken pipe",
+    "message channel closed",
+)
+# Harness readiness/pre-connect probes are not transfer data connections.
+# Excluding these known probe markers is scoping, not hiding a real data-path
+# abnormality: the line and reason are still printed (see derive_scope/abnormal).
+PRE_CONNECT_MARKERS = (
+    "pre-test",
+    "readiness",
+    "port ready",
+    "socks5_port_ready",
+    "prestart",
+)
+
+
+def derive_scope(client):
+    """Target connection ids/SIDs from the client log, for scoping the logs."""
+    ids = set()
+    for m in re.finditer(r"(?:conn(?:ection)?|sid)[^0-9]{0,10}(\d+)", client, re.I):
+        ids.add(int(m.group(1)))
+    return ids
+
+
+def abnormal(srv, front, scope_ids):
+    """Return [(line, reason)] for abnormal markers inside the target scope.
+
+    A line with a target conn id/SID is 'target'.  A marker line with no target
+    id is kept but marked 'unscoped' (the logs may not carry ids) so it is
+    visible for review rather than silently dropped.  Known harness
+    readiness/pre-connect probe markers are excluded by marker (not by a data
+    connection) and reported in the output as pre-connect.
+    """
+    matched = []
+    for line in (srv + "\n" + front).splitlines():
+        low = line.lower()
+        if not any(n in low for n in ABNORMAL_NEEDLES):
+            continue
+        if any(m in low for m in PRE_CONNECT_MARKERS):
+            matched.append((line, "pre-connect"))
+            continue
+        if scope_ids and not any(
+            f"conn {i}" in line or f"conn={i}" in line
+            or f"conn:{i}" in line or f"connection {i}" in line
+            or f" sid {i}" in line or f"sid={i}" in line or f"sid:{i}" in line
+            for i in scope_ids
+        ):
+            matched.append((line, "unscoped"))
+        else:
+            matched.append((line, "target"))
+    return matched
 
 
 def heartbeat(metrics, srv, front, data_complete):
-    if data_complete:
-        direct = [
-            m
-            for m in metrics
-            if m.get("hb_ok", 0) > 0
-            and m.get("hb_err", 0) == 0
-            and m.get("pong_cycles", 0) > 0
-        ]
-        if direct:
-            return "PASS", "engineioxide metrics hb_ok/hb_err/pong_cycles"
+    if not data_complete:
+        return "FAIL", "data incomplete"
+    if not metrics:
         text = (srv + "\n" + front).lower()
         if "heartbeattimeout" not in text:
             return "INFERRED", "complete transfer, no heartbeat-timeout log"
         return "FAIL", "heartbeat-timeout log"
-    return "FAIL", "data incomplete"
+    # A single hb_ok>0/hb_err=0 record is not PASS.  Use the final counters,
+    # all-period hb_err, and distinguish the first Ping from periodic Pong.
+    final = metrics[-1]
+    all_err = any(m.get("hb_err", 0) > 0 for m in metrics)
+    if all_err:
+        return "FAIL", "hb_err>0 during the test period"
+    if (final.get("hb_ok", 0) > 0 and final.get("hb_err", 0) == 0
+            and final.get("pong_cycles", 0) > 0):
+        return "PASS", "final counters ok, all-period hb_err=0, periodic pong_cycles>0"
+    if final.get("hb_ok", 0) > 0 and final.get("pong_cycles", 0) == 0:
+        return "UNKNOWN", "only first Ping observed, no periodic pong_cycles"
+    return "UNKNOWN", "metrics present but final counters/periodic not confirmed"
 
 
 def main():
@@ -101,6 +150,8 @@ def main():
     srv = read_text(srv_log)
     front = read_text(front_log)
     metrics = read_jsonl(metrics_path)
+    scope_ids = derive_scope(client)
+    print(f"ABNORMAL_SCOPE_IDS={','.join(str(i) for i in sorted(scope_ids)) or 'none'}")
 
     if mode == "upload":
         sink = read_jsonl(sink_log)
@@ -123,9 +174,11 @@ def main():
             data_complete = "NOT_MEASURED"
         eof_received = "PASS" if (eof and "UPLOAD_EOF received=True" in client) else "FAIL"
         write_eof_ok = "UPLOAD_WRITE_EOF ok=True" in client
+        abn = abnormal(srv, front, scope_ids)
         session_close = (
             "PASS"
-            if rc == 0 and eof_received == "PASS" and write_eof_ok and not abnormal(srv, front)
+            if rc == 0 and eof_received == "PASS" and write_eof_ok
+            and not any(r != "pre-connect" for _, r in abn)
             else "FAIL"
         )
         hb, hb_note = heartbeat(metrics, srv, front, data_complete == "PASS")
@@ -241,12 +294,13 @@ def main():
             eof_received = "PASS" if "FULL_EOF received=True" in client else "FAIL"
             write_eof_ok = "FULL_WRITE_EOF ok=True" in client
 
+        abn = abnormal(srv, front, scope_ids)
         session_close = (
             "PASS"
             if rc == 0
             and eof_received == "PASS"
             and write_eof_ok is not False
-            and not abnormal(srv, front)
+            and not any(r != "pre-connect" for _, r in abn)
             else "FAIL"
         )
         hb, hb_note = heartbeat(metrics, srv, front, data_complete == "PASS")
@@ -263,6 +317,10 @@ def main():
             f"EOF_RECEIVED={eof_received} SESSION_CLOSE={session_close} HEARTBEAT={hb}"
         )
         print(f"HEARTBEAT_NOTE={hb_note} RC={rc}")
+    for line, reason in abn:
+        print(f"ABNORMAL_MATCH={reason} {line}")
+    if not abn:
+        print("ABNORMAL_MATCH=none")
 
     hard_fail = any(
         x == "FAIL"
@@ -272,7 +330,9 @@ def main():
         overall = "FAIL"
     elif hb == "PASS":
         overall = "PASS"
-    elif hb == "INFERRED":
+    elif hb in ("UNKNOWN", "INFERRED"):
+        # Heartbeat unobserved/not fully confirmed is never PASS; the data/
+        # EOF/session judgments still decide CONDITIONAL vs FAIL.
         overall = "CONDITIONAL"
     else:
         overall = "FAIL"

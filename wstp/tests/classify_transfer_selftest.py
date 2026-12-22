@@ -71,6 +71,34 @@ check("download_eof_fail", "download",
 check("download_unknown_mode_invalid", "bogus",
       "ASYNC_DOWNLOAD ok=True\n", "/dev/null", "INVALID", rc=0)
 
+# heartbeat: a single first-Ping record is not PASS; final counters, all-period
+# hb_err, and periodic pong_cycles are checked; unobserved -> UNKNOWN/INFERRED.
+full_ok = (f"ASYNC_FULL size={SIZE} ok=True got={SIZE} eof=True ok\n"
+           f"FULL_WRITE_EOF ok=True\n"
+           f"FULL_EOF received=True error=None elapsed=1.00\n")
+check("heartbeat_single_first_only_unknown", "full", full_ok, "/dev/null",
+      "CONDITIONAL",
+      metrics=json.dumps({"hb_ok": 1, "hb_err": 0, "pong_cycles": 0}) + "\n")
+check("heartbeat_periodic_ok", "full", full_ok, "/dev/null", "PASS",
+      metrics=json.dumps({"hb_ok": 2, "hb_err": 0, "pong_cycles": 1}) + "\n")
+check("heartbeat_hb_err", "full", full_ok, "/dev/null", "FAIL",
+      metrics=json.dumps({"hb_ok": 2, "hb_err": 1, "pong_cycles": 1}) + "\n")
+check("heartbeat_no_metrics_inferred", "full", full_ok, "/dev/null",
+      "CONDITIONAL", metrics="")
+
+# abnormal scoping: the harness pre-connect probe must not fail a normal run,
+# a target-conn marker and an unscoped marker must be kept and reported.
+full_client = full_ok + "\nconn 0\n"
+check("abnormal_preconnect_only_ok", "full", full_client, "/dev/null", "PASS",
+      srv="PRE-TEST connection reset from readiness probe\n",
+      front="", metrics=hb())
+check("abnormal_target_conn_fail", "full", full_client, "/dev/null", "FAIL",
+      srv="conn 0 connection reset in data connection\n",
+      front="", metrics=hb())
+check("abnormal_unscoped_kept_fail", "full", full_client, "/dev/null", "FAIL",
+      srv="connection reset in unrelated log line (no id)\n",
+      front="", metrics=hb())
+
 # upload: sink JSONL total/eof is authoritative.
 upload_sink = json.dumps({"ev": "total", "got": SIZE, "match": True}) + "\n"
 upload_sink += json.dumps({"ev": "eof", "got": SIZE}) + "\n"
