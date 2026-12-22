@@ -326,10 +326,15 @@ def main():
     if not abn:
         print("ABNORMAL_MATCH=none")
 
-    hard_fail = any(
-        x == "FAIL"
-        for x in (data_integrity, data_complete, eof_received, session_close)
-    )
+    keepopen = mode in ("bidir-keepopen", "bidir-direct-keepopen")
+    if keepopen and data_integrity == "PASS" and data_complete == "PASS":
+        # keepopen does not half-close the upload; EOF/CLOSE are not asserted
+        # for data transfer.  The raw EOF_RECEIVED/SESSION_CLOSE above remain
+        # reported as observed.  Normal bidir/full-ab still assert them.
+        hf_parts = [data_integrity, data_complete]
+    else:
+        hf_parts = [data_integrity, data_complete, eof_received, session_close]
+    hard_fail = any(x == "FAIL" for x in hf_parts)
     if hard_fail:
         overall = "FAIL"
     elif hb == "PASS":
@@ -341,6 +346,8 @@ def main():
     else:
         overall = "FAIL"
     print(f"TRANSFER_CLASSIFICATION={overall}")
+    if keepopen and data_integrity == "PASS" and data_complete == "PASS":
+        print("KEEPOPEN_DATA_PASS_EOF_CLOSE_NOT_ASSERTED=1")
     return 0 if overall == "PASS" else 1
 
 
