@@ -307,6 +307,7 @@ async def run_size(front, target, size, mode, timeout, payload_dir, timing_path,
             r, w = await asyncio.wait_for(
                 socks5_connect(front, target), timeout)
         timing.ev("connect_ok")
+        print("STAGE tcp_socks5_ok")
         info = {}
         upload_finished = asyncio.Event()
 

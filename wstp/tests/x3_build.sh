@@ -105,8 +105,9 @@ fi
 
 # Prefer the full CLI (serve/socks5/connect) for harness use.
 SRC=""
+TARGET_DIR="${CARGO_TARGET_DIR:-$EXP/target}"
 for cand in wstp-e0 wstp-client wstp_client; do
-  if [ -x "$EXP/target/release/$cand" ]; then SRC="$EXP/target/release/$cand"; break; fi
+  if [ -x "$TARGET_DIR/release/$cand" ]; then SRC="$TARGET_DIR/release/$cand"; break; fi
 done
 if [ -z "$SRC" ]; then echo "ERROR: no wstp binary in $EXP/target/release" >&2; exit 1; fi
 mkdir -p "$(dirname "$OUT")"

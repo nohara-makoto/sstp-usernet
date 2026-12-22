@@ -75,6 +75,31 @@ SP=""; FP=""; SK=""; SE=""; TP=""
 cleanup() { kill $SP $FP $SK $SE $TP 2>/dev/null; wait 2>/dev/null; }
 trap cleanup EXIT
 
+# R39 P2: per-rep process state (PID / alive / LISTEN / exit status).
+proc_state() {
+  local pid="$1" port="$2" label="$3" out="$4"
+  local alive=no listen=no rc=na
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    alive=yes
+    if command -v ss >/dev/null 2>&1; then
+      ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${port}$" && listen=yes
+    fi
+  else
+    wait "$pid" 2>/dev/null; rc=$?
+  fi
+  printf '%s pid=%s alive=%s listen=%s exit=%s\n' \
+    "$label" "${pid:-none}" "$alive" "$listen" "$rc" >> "$out"
+}
+
+wait_target_log() {
+  local log="$1" i=0
+  while [ $i -lt 100 ]; do
+    grep -q "listening on" "$log" 2>/dev/null && return 0
+    i=$((i+1)); sleep 0.1
+  done
+  return 1
+}
+
 cd "$RUN" || die "cd $RUN"
 "$BIN" genkey --out srv >/dev/null 2>&1 || die "genkey srv"
 "$BIN" genkey --out cli >/dev/null 2>&1 || die "genkey cli"
@@ -89,9 +114,7 @@ BIDI_PORT=$(free_port); SRV_PORT=$(free_port); FRONT_PORT=$(free_port)
 
 case "$MODE" in
   full)    python3 "$FIXTURES/echo_target.py" "$ECHO_PORT" > echo.log 2>&1 & TP=$! ;;
-  full-ab|fullab) python3 "$FIXTURES/bidirectional_target.py" "$BIDI_PORT" \
-             "$PAYLOAD_DIR/payload-b.bin" "$PAYLOAD_DIR/payload-a.bin" "$SIZE" \
-             > bidi.log 2>&1 & TP=$! ;;
+  # full-ab target is started/stopped per rep below (multi-accept fixture).
   bidir|bidir-direct|bidir-keepopen|bidir-direct-keepopen)
              python3 "$FIXTURES/bidirectional_target_true.py" "$BIDI_PORT" \
                "$PAYLOAD_DIR/payload-b.bin" "$PAYLOAD_DIR/payload-a.bin" "$SIZE" \
@@ -109,17 +132,17 @@ if [ "$MODE" = "bidir-direct" ] || [ "$MODE" = "bidir-direct-keepopen" ]; then
   DIRECT=1
 else
   if [ "$YAMUX" = 1 ]; then
-  R38_METRICS_PATH="$RUN/srv.jsonl" "$BIN" serve --mode relay-yamux --listen "127.0.0.1:$SRV_PORT" \
+  R39_METRICS_PATH="$RUN/srv-r39.jsonl" R38_METRICS_PATH="$RUN/srv.jsonl" "$BIN" serve --mode relay-yamux --listen "127.0.0.1:$SRV_PORT" \
     --transport ws --key srv --peer-spki cli.spki.der --allow-cidr 127.0.0.1/32 \
     --queue-capacity "$QCAP" > srv.log 2>&1 & SP=$!
-  "$BIN" socks5 --listen "127.0.0.1:$FRONT_PORT" --url "ws://127.0.0.1:$SRV_PORT/" \
+  R39_METRICS_PATH="$RUN/front-r39.jsonl" "$BIN" socks5 --listen "127.0.0.1:$FRONT_PORT" --url "ws://127.0.0.1:$SRV_PORT/" \
     --transport ws --key cli --peer-spki srv.spki.der --yamux \
     --queue-capacity "$QCAP" > front.log 2>&1 & FP=$!
 else
   R38_METRICS_PATH="$RUN/srv.jsonl" "$BIN" serve --mode relay --listen "127.0.0.1:$SRV_PORT" \
     --transport ws --key srv --peer-spki cli.spki.der --allow-cidr 127.0.0.1/32 \
     --queue-capacity "$QCAP" > srv.log 2>&1 & SP=$!
-  "$BIN" socks5 --listen "127.0.0.1:$FRONT_PORT" --url "ws://127.0.0.1:$SRV_PORT/" \
+  R39_METRICS_PATH="$RUN/front-r39.jsonl" "$BIN" socks5 --listen "127.0.0.1:$FRONT_PORT" --url "ws://127.0.0.1:$SRV_PORT/" \
     --transport ws --key cli --peer-spki srv.spki.der \
     --queue-capacity "$QCAP" > front.log 2>&1 & FP=$!
 fi
@@ -158,6 +181,42 @@ for rep in $(seq 1 "$REPS"); do
   case "$MODE" in
     bidir-keepopen|bidir-direct-keepopen) FD_ENV="FD_NO_HALFCLOSE=1" ;;
   esac
+  # R39 P2: per-rep target lifecycle (full-ab) and process-state record.
+  # The front/server stay the same processes across reps; only the (possibly
+  # single-use) target is restarted so a rep-ending connection cannot break
+  # the next rep.
+  if [ "$MODE" = "full-ab" ] || [ "$MODE" = "fullab" ]; then
+    kill "$TP" 2>/dev/null; wait "$TP" 2>/dev/null
+    rm -f "$RUN/fullab-target-$rep.jsonl" "$RUN/fullab-target-$rep.log"
+    python3 "$FIXTURES/bidirectional_target.py" "$BIDI_PORT" \
+      "$PAYLOAD_DIR/payload-b.bin" "$PAYLOAD_DIR/payload-a.bin" "$SIZE" \
+      "$RUN/fullab-target-$rep.jsonl" > "$RUN/fullab-target-$rep.log" 2>&1 &
+    TP=$!
+    wait_target_log "$RUN/fullab-target-$rep.log" || true
+    sleep 0.2
+  elif [ "$MODE" = "upload" ]; then
+    kill "$SK" 2>/dev/null; wait "$SK" 2>/dev/null
+    python3 "$FIXTURES/sink_file.py" "$SINK_PORT" \
+      "$PAYLOAD_DIR/payload-a.bin" "$SIZE" "$RUN/sink.count" \
+      > "$RUN/sink-$rep.log" 2>&1 &
+    SK=$!
+    sleep 0.3
+  elif [ "$MODE" = "download" ]; then
+    kill "$SE" 2>/dev/null; wait "$SE" 2>/dev/null
+    python3 "$FIXTURES/sender_file.py" "$SENDER_PORT" \
+      "$PAYLOAD_DIR/payload-b.bin" "$SIZE" \
+      > "$RUN/sender-$rep.log" 2>&1 &
+    SE=$!
+    sleep 0.3
+  fi
+  STATE="$RUN/proc-$rep.txt"
+  : > "$STATE"
+  proc_state "$SP" "$SRV_PORT" server "$STATE"
+  proc_state "$FP" "$FRONT_PORT" front "$STATE"
+  proc_state "$TP" "$BIDI_PORT" target "$STATE"
+  proc_state "$SK" "$SINK_PORT" sink "$STATE"
+  proc_state "$SE" "$SENDER_PORT" sender "$STATE"
+  echo "REP_START rep=$rep mode=$MODE size=$SIZE server_pid=$SP front_pid=$FP target_pid=${TP:-none}"
   timeout "$TMO" env $FD_ENV python3 -u "$FIXTURES/fd_async3.py" "$FRONT_PORT" "$TARGET_PORT" \
     "$SIZE" "$CLIENT_MODE" "$(( TMO > 5 ? TMO - 5 : 5 ))" "$PAYLOAD_DIR" "$TIMING" \
     $DIRECT_ARG > "$RUN/client-$rep.out" 2>&1
@@ -171,7 +230,24 @@ for rep in $(seq 1 "$REPS"); do
     "$RUN/srv.log" "$RUN/front.log" "$RUN/srv.jsonl" "$SIZE" "$rc" \
     > "$RUN/classify-$rep.txt" 2> "$RUN/classify-$rep.err"
   crc=$?
+  # R39 P2: capture end-of-rep process state and exit codes.
+  proc_state "$SP" "$SRV_PORT" server "$STATE"
+  proc_state "$FP" "$FRONT_PORT" front "$STATE"
+  proc_state "$TP" "$BIDI_PORT" target "$STATE"
+  proc_state "$SK" "$SINK_PORT" sink "$STATE"
+  proc_state "$SE" "$SENDER_PORT" sender "$STATE"
+  echo "REP_END rep=$rep rc=$rc"
+  cat "$STATE"
   cls=$(sed -n 's/.*TRANSFER_CLASSIFICATION=\([A-Z]*\).*/\1/p' "$RUN/classify-$rep.txt" | head -1)
+  # A target that exited while the client failed is a harness fault, not a
+  # transport FAIL.  Multi-accept fixtures must not do this; if they do, the
+  # rep is INVALID and the cause is recorded explicitly.
+  if { [ "$MODE" = "full-ab" ] || [ "$MODE" = "fullab" ]; } && \
+     grep -q '^target .* alive=no' "$STATE" && [ "$rc" -ne 0 ]; then
+    echo "HARNESS_TARGET_EXIT rep=$rep target exited during run; INVALID (not transport FAIL)"
+    ANY_INVALID=1
+    cls=INVALID
+  fi
   # A classifier crash/non-zero-unknown rc or an empty result is INVALID, never
   # an implicit PASS.  rc 0=PASS, 1=FAIL/CONDITIONAL, 2=INVALID.
   if { [ "$crc" -ne 0 ] && [ "$crc" -ne 1 ] && [ "$crc" -ne 2 ]; } || [ -z "$cls" ]; then
@@ -186,6 +262,17 @@ for rep in $(seq 1 "$REPS"); do
   esac
   echo "=== $MODE size=$SIZE rep=$rep rc=$rc run=$RUN ==="
   cat "$RUN/classify-$rep.txt"
+  if [ -n "${PREV_SP:-}" ]; then
+    if [ "$SP" = "$PREV_SP" ] && [ "$FP" = "$PREV_FP" ]; then
+      echo "FRONT_SERVER_SAME_PROCESS=yes"
+    else
+      echo "FRONT_SERVER_SAME_PROCESS=no"
+    fi
+  fi
+  PREV_SP="$SP"; PREV_FP="$FP"
+  if [ "$MODE" = "full-ab" ] || [ "$MODE" = "fullab" ]; then
+    echo "NOTE=full-ab is asymmetric backpressure; independent bidir uses bidir/bidir-direct"
+  fi
   grep -E '^(ASYNC_|FULL_|_EOF|_SENT|UPLOAD_|BIDIR_|(DOWNLOAD|UPLOAD|BIDIR|FULL)_EOF)' "$RUN/client-$rep.out" 2>/dev/null | head -20
   if [ "$MODE" = "fullab" ] || [ "$MODE" = "full" ] || [ "$MODE" = "download" ]; then
     echo "--- timing summary ---"
