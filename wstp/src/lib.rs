@@ -20,6 +20,9 @@ pub mod users;
 #[cfg(feature = "engineio-client")]
 pub mod engine_client;
 
+#[cfg(feature = "y2-bounded-receive")]
+pub mod y2_buffer;
+
 #[cfg(feature = "credits")]
 pub mod credit;
 

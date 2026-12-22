@@ -37,8 +37,62 @@ impl Drop for SessionPermit {
 /// Per-socket state: sender feeding the adapter's read side.
 #[derive(Debug, Default)]
 pub struct SessionData {
-    pub inbound: Mutex<Option<mpsc::Sender<Bytes>>>,
+    pub inbound: Mutex<Option<InTx>>,
     pub permit: Mutex<Option<SessionPermit>>,
+}
+
+/// Inbound sender from the Engine.IO handler to `PipeStream`.
+///
+/// Default: the legacy entry-count-only mpsc.  With
+/// `y2-bounded-receive`: a byte- and entry-bounded Y2 queue whose budget is
+/// derived from the same queue_capacity/max_message limits (never smaller
+/// than the legacy worst case, never entry-limited at 256).
+#[derive(Debug)]
+pub enum InTx {
+    Mpsc(mpsc::Sender<Bytes>),
+    #[cfg(feature = "y2-bounded-receive")]
+    Y2(crate::y2_buffer::Tx),
+}
+
+#[derive(Debug)]
+enum InboundError {
+    Full,
+    Closed,
+    /// Larger than the Y2 byte budget; the handler must fail closed.
+    #[cfg(feature = "y2-bounded-receive")]
+    TooLarge,
+}
+
+impl InTx {
+    fn try_send(&self, data: Bytes) -> Result<(), InboundError> {
+        match self {
+            InTx::Mpsc(tx) => match tx.try_send(data) {
+                Ok(()) => Ok(()),
+                Err(mpsc::error::TrySendError::Full(_)) => Err(InboundError::Full),
+                Err(mpsc::error::TrySendError::Closed(_)) => Err(InboundError::Closed),
+            },
+            #[cfg(feature = "y2-bounded-receive")]
+            InTx::Y2(tx) => match tx.try_send(data) {
+                Ok(()) => Ok(()),
+                Err(crate::y2_buffer::TrySendError::Full) => Err(InboundError::Full),
+                Err(crate::y2_buffer::TrySendError::Closed) => Err(InboundError::Closed),
+                Err(crate::y2_buffer::TrySendError::TooLarge) => Err(InboundError::TooLarge),
+            },
+        }
+    }
+}
+
+impl From<mpsc::Sender<Bytes>> for InTx {
+    fn from(tx: mpsc::Sender<Bytes>) -> Self {
+        InTx::Mpsc(tx)
+    }
+}
+
+#[cfg(feature = "y2-bounded-receive")]
+impl From<crate::y2_buffer::Tx> for InTx {
+    fn from(tx: crate::y2_buffer::Tx) -> Self {
+        InTx::Y2(tx)
+    }
 }
 
 pub type StreamHandler = Arc<dyn Fn(PipeStream) + Send + Sync>;
@@ -114,13 +168,17 @@ impl EngineIoHandler for WstpHandler {
         *socket.data.permit.lock().unwrap_or_else(|p| p.into_inner()) = Some(SessionPermit {
             counter: self.active_sessions.clone(),
         });
+        #[cfg(feature = "y2-bounded-receive")]
+        let (in_tx, in_rx, _y2_budget) =
+            crate::y2_buffer::pair(self.queue_capacity, self.max_message);
+        #[cfg(not(feature = "y2-bounded-receive"))]
         let (in_tx, in_rx) = mpsc::channel::<Bytes>(self.queue_capacity);
         let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(self.queue_capacity);
         *socket
             .data
             .inbound
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(in_tx);
+            .unwrap_or_else(|p| p.into_inner()) = Some(InTx::from(in_tx));
 
         // Create the stream before the pump so the pump can observe the
         // stream's shutdown notification and drain the outbound queue
@@ -128,8 +186,12 @@ impl EngineIoHandler for WstpHandler {
         // notify, dropping queued frames).
         let stream = PipeStream::new(in_rx, out_tx, self.max_message);
         #[cfg(feature = "wstp-diagnostics")]
-        eprintln!("[DIAG] session queue_capacity={} max_message={} (engine buffers set at router: max_buffer_size=128, max_payload=1MiB)",
-                 self.queue_capacity, self.max_message);
+        {
+            let (y2_bytes, y2_entries) =
+                crate::y2_buffer::budget_for(self.queue_capacity, self.max_message);
+            eprintln!("[DIAG] session queue_capacity={} max_message={} y2_budget_bytes={} y2_entries={} (engine buffers set at router: max_buffer_size=128, max_payload=1MiB)",
+                     self.queue_capacity, self.max_message, y2_bytes, y2_entries);
+        }
         let shutdown = stream.shutdown_notify();
 
         // Outbound pump: adapter writes -> engineioxide binary emit.
@@ -287,7 +349,7 @@ impl EngineIoHandler for WstpHandler {
         match guard.as_ref() {
             Some(tx) => match tx.try_send(data) {
                 Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
+                Err(InboundError::Full) => {
                     #[cfg(feature = "wstp-diagnostics")]
                     eprintln!("[DIAG on_binary] FULL queue_capacity={} cum_bytes={}",
                              self.queue_capacity,
@@ -295,13 +357,21 @@ impl EngineIoHandler for WstpHandler {
                     drop(guard);
                     socket.close(DisconnectReason::TransportError);
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(InboundError::Closed) => {
                     #[cfg(feature = "wstp-diagnostics")]
                     eprintln!("[DIAG on_binary] CLOSED queue_capacity={} cum_bytes={}",
                              self.queue_capacity,
                              DIAG_BYTES.load(Ordering::Relaxed));
                     drop(guard);
                     socket.close(DisconnectReason::TransportError);
+                }
+                #[cfg(feature = "y2-bounded-receive")]
+                Err(InboundError::TooLarge) => {
+                    // Fail closed: a single frame larger than the byte budget
+                    // can never be buffered; drop the session instead of
+                    // growing without bound.
+                    drop(guard);
+                    socket.close(DisconnectReason::PacketParsingError);
                 }
             },
             None => {

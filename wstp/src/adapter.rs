@@ -21,8 +21,12 @@
 //!   from clean EOF is the pump layer's job (it closes the channel only
 //!   on transport end, and TLS close_notify verification remains
 //!   rustls's responsibility above this adapter).
+//! - With the `y2-bounded-receive` feature the read source can be a
+//!   `y2_buffer::Rx` whose queue is bounded by BYTES (not just entries).
+//!   The reader keeps the last partially-consumed message alive in a
+//!   pending slot, so the budget is released only when the LAST byte of a
+//!   message has been copied out; unconsumed bytes remain charged.
 
-use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -37,8 +41,85 @@ use tokio::sync::mpsc;
 // async backpressure in the pinned upstream API, so a larger queue only
 // postpones the full-channel close to a larger transfer). External capacity
 // limits (clients, flows, ICMP/UDP) are unchanged.
+//
+// With the `y2-bounded-receive` feature this constant is only the entry
+// floor used to size the byte budget (y2_buffer::budget_for); the binding
+// bound becomes the byte budget, and the entry guard is raised to
+// MIN_RECEIVE_ENTRIES (8192), so the legacy 256-entry cap never fires
+// first.
 pub const DEFAULT_QUEUE_CAPACITY: usize = 256;
 pub const DEFAULT_MAX_MESSAGE: usize = 64 * 1024;
+
+/// One queued message on the read side.
+///
+/// `Bounded` carries the Y2 budget permits; it must stay alive (not be
+/// copied into a scratch buffer) until the reader has consumed every byte,
+/// otherwise the byte budget would be released early.
+#[derive(Debug)]
+enum Receive {
+    Plain(Bytes),
+    #[cfg(feature = "y2-bounded-receive")]
+    Bounded(crate::y2_buffer::QueuedBytes),
+}
+
+impl Receive {
+    fn len(&self) -> usize {
+        match self {
+            Receive::Plain(b) => b.len(),
+            #[cfg(feature = "y2-bounded-receive")]
+            Receive::Bounded(b) => b.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Bytes in `[off, off+n)`; the caller must have checked `n <= len-off`.
+    fn chunk(&self, off: usize, n: usize) -> &[u8] {
+        match self {
+            Receive::Plain(b) => &b[off..off + n],
+            #[cfg(feature = "y2-bounded-receive")]
+            Receive::Bounded(b) => &b.bytes()[off..off + n],
+        }
+    }
+}
+
+/// Read source for `PipeStream`.
+pub enum Inbound {
+    Mpsc(mpsc::Receiver<Bytes>),
+    #[cfg(feature = "y2-bounded-receive")]
+    Y2(crate::y2_buffer::Rx),
+}
+
+impl Inbound {
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<Receive>> {
+        match self {
+            Inbound::Mpsc(rx) => match rx.poll_recv(cx) {
+                Poll::Ready(msg) => Poll::Ready(msg.map(Receive::Plain)),
+                Poll::Pending => Poll::Pending,
+            },
+            #[cfg(feature = "y2-bounded-receive")]
+            Inbound::Y2(rx) => match rx.poll_recv(cx) {
+                Poll::Ready(msg) => Poll::Ready(msg.map(Receive::Bounded)),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+}
+
+impl From<mpsc::Receiver<Bytes>> for Inbound {
+    fn from(rx: mpsc::Receiver<Bytes>) -> Self {
+        Inbound::Mpsc(rx)
+    }
+}
+
+#[cfg(feature = "y2-bounded-receive")]
+impl From<crate::y2_buffer::Rx> for Inbound {
+    fn from(rx: crate::y2_buffer::Rx) -> Self {
+        Inbound::Y2(rx)
+    }
+}
 
 type PermitFuture = std::pin::Pin<
     Box<
@@ -50,24 +131,28 @@ type PermitFuture = std::pin::Pin<
 
 pub struct PipeStream {
     shutdown_notify: std::sync::Arc<tokio::sync::Notify>,
-    rx: mpsc::Receiver<Bytes>,
+    rx: Inbound,
     tx: Option<std::sync::Arc<mpsc::Sender<Bytes>>>,
     pending_permit: Option<PermitFuture>,
     pending_write: Option<Bytes>,
-    pending_read: VecDeque<u8>,
+    /// Message being consumed by the reader, plus the offset already copied
+    /// out.  Kept alive (and budget-charged) until the LAST byte is read.
+    pending: Option<Receive>,
+    pending_off: usize,
     max_message: usize,
     write_closed: bool,
 }
 
 impl PipeStream {
-    pub fn new(rx: mpsc::Receiver<Bytes>, tx: mpsc::Sender<Bytes>, max_message: usize) -> Self {
+    pub fn new(rx: impl Into<Inbound>, tx: mpsc::Sender<Bytes>, max_message: usize) -> Self {
         Self {
             shutdown_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-            rx,
+            rx: rx.into(),
             tx: Some(std::sync::Arc::new(tx)),
             pending_permit: None,
             pending_write: None,
-            pending_read: VecDeque::new(),
+            pending: None,
+            pending_off: 0,
             max_message,
             write_closed: false,
         }
@@ -124,13 +209,22 @@ impl AsyncRead for PipeStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         loop {
-            if !self.pending_read.is_empty() {
-                let n = self.pending_read.len().min(buf.remaining());
+            if let Some(msg) = self.pending.as_ref() {
+                let avail = msg.len() - self.pending_off;
+                let n = avail.min(buf.remaining());
                 if n == 0 {
+                    // Reader buffer full; the pending message stays charged.
                     return Poll::Ready(Ok(()));
                 }
-                let chunk: Vec<u8> = self.pending_read.drain(..n).collect();
-                buf.put_slice(&chunk);
+                let total = msg.len();
+                buf.put_slice(msg.chunk(self.pending_off, n));
+                self.pending_off += n;
+                if self.pending_off == total {
+                    // Last byte consumed: only now is the message (and its
+                    // Y2 budget permits) released.
+                    self.pending = None;
+                    self.pending_off = 0;
+                }
                 return Poll::Ready(Ok(()));
             }
             match self.rx.poll_recv(cx) {
@@ -146,12 +240,10 @@ impl AsyncRead for PipeStream {
                             "message exceeds max_message",
                         )));
                     }
-                    let n = msg.len().min(buf.remaining());
-                    buf.put_slice(&msg[..n]);
-                    if n < msg.len() {
-                        self.pending_read.extend(&msg[n..]);
-                    }
-                    return Poll::Ready(Ok(()));
+                    self.pending = Some(msg);
+                    self.pending_off = 0;
+                    // Loop to serve the newly queued message (also covers
+                    // the read buffer being full after the chunk above).
                 }
                 Poll::Ready(None) => return Poll::Ready(Ok(())), // EOF
                 Poll::Pending => return Poll::Pending,

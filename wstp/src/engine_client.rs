@@ -17,6 +17,40 @@ use tokio::sync::mpsc;
 
 use crate::adapter::{PipeStream, DEFAULT_MAX_MESSAGE, DEFAULT_QUEUE_CAPACITY};
 
+/// Inbound sender from the Engine.IO pump to `PipeStream`.
+///
+/// With `y2-bounded-receive` the queue is byte-bounded (Y2); the pump then
+/// parks on the budget instead of running a 256-entry queue full, which is
+/// the backpressure that reaches the Engine.IO read stream and the peer.
+enum InTx {
+    Mpsc(mpsc::Sender<Bytes>),
+    #[cfg(feature = "y2-bounded-receive")]
+    Y2(crate::y2_buffer::Tx),
+}
+
+impl InTx {
+    async fn send(&mut self, data: Bytes) -> Result<(), ()> {
+        match self {
+            InTx::Mpsc(tx) => tx.send(data).await.map_err(|_| ()).map(|_| ()),
+            #[cfg(feature = "y2-bounded-receive")]
+            InTx::Y2(tx) => tx.send(data).await.map_err(|_| ()).map(|_| ()),
+        }
+    }
+}
+
+impl From<mpsc::Sender<Bytes>> for InTx {
+    fn from(tx: mpsc::Sender<Bytes>) -> Self {
+        InTx::Mpsc(tx)
+    }
+}
+
+#[cfg(feature = "y2-bounded-receive")]
+impl From<crate::y2_buffer::Tx> for InTx {
+    fn from(tx: crate::y2_buffer::Tx) -> Self {
+        InTx::Y2(tx)
+    }
+}
+
 /// Bounded grace for draining queued outbound frames after the stream is
 /// dropped (W7). Without it, a biased shutdown branch would drop them; with
 /// it, the drain is bounded and cannot stall pump/FD reclamation.
@@ -125,9 +159,14 @@ pub async fn connect_with_outer_ca(
         .await
         .map_err(|e| format!("connect: {e}"))?;
 
+    #[cfg(feature = "y2-bounded-receive")]
+    let (in_tx, in_rx, _y2_budget) =
+        crate::y2_buffer::pair(queue_capacity, max_message);
+    #[cfg(not(feature = "y2-bounded-receive"))]
     let (in_tx, in_rx) = mpsc::channel::<Bytes>(queue_capacity);
     let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(queue_capacity);
     let stream = PipeStream::new(in_rx, out_tx, max_message);
+    let mut in_tx = InTx::from(in_tx);
     // Pumps exit promptly when the PipeStream is dropped (session
     // end), instead of lingering on a dead client/transport. Without
     // this, the inbound pump (blocked on the packet stream) and the

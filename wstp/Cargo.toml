@@ -17,6 +17,8 @@ client-bin = []
 # Real Engine.IO client transport (rust_engineio). Off by default so the
 # RPK/adapter core stays free of native-tls/openssl-sys dependencies.
 engineio-client = ["dep:socketio-next", "dep:url"]
+# R39 Y2 byte-bounded receive buffer (default off; experimental).
+y2-bounded-receive = []
 # Test-only raw Engine.IO echo mode in the PoC binary (no inner TLS).
 # Production builds must not enable this.
 raw-echo = []
