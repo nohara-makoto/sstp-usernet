@@ -44,16 +44,15 @@ yamux-poc = ["dep:yamux", "engineio-client"]
 # R37b: experimental SplitWriter adapter (default-off, unused by product paths).
 # Implies engineio-client: the adapter test exercises the real Engine.IO path.
 adapter-split = ["engineio-client"]
-# R39 X3 experiment features (default-off; the harness r38 had these).
-# x3 = priority on + per-PacketBuf flush; x3m = x3 + metrics (no
-# ws-flush-batch, satisfying the X3 "flush-batch OFF" condition).
-x1 = ["engineio-client"]
-x2 = ["engineio-client", "engineioxide/ws-control-priority", "engineioxide/ws-flush-batch"]
-x3 = ["engineio-client", "engineioxide/ws-control-priority"]
-xm = ["engineioxide/ws-metrics"]
-x1m = ["x1", "engineioxide/ws-metrics"]
-x2m = ["x2", "engineioxide/ws-metrics"]
-x3m = ["x3", "engineioxide/ws-metrics"]
+# R39 X3 experiment features are intentionally NOT defined here.
+# ws-control-priority / ws-metrics / ws-flush-batch exist only in the
+# experimental engineioxide fork, so defining them in the official build
+# manifest breaks cargo dependency resolution for the normal (crates.io)
+# build even when the features are default-off.  The X3 build generator
+# (wstp/tests/x3_build.sh) copies the current source into a throwaway
+# experimental workspace, applies [patch.crates-io] to the fork, injects
+# these features there, and records evidence.  The normal build never sees
+# the fork or these feature names.
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
