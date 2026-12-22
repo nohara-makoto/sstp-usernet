@@ -134,6 +134,7 @@ TARGET_PORT="$ECHO_PORT"
 [ "$MODE" = "upload" ] && TARGET_PORT="$SINK_PORT"
 [ "$MODE" = "download" ] && TARGET_PORT="$SENDER_PORT"
 
+ANY_INVALID=0; ANY_FAIL=0; ANY_COND=0
 for rep in $(seq 1 "$REPS"); do
   TIMING="$RUN/timing-$rep.jsonl"
   CLIENT_MODE="$MODE"
@@ -158,9 +159,15 @@ for rep in $(seq 1 "$REPS"); do
   python3 "$HERE/classify_transfer.py" "$MODE" "$RUN/client-$rep.out" "$SINK_LOG" \
     "$RUN/srv.log" "$RUN/front.log" "$RUN/srv.jsonl" "$SIZE" "$rc" \
     > "$RUN/classify-$rep.txt" 2>/dev/null
+  cls=$(sed -n 's/.*TRANSFER_CLASSIFICATION=\([A-Z]*\).*/\1/p' "$RUN/classify-$rep.txt" | head -1)
+  case "$cls" in
+    INVALID) ANY_INVALID=1 ;;
+    FAIL) ANY_FAIL=1 ;;
+    CONDITIONAL) ANY_COND=1 ;;
+  esac
   echo "=== $MODE size=$SIZE rep=$rep rc=$rc run=$RUN ==="
   cat "$RUN/classify-$rep.txt"
-  grep -E '^(ASYNC_|FULL_|_EOF|_SENT|UPLOAD_|BIDIR_)' "$RUN/client-$rep.out" 2>/dev/null | head -20
+  grep -E '^(ASYNC_|FULL_|_EOF|_SENT|UPLOAD_|BIDIR_|(DOWNLOAD|UPLOAD|BIDIR|FULL)_EOF)' "$RUN/client-$rep.out" 2>/dev/null | head -20
   if [ "$MODE" = "fullab" ] || [ "$MODE" = "full" ] || [ "$MODE" = "download" ]; then
     echo "--- timing summary ---"
     python3 - "$TIMING" <<'PY' 2>/dev/null
@@ -185,3 +192,12 @@ done
 # Keep the run directory under TMPDIR (normally /home/makoto/wstp-work/tmp);
 # the caller/recomparison can copy it to results.
 echo "RUN_DIR=$RUN"
+if [ "$ANY_INVALID" = 1 ]; then
+  echo "AGGREGATE=INVALID"; exit 2
+elif [ "$ANY_FAIL" = 1 ]; then
+  echo "AGGREGATE=FAIL"; exit 1
+elif [ "$ANY_COND" = 1 ]; then
+  echo "AGGREGATE=CONDITIONAL"; exit 3
+else
+  echo "AGGREGATE=PASS"; exit 0
+fi

@@ -377,12 +377,15 @@ async def run_size(front, target, size, mode, timeout, payload_dir, timing_path,
             res = await recv_verify(r, path_b, size, sha_b, progress_b,
                                    timing, "dl", stats)
             eof, eerr = await read_eof_grace(r, 2.0, timing, "dl")
+            print(f"DOWNLOAD_DATA_EOF received={res['eof']} "
+                  f"error={res['read_error'] or 'ok'} "
+                  f"elapsed={time.monotonic()-t0:.2f} (data-complete EOF)")
             print(f"DOWNLOAD_EOF received={eof} error={eerr} "
-                  f"elapsed={time.monotonic()-t0:.2f}")
+                  f"elapsed={time.monotonic()-t0:.2f} (post-grace final EOF)")
             print(f"ASYNC_DOWNLOAD size={size} ok={res['ok']} got={res['got']} "
                   f"elapsed={time.monotonic()-t0:.2f} "
                   f"first_mismatch={res['first_mismatch']} last_good={res['last_good']} "
-                  f"eof={res['eof']} {res['read_error'] or 'ok'}")
+                  f"eof={res['eof']} {res['read_error'] or 'ok'} (data-complete eof)")
             return 0 if res["ok"] else 1
 
         if mode == "bidir":

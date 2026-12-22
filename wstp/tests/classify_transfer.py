@@ -87,6 +87,16 @@ def main():
     mode = mode.lower()
     size = int(size_s)
     rc = int(rc_s)
+    KNOWN_MODES = {
+        "upload", "download", "full", "full-ab",
+        "bidir", "bidir-direct", "bidir-keepopen", "bidir-direct-keepopen",
+    }
+    if mode not in KNOWN_MODES:
+        print("DATA_INTEGRITY=INVALID DATA_COMPLETE=INVALID "
+              "EOF_RECEIVED=INVALID SESSION_CLOSE=INVALID HEARTBEAT=INVALID")
+        print("HEARTBEAT_NOTE=unknown mode INVALID")
+        print("TRANSFER_CLASSIFICATION=INVALID")
+        return 2
     client = read_text(client_out)
     srv = read_text(srv_log)
     front = read_text(front_log)
@@ -141,8 +151,9 @@ def main():
             data_integrity = "PASS" if data_ok else "FAIL"
             data_complete = "PASS" if data_ok and got == size else "FAIL"
             eof_received = "PASS" if "DOWNLOAD_EOF received=True" in client else "FAIL"
-            write_eof_ok = True
-        if mode in ("bidir", "bidir-direct", "bidir-keepopen", "bidir-direct-keepopen"):
+            # download does not half-close the client write; N/A, not measured.
+            write_eof_ok = None
+        elif mode in ("bidir", "bidir-direct", "bidir-keepopen", "bidir-direct-keepopen"):
             # Independent bidirectional: client sends A / receives B; the true
             # target sends B / validates A.  The target JSONL (sink_log arg)
             # contains manifest_expected, per-connection send/recv/end/fatal.
@@ -214,7 +225,7 @@ def main():
             )
             eof_received = "PASS" if "FULL_AB_EOF received=True" in client else "FAIL"
             write_eof_ok = "FULL_AB_WRITE_EOF ok=True" in client
-        else:  # full
+        elif mode == "full":
             line = [l for l in client.splitlines() if l.startswith("ASYNC_FULL ")]
             data_ok = bool(line and "ok=True" in line[-1])
             got = None
@@ -234,7 +245,7 @@ def main():
             "PASS"
             if rc == 0
             and eof_received == "PASS"
-            and write_eof_ok
+            and write_eof_ok is not False
             and not abnormal(srv, front)
             else "FAIL"
         )

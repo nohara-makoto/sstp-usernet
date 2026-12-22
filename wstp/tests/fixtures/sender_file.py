@@ -43,20 +43,39 @@ def main():
                     now = time.monotonic()
                     if now < target:
                         time.sleep(target - now)
+        t0 = time.monotonic()
+        shut_ok = True
+        shut_err = None
         try:
             conn.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
+        except OSError as e:
+            shut_ok = False
+            shut_err = e.errno
+            print(f"SENDER_SHUTDOWN ok=False errno={shut_err} err={e.strerror} "
+                  f"elapsed={time.monotonic()-t0:.6f}", flush=True)
+        else:
+            print(f"SENDER_SHUTDOWN ok=True errno=0 "
+                  f"elapsed={time.monotonic()-t0:.6f}", flush=True)
+        t1 = time.monotonic()
+        recv_eof = False
+        recv_err = None
         try:
             while conn.recv(65536):
                 pass
-        except OSError:
-            pass
+            recv_eof = True
+        except OSError as e:
+            recv_err = e.errno
+        print(f"SENDER_RECV eof={recv_eof} errno={recv_err} "
+              f"elapsed={time.monotonic()-t1:.6f}", flush=True)
     finally:
+        t2 = time.monotonic()
         try:
             conn.close()
-        except OSError:
-            pass
+        except OSError as e:
+            print(f"SENDER_CLOSE ok=False errno={e.errno} err={e.strerror} "
+                  f"elapsed={time.monotonic()-t2:.6f}", flush=True)
+        else:
+            print(f"SENDER_CLOSE ok=True elapsed={time.monotonic()-t2:.6f}", flush=True)
         s.close()
 
 
