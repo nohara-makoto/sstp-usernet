@@ -226,8 +226,11 @@ for rep in $(seq 1 "$REPS"); do
     bidir|bidir-direct|bidir-keepopen|bidir-direct-keepopen) SINK_LOG="$RUN/target.jsonl" ;;
     *)      SINK_LOG=/dev/null ;;
   esac
+  CLEANUP_METRICS="$RUN/srv-r39.jsonl"
+  [ -s "$CLEANUP_METRICS" ] || CLEANUP_METRICS=""
   python3 "$HERE/classify_transfer.py" "$MODE" "$RUN/client-$rep.out" "$SINK_LOG" \
     "$RUN/srv.log" "$RUN/front.log" "$RUN/srv.jsonl" "$SIZE" "$rc" \
+    "${CLEANUP_METRICS:-}" \
     > "$RUN/classify-$rep.txt" 2> "$RUN/classify-$rep.err"
   crc=$?
   # R39 P2: capture end-of-rep process state and exit codes.

@@ -7,18 +7,21 @@ Usage:
 
 mode: upload | download | full
 
-The five judgments are deliberately independent:
+The six judgments are deliberately independent:
   DATA_INTEGRITY  the bytes received so far match the position-dependent pattern
   DATA_COMPLETE   the expected total size was received with matching content
-  EOF_RECEIVED    the peer/EOF was observed at the client (and at the sink for upload)
+  EOF_RECEIVED    the peer/EOF was observed at the client (combined bidir EOF)
   SESSION_CLOSE   clean client exit, EOF, no abnormal reset/EOF log
   HEARTBEAT       direct engineioxide metrics when available, otherwise inferred
-                  from a complete transfer with no heartbeat-timeout log
+  RESOURCE_CLEANUP server metrics show a clean relay_end/driver_done and no
+                  stream/relay error; missing metrics is NOT_MEASURED
 
-NOT_MEASURED / INFERRED are never reported as PASS.  The overall verdict is
-PASS only when rc==0 and all five are PASS; otherwise FAIL (or CONDITIONAL when
-the only non-PASS is an inferred heartbeat and every data/EOF/session judgment
-passed).
+NOT_MEASURED / INFERRED / UNKNOWN are never reported as PASS.  Normal modes
+are PASS only when all six are PASS; otherwise FAIL (any FAIL) or CONDITIONAL
+(the only non-PASS is NOT_MEASURED/UNKNOWN/INFERRED).  keepopen modes use a
+separate data-only classification: EOF_RECEIVED/SESSION_CLOSE are reported but
+not asserted, and the overall requires DATA_INTEGRITY/DATA_COMPLETE/
+HEARTBEAT/RESOURCE_CLEANUP.
 """
 import json
 import os
@@ -129,14 +132,45 @@ def heartbeat(metrics, srv, front, data_complete):
     return "UNKNOWN", "metrics present but final counters/periodic not confirmed"
 
 
+def cleanup(metrics):
+    """RESOURCE_CLEANUP: server-side session end/task cleanup evidence.
+
+    PASS only when the metrics contain a clean relay_end (note ok) and
+    driver_done and no stream/relay error.  Missing metrics or missing a
+    clean end is NOT_MEASURED, never PASS.  Abnormal markers are reported
+    separately by the caller; they also fail cleanup when present.
+    """
+    if not metrics:
+        return "NOT_MEASURED", "no server metrics"
+    # Scope to the last session_start: the server is persistent across reps,
+    # so accumulated rows from earlier reps must not satisfy this rep.
+    starts = [i for i, m in enumerate(metrics) if m.get("event") == "session_start"]
+    window = metrics[starts[-1]:] if starts else metrics
+    errs = [
+        m for m in window
+        if m.get("event") in ("stream_error", "error")
+        or (m.get("event") == "relay_end" and str(m.get("note", "")).startswith("err"))
+    ]
+    if errs:
+        return "FAIL", f"{len(errs)} stream/relay error event(s) in the last session"
+    clean_end = any(
+        m.get("event") == "relay_end" and m.get("note") == "ok" for m in window
+    ) and any(m.get("event") == "driver_done" for m in window)
+    if clean_end:
+        return "PASS", "last session: relay_end ok + driver_done, no stream/relay error"
+    return "NOT_MEASURED", "last session has no clean relay_end/driver_done in metrics"
+
+
 def main():
-    if len(sys.argv) != 9:
+    if len(sys.argv) not in (9, 10, 11):
         print(
             "usage: classify_transfer.py MODE CLIENT_OUT SINK_LOG SRV_LOG FRONT_LOG "
-            "METRICS SIZE RC"
+            "METRICS_HEARTBEAT SIZE RC [METRICS_CLEANUP [MIN_TS]]"
         )
         return 2
     mode, client_out, sink_log, srv_log, front_log, metrics_path, size_s, rc_s = sys.argv[1:9]
+    cleanup_path = sys.argv[9] if len(sys.argv) >= 10 else metrics_path
+    min_ts = float(sys.argv[10]) if len(sys.argv) == 11 else None
     mode = mode.lower()
     size = int(size_s)
     rc = int(rc_s)
@@ -146,7 +180,8 @@ def main():
     }
     if mode not in KNOWN_MODES:
         print("DATA_INTEGRITY=INVALID DATA_COMPLETE=INVALID "
-              "EOF_RECEIVED=INVALID SESSION_CLOSE=INVALID HEARTBEAT=INVALID")
+              "EOF_RECEIVED=INVALID SESSION_CLOSE=INVALID HEARTBEAT=INVALID "
+              "RESOURCE_CLEANUP=INVALID")
         print("HEARTBEAT_NOTE=unknown mode INVALID")
         print("TRANSFER_CLASSIFICATION=INVALID")
         return 2
@@ -154,7 +189,23 @@ def main():
     srv = read_text(srv_log)
     front = read_text(front_log)
     metrics = read_jsonl(metrics_path)
+    cleanup_metrics = read_jsonl(cleanup_path)
+
+    def row_ts(m):
+        v = m.get("ts_ms")
+        if v is None:
+            v = m.get("ts")
+        if v is None:
+            return None
+        return v / 1000.0 if v > 1e12 else float(v)
+
+    if min_ts is not None:
+        cleanup_metrics = [
+            m for m in cleanup_metrics
+            if row_ts(m) is None or row_ts(m) >= min_ts
+        ]
     scope_ids = derive_scope(client)
+    eof_note = ""
     print(f"ABNORMAL_SCOPE_IDS={','.join(str(i) for i in sorted(scope_ids)) or 'none'}")
 
     if mode == "upload":
@@ -253,7 +304,21 @@ def main():
             data_integrity = "PASS" if (data_ok and a_ok and b_sent and not fatal) else "FAIL"
             data_complete = "PASS" if (data_ok and got == size and got_a == size
                                        and a_ok and b_sent) else "FAIL"
-            eof_received = "PASS" if "BIDIR_EOF received=True" in client else "FAIL"
+            async_lines = [l for l in client.splitlines() if l.startswith("ASYNC_BIDIR ")]
+            async_eof = None
+            if async_lines:
+                for part in async_lines[-1].split():
+                    if part.startswith("eof="):
+                        try:
+                            async_eof = part.split("=", 1)[1] == "True"
+                        except ValueError:
+                            async_eof = None
+            # ASYNC_BIDIR eof is the combined upload+download EOF; BIDIR_EOF
+            # is the download-only read EOF.  Normal bidir requires both;
+            # a disagreement is not a clean PASS.
+            bidir_eof = "BIDIR_EOF received=True" in client
+            eof_received = "PASS" if (async_eof is True and bidir_eof) else "FAIL"
+            eof_note = (f"async_combined_eof={async_eof} download_eof={bidir_eof}")
             write_eof_ok = ("BIDIR_WRITE_EOF ok=True" in client
                           or ("BIDIR_WRITE_EOF ok=None" in client
                               and mode in ("bidir-keepopen", "bidir-direct-keepopen")))
@@ -309,45 +374,53 @@ def main():
         )
         hb, hb_note = heartbeat(metrics, srv, front, data_complete == "PASS")
 
+    resource_cleanup, resource_note = cleanup(cleanup_metrics)
+    eof_part = f" {eof_note}" if eof_note else ""
     if mode == "upload":
         print(
             f"DATA_INTEGRITY={data_integrity} DATA_COMPLETE={data_complete} "
-            f"EOF_RECEIVED={eof_received} SESSION_CLOSE={session_close} HEARTBEAT={hb}"
+            f"EOF_RECEIVED={eof_received} SESSION_CLOSE={session_close} "
+            f"HEARTBEAT={hb} RESOURCE_CLEANUP={resource_cleanup}"
         )
-        print(f"HEARTBEAT_NOTE={hb_note} CLIENT_WRITE_EOF={'PASS' if write_eof_ok else 'FAIL'} RC={rc}")
+        print(f"HEARTBEAT_NOTE={hb_note} RESOURCE_CLEANUP_NOTE={resource_note} "
+              f"CLIENT_WRITE_EOF={'PASS' if write_eof_ok else 'FAIL'} RC={rc}")
     else:
         print(
             f"DATA_INTEGRITY={data_integrity} DATA_COMPLETE={data_complete} "
-            f"EOF_RECEIVED={eof_received} SESSION_CLOSE={session_close} HEARTBEAT={hb}"
+            f"EOF_RECEIVED={eof_received} SESSION_CLOSE={session_close} "
+            f"HEARTBEAT={hb} RESOURCE_CLEANUP={resource_cleanup}"
         )
-        print(f"HEARTBEAT_NOTE={hb_note} RC={rc}")
+        print(f"HEARTBEAT_NOTE={hb_note}{eof_part} "
+              f"RESOURCE_CLEANUP_NOTE={resource_note} RC={rc}")
     for line, reason in abn:
         print(f"ABNORMAL_MATCH={reason} {line}")
     if not abn:
         print("ABNORMAL_MATCH=none")
 
     keepopen = mode in ("bidir-keepopen", "bidir-direct-keepopen")
-    if keepopen and data_integrity == "PASS" and data_complete == "PASS":
-        # keepopen does not half-close the upload; EOF/CLOSE are not asserted
-        # for data transfer.  The raw EOF_RECEIVED/SESSION_CLOSE above remain
-        # reported as observed.  Normal bidir/full-ab still assert them.
-        hf_parts = [data_integrity, data_complete]
+    if keepopen:
+        # keepopen is a data/flow-control specification: EOF/CLOSE are
+        # reported but not asserted.  The overall still requires data,
+        # heartbeat and resource cleanup to be PASS.
+        core = [data_integrity, data_complete, hb, resource_cleanup]
+        if any(x == "FAIL" for x in core):
+            overall = "FAIL"
+        elif all(x == "PASS" for x in core):
+            overall = "PASS"
+        else:
+            overall = "CONDITIONAL"
+        print("KEEPOPEN_CLASSIFICATION=DATA_ONLY_EOF_CLOSE_NOT_ASSERTED")
+        print(f"KEEPOPEN_EOF_RECEIVED={eof_received} SESSION_CLOSE={session_close}")
     else:
-        hf_parts = [data_integrity, data_complete, eof_received, session_close]
-    hard_fail = any(x == "FAIL" for x in hf_parts)
-    if hard_fail:
-        overall = "FAIL"
-    elif hb == "PASS":
-        overall = "PASS"
-    elif hb in ("UNKNOWN", "INFERRED"):
-        # Heartbeat unobserved/not fully confirmed is never PASS; the data/
-        # EOF/session judgments still decide CONDITIONAL vs FAIL.
-        overall = "CONDITIONAL"
-    else:
-        overall = "FAIL"
+        parts = [data_integrity, data_complete, eof_received, session_close,
+                 hb, resource_cleanup]
+        if any(x == "FAIL" for x in parts):
+            overall = "FAIL"
+        elif all(x == "PASS" for x in parts):
+            overall = "PASS"
+        else:
+            overall = "CONDITIONAL"
     print(f"TRANSFER_CLASSIFICATION={overall}")
-    if keepopen and data_integrity == "PASS" and data_complete == "PASS":
-        print("KEEPOPEN_DATA_PASS_EOF_CLOSE_NOT_ASSERTED=1")
     return 0 if overall == "PASS" else 1
 
 
