@@ -414,6 +414,11 @@ async def run_size(front, target, size, mode, timeout, payload_dir, timing_path,
                               elapsed=dt, wall_us=time.time() * 1_000_000)
 
             async def receiver_bidir():
+                rp = float(os.environ.get("READ_PAUSE", "0") or 0)
+                if rp > 0:
+                    timing.ev("bidir_read_pause_begin", seconds=rp)
+                    await asyncio.sleep(rp)
+                    timing.ev("bidir_read_pause_end")
                 res = await recv_verify(
                     r, path_b, size, sha_b, progress_b, timing, "bidir_b", stats)
                 info["rcv"] = res

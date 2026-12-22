@@ -111,7 +111,7 @@ except Exception: sys.exit(1)" "$FRONT_PORT" 2>/dev/null; then break; fi
   local attempt=0 rc=1
   while [ $attempt -lt 15 ]; do
     FD_RATE_MIB=1 timeout $((BP / 1048576 + 120)) python3 -u "$FIXTURES/fd_async3.py" \
-      "$FRONT_PORT" "$ECHO_PORT" "$BP" bidir 60 "$PAYLOAD_DIR" "$run/timing.jsonl" \
+      "$FRONT_PORT" "$ECHO_PORT" "$BP" full 60 "$PAYLOAD_DIR" "$run/timing.jsonl" \
       > "$run/client.out" 2>&1 && { rc=0; break; }
     rc=$?
     if grep -qE "Connection refused|Connect call failed|Errno 111" "$run/client.out"; then sleep 1; attempt=$((attempt+1)); continue; fi
