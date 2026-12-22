@@ -197,8 +197,30 @@ where
         loop {
             tokio::select! {
                 _ = &mut stop_rx => {
-                    #[cfg(feature = "r39-layer-metrics")]
-                    crate::r39_metrics::driver_event("driver_stop_no_close", 0);
+                    // R39: bounded graceful close via the public
+                    // yamux::Connection::poll_close. Closing flushes pending
+                    // frames before the transport is dropped; the deadline is
+                    // a close bound, not a fixed sleep. Abnormal cancellation
+                    // does not take this path (the process/transport ends it).
+                    let close = std::future::poll_fn(|cx| yamux_conn.poll_close(cx));
+                    match tokio::time::timeout(std::time::Duration::from_secs(2), close).await {
+                        Ok(Ok(())) => {
+                            #[cfg(feature = "r39-layer-metrics")]
+                            crate::r39_metrics::driver_event("driver_close_ok", 0);
+                        }
+                        Ok(Err(e)) => {
+                            #[cfg(feature = "r39-layer-metrics")]
+                            crate::r39_metrics::driver_event_note(
+                                "driver_close_err", 0, &e.to_string(),
+                            );
+                        }
+                        Err(_) => {
+                            #[cfg(feature = "r39-layer-metrics")]
+                            crate::r39_metrics::driver_event_note(
+                                "driver_close_timeout", 0, "",
+                            );
+                        }
+                    }
                     break;
                 }
                 s = std::future::poll_fn(|cx| yamux_conn.poll_next_inbound(cx)) => match s {
