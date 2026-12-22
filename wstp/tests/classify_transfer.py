@@ -313,12 +313,15 @@ def main():
                             async_eof = part.split("=", 1)[1] == "True"
                         except ValueError:
                             async_eof = None
-            # ASYNC_BIDIR eof is the combined upload+download EOF; BIDIR_EOF
-            # is the download-only read EOF.  Normal bidir requires both;
-            # a disagreement is not a clean PASS.
+            # The bidir final EOF is the post-grace read EOF (BIDIR_EOF).  The
+            # ASYNC_BIDIR eof is the receiver's in-loop eof flag from
+            # recv_verify, which stops at the expected size and can be False
+            # even when the final post-grace EOF is observed; it is reported
+            # separately and is not the final EOF judgment.
             bidir_eof = "BIDIR_EOF received=True" in client
-            eof_received = "PASS" if (async_eof is True and bidir_eof) else "FAIL"
-            eof_note = (f"async_combined_eof={async_eof} download_eof={bidir_eof}")
+            eof_received = "PASS" if bidir_eof else "FAIL"
+            eof_note = (f"final_post_grace_eof={bidir_eof} "
+                        f"async_recv_verify_eof={async_eof}")
             write_eof_ok = ("BIDIR_WRITE_EOF ok=True" in client
                           or ("BIDIR_WRITE_EOF ok=None" in client
                               and mode in ("bidir-keepopen", "bidir-direct-keepopen")))
