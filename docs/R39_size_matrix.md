@@ -65,3 +65,20 @@ truncating rep is a remaining step.
   session connection: not completed in this note.
 - 660s+ idle/backpressure: no script yet; to be implemented/run independently.
 - 64MiB+ clean normal completion (resets/truncations/EOF) remains unresolved.
+## 660s+ idle/backpressure (item 5)
+
+`wstp/tests/idle_backpressure_r39.sh` (per-rep independent front/server/target/
+keys/ports/PIDs/logs) keeps one TCP/WS/Yamux session open across a 660s idle
+(PRE_OK -> idle -> POST_OK on the same session) and runs a rate-limited
+(1 MiB/s) 32MiB bidir transfer for flow-control/backpressure.
+
+Result: PASS
+- idle rep=1 rc=0 PRE_OK=1 POST_OK=1 IDLE_SECONDS=660.2
+- backpressure rep=1 ok=yes got=33554432 sha256 match, elapsed=17.29s
+
+Harness/fixture fixes (test-only):
+- fd_idle660.py: read the full SOCKS5 CONNECT reply (IPv4 is 10 bytes; the old
+  code read 4, leaving address/port that polluted the first echo read).
+- idle_backpressure_r39.sh: retry on connection refused (readiness race),
+  cd run + relative genkey (matrix layout), unique run dirs per invocation
+  (stale genkey outputs caused "File exists").
