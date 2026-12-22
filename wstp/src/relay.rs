@@ -895,9 +895,17 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut buf = [0u8; 8192];
+    #[cfg(feature = "r39-layer-metrics")]
+    let d: u8 = match cfg.dir { RelayDir::Fwd => 0, RelayDir::Bwd => 1 };
     loop {
         // No per-direction read idle timer: a silent peer is not an error.
         let n = r.read(&mut buf).await?;
+        #[cfg(feature = "r39-layer-metrics")]
+        if n == 0 {
+            crate::r39_metrics::relay_eof(d);
+        } else {
+            crate::r39_metrics::relay_read(d, n as u64);
+        }
         if n == 0 {
             if cfg.shutdown_on_eof {
                 // EOF cleanup keeps a bounded flush/shutdown timeout, but it
@@ -921,6 +929,8 @@ where
             t.tick(cfg.dir);
         }
         write_all_progress(w, &buf[..n], cfg.write_stall, cfg.progress, cfg.dir).await?;
+        #[cfg(feature = "r39-layer-metrics")]
+        crate::r39_metrics::relay_written(d, n as u64);
         match cfg.flush_stall {
             Some(d) => timeout(d, w.flush()).await.map_err(|_| {
                 io::Error::new(
@@ -930,6 +940,8 @@ where
             })??,
             None => w.flush().await?,
         }
+        #[cfg(feature = "r39-layer-metrics")]
+        crate::r39_metrics::relay_flush(d, true);
         if let Some(t) = cfg.progress {
             t.tick(cfg.dir);
         }
@@ -951,6 +963,46 @@ where
     let (mut r, mut w) = (r, w);
     let cfg = DirectionCfg::new(limits, Some(&progress), dir, shutdown_on_eof);
     copy_direction_impl(&mut r, &mut w, &cfg).await
+}
+
+/// Spawn one direction with the R39 P3 metrics connection id scoped into the
+/// task, so per-session stream/relay counters are not mixed across sessions.
+/// The `_conn` argument is unused when the metrics feature is off.
+#[cfg(feature = "r39-layer-metrics")]
+fn spawn_direction<R, W>(
+    r: R,
+    w: W,
+    limits: RelayLimits,
+    progress: Arc<IdleTracker>,
+    dir: RelayDir,
+    shutdown_on_eof: bool,
+    conn: u64,
+) -> tokio::task::JoinHandle<io::Result<()>>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(crate::r39_metrics::CONN.scope(
+        conn,
+        copy_direction(r, w, limits, progress, dir, shutdown_on_eof),
+    ))
+}
+
+#[cfg(not(feature = "r39-layer-metrics"))]
+fn spawn_direction<R, W>(
+    r: R,
+    w: W,
+    limits: RelayLimits,
+    progress: Arc<IdleTracker>,
+    dir: RelayDir,
+    shutdown_on_eof: bool,
+    _conn: u64,
+) -> tokio::task::JoinHandle<io::Result<()>>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(copy_direction(r, w, limits, progress, dir, shutdown_on_eof))
 }
 
 /// Compatibility wrapper for low-level unit tests: reads/writes are
@@ -1253,7 +1305,12 @@ where
 /// half-closes keep the reverse direction open.  An explicit `idle` is a
 /// both-directions, progress-based supervisor (never a per-direction read
 /// timeout); `write_stall` is an optional positive-write-progress guard.
-pub async fn relay_bidirectional<A, B>(a: A, b: B, limits: RelayLimits) -> io::Result<()>
+pub async fn relay_bidirectional<A, B>(
+    a: A,
+    b: B,
+    limits: RelayLimits,
+    metrics_conn: u64,
+) -> io::Result<()>
 where
     A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1261,22 +1318,24 @@ where
     let (ar, aw) = tokio::io::split(a);
     let (br, bw) = tokio::io::split(b);
     let tracker = Arc::new(IdleTracker::new());
-    let fwd = tokio::spawn(copy_direction(
+    let fwd = spawn_direction(
         ar,
         bw,
         limits,
         Arc::clone(&tracker),
         RelayDir::Fwd,
         true,
-    ));
-    let bwd = tokio::spawn(copy_direction(
+        metrics_conn,
+    );
+    let bwd = spawn_direction(
         br,
         aw,
         limits,
         Arc::clone(&tracker),
         RelayDir::Bwd,
         true,
-    ));
+        metrics_conn,
+    );
     let _guard = RelayAbortGuard::new(fwd.abort_handle(), bwd.abort_handle());
     wait_both(fwd, bwd, &tracker, limits.idle).await
 }
@@ -1299,7 +1358,12 @@ where
 /// Half-close variant: the first stream's read EOF does not terminate the
 /// transport stream; the reverse direction stays open.  Same idle/write-stall
 /// semantics and defaults as [`relay_bidirectional`].
-pub async fn relay_bidirectional_half_close<A, B>(a: A, b: B, limits: RelayLimits) -> io::Result<()>
+pub async fn relay_bidirectional_half_close<A, B>(
+    a: A,
+    b: B,
+    limits: RelayLimits,
+    metrics_conn: u64,
+) -> io::Result<()>
 where
     A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1307,22 +1371,24 @@ where
     let (ar, aw) = tokio::io::split(a);
     let (br, bw) = tokio::io::split(b);
     let tracker = Arc::new(IdleTracker::new());
-    let fwd = tokio::spawn(copy_direction(
+    let fwd = spawn_direction(
         ar,
         bw,
         limits,
         Arc::clone(&tracker),
         RelayDir::Fwd,
         false,
-    ));
-    let bwd = tokio::spawn(copy_direction(
+        metrics_conn,
+    );
+    let bwd = spawn_direction(
         br,
         aw,
         limits,
         Arc::clone(&tracker),
         RelayDir::Bwd,
         true,
-    ));
+        metrics_conn,
+    );
     let _guard = RelayAbortGuard::new(fwd.abort_handle(), bwd.abort_handle());
     wait_both(fwd, bwd, &tracker, limits.idle).await
 }
@@ -1412,7 +1478,7 @@ async fn handle_stream_with_gateway_kind<S>(
             let _ = tls.flush().await;
             match kind {
                 RelayKind::Raw => {
-                    if let Err(e) = relay_bidirectional(tls, upstream, limits).await {
+                    if let Err(e) = relay_bidirectional(tls, upstream, limits, 0).await {
                         eprintln!("wstp-relay: relay ended: {e}");
                     }
                 }
@@ -2234,7 +2300,7 @@ mod tests {
         let (mut dc_read, mut dc_write) = tokio::io::split(dc);
 
         let relay = tokio::spawn(async move {
-            relay_bidirectional(ab, cd, RelayLimits::idle_after(Duration::from_secs(5))).await
+            relay_bidirectional(ab, cd, RelayLimits::idle_after(Duration::from_secs(5)), 0).await
         });
 
         // a -> b: write on the peer, read on the other side of the pair.
@@ -2356,7 +2422,7 @@ mod tests {
         let start = std::time::Instant::now();
         let res = tokio::time::timeout(
             Duration::from_secs(2),
-            relay_bidirectional(a, b, RelayLimits::idle_after(Duration::from_secs(30))),
+            relay_bidirectional(a, b, RelayLimits::idle_after(Duration::from_secs(30)), 0),
         )
         .await;
         let elapsed = start.elapsed();

@@ -12,6 +12,8 @@ pub mod engine_server;
 pub mod http_connect;
 pub mod keys;
 pub mod relay;
+#[cfg(feature = "r39-layer-metrics")]
+pub mod r39_metrics;
 pub mod rpk;
 pub mod server;
 pub mod socks5;

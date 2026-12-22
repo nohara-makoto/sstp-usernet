@@ -194,14 +194,14 @@ where
             }
         }
         _ => {
-            if let Err(e) = crate::relay::relay_bidirectional_half_close(tls, app, limits).await {
+            if let Err(e) = crate::relay::relay_bidirectional_half_close(tls, app, limits, 0).await {
                 eprintln!("wstp-http-connect: relay ended: {e}");
             }
         }
     }
     #[cfg(not(feature = "relay-credits"))]
     {
-        if let Err(e) = crate::relay::relay_bidirectional_half_close(tls, app, limits).await {
+        if let Err(e) = crate::relay::relay_bidirectional_half_close(tls, app, limits, 0).await {
             eprintln!("wstp-http-connect: relay ended: {e}");
         }
     }

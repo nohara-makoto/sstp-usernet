@@ -228,6 +228,7 @@ pub async fn handle_users_stream(
             tls,
             upstream,
             crate::relay::RelayLimits::disabled(),
+            0,
         );
         tokio::pin!(relay_fut);
         tokio::select! {

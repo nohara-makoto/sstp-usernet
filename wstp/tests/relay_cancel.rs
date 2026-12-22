@@ -279,7 +279,7 @@ async fn ct06_eof_one_direction_then_cancel_reverse() {
 async fn ct07_parent_drop_cancels_both_directions() {
     for _ in 0..20 {
         let pair = Pair::new(1024);
-        let fut = relay_bidirectional(pair.a, pair.b, RelayLimits::disabled());
+        let fut = relay_bidirectional(pair.a, pair.b, RelayLimits::disabled(), 0);
         let started = Instant::now();
         let res = tokio::time::timeout(Duration::from_millis(200), fut).await;
         assert!(res.is_err(), "relay must not complete while both reads are pending");
@@ -527,7 +527,7 @@ async fn ct12_half_close_keeps_reverse_direction() {
     });
 
     let joined = tokio::time::timeout(CANCEL_DEADLINE, async {
-        relay_bidirectional_half_close(pair.a, pair.b, RelayLimits::disabled()).await
+        relay_bidirectional_half_close(pair.a, pair.b, RelayLimits::disabled(), 0).await
     })
     .await
     .expect("half-close relay did not return");
@@ -547,7 +547,7 @@ async fn ct13_idle_both_pending_disconnects() {
     let mut pair = Pair::new(1024);
     let started = Instant::now();
     let res = tokio::time::timeout(Duration::from_secs(5), async {
-        relay_bidirectional(pair.a, pair.b, RelayLimits::idle_after(Duration::from_millis(300))).await
+        relay_bidirectional(pair.a, pair.b, RelayLimits::idle_after(Duration::from_millis(300)), 0).await
     })
     .await;
     let elapsed = started.elapsed();
@@ -577,6 +577,7 @@ async fn ct14_idle_uses_shared_progress() {
             a,
             b,
             RelayLimits::idle_after(Duration::from_millis(300)),
+            0,
         )
         .await
     });
@@ -626,7 +627,7 @@ async fn ct15_write_stall_aborts_with_explicit_limit() {
     // stop the relay by itself.
     let mut control = Pair::new(1024);
     let control_handle = tokio::spawn(async move {
-        relay_bidirectional(control.a, control.b, RelayLimits::disabled()).await
+        relay_bidirectional(control.a, control.b, RelayLimits::disabled(), 0).await
     });
     let filler = tokio::spawn(async move {
         let buf = vec![0x66u8; 8192];
@@ -669,6 +670,7 @@ async fn ct15_write_stall_aborts_with_explicit_limit() {
             pair.a,
             pair.b,
             RelayLimits::with_limits(None, Some(Duration::from_millis(300)), None),
+            0,
         )
         .await
     })

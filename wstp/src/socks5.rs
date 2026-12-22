@@ -252,7 +252,22 @@ where
     };
     reply(&mut app, 0x00).await?;
     // Raw relay with half-close propagation and idle timeouts.
-    if let Err(e) = crate::relay::relay_bidirectional_half_close(app, tls, limits).await {
+    #[cfg(feature = "r39-layer-metrics")]
+    let metrics_conn = {
+        static FRONT_CONN: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        FRONT_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    };
+    #[cfg(not(feature = "r39-layer-metrics"))]
+    let metrics_conn = 0u64;
+    if let Err(e) = crate::relay::relay_bidirectional_half_close(
+        app,
+        tls,
+        limits,
+        metrics_conn,
+    )
+    .await
+    {
         eprintln!("wstp-socks5: relay ended: {e}");
     }
     Ok(())

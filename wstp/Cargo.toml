@@ -19,6 +19,9 @@ client-bin = []
 engineio-client = ["dep:socketio-next", "dep:url"]
 # R39 Y2 byte-bounded receive buffer (default off; experimental).
 y2-bounded-receive = []
+# R39 P2 layer metrics (test-only, default off): relay/Yamux per-direction
+# byte/FIN/flush/shutdown/driver events with monotonic timestamps.
+r39-layer-metrics = []
 # Test-only raw Engine.IO echo mode in the PoC binary (no inner TLS).
 # Production builds must not enable this.
 raw-echo = []

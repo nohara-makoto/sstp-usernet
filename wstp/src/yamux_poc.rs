@@ -16,6 +16,16 @@
 #![forbid(unsafe_code)]
 
 use std::io;
+#[cfg(feature = "r39-layer-metrics")]
+use std::pin::Pin;
+#[cfg(feature = "r39-layer-metrics")]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "r39-layer-metrics")]
+use std::sync::Arc;
+#[cfg(feature = "r39-layer-metrics")]
+use std::task::{Context, Poll};
+#[cfg(feature = "r39-layer-metrics")]
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
 use crate::relay::{relay_bidirectional, relay_bidirectional_half_close, RelayLimits};
@@ -28,6 +38,106 @@ fn yamux_config() -> yamux::Config {
     // bounded so a slow/large transfer cannot grow memory without limit.
     cfg.set_max_connection_receive_window(Some(4 * 1024 * 1024));
     cfg
+}
+
+/// Counting wrapper around the Yamux stream used only by the R39 P3 layer
+/// trace.  It records stream read/write/EOF/flush/shutdown so the first layer
+/// that diverges from the application TCP counters can be identified.  It is
+/// diagnostic only and is compiled out unless `r39-layer-metrics` is enabled.
+#[cfg(feature = "r39-layer-metrics")]
+struct CountingStream<S> {
+    inner: S,
+    read: Arc<AtomicU64>,
+    write: Arc<AtomicU64>,
+    eof: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "r39-layer-metrics")]
+impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                let n = buf.filled().len() - before;
+                if n == 0 {
+                    this.eof.store(true, Ordering::Relaxed);
+                    crate::r39_metrics::stream_eof();
+                } else {
+                    this.read.fetch_add(n as u64, Ordering::Relaxed);
+                    crate::r39_metrics::stream_read(n as u64);
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => {
+                crate::r39_metrics::stream_error(&format!("read:{e}"));
+                Poll::Ready(Err(e))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+#[cfg(feature = "r39-layer-metrics")]
+impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) => {
+                this.write.fetch_add(n as u64, Ordering::Relaxed);
+                crate::r39_metrics::stream_write(n as u64);
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(e)) => {
+                crate::r39_metrics::stream_error(&format!("write:{e}"));
+                Poll::Ready(Err(e))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Ready(Ok(())) => {
+                crate::r39_metrics::stream_flush(true);
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => {
+                crate::r39_metrics::stream_error(&format!("flush:{e}"));
+                Poll::Ready(Err(e))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_shutdown(cx) {
+            Poll::Ready(Ok(())) => {
+                this.shutdown.store(true, Ordering::Relaxed);
+                crate::r39_metrics::stream_shutdown();
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => {
+                crate::r39_metrics::stream_error(&format!("shutdown:{e}"));
+                Poll::Ready(Err(e))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
 }
 
 /// Run one Yamux connection over `io` (the WSTP post-CONNECT byte stream) and
@@ -46,9 +156,18 @@ where
     let driver_io = <Io as TokioAsyncReadCompatExt>::compat(io);
     let (stream_tx, stream_rx) = tokio::sync::oneshot::channel::<yamux::Stream>();
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    #[cfg(feature = "r39-layer-metrics")]
+    let conn = {
+        static YCONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        YCONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    };
+    #[cfg(feature = "r39-layer-metrics")]
+    crate::r39_metrics::driver_event("session_start", 0);
 
-    let driver = tokio::spawn(async move {
-        let mut conn = yamux::Connection::new(
+    let driver_future = async move {
+        #[cfg(feature = "r39-layer-metrics")]
+        crate::r39_metrics::driver_event("driver_start", 0);
+        let mut yamux_conn = yamux::Connection::new(
             driver_io,
             yamux_config(),
             if server {
@@ -58,9 +177,9 @@ where
             },
         );
         let first: Option<Result<yamux::Stream, yamux::ConnectionError>> = if server {
-            std::future::poll_fn(|cx| conn.poll_next_inbound(cx)).await
+            std::future::poll_fn(|cx| yamux_conn.poll_next_inbound(cx)).await
         } else {
-            match std::future::poll_fn(|cx| conn.poll_new_outbound(cx)).await {
+            match std::future::poll_fn(|cx| yamux_conn.poll_new_outbound(cx)).await {
                 Ok(s) => Some(Ok(s)),
                 Err(e) => Some(Err(e)),
             }
@@ -77,26 +196,64 @@ where
         // updates / control / FIN continue even when the stream waits.
         loop {
             tokio::select! {
-                _ = &mut stop_rx => break,
-                s = std::future::poll_fn(|cx| conn.poll_next_inbound(cx)) => match s {
+                _ = &mut stop_rx => {
+                    #[cfg(feature = "r39-layer-metrics")]
+                    crate::r39_metrics::driver_event("driver_stop_no_close", 0);
+                    break;
+                }
+                s = std::future::poll_fn(|cx| yamux_conn.poll_next_inbound(cx)) => match s {
                     Some(Ok(_)) => { /* extra stream: not used in 1:1 PoC */ }
                     Some(Err(_)) | None => break,
                 },
             }
         }
-    });
+    };
+    #[cfg(feature = "r39-layer-metrics")]
+    let driver = tokio::spawn(crate::r39_metrics::CONN.scope(conn, driver_future));
+    #[cfg(not(feature = "r39-layer-metrics"))]
+    let driver = tokio::spawn(driver_future);
 
     let stream = match stream_rx.await {
         Ok(s) => s,
         Err(_) => return Err(io::Error::other("yamux driver failed before stream")),
     };
     let yamux_io = <yamux::Stream as FuturesAsyncReadCompatExt>::compat(stream);
-    let res = if server {
-        relay_bidirectional(yamux_io, peer, limits).await
-    } else {
-        relay_bidirectional_half_close(yamux_io, peer, limits).await
+    #[cfg(feature = "r39-layer-metrics")]
+    let yamux_io = CountingStream {
+        inner: yamux_io,
+        read: Arc::new(AtomicU64::new(0)),
+        write: Arc::new(AtomicU64::new(0)),
+        eof: Arc::new(AtomicBool::new(false)),
+        shutdown: Arc::new(AtomicBool::new(false)),
     };
+    #[cfg(feature = "r39-layer-metrics")]
+    let metrics_conn = conn;
+    #[cfg(not(feature = "r39-layer-metrics"))]
+    let metrics_conn = 0u64;
+    let relay_future = async {
+        if server {
+            relay_bidirectional(yamux_io, peer, limits, metrics_conn).await
+        } else {
+            relay_bidirectional_half_close(yamux_io, peer, limits, metrics_conn).await
+        }
+    };
+    #[cfg(feature = "r39-layer-metrics")]
+    let res = crate::r39_metrics::CONN.scope(conn, relay_future).await;
+    #[cfg(not(feature = "r39-layer-metrics"))]
+    let res = relay_future.await;
+    #[cfg(feature = "r39-layer-metrics")]
+    {
+        let note = match &res {
+            Ok(()) => "ok".to_string(),
+            Err(e) => format!("err:{e}"),
+        };
+        crate::r39_metrics::driver_event_note("relay_end", 0, &note);
+    }
     let _ = stop_tx.send(());
+    #[cfg(feature = "r39-layer-metrics")]
+    crate::r39_metrics::driver_event("stop_tx_sent", 0);
     let _ = driver.await;
+    #[cfg(feature = "r39-layer-metrics")]
+    crate::r39_metrics::driver_event("driver_done", 0);
     res
 }
