@@ -143,6 +143,65 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
 /// Run one Yamux connection over `io` (the WSTP post-CONNECT byte stream) and
 /// bridge the single stream to `peer` (upstream TCP on the server, local SOCKS5
 /// / HTTP CONNECT socket on the client). `server` selects the yamux role.
+/// Why the Yamux connection driver closed.  A clean peer EOF (`None` from
+/// `poll_next_inbound`) is the only normal drain path; every error variant is
+/// classified separately so a transport/protocol failure is never reported as
+/// a successful drain or `driver_close_ok`.
+#[derive(Debug)]
+enum CloseReason {
+    PeerClosed,
+    Transport(String),
+    Protocol(String),
+    Closed,
+    Cancelled,
+}
+
+impl CloseReason {
+    fn event(&self) -> &'static str {
+        match self {
+            CloseReason::PeerClosed => "driver_close_ok",
+            CloseReason::Transport(_) => "driver_close_transport_err",
+            CloseReason::Protocol(_) => "driver_close_proto_err",
+            CloseReason::Closed => "driver_close_closed",
+            CloseReason::Cancelled => "driver_close_cancelled",
+        }
+    }
+}
+
+fn classify_close_error(e: &yamux::ConnectionError) -> CloseReason {
+    match e {
+        yamux::ConnectionError::Io(err) => CloseReason::Transport(err.to_string()),
+        yamux::ConnectionError::Decode(err) => CloseReason::Protocol(err.to_string()),
+        yamux::ConnectionError::NoMoreStreamIds
+        | yamux::ConnectionError::TooManyStreams
+        | yamux::ConnectionError::InvalidWindowUpdate => CloseReason::Protocol(e.to_string()),
+        yamux::ConnectionError::Closed => CloseReason::Closed,
+        &_ => CloseReason::Protocol(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod close_reason_tests {
+    use super::{classify_close_error, CloseReason};
+    use yamux::ConnectionError;
+
+    #[test]
+    fn classify_close_error_is_never_clean() {
+        let io = yamux::ConnectionError::Io(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "boom",
+        ));
+        assert!(matches!(
+            classify_close_error(&io),
+            CloseReason::Transport(_)
+        ));
+        assert!(matches!(
+            classify_close_error(&yamux::ConnectionError::Closed),
+            CloseReason::Closed
+        ));
+    }
+}
+
 pub async fn run_session<Io, Peer>(
     io: Io,
     peer: Peer,
@@ -194,105 +253,73 @@ where
         }
         // Keep the connection driver alive while the bridge runs, so window
         // updates / control / FIN continue even when the stream waits.
-        loop {
+        //
+        // On the server, a clean relay end is not a peer close: the peer may
+        // still hold unread data in the Yamux window.  Wait for the peer's
+        // inbound EOF (None) or a transport/protocol error instead of using a
+        // fixed idle deadline: a healthy but slow peer must not be
+        // force-closed, and the close reason is classified below.  On the
+        // client, the relay ending after its read side drained is a clean
+        // client-side end and the connection is closed.
+        let reason = 'outer: loop {
             tokio::select! {
                 _ = &mut stop_rx => {
-                    if server {
-                        // Clean relay end: keep the connection open and wait
-                        // for the peer to close after it has drained. Closing
-                        // here (poll_close) can discard stream data the peer
-                        // has not read yet; driver_close_ok only proves
-                        // poll_close returned within the bound, not that the
-                        // lower transport delivered the tail. The normal path
-                        // is inbound None (peer close); the deadline is only
-                        // forced recovery for an abnormal peer that never
-                        // closes, and is logged as such.
-                        let cleanup = std::time::Duration::from_secs(10);
-                        let deadline = std::time::Instant::now() + cleanup;
-                        let mut forced = false;
-                        loop {
-                            let remaining =
-                                deadline.saturating_duration_since(std::time::Instant::now());
-                            if remaining.is_zero() {
-                                forced = true;
-                                break;
+                    let r = if server {
+                        let wait_start = std::time::Instant::now();
+                        let r = loop {
+                            match std::future::poll_fn(|cx| yamux_conn.poll_next_inbound(cx)).await {
+                                Some(Ok(_)) => continue,
+                                None => break CloseReason::PeerClosed,
+                                Some(Err(e)) => break classify_close_error(&e),
                             }
-                            let waited = tokio::time::timeout(remaining, async {
-                                match std::future::poll_fn(|cx| yamux_conn.poll_next_inbound(cx)).await {
-                                    Some(Ok(_)) => Ok(()), // extra stream; keep waiting
-                                    Some(Err(_)) | None => Err(()),
-                                }
-                            })
-                            .await;
-                            match waited {
-                                Ok(Err(())) => break, // peer closed: clean drain
-                                Ok(Ok(())) => continue,
-                                Err(_) => {
-                                    forced = true;
-                                    break;
-                                }
-                            }
-                        }
-                        let close = std::future::poll_fn(|cx| yamux_conn.poll_close(cx));
-                        match tokio::time::timeout(std::time::Duration::from_secs(2), close).await {
-                            Ok(Ok(())) => {
-                                #[cfg(feature = "r39-layer-metrics")]
-                                crate::r39_metrics::driver_event(
-                                    if forced {
-                                        "driver_close_forced"
-                                    } else {
-                                        "driver_close_ok"
-                                    },
-                                    0,
-                                );
-                            }
-                            Ok(Err(e)) => {
-                                #[cfg(feature = "r39-layer-metrics")]
-                                crate::r39_metrics::driver_event_note(
-                                    "driver_close_err", 0, &e.to_string(),
-                                );
-                            }
-                            Err(_) => {
-                                #[cfg(feature = "r39-layer-metrics")]
-                                crate::r39_metrics::driver_event_note(
-                                    "driver_close_timeout", 0, "",
-                                );
-                            }
-                        }
-                        break;
-                    }
-                    // Client side: the relay ended after its read side
-                    // drained (the peer FIN was received), so a bounded close
-                    // is safe and wakes the peer/cleanup path.
-                    let close = std::future::poll_fn(|cx| yamux_conn.poll_close(cx));
-                    match tokio::time::timeout(std::time::Duration::from_secs(2), close).await {
-                        Ok(Ok(())) => {
-                            #[cfg(feature = "r39-layer-metrics")]
-                            crate::r39_metrics::driver_event("driver_close_ok", 0);
-                        }
-                        Ok(Err(e)) => {
-                            #[cfg(feature = "r39-layer-metrics")]
-                            crate::r39_metrics::driver_event_note(
-                                "driver_close_err", 0, &e.to_string(),
-                            );
-                        }
-                        Err(_) => {
-                            #[cfg(feature = "r39-layer-metrics")]
-                            crate::r39_metrics::driver_event_note(
-                                "driver_close_timeout", 0, "",
-                            );
-                        }
-                    }
-                    break;
+                        };
+                        #[cfg(feature = "r39-layer-metrics")]
+                        crate::r39_metrics::driver_event_note(
+                            "peer_close_end",
+                            0,
+                            &format!(
+                                "elapsed_ms={} reason={:?}",
+                                wait_start.elapsed().as_millis(),
+                                r
+                            ),
+                        );
+                        r
+                    } else {
+                        CloseReason::PeerClosed
+                    };
+                    break 'outer r;
                 }
                 s = std::future::poll_fn(|cx| yamux_conn.poll_next_inbound(cx)) => match s {
-                    Some(Ok(_)) => { /* extra stream: not used in 1:1 PoC */ }
-                    Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                    None => break 'outer CloseReason::PeerClosed,
+                    Some(Err(e)) => break 'outer classify_close_error(&e),
                 },
+            }
+        };
+        let close = std::future::poll_fn(|cx| yamux_conn.poll_close(cx));
+        let close_res = tokio::time::timeout(std::time::Duration::from_secs(2), close).await;
+        #[cfg(feature = "r39-layer-metrics")]
+        {
+            let (event, note) = match (&reason, &close_res) {
+                (CloseReason::PeerClosed, Ok(Ok(())))
+                | (CloseReason::PeerClosed, Ok(Err(yamux::ConnectionError::Closed))) => {
+                    ("driver_close_ok", None)
+                }
+                (CloseReason::PeerClosed, Ok(Err(e))) => {
+                    ("driver_close_err", Some(format!("close: {e}")))
+                }
+                (CloseReason::PeerClosed, Err(_)) => ("driver_close_timeout", None),
+                (r, Ok(Ok(()))) => (r.event(), Some("closed".to_string())),
+                (r, Ok(Err(e))) => (r.event(), Some(format!("close: {e}"))),
+                (r, Err(_)) => (r.event(), Some("close timeout".to_string())),
+            };
+            crate::r39_metrics::driver_event(event, 0);
+            if let Some(note) = note {
+                crate::r39_metrics::driver_event_note(event, 0, &note);
             }
         }
     };
-    #[cfg(feature = "r39-layer-metrics")]
+
     let driver = tokio::spawn(crate::r39_metrics::CONN.scope(conn, driver_future));
     #[cfg(not(feature = "r39-layer-metrics"))]
     let driver = tokio::spawn(driver_future);

@@ -519,6 +519,15 @@ async def socks5_connect(front, tport):
     w.write(b"\x05\x01\x00\x01" + ipb + tport.to_bytes(2, "big")); await w.drain()
     if (await r.readexactly(10))[1] != 0:
         raise ConnectionError("socks5 connect failed")
+    # Test-only knob: let the paused test client's kernel buffer absorb a
+    # transfer so the server-side relay can finish while the client is not
+    # reading.  Without it the small default receive window applies backpressure
+    # and the relay does not end early, which hides the forced-close path.
+    rcv = int(os.environ.get("R39_RCVBUF", "0") or 0)
+    if rcv:
+        sock = w.get_extra_info("socket")
+        if sock is not None:
+            sock.setsockopt(_s.SOL_SOCKET, _s.SO_RCVBUF, rcv)
     return r, w
 
 
