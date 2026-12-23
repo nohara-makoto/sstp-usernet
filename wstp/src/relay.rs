@@ -1432,7 +1432,15 @@ pub async fn handle_stream<S>(tls: S, policy: EgressPolicy, timeout: Duration, l
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    handle_stream_with_gateway(tls, policy, GatewayConfig::default(), timeout, limits).await
+    handle_stream_with_gateway(
+        tls,
+        policy,
+        GatewayConfig::default(),
+        timeout,
+        limits,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
 }
 
 #[allow(dead_code)] // `Yamux` is constructed only under the `yamux-poc` feature
@@ -1450,6 +1458,7 @@ async fn handle_stream_with_gateway_kind<S>(
     timeout: Duration,
     limits: RelayLimits,
     kind: RelayKind,
+    _token: tokio_util::sync::CancellationToken,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1484,7 +1493,8 @@ async fn handle_stream_with_gateway_kind<S>(
                 }
                 RelayKind::Yamux => {
                     #[cfg(feature = "yamux-poc")]
-                    if let Err(e) = crate::yamux_poc::run_session(tls, upstream, true, limits).await
+                    if let Err(e) =
+                        crate::yamux_poc::run_session(tls, upstream, true, limits, _token).await
                     {
                         eprintln!("wstp-relay: yamux relay ended: {e}");
                     }
@@ -1511,10 +1521,20 @@ pub async fn handle_stream_with_gateway<S>(
     gateway: GatewayConfig,
     timeout: Duration,
     limits: RelayLimits,
+    token: tokio_util::sync::CancellationToken,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    handle_stream_with_gateway_kind(tls, policy, gateway, timeout, limits, RelayKind::Raw).await
+    handle_stream_with_gateway_kind(
+        tls,
+        policy,
+        gateway,
+        timeout,
+        limits,
+        RelayKind::Raw,
+        token,
+    )
+    .await
 }
 
 /// R35 PoC: same CONNECT/dial/policy, but bridge one Yamux stream to upstream.
@@ -1524,6 +1544,7 @@ pub async fn handle_stream_yamux<S>(
     policy: EgressPolicy,
     timeout: Duration,
     limits: RelayLimits,
+    token: tokio_util::sync::CancellationToken,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1534,6 +1555,7 @@ pub async fn handle_stream_yamux<S>(
         timeout,
         limits,
         RelayKind::Yamux,
+        token,
     )
     .await
 }

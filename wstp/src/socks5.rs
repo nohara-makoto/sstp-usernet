@@ -199,7 +199,10 @@ where
             }
         };
         reply(&mut app, 0x00).await?;
-        if let Err(e) = crate::yamux_poc::run_session(tls, app, false, limits).await {
+        let session_token = tokio_util::sync::CancellationToken::new();
+        if let Err(e) =
+            crate::yamux_poc::run_session(tls, app, false, limits, session_token).await
+        {
             eprintln!("wstp-socks5: yamux relay ended: {e}");
         }
         return Ok(());

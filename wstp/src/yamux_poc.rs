@@ -182,7 +182,8 @@ fn classify_close_error(e: &yamux::ConnectionError) -> CloseReason {
 
 #[cfg(test)]
 mod close_reason_tests {
-    use super::{classify_close_error, CloseReason};
+    use super::{classify_close_error, run_session, RelayLimits, CloseReason};
+    use tokio_util::sync::CancellationToken;
     use yamux::ConnectionError;
 
     #[test]
@@ -200,6 +201,20 @@ mod close_reason_tests {
             CloseReason::Closed
         ));
     }
+
+    #[tokio::test]
+    async fn run_session_cancelled_token_returns_quickly() {
+        let (a, b) = tokio::io::duplex(64);
+        let token = CancellationToken::new();
+        token.cancel();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            run_session(a, b, true, RelayLimits::disabled(), token),
+        )
+        .await;
+        assert!(res.is_ok(), "run_session did not return: {res:?}");
+        assert!(res.unwrap().is_err());
+    }
 }
 
 pub async fn run_session<Io, Peer>(
@@ -207,6 +222,7 @@ pub async fn run_session<Io, Peer>(
     peer: Peer,
     server: bool,
     limits: RelayLimits,
+    token: tokio_util::sync::CancellationToken,
 ) -> io::Result<()>
 where
     Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -222,7 +238,12 @@ where
     };
     #[cfg(feature = "r39-layer-metrics")]
     crate::r39_metrics::driver_event("session_start", 0);
+    let token_driver = token.clone();
 
+    // The driver and the relay are joined, not spawned separately: dropping
+    // this future (parent task cancellation/abort) drops both, and there is no
+    // detached driver task that can outlive the session.  The token is the
+    // session cancellation point; normal completion uses stop_rx/relay EOF.
     let driver_future = async move {
         #[cfg(feature = "r39-layer-metrics")]
         crate::r39_metrics::driver_event("driver_start", 0);
@@ -235,13 +256,15 @@ where
                 yamux::Mode::Client
             },
         );
-        let first: Option<Result<yamux::Stream, yamux::ConnectionError>> = if server {
-            std::future::poll_fn(|cx| yamux_conn.poll_next_inbound(cx)).await
-        } else {
-            match std::future::poll_fn(|cx| yamux_conn.poll_new_outbound(cx)).await {
-                Ok(s) => Some(Ok(s)),
-                Err(e) => Some(Err(e)),
-            }
+        let first = tokio::select! {
+            _ = token_driver.cancelled() => None,
+            first = async {
+                if server {
+                    std::future::poll_fn(|cx| yamux_conn.poll_next_inbound(cx)).await
+                } else {
+                    Some(std::future::poll_fn(|cx| yamux_conn.poll_new_outbound(cx)).await)
+                }
+            } => first,
         };
         match first {
             Some(Ok(stream)) => {
@@ -260,9 +283,11 @@ where
         // fixed idle deadline: a healthy but slow peer must not be
         // force-closed, and the close reason is classified below.  On the
         // client, the relay ending after its read side drained is a clean
-        // client-side end and the connection is closed.
+        // client-side end and the connection is closed.  Token cancellation
+        // is abnormal and never reported as a clean drain.
         let reason = 'outer: loop {
             tokio::select! {
+                _ = token_driver.cancelled() => break CloseReason::Cancelled,
                 _ = &mut stop_rx => {
                     let r = if server {
                         let wait_start = std::time::Instant::now();
@@ -320,51 +345,58 @@ where
         }
     };
 
-    let driver = tokio::spawn(crate::r39_metrics::CONN.scope(conn, driver_future));
-    #[cfg(not(feature = "r39-layer-metrics"))]
-    let driver = tokio::spawn(driver_future);
-
-    let stream = match stream_rx.await {
-        Ok(s) => s,
-        Err(_) => return Err(io::Error::other("yamux driver failed before stream")),
-    };
-    let yamux_io = <yamux::Stream as FuturesAsyncReadCompatExt>::compat(stream);
-    #[cfg(feature = "r39-layer-metrics")]
-    let yamux_io = CountingStream {
-        inner: yamux_io,
-        read: Arc::new(AtomicU64::new(0)),
-        write: Arc::new(AtomicU64::new(0)),
-        eof: Arc::new(AtomicBool::new(false)),
-        shutdown: Arc::new(AtomicBool::new(false)),
-    };
-    #[cfg(feature = "r39-layer-metrics")]
-    let metrics_conn = conn;
-    #[cfg(not(feature = "r39-layer-metrics"))]
-    let metrics_conn = 0u64;
-    let relay_future = async {
-        if server {
-            relay_bidirectional(yamux_io, peer, limits, metrics_conn).await
-        } else {
-            relay_bidirectional_half_close(yamux_io, peer, limits, metrics_conn).await
-        }
-    };
-    #[cfg(feature = "r39-layer-metrics")]
-    let res = crate::r39_metrics::CONN.scope(conn, relay_future).await;
-    #[cfg(not(feature = "r39-layer-metrics"))]
-    let res = relay_future.await;
-    #[cfg(feature = "r39-layer-metrics")]
-    {
-        let note = match &res {
-            Ok(()) => "ok".to_string(),
-            Err(e) => format!("err:{e}"),
+    let relay_future = async move {
+        let res = tokio::select! {
+            _ = token.cancelled() => Err(io::Error::other("session cancelled")),
+            r = async {
+                let stream = match stream_rx.await {
+                    Ok(s) => s,
+                    Err(_) => return Err(io::Error::other("yamux driver failed before stream")),
+                };
+                let yamux_io = <yamux::Stream as FuturesAsyncReadCompatExt>::compat(stream);
+                #[cfg(feature = "r39-layer-metrics")]
+                let yamux_io = CountingStream {
+                    inner: yamux_io,
+                    read: Arc::new(AtomicU64::new(0)),
+                    write: Arc::new(AtomicU64::new(0)),
+                    eof: Arc::new(AtomicBool::new(false)),
+                    shutdown: Arc::new(AtomicBool::new(false)),
+                };
+                #[cfg(feature = "r39-layer-metrics")]
+                let metrics_conn = conn;
+                #[cfg(not(feature = "r39-layer-metrics"))]
+                let metrics_conn = 0u64;
+                let res = if server {
+                    relay_bidirectional(yamux_io, peer, limits, metrics_conn).await
+                } else {
+                    relay_bidirectional_half_close(yamux_io, peer, limits, metrics_conn).await
+                };
+                let _ = stop_tx.send(());
+                #[cfg(feature = "r39-layer-metrics")]
+                crate::r39_metrics::driver_event("stop_tx_sent", 0);
+                res
+            } => r,
         };
-        crate::r39_metrics::driver_event_note("relay_end", 0, &note);
-    }
-    let _ = stop_tx.send(());
+        #[cfg(feature = "r39-layer-metrics")]
+        {
+            let note = match &res {
+                Ok(()) => "ok".to_string(),
+                Err(e) => format!("err:{e}"),
+            };
+            crate::r39_metrics::driver_event_note("relay_end", 0, &note);
+        }
+        res
+    };
+
     #[cfg(feature = "r39-layer-metrics")]
-    crate::r39_metrics::driver_event("stop_tx_sent", 0);
-    let _ = driver.await;
+    let (drv_res, relay_res) = tokio::join!(
+        crate::r39_metrics::CONN.scope(conn, driver_future),
+        crate::r39_metrics::CONN.scope(conn, relay_future),
+    );
+    #[cfg(not(feature = "r39-layer-metrics"))]
+    let (drv_res, relay_res) = tokio::join!(driver_future, relay_future);
+    let _ = drv_res;
     #[cfg(feature = "r39-layer-metrics")]
     crate::r39_metrics::driver_event("driver_done", 0);
-    res
+    relay_res
 }

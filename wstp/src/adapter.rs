@@ -146,6 +146,11 @@ pub struct PipeStream {
     /// frame has been emitted.  `poll_shutdown` waits for this so it does
     /// not report success while the pump still holds accepted frames.
     drained: Option<Pin<Box<oneshot::Receiver<Result<(), String>>>>>,
+    /// Session cancellation token (abnormal/parent drop).  Set by the server
+    /// or client when the session is created; the relay/yamux driver selects
+    /// on it so an abnormal Engine.IO/transport close terminates the session
+    /// tasks instead of waiting for a peer close or idle timeout.
+    session_token: tokio_util::sync::CancellationToken,
 }
 
 impl PipeStream {
@@ -175,6 +180,7 @@ impl PipeStream {
             max_message,
             write_closed: false,
             drained,
+            session_token: tokio_util::sync::CancellationToken::new(),
         }
     }
 
@@ -197,6 +203,18 @@ impl PipeStream {
     /// dead transports (FD/task reclamation).
     pub fn shutdown_notify(&self) -> std::sync::Arc<tokio::sync::Notify> {
         self.shutdown_notify.clone()
+    }
+
+    /// Session cancellation token for this stream.  The session owner sets it
+    /// before the stream is handed to the relay/driver; the pump/driver select
+    /// on it so abnormal disconnect or parent cancellation is propagated to
+    /// every session task.
+    pub fn session_token(&self) -> tokio_util::sync::CancellationToken {
+        self.session_token.clone()
+    }
+
+    pub fn set_session_token(&mut self, token: tokio_util::sync::CancellationToken) {
+        self.session_token = token;
     }
 
     fn poll_complete_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

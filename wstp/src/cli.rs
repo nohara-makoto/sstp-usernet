@@ -516,6 +516,7 @@ async fn serve(args: &[String]) {
         let mode = mode.clone();
         #[cfg(feature = "relay-credits")]
         let rcfg = relay_credit_cfg.clone();
+        let _session_token = stream.session_token();
         tokio::spawn(async move {
             #[cfg(feature = "raw-echo")]
             if mode == "raw" {
@@ -604,6 +605,7 @@ async fn serve(args: &[String]) {
                             policy,
                             std::time::Duration::from_secs(10),
                             relay_limits,
+                            _session_token.clone(),
                         )
                         .await;
                         return;

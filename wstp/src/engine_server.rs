@@ -35,10 +35,24 @@ impl Drop for SessionPermit {
 }
 
 /// Per-socket state: sender feeding the adapter's read side.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SessionData {
     pub inbound: Mutex<Option<InTx>>,
     pub permit: Mutex<Option<SessionPermit>>,
+    /// Session cancellation token.  Set when the connection's app stream is
+    /// created and cancelled on disconnect/parent abort; the relay/yamux
+    /// driver/relay select on the same token so every session task stops.
+    pub token: Mutex<tokio_util::sync::CancellationToken>,
+}
+
+impl Default for SessionData {
+    fn default() -> Self {
+        Self {
+            inbound: Mutex::new(None),
+            permit: Mutex::new(None),
+            token: Mutex::new(tokio_util::sync::CancellationToken::new()),
+        }
+    }
 }
 
 /// Inbound sender from the Engine.IO handler to `PipeStream`.
@@ -185,12 +199,26 @@ impl EngineIoHandler for WstpHandler {
         // before closing (W8: the old separate task closed the socket on
         // notify, dropping queued frames).
         let (drained_tx, drained_rx) = oneshot::channel::<Result<(), String>>();
-        let stream = PipeStream::new_with_drained(
+        // Session token: abnormal disconnect/parent abort cancels it; the
+        // relay/yamux driver/relay select on it and stop their tasks.  The
+        // same token is stored on the stream the app handler receives, so the
+        // WSTP relay/yamux path cancels with the Engine.IO disconnect.
+        let session_token = tokio_util::sync::CancellationToken::new();
+        let mut stream = PipeStream::new_with_drained(
             in_rx,
             out_tx,
             self.max_message,
             Some(Box::pin(drained_rx)),
         );
+        stream.set_session_token(session_token.clone());
+        {
+            let mut token_guard = socket
+                .data
+                .token
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            *token_guard = session_token.clone();
+        }
         #[cfg(feature = "wstp-diagnostics")]
         {
             let (y2_bytes, y2_entries) =
@@ -330,6 +358,15 @@ impl EngineIoHandler for WstpHandler {
             .unwrap_or_else(|p| p.into_inner())
             .take();
         drop(_permit);
+        // Abnormal/engine.IO disconnect: cancel the session token so the
+        // relay/yamux driver/relay and their tasks stop promptly.  Normal
+        // stream EOF does not call on_disconnect (the Engine.IO socket stays
+        // open), so a half-close does not cancel the session.
+        socket.data
+            .token
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cancel();
         if let Some(tx) = socket
             .data
             .inbound
