@@ -166,7 +166,8 @@ pub async fn connect_with_outer_ca(
     let (in_tx, in_rx) = mpsc::channel::<Bytes>(queue_capacity);
     let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(queue_capacity);
     let (drained_tx, drained_rx) = oneshot::channel::<Result<(), String>>();
-    let stream = PipeStream::new_with_drained(in_rx, out_tx, max_message, Some(Box::pin(drained_rx)));
+    let stream =
+        PipeStream::new_with_drained(in_rx, out_tx, max_message, Some(Box::pin(drained_rx)));
     let mut in_tx = InTx::from(in_tx);
     // Pumps exit promptly when the PipeStream is dropped (session
     // end), instead of lingering on a dead client/transport. Without

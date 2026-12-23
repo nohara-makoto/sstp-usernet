@@ -185,7 +185,12 @@ impl EngineIoHandler for WstpHandler {
         // before closing (W8: the old separate task closed the socket on
         // notify, dropping queued frames).
         let (drained_tx, drained_rx) = oneshot::channel::<Result<(), String>>();
-        let stream = PipeStream::new_with_drained(in_rx, out_tx, self.max_message, Some(Box::pin(drained_rx)));
+        let stream = PipeStream::new_with_drained(
+            in_rx,
+            out_tx,
+            self.max_message,
+            Some(Box::pin(drained_rx)),
+        );
         #[cfg(feature = "wstp-diagnostics")]
         {
             let (y2_bytes, y2_entries) =
