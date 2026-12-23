@@ -11,10 +11,34 @@ index fb93a0f..023ec10 100644
  
  [[bench]]
 diff --git a/crates/engineioxide/src/socket.rs b/crates/engineioxide/src/socket.rs
-index da68060..4c0a89f 100644
+index da68060..6633bd6 100644
 --- a/crates/engineioxide/src/socket.rs
 +++ b/crates/engineioxide/src/socket.rs
-@@ -207,6 +207,13 @@ where
+@@ -164,6 +164,8 @@ pub(crate) struct InternalRx {
+     /// Small bounded control queue (heartbeat Ping/Pong). Drained with priority
+     /// at PacketBuf boundaries by the WebSocket writer. Polling uses internal_tx.
+     pub control_rx: Receiver<PacketBuf>,
++    /// Drain request channel for graceful close (FIFO barrier).
++    pub drain_rx: Receiver<()>,
+ }
+ 
+ impl InternalRx {
+@@ -171,12 +173,14 @@ impl InternalRx {
+         buffered_rx: Receiver<PacketBuf>,
+         volatile_rx: watch::Receiver<Option<PacketBuf>>,
+         control_rx: Receiver<PacketBuf>,
++        drain_rx: Receiver<()>,
+     ) -> Self {
+         Self {
+             buffered_rx,
+             peeked_packet: None,
+             volatile_rx,
+             control_rx,
++            drain_rx,
+         }
+     }
+ }
+@@ -207,6 +211,14 @@ where
      /// Whether the socket is currently upgrading to a new transport.
      upgrading: AtomicBool,
  
@@ -22,32 +46,47 @@ index da68060..4c0a89f 100644
 +    /// the close path drains the internal queue before cancelling.
 +    pub(crate) graceful_closing: AtomicBool,
 +
-+    /// Signaled by the forward task when it has drained+flushed under graceful close.
-+    pub(crate) drain_notify: std::sync::Arc<tokio::sync::Notify>,
++    pub(crate) drain_tx: mpsc::Sender<()>,
++    pub(crate) drain_complete: std::sync::Arc<tokio::sync::Notify>,
++
 +
      /// Channel to send [`PacketBuf`] to the connection
      ///
      /// It is used and managed by the [`EngineIo`](crate::engine) struct depending on the transport type
-@@ -280,6 +287,8 @@ where
+@@ -271,6 +283,7 @@ where
+         supports_binary: bool,
+     ) -> Self {
+         let (internal_tx, internal_rx) = mpsc::channel(config.max_buffer_size);
++        let (drain_tx, drain_rx) = mpsc::channel(1);
+         let (control_tx, control_rx) = mpsc::channel(8);
+         let (heartbeat_tx, heartbeat_rx) = mpsc::channel(1);
+         let (volatile_tx, volatile_rx) = watch::channel(None);
+@@ -280,9 +293,12 @@ where
              protocol,
              transport: AtomicU8::new(transport as u8),
              upgrading: AtomicBool::new(false),
 +            graceful_closing: AtomicBool::new(false),
-+            drain_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
  
-             internal_rx: Mutex::new(InternalRx::new(internal_rx, volatile_rx, control_rx)),
+-            internal_rx: Mutex::new(InternalRx::new(internal_rx, volatile_rx, control_rx)),
++            internal_rx: Mutex::new(InternalRx::new(internal_rx, volatile_rx, control_rx, drain_rx)),
              internal_tx,
-@@ -302,6 +311,9 @@ where
++            drain_tx,
++            drain_complete: std::sync::Arc::new(tokio::sync::Notify::new()),
+             control_tx,
+ 
+             volatile_tx,
+@@ -302,6 +318,10 @@ where
  
      /// Sends a packet to the connection.
      pub(crate) fn send(&self, packet: Packet) -> Result<(), TrySendError<Packet>> {
-+        if self.graceful_closing.load(Ordering::Relaxed) {
++        let is_close = matches!(packet, Packet::Close);
++        if self.graceful_closing.load(Ordering::Relaxed) && !is_close {
 +            return Err(TrySendError::Closed(packet));
 +        }
          tracing::debug!(sid = %self.id, ?packet, "sending packet");
  
          match self.internal_tx.try_send(smallvec![packet]) {
-@@ -533,6 +545,29 @@ where
+@@ -533,6 +553,34 @@ where
          (self.close_fn)(self.id, reason);
      }
  
@@ -60,14 +99,19 @@ index da68060..4c0a89f 100644
 +    pub async fn close_gracefully(&self, reason: DisconnectReason, drain_deadline: Duration) {
 +        self.graceful_closing.store(true, Ordering::Relaxed);
 +
-+        // Best-effort enqueue of the protocol close packet.
++        // Best-effort enqueue of the protocol close packet (allowed even when
++        // graceful_closing is set).
 +        self.send(Packet::Close).ok();
 +
-+        // Wait for the forward task to signal that it has drained + flushed
-+        // the internal queue (oneshot FIFO drain barrier). Bounded by the
-+        // deadline; on timeout we proceed to close() anyway.
-+        let notified = self.drain_notify.notified();
++        // Register the waiter BEFORE sending the drain request, so the
++        // notification is not missed (Notify does not buffer).
++        let notified = self.drain_complete.notified();
 +        tokio::pin!(notified);
++
++        // Wake the (possibly idle) writer via the FIFO drain channel.
++        let _ = self.drain_tx.send(()).await;
++
++        // Wait for the forward task to signal drain+flush completion.
 +        let _ = tokio::time::timeout(drain_deadline, notified).await;
 +
 +        // Normal close: cancel + close buffered_rx + on_disconnect.
@@ -77,20 +121,53 @@ index da68060..4c0a89f 100644
      /// Returns true if the socket is closed
      /// It means that no more packets can be sent to the client
      pub fn is_closed(&self) -> bool {
-@@ -677,6 +712,8 @@ where
+@@ -668,6 +716,7 @@ where
+         buffer_size: usize,
+     ) -> (Arc<Socket<D>>, tokio::sync::mpsc::Receiver<Packet>) {
+         let (internal_tx, internal_rx) = mpsc::channel(buffer_size);
++        let (drain_tx, drain_rx) = mpsc::channel(1);
+         let (control_tx, control_rx) = mpsc::channel(8);
+         let (heartbeat_tx, heartbeat_rx) = mpsc::channel(1);
+         let (volatile_tx, volatile_rx) = watch::channel(None);
+@@ -677,9 +726,12 @@ where
              protocol: ProtocolVersion::V4,
              transport: AtomicU8::new(TransportType::Websocket as u8),
              upgrading: AtomicBool::new(false),
 +            graceful_closing: AtomicBool::new(false),
-+            drain_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
  
-             internal_rx: Mutex::new(InternalRx::new(internal_rx, volatile_rx, control_rx)),
+-            internal_rx: Mutex::new(InternalRx::new(internal_rx, volatile_rx, control_rx)),
++            internal_rx: Mutex::new(InternalRx::new(internal_rx, volatile_rx, control_rx, drain_rx)),
              internal_tx,
++            drain_tx,
++            drain_complete: std::sync::Arc::new(tokio::sync::Notify::new()),
+             control_tx,
+ 
+             volatile_tx,
+diff --git a/crates/engineioxide/src/transport/polling.rs b/crates/engineioxide/src/transport/polling.rs
+index e3d31e5..d21bd5a 100644
+--- a/crates/engineioxide/src/transport/polling.rs
++++ b/crates/engineioxide/src/transport/polling.rs
+@@ -120,6 +120,7 @@ where
+             volatile_rx,
+             peeked_packet,
+             control_rx: _,
++            drain_rx: _,
+         } = &mut *rx;
+ 
+         // Prepend the packet peeked during the previous
 diff --git a/crates/engineioxide/src/transport/ws.rs b/crates/engineioxide/src/transport/ws.rs
-index 333769b..e01d4fd 100644
+index 333769b..c869e48 100644
 --- a/crates/engineioxide/src/transport/ws.rs
 +++ b/crates/engineioxide/src/transport/ws.rs
-@@ -360,8 +360,7 @@ where
+@@ -310,6 +310,7 @@ where
+         buffered_rx,
+         volatile_rx,
+         control_rx,
++        drain_rx,
+         ..
+     } = internal_rx;
+ 
+@@ -360,8 +361,7 @@ where
                  #[cfg(feature = "ws-flush-batch")]
                  {
                      // Conventional batch baseline (X2): drain the normal queue
@@ -100,13 +177,13 @@ index 333769b..e01d4fd 100644
                      let rem = std::iter::from_fn(|| buffered_rx.try_recv().ok()).flatten();
                      for packet in packets.into_iter().chain(rem) {
                          emit_ws_message::<S, H>(tx, packet, socket).await?;
-@@ -369,14 +368,39 @@ where
+@@ -369,14 +369,39 @@ where
                      flush_ws::<S, H>(tx, socket).await?;
                      normal_since_flush = 0;
                  }
 -                #[cfg(not(feature = "ws-flush-batch"))]
 +                #[cfg(all(feature = "ws-flush-bounded", not(feature = "ws-flush-batch")))]
-                 {
++                {
 +                    // X4: one PacketBuf per iteration, bounded batch flush,
 +                    // control is checked every iteration (priority loop) and
 +                    // flushes promptly. No per-packet flush, no drain-to-empty.
@@ -121,7 +198,7 @@ index 333769b..e01d4fd 100644
 +                    not(feature = "ws-flush-batch"),
 +                    not(feature = "ws-flush-bounded")
 +                ))]
-+                {
+                 {
 +                    // X3: per-PacketBuf flush.
                      for packet in packets {
                          emit_ws_message::<S, H>(tx, packet, socket).await?;
@@ -135,13 +212,31 @@ index 333769b..e01d4fd 100644
 +                        emit_ws_message::<S, H>(tx, packet, socket).await?;
 +                    }
 +                    flush_ws::<S, H>(tx, socket).await?;
-+                    socket.drain_notify.notify_waiters();
++                    socket.drain_complete.notify_waiters();
 +                    break Ok(());
 +                }
              }
              Ok(()) = volatile_rx.changed() => {
                  let val = volatile_rx.borrow_and_update().clone();
-@@ -425,6 +449,15 @@ where
+@@ -389,6 +414,17 @@ where
+                 flush_ws::<S, H>(tx, socket).await?;
+                 normal_since_flush = 0;
+             }
++            maybe_drain = drain_rx.recv() => {
++                if maybe_drain.is_some() && socket.graceful_closing.load(std::sync::atomic::Ordering::Relaxed) {
++                    let rem = std::iter::from_fn(|| buffered_rx.try_recv().ok()).flatten();
++                    for packet in rem {
++                        emit_ws_message::<S, H>(tx, packet, socket).await?;
++                    }
++                    flush_ws::<S, H>(tx, socket).await?;
++                    socket.drain_complete.notify_waiters();
++                    break Ok(());
++                }
++            }
+         }
+     }
+ 
+@@ -425,6 +461,15 @@ where
                      flush_ws::<S, H>(tx, socket).await?;
                      normal_since_flush = 0;
                  }
@@ -151,9 +246,27 @@ index 333769b..e01d4fd 100644
 +                        emit_ws_message::<S, H>(tx, packet, socket).await?;
 +                    }
 +                    flush_ws::<S, H>(tx, socket).await?;
-+                    socket.drain_notify.notify_waiters();
++                    socket.drain_complete.notify_waiters();
 +                    break Ok(());
 +                }
              }
              maybe_control = control_rx.recv() => {
                  match maybe_control {
+@@ -452,6 +497,17 @@ where
+                 flush_ws::<S, H>(tx, socket).await?;
+                 normal_since_flush = 0;
+             }
++            maybe_drain = drain_rx.recv() => {
++                if maybe_drain.is_some() && socket.graceful_closing.load(std::sync::atomic::Ordering::Relaxed) {
++                    let rem = std::iter::from_fn(|| buffered_rx.try_recv().ok()).flatten();
++                    for packet in rem {
++                        emit_ws_message::<S, H>(tx, packet, socket).await?;
++                    }
++                    flush_ws::<S, H>(tx, socket).await?;
++                    socket.drain_complete.notify_waiters();
++                    break Ok(());
++                }
++            }
+         }
+     }
+ }
