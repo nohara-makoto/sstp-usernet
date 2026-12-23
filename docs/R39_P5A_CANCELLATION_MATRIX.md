@@ -39,8 +39,8 @@
 
 ## P5 unit test
 
-`run_session_cancelled_token_returns_quickly` did not run in the real manifest
-(0/27, feature-gated). Status: UNVERIFIED (not counted as PASS).
+`run_session_cancelled_token_returns_quickly`: **VERIFIED** (1 passed, 0 failed,
+x3 build with yamux-poc feature, 2026-12-24). Previously UNVERIFIED (0/27).
 
 ## Conclusion
 
