@@ -403,9 +403,50 @@ mod tests {
     use std::task::{Context, Poll, Waker};
     use std::time::Duration;
     use tokio::io::ReadBuf;
+    use tokio::sync::{mpsc, oneshot};
 
     fn cx() -> Context<'static> {
         Context::from_waker(Waker::noop())
+    }
+
+    #[tokio::test]
+    async fn poll_shutdown_waits_for_pump_drain() {
+        let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(4);
+        let (_in_tx, in_rx) = mpsc::channel::<Bytes>(4);
+        let (drained_tx, drained_rx) = oneshot::channel::<Result<(), String>>();
+        let (gate_tx, gate_rx) = oneshot::channel::<()>();
+
+        // Outbound pump: take the frame, wait for the gate, then report that
+        // its queue is drained and every frame was emitted.
+        let pump = tokio::spawn(async move {
+            let _frame = out_rx.recv().await;
+            let _ = gate_rx.await;
+            let _ = drained_tx.send(Ok(()));
+        });
+
+        let mut stream =
+            PipeStream::new_with_drained(in_rx, out_tx, 1024, Some(Box::pin(drained_rx)));
+        let mut cx = cx();
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, b"hello"),
+            Poll::Ready(Ok(5))
+        ));
+
+        // While the pump is gated, shutdown must not report success.
+        assert!(matches!(
+            Pin::new(&mut stream).poll_shutdown(&mut cx),
+            Poll::Pending
+        ));
+
+        // Release the pump; drain completion lets shutdown complete.
+        gate_tx.send(()).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), pump)
+            .await
+            .expect("pump should report drain completion");
+        assert!(matches!(
+            Pin::new(&mut stream).poll_shutdown(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
     }
 
     #[test]
