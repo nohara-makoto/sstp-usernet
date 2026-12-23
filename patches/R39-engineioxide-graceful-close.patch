@@ -11,10 +11,28 @@ index fb93a0f..023ec10 100644
  
  [[bench]]
 diff --git a/crates/engineioxide/src/socket.rs b/crates/engineioxide/src/socket.rs
-index da68060..70ee409 100644
+index da68060..550f3dc 100644
 --- a/crates/engineioxide/src/socket.rs
 +++ b/crates/engineioxide/src/socket.rs
-@@ -207,6 +207,13 @@ where
+@@ -189,6 +189,17 @@ impl InternalRx {
+ ///   and the user defined [`Handler`](crate::handler::EngineIoHandler).
+ /// * the user defined [`Data`](crate::handler::EngineIoHandler::Data) bound to the socket.
+ /// * the heartbeat job that verify that the connection is still up by sending packets periodically.
++/// Result of a graceful close attempt.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum CloseError {
++    AlreadyClosing,
++    EnqueueTimeout,
++    Closed,
++    WriterTerminated,
++    DrainTimeout,
++    FlushError,
++}
++
+ pub struct Socket<D>
+ where
+     D: Default + Send + Sync + 'static,
+@@ -207,6 +218,14 @@ where
      /// Whether the socket is currently upgrading to a new transport.
      upgrading: AtomicBool,
  
@@ -23,12 +41,13 @@ index da68060..70ee409 100644
 +    pub(crate) graceful_closing: AtomicBool,
 +
 +    pub(crate) graceful_drain_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
++    pub(crate) send_lock: std::sync::Mutex<()>,
 +
 +
      /// Channel to send [`PacketBuf`] to the connection
      ///
      /// It is used and managed by the [`EngineIo`](crate::engine) struct depending on the transport type
-@@ -280,9 +287,11 @@ where
+@@ -280,9 +299,12 @@ where
              protocol,
              transport: AtomicU8::new(transport as u8),
              upgrading: AtomicBool::new(false),
@@ -37,21 +56,23 @@ index da68060..70ee409 100644
              internal_rx: Mutex::new(InternalRx::new(internal_rx, volatile_rx, control_rx)),
              internal_tx,
 +            graceful_drain_tx: std::sync::Mutex::new(None),
++            send_lock: std::sync::Mutex::new(()),
              control_tx,
  
              volatile_tx,
-@@ -302,6 +311,10 @@ where
+@@ -302,6 +324,11 @@ where
  
      /// Sends a packet to the connection.
      pub(crate) fn send(&self, packet: Packet) -> Result<(), TrySendError<Packet>> {
 +        let is_close = matches!(packet, Packet::Close);
++        let _guard = self.send_lock.lock().unwrap();
 +        if self.graceful_closing.load(Ordering::Relaxed) && !is_close {
 +            return Err(TrySendError::Closed(packet));
 +        }
          tracing::debug!(sid = %self.id, ?packet, "sending packet");
  
          match self.internal_tx.try_send(smallvec![packet]) {
-@@ -533,6 +546,38 @@ where
+@@ -533,6 +560,65 @@ where
          (self.close_fn)(self.id, reason);
      }
  
@@ -61,36 +82,63 @@ index da68060..70ee409 100644
 +    /// This is the P3-G experimental graceful close. It does not add a fixed
 +    /// sleep; it polls the actual queue depth and bounds the wait by the
 +    /// deadline.
-+    pub async fn close_gracefully(&self, reason: DisconnectReason, drain_deadline: Duration) {
-+        // Idempotent: if already closing, just delegate to close().
++    pub async fn close_gracefully(&self, reason: DisconnectReason, drain_deadline: Duration) -> Result<(), CloseError> {
++        // Idempotent: if already closing, delegate to close() and report.
 +        if self.graceful_closing.swap(true, Ordering::Relaxed) {
 +            self.close(reason);
-+            return;
++            return Err(CloseError::AlreadyClosing);
 +        }
 +
-+        // Create the oneshot completion channel and store the sender so the
-+        // writer can signal completion when it processes Packet::Close.
 +        let (tx, rx) = tokio::sync::oneshot::channel();
 +        {
 +            let mut guard = self.graceful_drain_tx.lock().unwrap();
 +            *guard = Some(tx);
 +        }
 +
-+        // Best-effort enqueue of the protocol close packet (allowed even when
-+        // graceful_closing is set). This is the FIFO terminal marker.
-+        let _ = self.send(Packet::Close);
++        // Enqueue Packet::Close under the send lock, retrying on Full until
++        // the deadline. Distinguish QueueFull / Closed / Ok.
++        let abs_deadline = std::time::Instant::now() + drain_deadline;
++        let mut enqueue_result = Ok(());
++        loop {
++            match self.send(Packet::Close) {
++                Ok(()) => break,
++                Err(TrySendError::Full(_)) => {
++                    if std::time::Instant::now() >= abs_deadline {
++                        enqueue_result = Err(CloseError::EnqueueTimeout);
++                        break;
++                    }
++                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
++                }
++                Err(TrySendError::Closed(_)) => {
++                    enqueue_result = Err(CloseError::Closed);
++                    break;
++                }
++            }
++        }
++        if let Err(e) = enqueue_result {
++            // Cleanup: close normally.
++            self.close(reason);
++            return Err(e);
++        }
 +
 +        // Wait for the writer to signal drain+flush completion.
-+        let _ = tokio::time::timeout(drain_deadline, rx).await;
++        let rx_result = tokio::time::timeout(drain_deadline, rx).await;
++        let writer_result = match rx_result {
++            Ok(Ok(())) => Ok(()),
++            Ok(Err(_)) => Err(CloseError::WriterTerminated),
++            Err(_) => Err(CloseError::DrainTimeout),
++        };
 +
 +        // Normal close: cancel + close buffered_rx + on_disconnect.
 +        self.close(reason);
++
++        writer_result
 +    }
 +
      /// Returns true if the socket is closed
      /// It means that no more packets can be sent to the client
      pub fn is_closed(&self) -> bool {
-@@ -677,9 +722,11 @@ where
+@@ -677,9 +763,12 @@ where
              protocol: ProtocolVersion::V4,
              transport: AtomicU8::new(TransportType::Websocket as u8),
              upgrading: AtomicBool::new(false),
@@ -99,32 +147,37 @@ index da68060..70ee409 100644
              internal_rx: Mutex::new(InternalRx::new(internal_rx, volatile_rx, control_rx)),
              internal_tx,
 +            graceful_drain_tx: std::sync::Mutex::new(None),
++            send_lock: std::sync::Mutex::new(()),
              control_tx,
  
              volatile_tx,
 diff --git a/crates/engineioxide/src/transport/ws.rs b/crates/engineioxide/src/transport/ws.rs
-index 333769b..357e2e6 100644
+index 333769b..effe543 100644
 --- a/crates/engineioxide/src/transport/ws.rs
 +++ b/crates/engineioxide/src/transport/ws.rs
 @@ -352,6 +352,7 @@ where
                  let Some(packets) = items else {
                      break Ok(());  // buffered_rx is closed, breaking the task
                  };
-+                let has_close = packets.iter().any(|p| matches!(p, Packet::Close));
++                let mut has_close = packets.iter().any(|p| matches!(p, Packet::Close));
                  #[cfg(feature = "ws-metrics")]
                  crate::metrics::normal_recv();
                  // One PacketBuf per iteration; its packets are sent as the
-@@ -360,8 +361,7 @@ where
+@@ -360,23 +361,54 @@ where
                  #[cfg(feature = "ws-flush-batch")]
                  {
                      // Conventional batch baseline (X2): drain the normal queue
 -                    // to empty at this boundary, then flush once. X3 instead
 -                    // processes one PacketBuf and flushes per packet/idle.
+-                    let rem = std::iter::from_fn(|| buffered_rx.try_recv().ok()).flatten();
 +                    // to empty at this boundary, then flush once.
-                     let rem = std::iter::from_fn(|| buffered_rx.try_recv().ok()).flatten();
++                    let rem: Vec<_> = std::iter::from_fn(|| buffered_rx.try_recv().ok()).flatten().collect();
++                    if rem.iter().any(|p| matches!(p, Packet::Close)) {
++                        has_close = true;
++                    }
                      for packet in packets.into_iter().chain(rem) {
                          emit_ws_message::<S, H>(tx, packet, socket).await?;
-@@ -369,14 +369,36 @@ where
+                     }
                      flush_ws::<S, H>(tx, socket).await?;
                      normal_since_flush = 0;
                  }
@@ -135,6 +188,12 @@ index 333769b..357e2e6 100644
 +                    // control is checked every iteration (priority loop) and
 +                    // flushes promptly. No per-packet flush, no drain-to-empty.
 +                    const WS_BOUNDED_BATCH: usize = 16;
++                    for packet in packets {
++                        emit_ws_message::<S, H>(tx, packet, socket).await?;
++                        if matches!(packet, Packet::Close) {
++                            has_close = true;
++                        }
++                    }
 +                    normal_since_flush += 1;
 +                    if normal_since_flush >= WS_BOUNDED_BATCH {
 +                        flush_ws::<S, H>(tx, socket).await?;
@@ -154,6 +213,7 @@ index 333769b..357e2e6 100644
                      normal_since_flush = 0;
                  }
 +                if has_close {
++                    flush_ws::<S, H>(tx, socket).await?;
 +                    if let Some(tx) = socket.graceful_drain_tx.lock().unwrap().take() {
 +                        let _ = tx.send(());
 +                    }
@@ -162,19 +222,32 @@ index 333769b..357e2e6 100644
              }
              Ok(()) = volatile_rx.changed() => {
                  let val = volatile_rx.borrow_and_update().clone();
-@@ -400,6 +422,7 @@ where
+@@ -400,6 +432,7 @@ where
                  let Some(packets) = items else {
                      break Ok(());  // buffered_rx is closed, breaking the task
                  };
-+                let has_close = packets.iter().any(|p| matches!(p, Packet::Close));
++                let mut has_close = packets.iter().any(|p| matches!(p, Packet::Close));
                  #[cfg(feature = "ws-metrics")]
                  crate::metrics::normal_recv();
                  // One PacketBuf per iteration; its packets are sent as the
-@@ -425,6 +448,12 @@ where
+@@ -410,7 +443,10 @@ where
+                     // Conventional batch baseline (X2): drain the normal queue
+                     // to empty at this boundary, then flush once. X3 instead
+                     // processes one PacketBuf and flushes per packet/idle.
+-                    let rem = std::iter::from_fn(|| buffered_rx.try_recv().ok()).flatten();
++                    let rem: Vec<_> = std::iter::from_fn(|| buffered_rx.try_recv().ok()).flatten().collect();
++                    if rem.iter().any(|p| matches!(p, Packet::Close)) {
++                        has_close = true;
++                    }
+                     for packet in packets.into_iter().chain(rem) {
+                         emit_ws_message::<S, H>(tx, packet, socket).await?;
+                     }
+@@ -425,6 +461,13 @@ where
                      flush_ws::<S, H>(tx, socket).await?;
                      normal_since_flush = 0;
                  }
 +                if has_close {
++                    flush_ws::<S, H>(tx, socket).await?;
 +                    if let Some(tx) = socket.graceful_drain_tx.lock().unwrap().take() {
 +                        let _ = tx.send(());
 +                    }
