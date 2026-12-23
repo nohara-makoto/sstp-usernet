@@ -197,11 +197,73 @@ where
         loop {
             tokio::select! {
                 _ = &mut stop_rx => {
-                    // R39: bounded graceful close via the public
-                    // yamux::Connection::poll_close. Closing flushes pending
-                    // frames before the transport is dropped; the deadline is
-                    // a close bound, not a fixed sleep. Abnormal cancellation
-                    // does not take this path (the process/transport ends it).
+                    if server {
+                        // Clean relay end: keep the connection open and wait
+                        // for the peer to close after it has drained. Closing
+                        // here (poll_close) can discard stream data the peer
+                        // has not read yet; driver_close_ok only proves
+                        // poll_close returned within the bound, not that the
+                        // lower transport delivered the tail. The normal path
+                        // is inbound None (peer close); the deadline is only
+                        // forced recovery for an abnormal peer that never
+                        // closes, and is logged as such.
+                        let cleanup = std::time::Duration::from_secs(10);
+                        let deadline = std::time::Instant::now() + cleanup;
+                        let mut forced = false;
+                        loop {
+                            let remaining =
+                                deadline.saturating_duration_since(std::time::Instant::now());
+                            if remaining.is_zero() {
+                                forced = true;
+                                break;
+                            }
+                            let waited = tokio::time::timeout(remaining, async {
+                                match std::future::poll_fn(|cx| yamux_conn.poll_next_inbound(cx)).await {
+                                    Some(Ok(_)) => Ok(()), // extra stream; keep waiting
+                                    Some(Err(_)) | None => Err(()),
+                                }
+                            })
+                            .await;
+                            match waited {
+                                Ok(Err(())) => break, // peer closed: clean drain
+                                Ok(Ok(())) => continue,
+                                Err(_) => {
+                                    forced = true;
+                                    break;
+                                }
+                            }
+                        }
+                        let close = std::future::poll_fn(|cx| yamux_conn.poll_close(cx));
+                        match tokio::time::timeout(std::time::Duration::from_secs(2), close).await {
+                            Ok(Ok(())) => {
+                                #[cfg(feature = "r39-layer-metrics")]
+                                crate::r39_metrics::driver_event(
+                                    if forced {
+                                        "driver_close_forced"
+                                    } else {
+                                        "driver_close_ok"
+                                    },
+                                    0,
+                                );
+                            }
+                            Ok(Err(e)) => {
+                                #[cfg(feature = "r39-layer-metrics")]
+                                crate::r39_metrics::driver_event_note(
+                                    "driver_close_err", 0, &e.to_string(),
+                                );
+                            }
+                            Err(_) => {
+                                #[cfg(feature = "r39-layer-metrics")]
+                                crate::r39_metrics::driver_event_note(
+                                    "driver_close_timeout", 0, "",
+                                );
+                            }
+                        }
+                        break;
+                    }
+                    // Client side: the relay ended after its read side
+                    // drained (the peer FIN was received), so a bounded close
+                    // is safe and wakes the peer/cleanup path.
                     let close = std::future::poll_fn(|cx| yamux_conn.poll_close(cx));
                     match tokio::time::timeout(std::time::Duration::from_secs(2), close).await {
                         Ok(Ok(())) => {
