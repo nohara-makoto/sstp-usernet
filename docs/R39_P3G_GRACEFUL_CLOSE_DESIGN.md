@@ -68,23 +68,24 @@ before close is written. The C relay-end close already closes immediately;
 G adds the drain guarantee. If G achieves full data integrity without the
 D+ wait, D+ is not needed.
 
-## P3-G2 barrier (updated)
+## P3-G4 (simplified, Packet::Close terminal marker)
 
-The capacity-polling approach (internal_tx.capacity() == max_capacity()) only
-guarantees dequeue, not write/flush. P3-G2 replaces it with a Notify drain
-barrier: the forward task signals drain_notify after it has drained remaining
-packets AND flushed (try_recv drain + flush_ws, then notify_waiters). close_gracefully
-awaits drain_notify.notified() bounded by the deadline, then close(). This gives
-a real writer-completion acknowledgment (notify fires after flush, not dequeue).
+P3-G4 removes the dedicated drain_tx/drain_rx, Notify, try_recv loop, and
+capacity polling. Instead, Packet::Close is used as the FIFO terminal
+marker: close_gracefully sets graceful_closing, stores a oneshot sender in
+graceful_drain_tx, enqueues Packet::Close (allowed even when graceful_closing),
+and awaits the oneshot receiver (bounded by deadline). The writer, on
+processing a batch containing Packet::Close, signals the oneshot and breaks.
 
-The forward task checks socket.graceful_closing after each recv batch and, when
-set, performs a try_recv drain + flush + notify + break Ok. This prevents the
-capacity-polling race where cancellation fires mid-flush.
+This is simpler and more correct: the terminal marker is in the same FIFO as
+the data, so ordering is guaranteed. No idle-writer wakeup issue (Packet::Close
+enqueued via internal_tx wakes recv). No missed notification (oneshot stored
+before enqueue). No fixed sleep.
 
 ## Status
 
 - Fork builds (cargo build -p engineioxide OK).
-- P3-G2 implementation: close_gracefully + drain_notify barrier in fork.
+- P3-G4 implementation: close_gracefully + Packet::Close terminal marker.
 - NOT YET wired into wstp (wstp still calls socket.close()). Wiring requires
   wstp to call close_gracefully instead of close on the normal path.
 - Long Polling graceful close: NOT IMPLEMENTED.
