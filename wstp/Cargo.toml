@@ -47,6 +47,8 @@ yamux-poc = ["dep:yamux", "engineio-client"]
 # R37b: experimental SplitWriter adapter (default-off, unused by product paths).
 # Implies engineio-client: the adapter test exercises the real Engine.IO path.
 adapter-split = ["engineio-client"]
+# Experimental: use the engineioxide fork (close_gracefully etc.). Default off.
+engineio-fork = []
 # R39 X3 experiment features are intentionally NOT defined here.
 # ws-control-priority / ws-metrics / ws-flush-batch exist only in the
 # experimental engineioxide fork, so defining them in the official build

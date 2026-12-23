@@ -274,15 +274,27 @@ impl EngineIoHandler for WstpHandler {
                                     // closing after receiving the drained
                                     // frames. The deadline only bounds
                                     // cleanup when the peer never closes.
-                                    let cleanup_deadline = tokio::time::Instant::now()
-                                        + std::time::Duration::from_secs(10);
-                                    let wait = tokio::time::sleep_until(cleanup_deadline);
-                                    tokio::pin!(wait);
-                                    tokio::select! {
-                                        _ = sock.closed() => return,
-                                        _ = wait => {
-                                            sock.close(DisconnectReason::TransportClose);
-                                            return;
+                                    #[cfg(feature = "engineio-fork")]
+                                    {
+                                        sock.close_gracefully(
+                                            DisconnectReason::TransportClose,
+                                            std::time::Duration::from_secs(10),
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                    #[cfg(not(feature = "engineio-fork"))]
+                                    {
+                                        let cleanup_deadline = tokio::time::Instant::now()
+                                            + std::time::Duration::from_secs(10);
+                                        let wait = tokio::time::sleep_until(cleanup_deadline);
+                                        tokio::pin!(wait);
+                                        tokio::select! {
+                                            _ = sock.closed() => return,
+                                            _ = wait => {
+                                                sock.close(DisconnectReason::TransportClose);
+                                                return;
+                                            }
                                         }
                                     }
                                 }

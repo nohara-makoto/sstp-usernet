@@ -53,7 +53,7 @@ x3 = ["engineio-client", "engineioxide/ws-control-priority"]
 xm = ["engineioxide/ws-metrics"]
 x1m = ["x1", "engineioxide/ws-metrics"]
 x2m = ["x2", "engineioxide/ws-metrics"]
-x3m = ["x3", "engineioxide/ws-metrics"]
+x3m = ["x3", "engineioxide/ws-metrics", "engineio-fork"]
 '
 
 EXP="${EXP:-/home/makoto/wstp-work/x3-latest}"
