@@ -27,13 +27,14 @@
 //!   pending slot, so the budget is released only when the LAST byte of a
 //!   message has been copied out; unconsumed bytes remain charged.
 
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 // Bounded Engine.IO message-channel capacity. Candidate default: 256.
 // 512 is a high-load comparison and 4096 is experimental only; neither is
@@ -141,10 +142,28 @@ pub struct PipeStream {
     pending_off: usize,
     max_message: usize,
     write_closed: bool,
+    /// Filled by the outbound pump when its queue has drained and every
+    /// frame has been emitted.  `poll_shutdown` waits for this so it does
+    /// not report success while the pump still holds accepted frames.
+    drained: Option<Pin<Box<oneshot::Receiver<Result<(), String>>>>>,
 }
 
 impl PipeStream {
     pub fn new(rx: impl Into<Inbound>, tx: mpsc::Sender<Bytes>, max_message: usize) -> Self {
+        Self::new_with_drained(rx, tx, max_message, None)
+    }
+
+    /// Create a stream that reports drain completion to `poll_shutdown`.
+    ///
+    /// `drained` is filled by the outbound pump once its queue is empty and
+    /// every frame has been emitted.  If it is `None`, `poll_shutdown`
+    /// keeps the previous behaviour (returning after dropping the sender).
+    pub fn new_with_drained(
+        rx: impl Into<Inbound>,
+        tx: mpsc::Sender<Bytes>,
+        max_message: usize,
+        drained: Option<Pin<Box<oneshot::Receiver<Result<(), String>>>>>,
+    ) -> Self {
         Self {
             shutdown_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             rx: rx.into(),
@@ -155,6 +174,7 @@ impl PipeStream {
             pending_off: 0,
             max_message,
             write_closed: false,
+            drained,
         }
     }
 
@@ -333,7 +353,36 @@ impl AsyncWrite for PipeStream {
                 self.write_closed = true;
                 self.tx = None;
                 self.shutdown_notify.notify_waiters();
-                Poll::Ready(Ok(()))
+                // The sender is dropped above, so the pump can drain the
+                // queue.  Wait for its completion instead of returning Ok:
+                // returning early would tell the caller the accepted data
+                // was sent while the pump still holds it.
+                match self.drained.as_mut() {
+                    None => Poll::Ready(Ok(())),
+                    Some(rx) => match rx.as_mut().poll(cx) {
+                        Poll::Ready(Ok(Ok(()))) => {
+                            self.drained = None;
+                            Poll::Ready(Ok(()))
+                        }
+                        Poll::Ready(Ok(Err(reason))) => {
+                            self.drained = None;
+                            Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                format!("outbound drain incomplete: {reason}"),
+                            )))
+                        }
+                        Poll::Ready(Err(_)) => {
+                            // Pump ended without draining (abort/transport
+                            // close): fail closed rather than report success.
+                            self.drained = None;
+                            Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "outbound pump ended before drain completion",
+                            )))
+                        }
+                        Poll::Pending => Poll::Pending,
+                    },
+                }
             }
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Pending => Poll::Pending,

@@ -9,7 +9,7 @@ use engineioxide::handler::EngineIoHandler;
 use engineioxide::socket::DisconnectReason;
 use engineioxide::{Socket, Str};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::adapter::{PipeStream, DEFAULT_MAX_MESSAGE, DEFAULT_QUEUE_CAPACITY};
 
@@ -184,7 +184,8 @@ impl EngineIoHandler for WstpHandler {
         // stream's shutdown notification and drain the outbound queue
         // before closing (W8: the old separate task closed the socket on
         // notify, dropping queued frames).
-        let stream = PipeStream::new(in_rx, out_tx, self.max_message);
+        let (drained_tx, drained_rx) = oneshot::channel::<Result<(), String>>();
+        let stream = PipeStream::new_with_drained(in_rx, out_tx, self.max_message, Some(Box::pin(drained_rx)));
         #[cfg(feature = "wstp-diagnostics")]
         {
             let (y2_bytes, y2_entries) =
@@ -202,6 +203,7 @@ impl EngineIoHandler for WstpHandler {
         // only after the queue drains or the deadline expires (W8).
         let sock = socket.clone();
         tokio::spawn(async move {
+            let drained_tx = drained_tx;
             let notified = shutdown.notified();
             tokio::pin!(notified);
             let _ = notified.as_mut().enable();
@@ -226,6 +228,12 @@ impl EngineIoHandler for WstpHandler {
                             match tokio::time::timeout(remaining, out_rx.recv()).await {
                                 Ok(Some(m)) => m,
                                 Ok(None) => {
+                                    // Queue drained: every frame was emitted
+                                    // to engineioxide.  Report completion so
+                                    // PipeStream::poll_shutdown does not
+                                    // return early; the cleanup wait below
+                                    // is only for the peer/transport close.
+                                    let _ = drained_tx.send(Ok(()));
                                     // Queue drained. This bounded cleanup
                                     // deadline is NOT proof of delivery:
                                     // delivery is proven end-to-end by

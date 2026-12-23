@@ -13,7 +13,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use socketio_next::engineio::{ClientBuilder, Packet, PacketId};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::adapter::{PipeStream, DEFAULT_MAX_MESSAGE, DEFAULT_QUEUE_CAPACITY};
 
@@ -165,7 +165,8 @@ pub async fn connect_with_outer_ca(
     #[cfg(not(feature = "y2-bounded-receive"))]
     let (in_tx, in_rx) = mpsc::channel::<Bytes>(queue_capacity);
     let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(queue_capacity);
-    let stream = PipeStream::new(in_rx, out_tx, max_message);
+    let (drained_tx, drained_rx) = oneshot::channel::<Result<(), String>>();
+    let stream = PipeStream::new_with_drained(in_rx, out_tx, max_message, Some(Box::pin(drained_rx)));
     let mut in_tx = InTx::from(in_tx);
     // Pumps exit promptly when the PipeStream is dropped (session
     // end), instead of lingering on a dead client/transport. Without
@@ -215,6 +216,7 @@ pub async fn connect_with_outer_ca(
     let emit_client = client.clone();
     let shutdown_watch = shutdown.clone();
     let pump = tokio::spawn(async move {
+        let drained_tx = drained_tx;
         // Keep one registered shutdown waiter (W9): re-creating Notified
         // each iteration can miss a Drop between iterations.
         let notified = shutdown.notified();
@@ -250,6 +252,10 @@ pub async fn connect_with_outer_ca(
                         );
                     }
                 }
+                let _ = drained_tx.send(match outcome {
+                    DrainOutcome::Drained => Ok(()),
+                    _ => Err("outbound drain incomplete".to_string()),
+                });
                 return;
             }
             let msg = tokio::select! {
@@ -261,7 +267,12 @@ pub async fn connect_with_outer_ca(
                 }
                 m = out_rx.recv() => match m {
                     Some(m) => m,
-                    None => return,
+                    None => {
+                        // Channel closed with the queue empty: all frames
+                        // were emitted.  Report drain completion.
+                        let _ = drained_tx.send(Ok(()));
+                        return;
+                    }
                 },
             };
             let pkt = Packet::new(PacketId::MessageBinary, msg);
