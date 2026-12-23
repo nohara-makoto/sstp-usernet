@@ -68,10 +68,23 @@ before close is written. The C relay-end close already closes immediately;
 G adds the drain guarantee. If G achieves full data integrity without the
 D+ wait, D+ is not needed.
 
+## P3-G2 barrier (updated)
+
+The capacity-polling approach (internal_tx.capacity() == max_capacity()) only
+guarantees dequeue, not write/flush. P3-G2 replaces it with a Notify drain
+barrier: the forward task signals drain_notify after it has drained remaining
+packets AND flushed (try_recv drain + flush_ws, then notify_waiters). close_gracefully
+awaits drain_notify.notified() bounded by the deadline, then close(). This gives
+a real writer-completion acknowledgment (notify fires after flush, not dequeue).
+
+The forward task checks socket.graceful_closing after each recv batch and, when
+set, performs a try_recv drain + flush + notify + break Ok. This prevents the
+capacity-polling race where cancellation fires mid-flush.
+
 ## Status
 
 - Fork builds (cargo build -p engineioxide OK).
-- P3-G implementation: close_gracefully added to fork.
+- P3-G2 implementation: close_gracefully + drain_notify barrier in fork.
 - NOT YET wired into wstp (wstp still calls socket.close()). Wiring requires
   wstp to call close_gracefully instead of close on the normal path.
 - Long Polling graceful close: NOT IMPLEMENTED.
