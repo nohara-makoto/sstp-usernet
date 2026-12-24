@@ -1,4 +1,5 @@
 diff --git a/crates/engineioxide/Cargo.toml b/crates/engineioxide/Cargo.toml
+index fb93a0f..023ec10 100644
 --- a/crates/engineioxide/Cargo.toml
 +++ b/crates/engineioxide/Cargo.toml
 @@ -57,6 +57,7 @@ __test_harness = []
@@ -9,10 +10,57 @@ diff --git a/crates/engineioxide/Cargo.toml b/crates/engineioxide/Cargo.toml
  ws-metrics = []
  
  [[bench]]
+diff --git a/crates/engineioxide/src/engine.rs b/crates/engineioxide/src/engine.rs
+index a29dbaa..42379a5 100644
+--- a/crates/engineioxide/src/engine.rs
++++ b/crates/engineioxide/src/engine.rs
+@@ -90,7 +90,9 @@ impl<H: EngineIoHandler> EngineIo<H> {
+         // Notify every transport task listening on this token to stop. Cancellation-aware
+         // transports (the ws `forward_to_socket` task and pending polling requests) will release
+         // the `internal_rx` lock as soon as they observe the cancellation.
++        socket.gc_trace(&format!("GC_CLOSE_SESSION reason={reason:?}"));
+         socket.cancellation_token.cancel();
++        socket.gc_trace("GC_CANCEL_SENT");
+ 
+         let handler = self.handler.clone();
+         tokio::spawn(async move {
+@@ -99,6 +101,7 @@ impl<H: EngineIoHandler> EngineIo<H> {
+             // When no transport holds the lock (e.g. polling between requests) this resolves
+             // immediately.
+             socket.internal_rx.lock().await.buffered_rx.close();
++            socket.gc_trace("GC_INTERNAL_RX_CLOSED");
+ 
+             tracing::debug!(sid = %socket.id, "session closed, notifying handler");
+             handler.on_disconnect(socket, reason);
 diff --git a/crates/engineioxide/src/socket.rs b/crates/engineioxide/src/socket.rs
+index da68060..2aaf269 100644
 --- a/crates/engineioxide/src/socket.rs
 +++ b/crates/engineioxide/src/socket.rs
-@@ -189,6 +189,17 @@ impl InternalRx {
+@@ -79,6 +79,23 @@ use tokio::sync::{
+ pub use engineioxide_core::Sid;
+ use tokio_util::sync::CancellationToken;
+ 
++// One process-wide monotonic clock. Serialize only the diagnostic write.
++fn gc_emit(sid: Sid, event: &str) {
++    use std::io::Write;
++    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
++    let mut stderr = std::io::stderr().lock();
++    let ns = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_nanos();
++    let _ = writeln!(stderr, "GC sid={sid} event={event} mono_ns={ns}");
++}
++
++pub(crate) struct GcDrop(pub(crate) Sid, pub(crate) &'static str);
++
++impl Drop for GcDrop {
++    fn drop(&mut self) {
++        gc_emit(self.0, self.1);
++    }
++}
++
+ /// A [`DisconnectReason`] represents the reason why a [`Socket`] was closed.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub enum DisconnectReason {
+@@ -189,6 +206,17 @@ impl InternalRx {
  ///   and the user defined [`Handler`](crate::handler::EngineIoHandler).
  /// * the user defined [`Data`](crate::handler::EngineIoHandler::Data) bound to the socket.
  /// * the heartbeat job that verify that the connection is still up by sending packets periodically.
@@ -30,7 +78,7 @@ diff --git a/crates/engineioxide/src/socket.rs b/crates/engineioxide/src/socket.
  pub struct Socket<D>
  where
      D: Default + Send + Sync + 'static,
-@@ -207,6 +218,14 @@ where
+@@ -207,6 +235,14 @@ where
      /// Whether the socket is currently upgrading to a new transport.
      upgrading: AtomicBool,
  
@@ -38,27 +86,56 @@ diff --git a/crates/engineioxide/src/socket.rs b/crates/engineioxide/src/socket.
 +    /// the close path drains the internal queue before cancelling.
 +    pub(crate) graceful_closing: AtomicBool,
 +
-+    pub(crate) graceful_drain_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
++    pub(crate) graceful_drain_tx: std::sync::Mutex<Option<(tokio::sync::oneshot::Sender<()>, GcDrop)>>,
 +    pub(crate) send_lock: std::sync::Mutex<()>,
 +
 +
      /// Channel to send [`PacketBuf`] to the connection
      ///
      /// It is used and managed by the [`EngineIo`](crate::engine) struct depending on the transport type
-@@ -280,9 +299,12 @@ where
+@@ -219,6 +255,8 @@ where
+     ///
+     /// The channel is made of a [`SmallVec`] of [`Packet`]s so that adjacent packets can be sent atomically.
+     pub(crate) internal_rx: Mutex<InternalRx>,
++    // Rust drops fields in declaration order, after the actual receiver here.
++    _gc_rx_drop: GcDrop,
+ 
+     /// Channel to send [PacketBuf] to the internal connection
+     pub(crate) internal_tx: mpsc::Sender<PacketBuf>,
+@@ -262,6 +300,11 @@ impl<D> Socket<D>
+ where
+     D: Default + Send + Sync + 'static,
+ {
++    /// Record a lifecycle event on the experimental server clock.
++    pub fn gc_trace(&self, event: &str) {
++        gc_emit(self.id, event);
++    }
++
+     pub(crate) fn new(
+         protocol: ProtocolVersion,
+         transport: TransportType,
+@@ -275,14 +318,19 @@ where
+         let (heartbeat_tx, heartbeat_rx) = mpsc::channel(1);
+         let (volatile_tx, volatile_rx) = watch::channel(None);
+ 
++        let sid = Sid::new();
+         Self {
+-            id: Sid::new(),
++            id: sid,
              protocol,
              transport: AtomicU8::new(transport as u8),
              upgrading: AtomicBool::new(false),
 +            graceful_closing: AtomicBool::new(false),
  
              internal_rx: Mutex::new(InternalRx::new(internal_rx, volatile_rx, control_rx)),
++            _gc_rx_drop: GcDrop(sid, "GC_INTERNAL_RX_DROP"),
              internal_tx,
 +            graceful_drain_tx: std::sync::Mutex::new(None),
 +            send_lock: std::sync::Mutex::new(()),
              control_tx,
  
              volatile_tx,
-@@ -302,6 +324,11 @@ where
+@@ -302,6 +350,11 @@ where
  
      /// Sends a packet to the connection.
      pub(crate) fn send(&self, packet: Packet) -> Result<(), TrySendError<Packet>> {
@@ -70,7 +147,7 @@ diff --git a/crates/engineioxide/src/socket.rs b/crates/engineioxide/src/socket.
          tracing::debug!(sid = %self.id, ?packet, "sending packet");
  
          match self.internal_tx.try_send(smallvec![packet]) {
-@@ -533,6 +560,75 @@ where
+@@ -533,6 +586,82 @@ where
          (self.close_fn)(self.id, reason);
      }
  
@@ -81,17 +158,17 @@ diff --git a/crates/engineioxide/src/socket.rs b/crates/engineioxide/src/socket.
 +    /// Queue admission and acknowledgement share one timeout budget.
 +    /// This does not imply remote receipt.
 +    pub async fn close_gracefully(&self, reason: DisconnectReason, drain_deadline: Duration) -> Result<(), CloseError> {
-+        eprintln!("GC sid={} event=GC_START", self.id);
++        self.gc_trace("GC_START");
 +        // Leave the first caller in charge of shutdown.
 +        if self.graceful_closing.swap(true, Ordering::Relaxed) {
-+            eprintln!("GC sid={} event=GC_ALREADY_CLOSING", self.id);
++            self.gc_trace("GC_ALREADY_CLOSING");
 +            return Err(CloseError::AlreadyClosing);
 +        }
 +
 +        let (tx, rx) = tokio::sync::oneshot::channel();
 +        {
 +            let mut guard = self.graceful_drain_tx.lock().unwrap();
-+            *guard = Some(tx);
++            *guard = Some((tx, GcDrop(self.id, "GC_ACK_SENDER_DROP")));
 +        }
 +
 +        // Enqueue Packet::Close under the send lock, retrying on Full until
@@ -101,7 +178,7 @@ diff --git a/crates/engineioxide/src/socket.rs b/crates/engineioxide/src/socket.
 +        loop {
 +            match self.send(Packet::Close) {
 +                Ok(()) => {
-+                    eprintln!("GC sid={} event=GC_CLOSE_ENQUEUED", self.id);
++                    self.gc_trace("GC_CLOSE_ENQUEUED");
 +                    break;
 +                }
 +                Err(TrySendError::Full(_)) => {
@@ -127,18 +204,25 @@ diff --git a/crates/engineioxide/src/socket.rs b/crates/engineioxide/src/socket.
 +        let rx_result = tokio::time::timeout_at(tokio::time::Instant::from_std(abs_deadline), rx).await;
 +        let writer_result = match rx_result {
 +            Ok(Ok(())) => {
-+                eprintln!("GC sid={} event=GC_ACK_RECEIVED", self.id);
++                self.gc_trace("GC_ACK_RECEIVED");
 +                Ok(())
 +            }
 +            Ok(Err(_)) => Err(CloseError::WriterTerminated),
-+            Err(_) => Err(CloseError::DrainTimeout),
++            Err(_) => {
++                self.gc_trace("GC_ACK_DEADLINE");
++                let held = self.graceful_drain_tx.lock().unwrap().is_some();
++                self.gc_trace(&format!("GC_TIMEOUT_STATE sender_held={held} cancelled={} tx_closed={}",
++                    self.cancellation_token.is_cancelled(), self.internal_tx.is_closed()));
++                Err(CloseError::DrainTimeout)
++            }
 +        };
 +
 +        // Normal close: cancel + close buffered_rx + on_disconnect.
++        self.gc_trace("GC_LOCAL_CLEANUP");
 +        self.close(reason);
 +
 +        if writer_result.is_ok() {
-+            eprintln!("GC sid={} event=GC_OK", self.id);
++            self.gc_trace("GC_OK");
 +        }
 +        writer_result
 +    }
@@ -146,13 +230,14 @@ diff --git a/crates/engineioxide/src/socket.rs b/crates/engineioxide/src/socket.
      /// Returns true if the socket is closed
      /// It means that no more packets can be sent to the client
      pub fn is_closed(&self) -> bool {
-@@ -677,9 +773,12 @@ where
+@@ -677,9 +806,13 @@ where
              protocol: ProtocolVersion::V4,
              transport: AtomicU8::new(TransportType::Websocket as u8),
              upgrading: AtomicBool::new(false),
 +            graceful_closing: AtomicBool::new(false),
  
              internal_rx: Mutex::new(InternalRx::new(internal_rx, volatile_rx, control_rx)),
++            _gc_rx_drop: GcDrop(sid, "GC_INTERNAL_RX_DROP"),
              internal_tx,
 +            graceful_drain_tx: std::sync::Mutex::new(None),
 +            send_lock: std::sync::Mutex::new(()),
@@ -160,23 +245,86 @@ diff --git a/crates/engineioxide/src/socket.rs b/crates/engineioxide/src/socket.
  
              volatile_tx,
 diff --git a/crates/engineioxide/src/transport/ws.rs b/crates/engineioxide/src/transport/ws.rs
+index 333769b..cbaf35d 100644
 --- a/crates/engineioxide/src/transport/ws.rs
 +++ b/crates/engineioxide/src/transport/ws.rs
-@@ -350,8 +350,13 @@ where
+@@ -191,6 +191,7 @@ where
+                 Option::<DisconnectReason>::from(e).unwrap_or(DisconnectReason::TransportError);
+ 
+             tracing::debug!(sid = %socket.id, ?e, "error when handling packet");
++            socket.gc_trace("GC_TRANSPORT_READ_ERR");
+             engine.close_session(socket.id, reason);
+         }
+         Some(Ok(())) => {
+@@ -217,6 +218,7 @@ where
+         match msg {
+             Message::Text(msg) => match Packet::parse(socket.protocol, ws_bytes_to_str(msg))? {
+                 Packet::Close => {
++                    socket.gc_trace("GC_TRANSPORT_PEER_CLOSE kind=engineio");
+                     tracing::debug!(sid = %socket.id, "received close packet, closing session");
+                     engine.close_session(socket.id, DisconnectReason::TransportClose);
+                     break;
+@@ -241,6 +243,7 @@ where
+                 Ok(())
+             }
+             Message::Close(_) => {
++                socket.gc_trace("GC_TRANSPORT_PEER_CLOSE kind=ws");
+                 tracing::debug!(sid = %socket.id, "websocket closed, closing session");
+                 engine.close_session(socket.id, DisconnectReason::TransportClose);
+                 break;
+@@ -251,6 +254,7 @@ where
+             }
+         }?
+     }
++    socket.gc_trace("GC_TRANSPORT_READ_END");
+     Ok(())
+ }
+ 
+@@ -263,6 +267,8 @@ async fn forward_to_socket<H: EngineIoHandler, S>(
+ ) where
+     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+ {
++    let _writer_guard = crate::socket::GcDrop(socket.id, "GC_WRITER_DROP");
++    socket.gc_trace("GC_WRITER_START");
+     // A polling request that was in progress during the upgrade may still hold the lock.
+     let lock = socket
+         .internal_rx
+@@ -271,6 +277,7 @@ async fn forward_to_socket<H: EngineIoHandler, S>(
+         .await;
+ 
+     let Some(mut internal_rx) = lock else {
++        socket.gc_trace("GC_WRITER_CANCELLED phase=lock");
+         tracing::debug!(sid = %socket.id, "session closed before starting the ws writer");
+         return;
+     };
+@@ -280,9 +287,10 @@ async fn forward_to_socket<H: EngineIoHandler, S>(
+         .with_cancellation_token(&socket.cancellation_token)
+         .await
+     {
+-        None => tracing::trace!(sid = %socket.id, "forward to ws task is being closed forcefully"),
+-        Some(Ok(())) => {}
++        None => socket.gc_trace("GC_WRITER_CANCELLED phase=forward"),
++        Some(Ok(())) => socket.gc_trace("GC_WRITER_EXIT_OK"),
+         Some(Err(e)) => {
++            socket.gc_trace("GC_WRITER_EXIT_ERR");
+             tracing::warn!(sid = %socket.id, %e, "ws forward task failed; closing session");
+             socket.close(DisconnectReason::TransportError);
+         }
+@@ -350,8 +358,13 @@ where
              }
              items = buffered_rx.recv() => {
                  let Some(packets) = items else {
-+                    eprintln!("GC sid={} event=WRITER_RECV_NONE", socket.id);
++                    socket.gc_trace("WRITER_RECV_NONE");
                      break Ok(());  // buffered_rx is closed, breaking the task
                  };
 +                let mut has_close = packets.iter().any(|p| matches!(p, Packet::Close));
 +                if has_close {
-+                    eprintln!("GC sid={} event=GC_WRITER_CLOSE_RECEIVED n={}", socket.id, packets.len());
++                    socket.gc_trace("GC_WRITER_CLOSE_RECEIVED");
 +                }
                  #[cfg(feature = "ws-metrics")]
                  crate::metrics::normal_recv();
                  // One PacketBuf per iteration; its packets are sent as the
-@@ -360,23 +365,72 @@ where
+@@ -360,23 +373,73 @@ where
                  #[cfg(feature = "ws-flush-batch")]
                  {
                      // Conventional batch baseline (X2): drain the normal queue
@@ -186,31 +334,31 @@ diff --git a/crates/engineioxide/src/transport/ws.rs b/crates/engineioxide/src/t
 +                    // to empty at this boundary, then flush once.
 +                    let rem: Vec<_> = std::iter::from_fn(|| buffered_rx.try_recv().ok()).flatten().collect();
 +                    if !has_close && rem.iter().any(|p| matches!(p, Packet::Close)) {
-+                        eprintln!("GC sid={} event=GC_WRITER_CLOSE_RECEIVED", socket.id);
++                        socket.gc_trace("GC_WRITER_CLOSE_RECEIVED");
 +                        has_close = true;
 +                    }
                      for packet in packets.into_iter().chain(rem) {
                          emit_ws_message::<S, H>(tx, packet, socket).await?;
                      }
 +                    if has_close {
-+                        eprintln!("GC sid={} event=GC_BATCH_FLUSH_START", socket.id);
++                        socket.gc_trace("GC_BATCH_FLUSH_START");
 +                    }
                      flush_ws::<S, H>(tx, socket).await?;
 +                    if has_close {
-+                        eprintln!("GC sid={} event=GC_BATCH_FLUSH_OK", socket.id);
++                        socket.gc_trace("GC_BATCH_FLUSH_OK");
 +                    }
                      normal_since_flush = 0;
                  }
 -                #[cfg(not(feature = "ws-flush-batch"))]
 +                #[cfg(all(feature = "ws-flush-bounded", not(feature = "ws-flush-batch")))]
-+                {
+                 {
 +                    // X4: one PacketBuf per iteration, bounded batch flush,
 +                    // control is checked every iteration (priority loop) and
 +                    // flushes promptly. No per-packet flush, no drain-to-empty.
 +                    const WS_BOUNDED_BATCH: usize = 16;
-+                    for packet in packets {
-+                        emit_ws_message::<S, H>(tx, packet, socket).await?;
-+                    }
+                     for packet in packets {
+                         emit_ws_message::<S, H>(tx, packet, socket).await?;
+                     }
 +                    normal_since_flush += 1;
 +                    if normal_since_flush >= WS_BOUNDED_BATCH {
 +                        flush_ws::<S, H>(tx, socket).await?;
@@ -221,87 +369,92 @@ diff --git a/crates/engineioxide/src/transport/ws.rs b/crates/engineioxide/src/t
 +                    not(feature = "ws-flush-batch"),
 +                    not(feature = "ws-flush-bounded")
 +                ))]
-                 {
++                {
 +                    // X3: per-PacketBuf flush.
-                     for packet in packets {
-                         emit_ws_message::<S, H>(tx, packet, socket).await?;
-                     }
++                    for packet in packets {
++                        emit_ws_message::<S, H>(tx, packet, socket).await?;
++                    }
 +                    if has_close {
-+                        eprintln!("GC sid={} event=GC_BATCH_FLUSH_START", socket.id);
++                        socket.gc_trace("GC_BATCH_FLUSH_START");
 +                    }
                      flush_ws::<S, H>(tx, socket).await?;
 +                    if has_close {
-+                        eprintln!("GC sid={} event=GC_BATCH_FLUSH_OK", socket.id);
++                        socket.gc_trace("GC_BATCH_FLUSH_OK");
 +                    }
                      normal_since_flush = 0;
                  }
 +                if has_close {
-+                    eprintln!("GC sid={} event=GC_FINAL_FLUSH_START", socket.id);
++                    socket.gc_trace("GC_FINAL_FLUSH_START");
 +                    if let Err(err) = flush_ws::<S, H>(tx, socket).await {
-+                        eprintln!("GC sid={} event=GC_FLUSH_ERROR", socket.id);
++                        socket.gc_trace("GC_FLUSH_ERROR");
 +                        return Err(err);
 +                    }
-+                    eprintln!("GC sid={} event=GC_FINAL_FLUSH_OK", socket.id);
-+                    if let Some(tx) = socket.graceful_drain_tx.lock().unwrap().take() {
++                    socket.gc_trace("GC_FINAL_FLUSH_OK");
++                    if let Some((tx, sender_guard)) = socket.graceful_drain_tx.lock().unwrap().take() {
 +                        let event = if tx.send(()).is_ok() { "GC_ACK_SENT" } else { "GC_ACK_ERROR" };
-+                        eprintln!("GC sid={} event={event}", socket.id);
++                        socket.gc_trace(event);
++                        drop(sender_guard);
 +                    } else {
-+                        eprintln!("GC sid={} event=GC_ACK_MISSING", socket.id);
++                        socket.gc_trace("GC_ACK_MISSING");
 +                    }
 +                    break Ok(());
 +                }
              }
              Ok(()) = volatile_rx.changed() => {
                  let val = volatile_rx.borrow_and_update().clone();
-@@ -398,8 +452,13 @@ where
+@@ -398,8 +461,13 @@ where
              biased;
              items = buffered_rx.recv() => {
                  let Some(packets) = items else {
-+                    eprintln!("GC sid={} event=WRITER_RECV_NONE", socket.id);
++                    socket.gc_trace("WRITER_RECV_NONE");
                      break Ok(());  // buffered_rx is closed, breaking the task
                  };
 +                let mut has_close = packets.iter().any(|p| matches!(p, Packet::Close));
 +                if has_close {
-+                    eprintln!("GC sid={} event=GC_WRITER_CLOSE_RECEIVED n={}", socket.id, packets.len());
++                    socket.gc_trace("GC_WRITER_CLOSE_RECEIVED");
 +                }
                  #[cfg(feature = "ws-metrics")]
                  crate::metrics::normal_recv();
                  // One PacketBuf per iteration; its packets are sent as the
-@@ -410,7 +469,11 @@ where
+@@ -410,7 +478,11 @@ where
                      // Conventional batch baseline (X2): drain the normal queue
                      // to empty at this boundary, then flush once. X3 instead
                      // processes one PacketBuf and flushes per packet/idle.
 -                    let rem = std::iter::from_fn(|| buffered_rx.try_recv().ok()).flatten();
 +                    let rem: Vec<_> = std::iter::from_fn(|| buffered_rx.try_recv().ok()).flatten().collect();
 +                    if !has_close && rem.iter().any(|p| matches!(p, Packet::Close)) {
-+                        eprintln!("GC sid={} event=GC_WRITER_CLOSE_RECEIVED", socket.id);
++                        socket.gc_trace("GC_WRITER_CLOSE_RECEIVED");
 +                        has_close = true;
 +                    }
                      for packet in packets.into_iter().chain(rem) {
                          emit_ws_message::<S, H>(tx, packet, socket).await?;
                      }
-@@ -425,6 +488,27 @@ where
+@@ -422,9 +494,31 @@ where
+                     for packet in packets {
+                         emit_ws_message::<S, H>(tx, packet, socket).await?;
+                     }
 +                    if has_close {
-+                        eprintln!("GC sid={} event=GC_BATCH_FLUSH_START", socket.id);
++                        socket.gc_trace("GC_BATCH_FLUSH_START");
 +                    }
                      flush_ws::<S, H>(tx, socket).await?;
 +                    if has_close {
-+                        eprintln!("GC sid={} event=GC_BATCH_FLUSH_OK", socket.id);
++                        socket.gc_trace("GC_BATCH_FLUSH_OK");
 +                    }
                      normal_since_flush = 0;
                  }
 +                if has_close {
-+                    eprintln!("GC sid={} event=GC_FINAL_FLUSH_START", socket.id);
++                    socket.gc_trace("GC_FINAL_FLUSH_START");
 +                    if let Err(err) = flush_ws::<S, H>(tx, socket).await {
-+                        eprintln!("GC sid={} event=GC_FLUSH_ERROR", socket.id);
++                        socket.gc_trace("GC_FLUSH_ERROR");
 +                        return Err(err);
 +                    }
-+                    eprintln!("GC sid={} event=GC_FINAL_FLUSH_OK", socket.id);
-+                    if let Some(tx) = socket.graceful_drain_tx.lock().unwrap().take() {
++                    socket.gc_trace("GC_FINAL_FLUSH_OK");
++                    if let Some((tx, sender_guard)) = socket.graceful_drain_tx.lock().unwrap().take() {
 +                        let event = if tx.send(()).is_ok() { "GC_ACK_SENT" } else { "GC_ACK_ERROR" };
-+                        eprintln!("GC sid={} event={event}", socket.id);
++                        socket.gc_trace(event);
++                        drop(sender_guard);
 +                    } else {
-+                        eprintln!("GC sid={} event=GC_ACK_MISSING", socket.id);
++                        socket.gc_trace("GC_ACK_MISSING");
 +                    }
 +                    break Ok(());
 +                }
