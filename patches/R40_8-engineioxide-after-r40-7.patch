@@ -1,0 +1,259 @@
+diff --git a/crates/engineioxide/src/socket.rs b/crates/engineioxide/src/socket.rs
+index c590d81..5ea825a 100644
+--- a/crates/engineioxide/src/socket.rs
++++ b/crates/engineioxide/src/socket.rs
+@@ -238,6 +238,8 @@ where
+ 
+     /// Set when a graceful close has been requested. New emits are rejected and
+     /// the close path drains the internal queue before cancelling.
++    pub(crate) ws_peer_closed: AtomicBool,
++    pub(crate) ws_pending_data: std::sync::atomic::AtomicUsize,
+     pub(crate) graceful_closing: AtomicBool,
+ 
+     pub(crate) graceful_drain_tx: std::sync::Mutex<Option<(tokio::sync::oneshot::Sender<()>, GcDrop)>>,
+@@ -326,6 +328,8 @@ where
+             protocol,
+             transport: AtomicU8::new(transport as u8),
+             upgrading: AtomicBool::new(false),
++            ws_peer_closed: AtomicBool::new(false),
++            ws_pending_data: std::sync::atomic::AtomicUsize::new(0),
+             graceful_closing: AtomicBool::new(false),
+ 
+             internal_rx: Mutex::new(InternalRx::new(internal_rx, volatile_rx, control_rx)),
+@@ -355,7 +359,8 @@ where
+     pub(crate) fn send(&self, packet: Packet) -> Result<(), TrySendError<Packet>> {
+         let is_close = matches!(packet, Packet::Close);
+         let _guard = self.send_lock.lock().unwrap();
+-        if self.graceful_closing.load(Ordering::Relaxed) && !is_close {
++        if self.ws_peer_closed.load(Ordering::Acquire)
++            || (self.graceful_closing.load(Ordering::Relaxed) && !is_close) {
+             return Err(TrySendError::Closed(packet));
+         }
+         tracing::debug!(sid = %self.id, ?packet, "sending packet");
+@@ -561,6 +566,9 @@ where
+     /// If the socket is closed, the function will return a [`TrySendError::Closed`] error.
+     #[inline]
+     pub fn reserve(&self) -> Result<Permit<'_>, TrySendError<()>> {
++        if self.ws_peer_closed.load(Ordering::Acquire) {
++            return Err(TrySendError::Closed(()));
++        }
+         let permit = self.internal_tx.try_reserve()?;
+         Ok(Permit { inner: permit })
+     }
+@@ -763,7 +771,8 @@ where
+     }
+ 
+     pub(crate) fn send_volatile(&self, packets: PacketBuf) -> bool {
+-        self.volatile_tx.send(Some(packets)).is_ok()
++        !self.ws_peer_closed.load(Ordering::Acquire)
++            && self.volatile_tx.send(Some(packets)).is_ok()
+     }
+ }
+ 
+@@ -831,6 +840,8 @@ where
+             protocol: ProtocolVersion::V4,
+             transport: AtomicU8::new(TransportType::Websocket as u8),
+             upgrading: AtomicBool::new(false),
++            ws_peer_closed: AtomicBool::new(false),
++            ws_pending_data: std::sync::atomic::AtomicUsize::new(0),
+             graceful_closing: AtomicBool::new(false),
+ 
+             internal_rx: Mutex::new(InternalRx::new(internal_rx, volatile_rx, control_rx)),
+@@ -897,6 +908,16 @@ mod heartbeat_insert_tests {
+         test_socket_with_transport(cap, TransportType::Websocket)
+     }
+ 
++    #[tokio::test]
++    async fn r408_peer_rejects_late_writes() {
++        let sock = test_socket(4);
++        sock.ws_peer_closed.store(true, Ordering::Release);
++        assert!(matches!(sock.emit_binary(Bytes::from_static(b"late")), Err(TrySendError::Closed(_))));
++        assert!(matches!(sock.reserve(), Err(TrySendError::Closed(()))));
++        assert!(!sock.emit_binary_volatile(Bytes::from_static(b"late")));
++        assert!(matches!(sock.send(Packet::Close), Err(TrySendError::Closed(_))));
++    }
++
+     #[tokio::test]
+     async fn r404_writer_already_gone() {
+         let sock = test_socket(1);
+diff --git a/crates/engineioxide/src/transport/ws.rs b/crates/engineioxide/src/transport/ws.rs
+index fbcbff1..a010980 100644
+--- a/crates/engineioxide/src/transport/ws.rs
++++ b/crates/engineioxide/src/transport/ws.rs
+@@ -176,7 +176,7 @@ where
+             .spawn_heartbeat(engine.config.ping_interval, engine.config.ping_timeout);
+         (socket, ws)
+     };
+-    let (tx, rx) = ws.split();
++    let (tx, mut rx) = ws.split();
+ 
+     // Pipe between websocket and internal socket channel.
+     // Register before spawning so even abort-before-first-poll wakes a waiter.
+@@ -188,10 +188,10 @@ where
+     });
+ 
+     // pipe between internal socket channel and websocket
+-    match forward_to_handler(&engine, rx, &socket)
++    let read = forward_to_handler(&engine, &mut rx, &socket)
+         .with_cancellation_token(&socket.cancellation_token)
+-        .await
+-    {
++        .await;
++    match read {
+         Some(Err(ref e)) => {
+             let reason =
+                 Option::<DisconnectReason>::from(e).unwrap_or(DisconnectReason::TransportError);
+@@ -205,6 +205,35 @@ where
+             engine.close_session(socket.id, DisconnectReason::TransportClose);
+         }
+         None => {
++            // Retain the single reader after local graceful cancellation. Do
++            // not dispatch late data into a closed Engine.IO session.
++            if socket.graceful_closing.load(std::sync::atomic::Ordering::Acquire)
++                && !socket.ws_peer_closed.load(std::sync::atomic::Ordering::Acquire)
++            {
++                socket.gc_trace("GC_TAIL_START");
++                let tail = async {
++                    loop {
++                        match rx.try_next().await {
++                            Ok(Some(Message::Close(_))) => {
++                                socket.ws_peer_closed.store(true, std::sync::atomic::Ordering::Release);
++                                socket.gc_trace("GC_TRANSPORT_PEER_CLOSE kind=ws");
++                                return;
++                            }
++                            Ok(Some(Message::Binary(_) | Message::Text(_))) => {
++                                socket.gc_trace("GC_TAIL_DATA");
++                                return;
++                            }
++                            Ok(Some(_)) => tokio::task::yield_now().await,
++                            Ok(None) => return socket.gc_trace("GC_TAIL_EOF"),
++                            Err(e) => return socket.gc_trace(&format!("GC_TAIL_ERR {}",
++                                gc_error_detail(&Error::WsTransport(Box::new(e))))),
++                        }
++                    }
++                };
++                if tokio::time::timeout(WS_CLOSE_TIMEOUT, tail).await.is_err() {
++                    socket.gc_trace("GC_TAIL_TIMEOUT");
++                }
++            }
+             tracing::debug!(sid = %socket.id, "socket is closing");
+         }
+     }
+@@ -253,7 +282,7 @@ fn r404_read_error_types() {
+ /// Forwards all packets received from a websocket to a EngineIo [`Socket`]
+ async fn forward_to_handler<H: EngineIoHandler, S>(
+     engine: &Arc<EngineIo<H>>,
+-    mut rx: SplitStream<WebSocketStream<S>>,
++    rx: &mut SplitStream<WebSocketStream<S>>,
+     socket: &Arc<Socket<H::Data>>,
+ ) -> Result<(), Error>
+ where
+@@ -288,6 +317,7 @@ where
+                 Ok(())
+             }
+             Message::Close(_) => {
++                socket.ws_peer_closed.store(true, std::sync::atomic::Ordering::Release);
+                 socket.gc_trace("GC_TRANSPORT_PEER_CLOSE kind=ws");
+                 tracing::debug!(sid = %socket.id, "websocket closed, closing session");
+                 engine.close_session(socket.id, DisconnectReason::TransportClose);
+@@ -313,7 +343,7 @@ async fn forward_to_socket<H: EngineIoHandler, S>(
+     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+ {
+     let _writer_guard = crate::socket::GcDrop(socket.id, "GC_WRITER_DROP");
+-    socket.gc_trace("GC_WRITER_START revision=R40.7");
++    socket.gc_trace("GC_WRITER_START revision=R40.8");
+     // A polling request that was in progress during the upgrade may still hold the lock.
+     let lock = socket
+         .internal_rx
+@@ -343,6 +373,29 @@ async fn forward_to_socket<H: EngineIoHandler, S>(
+ 
+     // No more FIFO processing is possible during the WS close handshake.
+     socket.writer_done.cancel();
++    // Terminal snapshot only, never consume data from a live writer. Close
++    // admission first; outstanding permits make the result indeterminate.
++    internal_rx.buffered_rx.close();
++    let mut queued = 0usize;
++    let mut markers = 0usize;
++    let mut account = |packet: Packet| match packet {
++        Packet::Message(_) | Packet::Binary(_) | Packet::BinaryV3(_) => queued += 1,
++        Packet::Close => markers += 1,
++        _ => {}
++    };
++    if let Some(batch) = internal_rx.peeked_packet.take() {
++        batch.into_iter().for_each(&mut account);
++    }
++    while let Ok(batch) = internal_rx.buffered_rx.try_recv() {
++        batch.into_iter().for_each(&mut account);
++    }
++    let uncertain = socket.internal_tx.max_capacity() - socket.internal_tx.capacity();
++    let pending = socket.ws_pending_data.load(std::sync::atomic::Ordering::Acquire);
++    let peer = socket.ws_peer_closed.load(std::sync::atomic::Ordering::Acquire);
++    if peer && markers > 0 && queued == 0 && pending == 0 && uncertain == 0 {
++        socket.gc_trace("GC_EIO_CLOSE_OMITTED phase=queued");
++    }
++    socket.gc_trace(&format!("GC_FIFO_END queued={queued} pending={pending} markers={markers} uncertain={uncertain} peer={peer}"));
+     tracing::trace!(sid = %socket.id, "ws closing flush");
+ 
+     // Same here, the client may not read anything anymore.
+@@ -447,6 +500,7 @@ where
+                         socket.gc_trace("GC_BATCH_FLUSH_START");
+                     }
+                     flush_ws::<S, H>(tx, socket).await?;
++                    socket.ws_pending_data.store(0, std::sync::atomic::Ordering::Release);
+                     if has_close {
+                         socket.gc_trace("GC_BATCH_FLUSH_OK");
+                     }
+@@ -472,7 +526,19 @@ where
+                     not(feature = "ws-flush-bounded")
+                 ))]
+                 {
+-                    // X3: per-PacketBuf flush.
++                    // X3: count the whole batch before the first await. A
++                    // cancelled feed/flush leaves an unconfirmed batch.
++                    let data = packets.iter().filter(|p| matches!(p,
++                        Packet::Message(_) | Packet::Binary(_) | Packet::BinaryV3(_))).count();
++                    socket.ws_pending_data.store(data, std::sync::atomic::Ordering::Release);
++                    if socket.ws_peer_closed.load(std::sync::atomic::Ordering::Acquire) {
++                        if data == 0 && packets.iter().all(|p| matches!(p, Packet::Close)) {
++                            socket.gc_trace("GC_EIO_CLOSE_OMITTED phase=batch");
++                        } else {
++                            socket.gc_trace("GC_PEER_STOP phase=batch");
++                        }
++                        break Ok(());
++                    }
+                     for packet in packets {
+                         emit_ws_message::<S, H>(tx, packet, socket).await?;
+                     }
+@@ -480,6 +546,7 @@ where
+                         socket.gc_trace("GC_BATCH_FLUSH_START");
+                     }
+                     flush_ws::<S, H>(tx, socket).await?;
++                    socket.ws_pending_data.store(0, std::sync::atomic::Ordering::Release);
+                     if has_close {
+                         socket.gc_trace("GC_BATCH_FLUSH_OK");
+                     }
+@@ -559,6 +626,7 @@ where
+                         socket.gc_trace("GC_BATCH_FLUSH_START");
+                     }
+                     flush_ws::<S, H>(tx, socket).await?;
++                    socket.ws_pending_data.store(0, std::sync::atomic::Ordering::Release);
+                     if has_close {
+                         socket.gc_trace("GC_BATCH_FLUSH_OK");
+                     }
+@@ -640,6 +708,16 @@ async fn emit_ws_message<S, H: EngineIoHandler>(
+ where
+     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+ {
++    // Recheck between packets, even in one atomic batch. Do not fake
++    // a successful flush or ACK when a close marker was superseded.
++    if socket.ws_peer_closed.load(std::sync::atomic::Ordering::Acquire) {
++        socket.gc_trace(if matches!(&item, Packet::Close) {
++            "GC_EIO_CLOSE_OMITTED phase=feed"
++        } else {
++            "GC_PEER_STOP phase=feed"
++        });
++        return Err(Error::WsTransport(Box::new(tungstenite::Error::ConnectionClosed)));
++    }
+     let res: Result<(), tungstenite::Error> = match item {
+         Packet::Binary(bin) | Packet::BinaryV3(bin) => {
+             if socket.protocol == ProtocolVersion::V3 {
