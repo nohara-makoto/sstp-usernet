@@ -48,6 +48,44 @@ def trial(binary, pause, deadline):
     return evidence
 
 
+def lifecycle(group, outcome):
+    """Only events strictly before the deadline can explain a timeout."""
+    entries = [(e.get("event", "").removeprefix("GC_"), e) for e in group]
+    names = [k for k, _ in entries]
+    stamps = [e.get("mono_ns", "") for _, e in entries]
+    clock = bool(stamps) and all(x.isdigit() for x in stamps)
+    clock = clock and list(map(int, stamps)) == sorted(map(int, stamps))
+    def state(key):
+        return next((e for k, e in entries if k == key), {})
+    def when(key):
+        return state(key).get("mono_ns", "")
+    def before(key):
+        if not clock or names.count("ACK_DEADLINE") != 1 or not when(key):
+            return None
+        delta = int(when(key)) - int(when("ACK_DEADLINE"))
+        return delta < 0 if delta else None
+
+    stop = "UNKNOWN"
+    held = state("TIMEOUT_STATE").get("sender_held", "unknown")
+    if outcome == "DrainTimeout" and clock and names.count("ACK_DEADLINE") == 1:
+        prior = names[:names.index("ACK_DEADLINE")]
+        stop = next((name for name in (
+            "ACK_SENT", "FINAL_FLUSH_OK", "FINAL_FLUSH_START", "BATCH_FLUSH_OK",
+            "BATCH_FLUSH_START", "WRITER_CLOSE_RECEIVED", "CLOSE_ENQUEUED", "START"
+        ) if name in prior), "UNKNOWN")
+    exits = ["WRITER_CANCELLED", "WRITER_EXIT_ERR", "WRITER_EXIT_OK", "WRITER_DROP"]
+    exited = next((k for k in names if k in exits and before(k)), "NOT_OBSERVED")
+    return dict(clock_valid=clock, timeout_last_stage=stop, pre_deadline_exit=exited,
+                sender_held=held, cancelled_at_sample=state("TIMEOUT_STATE").get("cancelled", ""),
+                tx_closed_at_sample=state("TIMEOUT_STATE").get("tx_closed", ""),
+                close_reason=state("CLOSE_SESSION").get("reason", ""),
+                peer_close_before_deadline=before("TRANSPORT_PEER_CLOSE"),
+                writer_started="WRITER_START" in names, writer_dropped="WRITER_DROP" in names,
+                rx_dropped="INTERNAL_RX_DROP" in names, sender_dropped="ACK_SENDER_DROP" in names,
+                pump_closed=any(k in names for k in ("PUMP_SOCKET_CLOSED", "PUMP_EMIT_CLOSED")),
+                timeline=" ".join(f"{k}@{v}" for k, v in zip(names, stamps)))
+
+
 def classify(run, data):
     pause, deadline = CASES[run[0]]
     header = data.get("header", {})
@@ -65,7 +103,7 @@ def classify(run, data):
     counts = Counter(e.get("event", "").removeprefix("GC_") for e in group)
     missing = [k for k in REQUIRED if counts[k] != 1]
     reason = next((e.get("reason", "RESULT_ERR") for e in group if e.get("event") == "GC_RESULT_ERR"), "")
-    elapsed = next((e.get("elapsed_us", "") for e in group if e.get("event") == "GC_RESULT_OK"), "")
+    elapsed = next((e.get("elapsed_us", "") for e in group if e.get("event") in ("GC_RESULT_OK", "GC_RESULT_ERR")), "")
     if not valid or not sid or sessions[0].get("deadline_s") != str(deadline):
         result = "UNMEASURED"
     elif counts["OUTBOUND_TIMEOUT"]:
@@ -81,7 +119,7 @@ def classify(run, data):
     return dict(run=run, pause=pause, deadline=deadline, sid=sid, sessions=len(sessions),
                 rc=data.get("rc"), got=c.get("got"), sha=sha, expected=c.get("expected_sha256"),
                 transfer_ok=transfer, gc=result, elapsed_us=elapsed, missing_or_duplicate=" ".join(missing),
-                **{k: counts[k] for k in REQUIRED})
+                **lifecycle(group, result), **{k: counts[k] for k in REQUIRED})
 
 
 def summarize(root, plan):
@@ -95,9 +133,17 @@ def summarize(root, plan):
         rows.extend(group)
         times = [int(r["elapsed_us"]) for r in group if r["gc"] == "OK"]
         n = len(group)
+        timeouts = [r for r in group if r["gc"] == "DrainTimeout"]
         summary[case] = dict(planned=n, transfer_ok=sum(r["transfer_ok"] for r in group),
                              gc_ok=len(times), gc_pct=round(100 * len(times) / n, 2),
                              outcomes=dict(Counter(r["gc"] for r in group)),
+                             timed_writer_sessions=sum(r["clock_valid"] and r["writer_started"] for r in group),
+                             timeout_last_stage=dict(Counter(r["timeout_last_stage"] for r in timeouts)),
+                             timeout_early_exit=dict(Counter(r["pre_deadline_exit"] for r in timeouts)),
+                             timeout_sender_held=dict(Counter(r["sender_held"] for r in timeouts)),
+                             early_exit_with_sender=sum(r["pre_deadline_exit"] != "NOT_OBSERVED"
+                                                        and r["sender_held"] == "true" for r in timeouts),
+                             pump_closed=sum(r["pump_closed"] for r in group),
                              harness_ok=sum(r["rc"] == 0 for r in group),
                              median_gc_us=statistics.median(times) if times else None)
     with (root / "results.csv").open("w", newline="") as f:
@@ -125,7 +171,7 @@ def main():
         digest = hashlib.sha256(binary.read_bytes()).hexdigest()
         root.mkdir(parents=True, exist_ok=False)
         plan = dict(cases=args.run, reps=args.reps, binary_sha256=digest, mode="client",
-                    size=SIZE, rcvbuf=8388608, matrix=CASES)
+                    revision="R40.3", size=SIZE, rcvbuf=8388608, matrix=CASES)
         manifest.write_text(json.dumps(plan, indent=2) + "\n")
         for i in range(1, args.reps + 1):
             for case in args.run:
@@ -136,7 +182,13 @@ def main():
                 data = trial(binary, *CASES[case])
                 (root / (run + ".json")).write_text(json.dumps(data, indent=2) + "\n")
                 print(classify(run, data)["gc"], flush=True)
-    summarize(root, json.loads(manifest.read_text()))
+    saved = json.loads(manifest.read_text())
+    summarize(root, saved)
+    if saved.get("revision") == "R40.3":
+        for case in saved["cases"]:
+            for i in range(1, saved["reps"] + 1):
+                if not (root / f"{case}{i:02}.json").is_file():
+                    raise SystemExit("Incomplete evidence: see results.csv")
 
 
 if __name__ == "__main__":
