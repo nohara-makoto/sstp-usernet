@@ -68,6 +68,11 @@ if ! ready "$FRONT_PORT" || ! ready "$SRV_PORT"; then
   kill $FP $SP 2>/dev/null; wait $FP $SP 2>/dev/null; exit 2
 fi
 
+if [ -n "${R409_SOAK_DIR:-}" ]; then
+  trap 'kill "$FP" "$SP" 2>/dev/null; wait "$FP" "$SP" 2>/dev/null || true' EXIT
+  python3 "$ROOT/scripts/r409_soak.py" "$R409_SOAK_DIR" --live "$FP" "$SP" "$FRONT_PORT"
+  exit $?
+fi
 SAMPLER_PID=""
 sample() {
   # $1 = label; writes a line to $STATE/samples.tsv every second while paused
@@ -128,7 +133,12 @@ for rep in $(seq 1 "$REPS"); do
       --tag "target-pause-r$rep" >"$STATE/target-r$rep.out" 2>&1 &
     TP=$!
   fi
-  for _ in $(seq 1 100); do ready "$TARGET_PORT" && break; sleep 0.02; done
+  # Large targets build prefix hashes before listening.
+  for _ in $(seq 1 2400); do
+    ready "$TARGET_PORT" && break
+    kill -0 "$TP" 2>/dev/null || break
+    sleep 0.02
+  done
 # Full readiness (per rep, after the target is listening): the front's SOCKS5 ->
 # WSTP -> server handshake must be usable before the client runs.  A bare TCP
 # connect can succeed while the WSTP handshake is still completing, which
