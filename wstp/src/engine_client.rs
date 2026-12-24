@@ -124,7 +124,7 @@ fn disconnect_event(client: &socketio_next::engineio::Client, event: &str) {
     if std::env::var("WSTP_GC_CLIENT_TRACE").as_deref() == Ok("1")
         && sid.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
     {
-        let _ = writeln!(std::io::stderr().lock(), "WD sid={sid} event={event} revision=R40.8");
+        let _ = writeln!(std::io::stderr().lock(), "WD sid={sid} event={event} revision=R40.9 tasks={}", tokio::runtime::Handle::current().metrics().num_alive_tasks());
     }
 }
 
