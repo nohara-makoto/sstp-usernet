@@ -1,0 +1,156 @@
+{
+  "A": {
+    "client_bound": 50,
+    "client_revision": {
+      "R40.7": 50
+    },
+    "client_sessions": {
+      "CLIENT_LAST_DROP": 50,
+      "DISCONNECT": 50,
+      "DISCONNECT_SKIP": 3,
+      "EIO_CLOSE_RX": 3,
+      "WS_CLOSE_CALL": 47,
+      "WS_CLOSE_RX": 45,
+      "WS_EOF": 0,
+      "WS_LAST_DROP": 50,
+      "WS_READ_ERR": 0,
+      "WS_SEND_ERR": 0,
+      "WS_SEND_OK": 47,
+      "WS_SEND_START": 47,
+      "WS_SINK_ERR": 0,
+      "WS_SINK_OK": 47,
+      "WS_WAIT_EOF": 0,
+      "WS_WAIT_ERR": 2,
+      "WS_WAIT_RX": 45,
+      "WS_WAIT_START": 47,
+      "WS_WAIT_TIMEOUT": 0
+    },
+    "close_by_result": {
+      "OK/NONE/DISCONNECT_SKIP/NEITHER": 3,
+      "OK/NONE/WS_SEND_OK/BOTH": 24,
+      "OK/NONE/WS_SEND_OK/CLIENT_ONLY": 2,
+      "OK/NONE/WS_SEND_OK/NEITHER": 2,
+      "PUMP_CLOSED/NONE/WS_SEND_OK/BOTH": 1,
+      "TransportCancelled/NONE/WS_SEND_OK/BOTH": 9,
+      "WriterTerminated/NONE/WS_SEND_OK/BOTH": 9
+    },
+    "disconnect_armed": 50,
+    "disconnect_by_transport": {
+      "OK/DISCONNECT_SKIP/NEITHER/NONE": 3,
+      "OK/WS_SEND_OK/BOTH/NONE": 43,
+      "OK/WS_SEND_OK/CLIENT_ONLY/NONE": 2,
+      "OK/WS_SEND_OK/NEITHER/NONE": 2
+    },
+    "disconnect_result": {
+      "OK": 50
+    },
+    "duplicate_disconnect": 0,
+    "early_exit_with_sender": 0,
+    "explicit_close": {
+      "DISCONNECT_SKIP": 3,
+      "WS_SEND_OK": 47
+    },
+    "gc_elapsed_samples": 49,
+    "gc_max_us": 747,
+    "gc_ok": 31,
+    "gc_ok_no_read_error": 31,
+    "gc_pct": 62.0,
+    "gc_started": 49,
+    "gc_total_us": 16481,
+    "handshake": {
+      "BOTH/RX/OK/OK": 43,
+      "CLIENT_ONLY/RX/OK/OK": 2,
+      "NEITHER/ERR/OK/OK": 2,
+      "NEITHER/NOT_STARTED/OK/OK": 3
+    },
+    "harness_ok": 50,
+    "io_kind": {},
+    "median_gc_us": 386,
+    "os_code": {},
+    "outcomes": {
+      "OK": 31,
+      "PUMP_CLOSED": 1,
+      "TransportCancelled": 9,
+      "WriterTerminated": 9
+    },
+    "peer_gc": {
+      "ACK_BEFORE_PEER/OK": 12,
+      "NO_PEER_OBSERVED/OK": 7,
+      "PEER_BEFORE_ACK/OK": 12,
+      "PEER_NO_ACK/PUMP_CLOSED": 1,
+      "PEER_NO_ACK/TransportCancelled": 9,
+      "PEER_NO_ACK/WriterTerminated": 9
+    },
+    "peer_order": {
+      "ACK_BEFORE_PEER": 12,
+      "NO_PEER_OBSERVED": 7,
+      "PEER_BEFORE_ACK": 12,
+      "PEER_NO_ACK": 19
+    },
+    "peer_writer": {
+      "ACK_BEFORE_PEER/OK/NO_ERR_EVENT": 12,
+      "NO_PEER_OBSERVED/OK/NO_ERR_EVENT": 7,
+      "PEER_BEFORE_ACK/OK/NO_ERR_EVENT": 12,
+      "PEER_NO_ACK/PUMP_CLOSED/NO_ERR_EVENT": 1,
+      "PEER_NO_ACK/TransportCancelled/NO_ERR_EVENT": 4,
+      "PEER_NO_ACK/TransportCancelled/SendAfterClosing": 5,
+      "PEER_NO_ACK/WriterTerminated/NO_ERR_EVENT": 3,
+      "PEER_NO_ACK/WriterTerminated/SendAfterClosing": 6
+    },
+    "planned": 50,
+    "pump_closed": 1,
+    "read_by_result": {
+      "OK/NONE/NOT_OBSERVED": 31,
+      "PUMP_CLOSED/NONE/NOT_OBSERVED": 1,
+      "TransportCancelled/NONE/NOT_OBSERVED": 9,
+      "WriterTerminated/NONE/NOT_OBSERVED": 9
+    },
+    "read_kind": {
+      "NONE": 50
+    },
+    "read_phase": {
+      "NOT_OBSERVED": 50
+    },
+    "reply_wait": {
+      "ERR": 2,
+      "NOT_STARTED": 3,
+      "RX": 45
+    },
+    "reply_wait_max_us": 1127,
+    "reply_wait_median_us": 338,
+    "reply_wait_samples": 47,
+    "server_close": {
+      "OK": 50
+    },
+    "server_close_timeout": 0,
+    "server_flush": {
+      "OK": 50
+    },
+    "server_ws_rx": 43,
+    "stop_phase": {
+      "ack": 11,
+      "enqueue": 7
+    },
+    "timed_writer_sessions": 50,
+    "timeout_early_exit": {},
+    "timeout_last_stage": {},
+    "timeout_sender_held": {},
+    "transfer_ok": 50,
+    "wd_revision": {
+      "R40.7": 50
+    },
+    "writer_cancelled": 8,
+    "writer_error_kind": {
+      "SendAfterClosing": 11
+    },
+    "writer_errors": 11,
+    "writer_revision": {
+      "R40.7": 50
+    },
+    "ws_rx": {
+      "BOTH": 43,
+      "CLIENT_ONLY": 2,
+      "NEITHER": 5
+    }
+  }
+}

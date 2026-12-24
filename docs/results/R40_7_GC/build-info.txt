@@ -1,0 +1,44 @@
+R40.7 build information
+
+Reviewer HEAD: 1683992cb00544090f6b3ed1117457b12f928065
+Base commit (R40.6): 9428cc1eae8ab8f20011531ca34a4abc535802e9
+Work branch: fix/r40-7-ws-handshake-measured
+
+Server fork: /home/makoto/wstp-work/forks/socketioxide-r40-7 (base R40.4 + R40_7-engineioxide-after-r40-4.patch)
+  Base blob ws.rs before patch: 0d5aef501e6e322141690d6315dda6a4159b4db5
+  After patch blob ws.rs: fbcbff127274550587ab75f0e1a40430f38f7d35
+Client fork: /home/makoto/wstp-work/forks/socketio-next-r40-7 (fresh socketio-next 0.2.1 + R40_7-socketio-next-client.patch)
+  Client crate SHA256: 531274aab6255d34cd71a3b9b2807d739ce0ce0e874fbaf5bcb01c7e95e0286b
+
+WSTP code changes (R40.7):
+- wstp/Cargo.toml: tokio-tungstenite 0.30 dev-dependency added
+- wstp/src/engine_client.rs: Close reply wait + GC_WS_* events
+
+Rust focused tests:
+- 28 lib tests passed
+- r404_* 4 tests passed
+- r407_ws_half_close: 10/10 passed (reverse_bytes=262144 match=true peer_close=true)
+Python test_r40_gc.py: OK (7 tests)
+
+Cargo features: x3m,yamux-poc,client-bin
+Cargo tree:
+  engineioxide v0.18.1 (/home/makoto/wstp-work/forks/socketioxide-r40-7/crates/engineioxide)
+  socketio-next v0.2.1 (/home/makoto/wstp-work/forks/socketio-next-r40-7)
+
+Build commands:
+  Server fork: cargo build (in socketioxide-r40-7)
+  Client fork: cargo build (in socketio-next-r40-7)
+  WSTP: ENGINEIO_FORK=/home/makoto/wstp-work/forks/socketioxide-r40-7/crates/engineioxide \
+        SOCKETIO_FORK=/home/makoto/wstp-work/forks/socketio-next-r40-7 \
+        EXP=/home/makoto/wstp-work/x3-r40-7 \
+        OUT=/home/makoto/wstp-work/builds/target/release/wstp-r40-7 \
+        EVID=/home/makoto/wstp-work/results/r40-7/build-info.txt \
+        FEATURES=x3m,yamux-poc,client-bin \
+        bash wstp/tests/x3_build.sh
+
+Binary: /home/makoto/wstp-work/builds/target/release/wstp-r40-7
+Binary SHA256: 9ec32e319aa3dabd6e052aee4952e5ae2b89d1c596366bc88075f5f1a10dd219
+
+Default build regression: OK
+git diff --check: OK
+R40.6 replay: OK (gc_ok=33, transfer_ok=50)

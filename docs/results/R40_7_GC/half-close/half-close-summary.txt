@@ -1,0 +1,38 @@
+R40.7 half-close test summary
+
+Test: r407_ws_half_close (#[ignore], run with --ignored)
+Trials: 10
+Command: cargo test --offline --manifest-path $EXP/Cargo.toml -p wstp-experimental --features $FEATURES --lib r407_ws_half_close -- --ignored --nocapture
+
+Results (all 10):
+  Trial 1: rc=0, reverse_bytes=262144, match=true, peer_close=true, elapsed=60.6s
+  Trial 2: rc=0, reverse_bytes=262144, match=true, peer_close=true, elapsed=1.5s
+  Trial 3: rc=0, reverse_bytes=262144, match=true, peer_close=true, elapsed=0.2s
+  Trial 4: rc=0, reverse_bytes=262144, match=true, peer_close=true, elapsed=0.2s
+  Trial 5: rc=0, reverse_bytes=262144, match=true, peer_close=true, elapsed=0.2s
+  Trial 6: rc=0, reverse_bytes=262144, match=true, peer_close=true, elapsed=0.2s
+  Trial 7: rc=0, reverse_bytes=262144, match=true, peer_close=true, elapsed=0.3s
+  Trial 8: rc=0, reverse_bytes=262144, match=true, peer_close=true, elapsed=0.2s
+  Trial 9: rc=0, reverse_bytes=262144, match=true, peer_close=true, elapsed=0.2s
+  Trial 10: rc=0, reverse_bytes=262144, match=true, peer_close=true, elapsed=0.2s
+
+Summary:
+  All 10 trials: PASS (rc=0)
+  reverse_bytes: 262144 (all trials)
+  match: true (all trials)
+  peer_close: true (all trials)
+  write-after-shutdown: rejected (verified in test)
+  timeout: none
+
+Event trace (trial 1):
+  CC DISCONNECT
+  CC WS_CLOSE_CALL
+  CC WS_SEND_START
+  CC WS_SEND_OK
+  CC WS_WAIT_START
+  CC WS_CLOSE_RX code=NONE
+  CC WS_WAIT_RX
+  CC WS_SINK_OK
+  CC CLIENT_LAST_DROP
+  CC WS_LAST_DROP
+  R407_HALF_CLOSE reverse_bytes=262144 match=true peer_close=true
