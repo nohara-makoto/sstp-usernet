@@ -1,0 +1,24 @@
+R40.9 unit tests
+
+Python (scripts/test_r40_gc.py): OK (11 tests passed)
+
+Rust lib tests (wstp-experimental): 28 passed, 0 failed
+Rust server fork (engineioxide):
+  r404_writer_already_gone: ok
+  r404_ack_and_exit_races: ok
+  r404_real_deadline: ok
+  r404_read_error_types: ok
+  r408_peer_rejects_late_writes: ok
+  r409_close_only_vs_data: 10/10 passed
+Python test_r40_gc.py: OK (11 tests)
+
+Half-close tests (r408_ws_half_close): 10/10 passed
+EIO_FIRST: passed
+
+Default build regression: OK
+git diff --check: OK
+R40.8 replay: OK (gc_ok=35, transfer_ok=50, BOTH=50, SendAfterClosing=5)
+1000-session soak: 1000/1000 verified, unique_sids=1000, both=999
+1GiB: PASS (transfer_ok=1, upload_ok=1)
+2GiB: PASS (transfer_ok=1, upload_ok=1)
+PAUSE=660: PASS (transfer_ok=1, GC_OK=1, BOTH=1)

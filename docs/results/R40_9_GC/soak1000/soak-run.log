@@ -1,0 +1,23 @@
+P3_RUN=/home/makoto/wstp-work/tmp/wstp_pause.mUnGz6 BIN=/home/makoto/wstp-work/builds/target/release/wstp-r40-9 SIZE=268435456 PAUSE=660 MODE=target REPS=1
+P3_START 2026-12-24T17:21:56Z HEAD=5cf8561
+R409_SOAK 50
+R409_SOAK 100
+R409_SOAK 150
+R409_SOAK 200
+R409_SOAK 250
+R409_SOAK 300
+R409_SOAK 350
+R409_SOAK 400
+R409_SOAK 450
+R409_SOAK 500
+R409_SOAK 550
+R409_SOAK 600
+R409_SOAK 650
+R409_SOAK 700
+R409_SOAK 750
+R409_SOAK 800
+R409_SOAK 850
+R409_SOAK 900
+R409_SOAK 950
+R409_SOAK 1000
+{'planned': 1000, 'completed': 1000, 'verified': 1000, 'unique_sids': 1000, 'both': 999, 'resources': {'front': {'pids': [729832], 'fd': {'n': 1000, 'first': 7, 'last': 7, 'peak': 7, 'median_first100': 7.0, 'median_last100': 7.0}, 'threads': {'n': 1000, 'first': 7, 'last': 7, 'peak': 7, 'median_first100': 7.0, 'median_last100': 7.0}, 'rss_kib': {'n': 1000, 'first': 11832, 'last': 13256, 'peak': 13256, 'median_first100': 12948.0, 'median_last100': 13256.0}, 'tokio': {'n': 1000, 'first': 2, 'last': 51, 'peak': 52, 'median_first100': 50.0, 'median_last100': 51.0}}, 'server': {'pids': [729831], 'fd': {'n': 1000, 'first': 7, 'last': 7, 'peak': 7, 'median_first100': 7.0, 'median_last100': 7.0}, 'threads': {'n': 1000, 'first': 8, 'last': 8, 'peak': 8, 'median_first100': 8.0, 'median_last100': 8.0}, 'rss_kib': {'n': 1000, 'first': 10464, 'last': 11940, 'peak': 11940, 'median_first100': 11396.0, 'median_last100': 11940.0}, 'tokio': {'n': 995, 'first': 3, 'last': 2, 'peak': 7, 'median_first100': 3.0, 'median_last100': 3.0}}}}

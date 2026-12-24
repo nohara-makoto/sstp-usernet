@@ -1,0 +1,191 @@
+{
+  "A": {
+    "api_outcome": {
+      "LocalAck": 35,
+      "PeerObserved(Closed)": 2,
+      "PeerObserved(TransportCancelled)": 9,
+      "PeerObserved(WriterTerminated)": 2
+    },
+    "client_bound": 50,
+    "client_revision": {
+      "R40.8": 50
+    },
+    "client_sessions": {
+      "CLIENT_LAST_DROP": 50,
+      "DISCONNECT": 50,
+      "DISCONNECT_SKIP": 0,
+      "EIO_CLOSE_RX": 0,
+      "WS_AFTER_EIO": 0,
+      "WS_CLOSE_CALL": 50,
+      "WS_CLOSE_RX": 50,
+      "WS_EOF": 0,
+      "WS_LAST_DROP": 50,
+      "WS_LATE_DATA": 0,
+      "WS_READ_ERR": 0,
+      "WS_SEND_ERR": 0,
+      "WS_SEND_OK": 50,
+      "WS_SEND_START": 50,
+      "WS_SINK_ERR": 0,
+      "WS_SINK_OK": 50,
+      "WS_WAIT_EOF": 0,
+      "WS_WAIT_ERR": 0,
+      "WS_WAIT_RX": 50,
+      "WS_WAIT_START": 50,
+      "WS_WAIT_TIMEOUT": 0
+    },
+    "close_by_result": {
+      "Closed/NONE/WS_SEND_OK/BOTH": 2,
+      "OK/NONE/WS_SEND_OK/BOTH": 35,
+      "PUMP_CLOSED/NONE/WS_SEND_OK/BOTH": 2,
+      "TransportCancelled/NONE/WS_SEND_OK/BOTH": 9,
+      "WriterTerminated/NONE/WS_SEND_OK/BOTH": 2
+    },
+    "disconnect_armed": 50,
+    "disconnect_by_transport": {
+      "OK/WS_SEND_OK/BOTH/NONE": 50
+    },
+    "disconnect_result": {
+      "OK": 50
+    },
+    "duplicate_disconnect": 0,
+    "early_exit_with_sender": 0,
+    "explicit_close": {
+      "WS_SEND_OK": 50
+    },
+    "failure_batch": {
+      "CLOSE_ONLY": 7
+    },
+    "failure_phase": {
+      "flush": 7
+    },
+    "fifo_state": {
+      "NO_DATA_OBSERVED": 50
+    },
+    "gc_elapsed_samples": 48,
+    "gc_max_us": 712,
+    "gc_ok": 35,
+    "gc_ok_no_read_error": 35,
+    "gc_pct": 70.0,
+    "gc_started": 48,
+    "gc_total_us": 17999,
+    "handshake": {
+      "BOTH/RX/OK/OK": 50
+    },
+    "harness_ok": 50,
+    "io_kind": {},
+    "late_data_sessions": 0,
+    "median_gc_us": 393,
+    "omitted_sessions": 1,
+    "os_code": {},
+    "outcomes": {
+      "Closed": 2,
+      "OK": 35,
+      "PUMP_CLOSED": 2,
+      "TransportCancelled": 9,
+      "WriterTerminated": 2
+    },
+    "peer_gc": {
+      "ACK_BEFORE_PEER/OK": 19,
+      "PEER_BEFORE_ACK/OK": 16,
+      "PEER_NO_ACK/Closed": 2,
+      "PEER_NO_ACK/PUMP_CLOSED": 2,
+      "PEER_NO_ACK/TransportCancelled": 9,
+      "PEER_NO_ACK/WriterTerminated": 2
+    },
+    "peer_order": {
+      "ACK_BEFORE_PEER": 19,
+      "PEER_BEFORE_ACK": 16,
+      "PEER_NO_ACK": 15
+    },
+    "peer_stop_sessions": 0,
+    "peer_writer": {
+      "ACK_BEFORE_PEER/OK/NO_ERR_EVENT": 19,
+      "PEER_BEFORE_ACK/OK/NO_ERR_EVENT": 16,
+      "PEER_NO_ACK/Closed/NO_ERR_EVENT": 2,
+      "PEER_NO_ACK/PUMP_CLOSED/NO_ERR_EVENT": 2,
+      "PEER_NO_ACK/TransportCancelled/NO_ERR_EVENT": 4,
+      "PEER_NO_ACK/TransportCancelled/SendAfterClosing": 5,
+      "PEER_NO_ACK/WriterTerminated/SendAfterClosing": 2
+    },
+    "planned": 50,
+    "pump_closed": 2,
+    "read_by_result": {
+      "Closed/NONE/NOT_OBSERVED": 2,
+      "OK/NONE/NOT_OBSERVED": 35,
+      "PUMP_CLOSED/NONE/NOT_OBSERVED": 2,
+      "TransportCancelled/NONE/NOT_OBSERVED": 9,
+      "WriterTerminated/NONE/NOT_OBSERVED": 2
+    },
+    "read_kind": {
+      "NONE": 50
+    },
+    "read_phase": {
+      "NOT_OBSERVED": 50
+    },
+    "reply_error": {},
+    "reply_io": {},
+    "reply_os": {},
+    "reply_wait": {
+      "RX": 50
+    },
+    "reply_wait_max_us": 713,
+    "reply_wait_median_us": 463.5,
+    "reply_wait_samples": 50,
+    "server_close": {
+      "OK": 50
+    },
+    "server_close_timeout": 0,
+    "server_flush": {
+      "OK": 50
+    },
+    "server_ws_rx": 50,
+    "session_by_gc": {
+      "CLOSE_INCOMPLETE_OR_ERROR/TransportCancelled/BOTH/NO_DATA_OBSERVED": 5,
+      "CLOSE_INCOMPLETE_OR_ERROR/WriterTerminated/BOTH/NO_DATA_OBSERVED": 2,
+      "GC_AND_WS_OK/OK/BOTH/NO_DATA_OBSERVED": 35,
+      "GC_UNRESOLVED/Closed/BOTH/NO_DATA_OBSERVED": 2,
+      "GC_UNRESOLVED/PUMP_CLOSED/BOTH/NO_DATA_OBSERVED": 2,
+      "WS_OK_PEER_NO_ACK/TransportCancelled/BOTH/NO_DATA_OBSERVED": 4
+    },
+    "session_result": {
+      "CLOSE_INCOMPLETE_OR_ERROR": 7,
+      "GC_AND_WS_OK": 35,
+      "GC_UNRESOLVED": 4,
+      "WS_OK_PEER_NO_ACK": 4
+    },
+    "stop_phase": {
+      "ack": 8,
+      "enqueue": 3
+    },
+    "tail_kind": {},
+    "tail_started": 4,
+    "tail_timeout": 0,
+    "timed_writer_sessions": 50,
+    "timeout_early_exit": {},
+    "timeout_last_stage": {},
+    "timeout_sender_held": {},
+    "transfer_ok": 50,
+    "upload_ok": 50,
+    "verified_result": {
+      "CLOSE_INCOMPLETE_OR_ERROR": 7,
+      "GC_AND_WS_OK": 35,
+      "GC_UNRESOLVED": 2,
+      "PEER_CLOSED_BEFORE_ENQUEUE": 2,
+      "WS_OK_PEER_NO_ACK": 4
+    },
+    "wd_revision": {
+      "R40.9": 50
+    },
+    "writer_cancelled": 7,
+    "writer_error_kind": {
+      "SendAfterClosing": 7
+    },
+    "writer_errors": 7,
+    "writer_revision": {
+      "R40.9": 50
+    },
+    "ws_rx": {
+      "BOTH": 50
+    }
+  }
+}

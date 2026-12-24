@@ -1,0 +1,49 @@
+R40.9 build information
+
+Reviewer HEAD: 5cf8561f51be83431d181dc1d2211707e0cb7cfe
+Base commit (R40.8): ab59f8dc30d528339c57171fef36a5e63612fb5d
+Work branch: fix/r40-9-close-outcomes-measured
+
+Server fork: /home/makoto/wstp-work/forks/socketioxide-r40-9 (R40.8 + R40_9 incremental patch)
+  Base blob socket.rs: 5ea825aa93152acc1d308c44a654dd2f10114ac9
+  After patch socket.rs: 2733fb6fecd6c6bb156fc92285212c87d4cb40a9
+  Base blob ws.rs: a010980fee15d5de158e3e8a7f80259ea0c23050
+  After patch ws.rs: e204cf1023d965723aa636477f6bc3d6c8513741
+Client fork: /home/makoto/wstp-work/forks/socketio-next-r40-8 (unchanged from R40.8)
+  Client crate SHA256: 531274aab6255d34cd71a3b9b2807d739ce0ce0e874fbaf5bcb01c7e95e0286b
+
+Rust focused tests:
+- 28 lib tests passed
+- r404_* 4 passed
+- r408_peer_rejects_late_writes: 1 passed
+- r409_close_only_vs_data: 10/10 passed
+Python test_r40_gc.py: OK (11 tests)
+
+Cargo features: x3m,yamux-poc,client-bin
+Cargo tree:
+  engineioxide v0.18.1 (/home/makoto/wstp-work/forks/socketioxide-r40-9/crates/engineioxide)
+  socketio-next v0.2.1 (/home/makoto/wstp-work/forks/socketio-next-r40-8)
+
+Build commands:
+  Server fork: cargo build (in socketioxide-r40-9)
+  Client fork: (reuse R40.8, no rebuild)
+  WSTP: ENGINEIO_FORK=/home/makoto/wstp-work/forks/socketioxide-r40-9/crates/engineioxide \
+        SOCKETIO_FORK=/home/makoto/wstp-work/forks/socketio-next-r40-8 \
+        EXP=/home/makoto/wstp-work/x3-r40-9 \
+        OUT=/home/makoto/wstp-work/builds/target/release/wstp-r40-9 \
+        EVID=/home/makoto/wstp-work/results/r40-9/build-info.txt \
+        FEATURES=x3m,yamux-poc,client-bin \
+        bash wstp/tests/x3_build.sh
+
+Binary: /home/makoto/wstp-work/builds/target/release/wstp-r40-9
+Binary SHA256: 2d6e7717ef49e0fc9bed973f38e43c81b10522949ef2913cc0352c151ada5a47
+
+Default build regression: OK
+git diff --check: OK
+R40.8 replay: OK (gc_ok=35, transfer_ok=50, BOTH=50, SendAfterClosing=5)
+Half-close: 10/10 passed + EIO_FIRST passed
+Close omission: 10/10 passed
+1GiB test: PASS (transfer_ok=1, upload_ok=1)
+2GiB test: PASS (transfer_ok=1, upload_ok=1)
+PAUSE=660: PASS (transfer_ok=1, GC_OK=1, BOTH=1)
+Soak 1000: 1000/1000 verified, unique_sids=1000, both=999

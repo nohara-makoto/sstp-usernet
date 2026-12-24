@@ -1,0 +1,76 @@
+{
+  "rc": 0,
+  "events": [
+    "GC sid=sektYow9z7Z1LkPx event=GC_SESSION deadline_s=10 mono_ns=319462614",
+    "GC sid=sektYow9z7Z1LkPx event=GC_WRITER_START revision=R40.9 mono_ns=319610906",
+    "GC sid=sektYow9z7Z1LkPx event=GC_OUTBOUND_START mono_ns=725680530",
+    "GC sid=sektYow9z7Z1LkPx event=GC_START mono_ns=725706190",
+    "GC sid=sektYow9z7Z1LkPx event=GC_CLOSE_ENQUEUED mono_ns=725716970",
+    "GC sid=sektYow9z7Z1LkPx event=GC_WRITER_CLOSE_RECEIVED mono_ns=725760111",
+    "GC sid=sektYow9z7Z1LkPx event=GC_BATCH_FLUSH_START packet=close total=1 data=0 only_close=true mono_ns=725775351",
+    "GC sid=sektYow9z7Z1LkPx event=GC_BATCH_FLUSH_OK mono_ns=725847102",
+    "GC sid=sektYow9z7Z1LkPx event=GC_FINAL_FLUSH_START mono_ns=725859122",
+    "GC sid=sektYow9z7Z1LkPx event=GC_FINAL_FLUSH_OK mono_ns=725869082",
+    "GC sid=sektYow9z7Z1LkPx event=GC_ACK_SENT mono_ns=725878982",
+    "GC sid=sektYow9z7Z1LkPx event=GC_ACK_SENDER_DROP mono_ns=725888393",
+    "GC sid=sektYow9z7Z1LkPx event=GC_WRITER_EXIT_OK mono_ns=725898403",
+    "GC sid=sektYow9z7Z1LkPx event=GC_FIFO_END queued=0 pending=0 markers=0 uncertain=0 peer=false mono_ns=725918843",
+    "GC sid=sektYow9z7Z1LkPx event=GC_WS_FLUSH_START mono_ns=725954743",
+    "GC sid=sektYow9z7Z1LkPx event=GC_TRANSPORT_PEER_CLOSE kind=ws mono_ns=725973798",
+    "GC sid=sektYow9z7Z1LkPx event=GC_CLOSE_SESSION reason=TransportClose mono_ns=725992628",
+    "GC sid=sektYow9z7Z1LkPx event=GC_WS_FLUSH_OK mono_ns=726002694",
+    "GC sid=sektYow9z7Z1LkPx event=GC_ACK_RECEIVED mono_ns=726019109",
+    "GC sid=sektYow9z7Z1LkPx event=GC_LOCAL_CLEANUP mono_ns=726037299",
+    "GC sid=sektYow9z7Z1LkPx event=GC_CANCEL_SENT mono_ns=726058199",
+    "GC sid=sektYow9z7Z1LkPx event=GC_OK mono_ns=726078349",
+    "GC sid=sektYow9z7Z1LkPx event=GC_OUTCOME value=LocalAck tasks=10 mono_ns=726091960",
+    "GC sid=sektYow9z7Z1LkPx event=GC_TRANSPORT_READ_END mono_ns=726105620",
+    "GC sid=sektYow9z7Z1LkPx event=GC_RESULT_OK elapsed_us=384 mono_ns=726129090",
+    "GC sid=sektYow9z7Z1LkPx event=GC_WS_CLOSE_START mono_ns=726148936",
+    "GC sid=sektYow9z7Z1LkPx event=GC_WS_CLOSE_OK mono_ns=726163706",
+    "GC sid=sektYow9z7Z1LkPx event=GC_WRITER_DROP mono_ns=726202547",
+    "GC sid=sektYow9z7Z1LkPx event=GC_INTERNAL_RX_CLOSED mono_ns=726258396",
+    "GC sid=sektYow9z7Z1LkPx event=GC_INTERNAL_RX_DROP mono_ns=726278697"
+  ],
+  "client": [
+    "ASYNC_BIDIR size=67108864 ok=True got=67108864 sha256=b5a34f7732f4385155b1abda92932102d9ea87d34ace9d1e53b94c55c25713b2 expected_sha256=b5a34f7732f4385155b1abda92932102d9ea87d34ace9d1e53b94c55c25713b2 first_mismatch=None last_good=0 eof=False sent_a_bytes=67108864 sent_a_sha256=008b7796a49e4aeced43b1332e01f45ab86a3c0c2d37a0b4f30886d9bd9fa2d2 elapsed=0.52s ok"
+  ],
+  "header": {
+    "P3_RUN": "/home/makoto/wstp-work/tmp/wstp_pause.IDHRZb",
+    "BIN": "/home/makoto/wstp-work/builds/target/release/wstp-r40-9",
+    "SIZE": "67108864",
+    "PAUSE": "0",
+    "MODE": "client",
+    "REPS": "1"
+  },
+  "status": [
+    "P3_REP rep=1 rc=0 elapsed=1s mode=client pause=0",
+    "P3_DONE 2026-12-24T16:48:21Z RESULT=PASS"
+  ],
+  "front": [
+    "CC sid=OAE36pv0sdKomH-V event=WS_BOUND revision=R40.8 mono_ns=40",
+    "WD sid=OAE36pv0sdKomH-V event=ARMED revision=R40.9 tasks=1",
+    "CC sid=sektYow9z7Z1LkPx event=WS_BOUND revision=R40.8 mono_ns=319442843",
+    "WD sid=sektYow9z7Z1LkPx event=ARMED revision=R40.9 tasks=6",
+    "WD sid=sektYow9z7Z1LkPx event=START revision=R40.9 tasks=9",
+    "CC sid=sektYow9z7Z1LkPx event=DISCONNECT mono_ns=725503060",
+    "CC sid=sektYow9z7Z1LkPx event=WS_CLOSE_CALL mono_ns=725518761",
+    "CC sid=sektYow9z7Z1LkPx event=WS_SEND_START mono_ns=725529131",
+    "CC sid=sektYow9z7Z1LkPx event=WS_SEND_OK mono_ns=725569401",
+    "CC sid=sektYow9z7Z1LkPx event=WS_WAIT_START mono_ns=725579581",
+    "CC sid=sektYow9z7Z1LkPx event=WS_CLOSE_RX code=NONE mono_ns=726123705",
+    "CC sid=sektYow9z7Z1LkPx event=WS_WAIT_RX mono_ns=726138435",
+    "CC sid=sektYow9z7Z1LkPx event=WS_SINK_OK mono_ns=726149465",
+    "WD sid=sektYow9z7Z1LkPx event=OK revision=R40.9 tasks=7",
+    "CC sid=sektYow9z7Z1LkPx event=CLIENT_LAST_DROP mono_ns=726172645",
+    "CC sid=sektYow9z7Z1LkPx event=WS_LAST_DROP mono_ns=726229256"
+  ],
+  "target": [
+    {
+      "bytes": 67108864,
+      "sha256": "008b7796a49e4aeced43b1332e01f45ab86a3c0c2d37a0b4f30886d9bd9fa2d2",
+      "expected_sha256": "008b7796a49e4aeced43b1332e01f45ab86a3c0c2d37a0b4f30886d9bd9fa2d2",
+      "match": true
+    }
+  ]
+}

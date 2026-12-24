@@ -1,0 +1,76 @@
+{
+  "rc": 0,
+  "events": [
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_SESSION deadline_s=10 mono_ns=309824542",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_WRITER_START revision=R40.9 mono_ns=309994094",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_OUTBOUND_START mono_ns=752993478",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_START mono_ns=753017408",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_CLOSE_ENQUEUED mono_ns=753029238",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_WRITER_CLOSE_RECEIVED mono_ns=753063609",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_BATCH_FLUSH_START packet=close total=1 data=0 only_close=true mono_ns=753078099",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_BATCH_FLUSH_OK mono_ns=753141950",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_FINAL_FLUSH_START mono_ns=753151940",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_FINAL_FLUSH_OK mono_ns=753161640",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_ACK_SENT mono_ns=753171510",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_ACK_SENDER_DROP mono_ns=753180830",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_TRANSPORT_PEER_CLOSE kind=ws mono_ns=753190920",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_ACK_RECEIVED mono_ns=753214267",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_LOCAL_CLEANUP mono_ns=753231627",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_OK mono_ns=753251197",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_WRITER_EXIT_OK mono_ns=753267291",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_FIFO_END queued=0 pending=0 markers=0 uncertain=0 peer=true mono_ns=753285342",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_OUTCOME value=LocalAck tasks=9 mono_ns=753295408",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_CLOSE_SESSION reason=TransportClose mono_ns=753314732",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_CANCEL_SENT mono_ns=753332742",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_WS_FLUSH_START mono_ns=753351422",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_TRANSPORT_READ_END mono_ns=753381803",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_WS_FLUSH_OK mono_ns=753400303",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_WS_CLOSE_START mono_ns=753412543",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_WS_CLOSE_OK mono_ns=753449884",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_RESULT_OK elapsed_us=276 mono_ns=753473104",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_WRITER_DROP mono_ns=753491354",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_INTERNAL_RX_CLOSED mono_ns=753543601",
+    "GC sid=2tAamVEVXrxpPMr6 event=GC_INTERNAL_RX_DROP mono_ns=753613962"
+  ],
+  "client": [
+    "ASYNC_BIDIR size=67108864 ok=True got=67108864 sha256=b5a34f7732f4385155b1abda92932102d9ea87d34ace9d1e53b94c55c25713b2 expected_sha256=b5a34f7732f4385155b1abda92932102d9ea87d34ace9d1e53b94c55c25713b2 first_mismatch=None last_good=0 eof=False sent_a_bytes=67108864 sent_a_sha256=008b7796a49e4aeced43b1332e01f45ab86a3c0c2d37a0b4f30886d9bd9fa2d2 elapsed=0.55s ok"
+  ],
+  "header": {
+    "P3_RUN": "/home/makoto/wstp-work/tmp/wstp_pause.p9khRz",
+    "BIN": "/home/makoto/wstp-work/builds/target/release/wstp-r40-9",
+    "SIZE": "67108864",
+    "PAUSE": "0",
+    "MODE": "client",
+    "REPS": "1"
+  },
+  "status": [
+    "P3_REP rep=1 rc=0 elapsed=0s mode=client pause=0",
+    "P3_DONE 2026-12-24T16:49:09Z RESULT=PASS"
+  ],
+  "front": [
+    "CC sid=bMelDh2il4YKSLlO event=WS_BOUND revision=R40.8 mono_ns=50",
+    "WD sid=bMelDh2il4YKSLlO event=ARMED revision=R40.9 tasks=1",
+    "CC sid=2tAamVEVXrxpPMr6 event=WS_BOUND revision=R40.8 mono_ns=309782037",
+    "WD sid=2tAamVEVXrxpPMr6 event=ARMED revision=R40.9 tasks=6",
+    "WD sid=2tAamVEVXrxpPMr6 event=START revision=R40.9 tasks=7",
+    "CC sid=2tAamVEVXrxpPMr6 event=DISCONNECT mono_ns=752724170",
+    "CC sid=2tAamVEVXrxpPMr6 event=WS_CLOSE_CALL mono_ns=752738670",
+    "CC sid=2tAamVEVXrxpPMr6 event=WS_SEND_START mono_ns=752751591",
+    "CC sid=2tAamVEVXrxpPMr6 event=WS_SEND_OK mono_ns=752819502",
+    "CC sid=2tAamVEVXrxpPMr6 event=WS_WAIT_START mono_ns=752834572",
+    "CC sid=2tAamVEVXrxpPMr6 event=WS_CLOSE_RX code=NONE mono_ns=753369683",
+    "CC sid=2tAamVEVXrxpPMr6 event=WS_WAIT_RX mono_ns=753385864",
+    "CC sid=2tAamVEVXrxpPMr6 event=WS_SINK_OK mono_ns=753397894",
+    "WD sid=2tAamVEVXrxpPMr6 event=OK revision=R40.9 tasks=7",
+    "CC sid=2tAamVEVXrxpPMr6 event=CLIENT_LAST_DROP mono_ns=753423184",
+    "CC sid=2tAamVEVXrxpPMr6 event=WS_LAST_DROP mono_ns=753505845"
+  ],
+  "target": [
+    {
+      "bytes": 67108864,
+      "sha256": "008b7796a49e4aeced43b1332e01f45ab86a3c0c2d37a0b4f30886d9bd9fa2d2",
+      "expected_sha256": "008b7796a49e4aeced43b1332e01f45ab86a3c0c2d37a0b4f30886d9bd9fa2d2",
+      "match": true
+    }
+  ]
+}

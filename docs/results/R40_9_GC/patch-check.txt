@@ -1,0 +1,13 @@
+R40.9 patch check
+
+Server patch: patches/R40_9-engineioxide-after-r40-8.patch
+  Applied to R40.8 fork (base blob socket.rs: 5ea825aa..., ws.rs: a010980...)
+  git apply --check: OK
+  git apply: OK
+  After patch socket.rs blob: 2733fb6fecd6c6bb156fc92285212c87d4cb40a9 (matches expected)
+  After patch ws.rs blob: e204cf1023d965723aa636477f6bc3d6c8513741 (matches expected)
+  GC_WRITER_START revision=R40.9 confirmed
+
+Client fork: reuse R40.8 (socketio-next-r40-8, no new patch)
+  Client crate SHA256: 531274aab6255d34cd71a3b9b2807d739ce0ce0e874fbaf5bcb01c7e95e0286b
+  WS_BOUND revision=R40.8 (unchanged, as expected)

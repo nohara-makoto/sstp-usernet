@@ -1,0 +1,172 @@
+{
+  "C": {
+    "api_outcome": {
+      "LocalAck": 10,
+      "PeerObserved(Closed)": 1,
+      "PeerObserved(WriterTerminated)": 1
+    },
+    "client_bound": 12,
+    "client_revision": {
+      "R40.8": 12
+    },
+    "client_sessions": {
+      "CLIENT_LAST_DROP": 12,
+      "DISCONNECT": 12,
+      "DISCONNECT_SKIP": 0,
+      "EIO_CLOSE_RX": 0,
+      "WS_AFTER_EIO": 0,
+      "WS_CLOSE_CALL": 12,
+      "WS_CLOSE_RX": 12,
+      "WS_EOF": 0,
+      "WS_LAST_DROP": 12,
+      "WS_LATE_DATA": 0,
+      "WS_READ_ERR": 0,
+      "WS_SEND_ERR": 0,
+      "WS_SEND_OK": 12,
+      "WS_SEND_START": 12,
+      "WS_SINK_ERR": 0,
+      "WS_SINK_OK": 12,
+      "WS_WAIT_EOF": 0,
+      "WS_WAIT_ERR": 0,
+      "WS_WAIT_RX": 12,
+      "WS_WAIT_START": 12,
+      "WS_WAIT_TIMEOUT": 0
+    },
+    "close_by_result": {
+      "Closed/NONE/WS_SEND_OK/BOTH": 1,
+      "OK/NONE/WS_SEND_OK/BOTH": 10,
+      "WriterTerminated/NONE/WS_SEND_OK/BOTH": 1
+    },
+    "disconnect_armed": 12,
+    "disconnect_by_transport": {
+      "OK/WS_SEND_OK/BOTH/NONE": 12
+    },
+    "disconnect_result": {
+      "OK": 12
+    },
+    "duplicate_disconnect": 0,
+    "early_exit_with_sender": 0,
+    "explicit_close": {
+      "WS_SEND_OK": 12
+    },
+    "failure_batch": {
+      "CLOSE_ONLY": 1
+    },
+    "failure_phase": {
+      "flush": 1
+    },
+    "fifo_state": {
+      "NO_DATA_OBSERVED": 12
+    },
+    "gc_elapsed_samples": 12,
+    "gc_max_us": 748,
+    "gc_ok": 10,
+    "gc_ok_no_read_error": 10,
+    "gc_pct": 83.33,
+    "gc_started": 12,
+    "gc_total_us": 6019,
+    "handshake": {
+      "BOTH/RX/OK/OK": 12
+    },
+    "harness_ok": 12,
+    "io_kind": {},
+    "late_data_sessions": 0,
+    "median_gc_us": 505.0,
+    "omitted_sessions": 0,
+    "os_code": {},
+    "outcomes": {
+      "Closed": 1,
+      "OK": 10,
+      "WriterTerminated": 1
+    },
+    "peer_gc": {
+      "ACK_BEFORE_PEER/OK": 5,
+      "PEER_BEFORE_ACK/OK": 5,
+      "PEER_NO_ACK/Closed": 1,
+      "PEER_NO_ACK/WriterTerminated": 1
+    },
+    "peer_order": {
+      "ACK_BEFORE_PEER": 5,
+      "PEER_BEFORE_ACK": 5,
+      "PEER_NO_ACK": 2
+    },
+    "peer_stop_sessions": 0,
+    "peer_writer": {
+      "ACK_BEFORE_PEER/OK/NO_ERR_EVENT": 5,
+      "PEER_BEFORE_ACK/OK/NO_ERR_EVENT": 5,
+      "PEER_NO_ACK/Closed/NO_ERR_EVENT": 1,
+      "PEER_NO_ACK/WriterTerminated/SendAfterClosing": 1
+    },
+    "planned": 12,
+    "pump_closed": 0,
+    "read_by_result": {
+      "Closed/NONE/NOT_OBSERVED": 1,
+      "OK/NONE/NOT_OBSERVED": 10,
+      "WriterTerminated/NONE/NOT_OBSERVED": 1
+    },
+    "read_kind": {
+      "NONE": 12
+    },
+    "read_phase": {
+      "NOT_OBSERVED": 12
+    },
+    "reply_error": {},
+    "reply_io": {},
+    "reply_os": {},
+    "reply_wait": {
+      "RX": 12
+    },
+    "reply_wait_max_us": 2159,
+    "reply_wait_median_us": 614.5,
+    "reply_wait_samples": 12,
+    "server_close": {
+      "OK": 12
+    },
+    "server_close_timeout": 0,
+    "server_flush": {
+      "OK": 12
+    },
+    "server_ws_rx": 12,
+    "session_by_gc": {
+      "CLOSE_INCOMPLETE_OR_ERROR/WriterTerminated/BOTH/NO_DATA_OBSERVED": 1,
+      "GC_AND_WS_OK/OK/BOTH/NO_DATA_OBSERVED": 10,
+      "GC_UNRESOLVED/Closed/BOTH/NO_DATA_OBSERVED": 1
+    },
+    "session_result": {
+      "CLOSE_INCOMPLETE_OR_ERROR": 1,
+      "GC_AND_WS_OK": 10,
+      "GC_UNRESOLVED": 1
+    },
+    "stop_phase": {
+      "ack": 1
+    },
+    "tail_kind": {},
+    "tail_started": 1,
+    "tail_timeout": 0,
+    "timed_writer_sessions": 12,
+    "timeout_early_exit": {},
+    "timeout_last_stage": {},
+    "timeout_sender_held": {},
+    "transfer_ok": 12,
+    "upload_ok": 12,
+    "verified_result": {
+      "CLOSE_INCOMPLETE_OR_ERROR": 1,
+      "GC_AND_WS_OK": 10,
+      "PEER_CLOSED_BEFORE_ENQUEUE": 1
+    },
+    "wd_revision": {
+      "R40.9": 12
+    },
+    "writer_cancelled": 1,
+    "writer_error_kind": {
+      "SendAfterClosing": 1
+    },
+    "writer_errors": 1,
+    "writer_revision": {
+      "R40.9": 12
+    },
+    "ws_rx": {
+      "BOTH": 12
+    }
+  }
+}

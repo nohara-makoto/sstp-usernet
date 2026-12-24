@@ -1,0 +1,28 @@
+R40.9 replay check
+
+PAUSE=0 (50 trials):
+  Pre-replay summary: written during matrix run
+  Post-replay (python3 scripts/r40_gc.py <dir>): rc=0
+  Results match: yes
+
+PAUSE=20 (12 trials):
+  Pre-replay summary: written during matrix run
+  Post-replay: rc=0
+  Results match: yes
+
+1GiB (1 trial):
+  rc=0, transfer_ok=1, upload_ok=1
+
+2GiB (1 trial):
+  rc=0, transfer_ok=1, upload_ok=1
+
+PAUSE=660 (1 trial):
+  rc=0, transfer_ok=1, upload_ok=1, GC_OK=1, BOTH=1
+
+R40.8 recalculated (temp dir copy):
+  gc_ok=35, transfer_ok=50, BOTH=50, SendAfterClosing=5
+  Matches reviewer expected values.
+
+R40.7 recalculated (temp dir copy):
+  gc_ok=31, transfer_ok=50, BOTH=43, SendAfterClosing=11
+  Matches reviewer expected values.

@@ -1,0 +1,71 @@
+{
+  "rc": 0,
+  "events": [
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_SESSION deadline_s=10 mono_ns=1889298735",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_WRITER_START revision=R40.9 mono_ns=1889467438",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_OUTBOUND_START mono_ns=8687398371",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_START mono_ns=8687441341",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_CLOSE_ENQUEUED mono_ns=8687460942",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_WRITER_CLOSE_RECEIVED mono_ns=8687483622",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_EIO_CLOSE_OMITTED phase=batch mono_ns=8687509302",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_WRITER_EXIT_OK mono_ns=8687553553",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_TRANSPORT_PEER_CLOSE kind=ws mono_ns=8687576783",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_FIFO_END queued=0 pending=0 markers=0 uncertain=0 peer=true mono_ns=8687606014",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_WS_FLUSH_START mono_ns=8687652764",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_CLOSE_SESSION reason=TransportClose mono_ns=8687675970",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_CANCEL_SENT mono_ns=8687734671",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_STOP phase=ack cause=WriterTerminated mono_ns=8687758492",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_TRANSPORT_READ_END mono_ns=8687790282",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_ACK_SENDER_DROP mono_ns=8687819293",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_WS_FLUSH_OK mono_ns=8687842337",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_WS_CLOSE_START mono_ns=8687896928",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_WS_CLOSE_OK mono_ns=8687925128",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_LOCAL_CLEANUP mono_ns=8687993819",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_INTERNAL_RX_CLOSED mono_ns=8688039755",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_WRITER_DROP mono_ns=8688065950",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_OUTCOME value=PeerObserved(WriterTerminated) tasks=8 mono_ns=8688136941",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_RESULT_ERR reason=WriterTerminated elapsed_us=610 mono_ns=8688161351",
+    "GC sid=ZwRig4jSiY17Aiaw event=GC_INTERNAL_RX_DROP mono_ns=8688184892"
+  ],
+  "client": [
+    "ASYNC_BIDIR size=1073741824 ok=True got=1073741824 sha256=7821cfec64a86c1ee913015509646bef6640b8cf78b75e7e968e153f13861f2a expected_sha256=7821cfec64a86c1ee913015509646bef6640b8cf78b75e7e968e153f13861f2a first_mismatch=None last_good=0 eof=False sent_a_bytes=1073741824 sent_a_sha256=915a4e2b1fed01251de42b48eab88867d3a01fd9d0e7ebc9a4399f5e72a50455 elapsed=8.48s ok"
+  ],
+  "header": {
+    "P3_RUN": "/home/makoto/wstp-work/tmp/wstp_pause.MRQCo7",
+    "BIN": "/home/makoto/wstp-work/builds/target/release/wstp-r40-9",
+    "SIZE": "1073741824",
+    "PAUSE": "0",
+    "MODE": "client",
+    "REPS": "1"
+  },
+  "status": [
+    "P3_REP rep=1 rc=0 elapsed=9s mode=client pause=0",
+    "P3_DONE 2026-12-24T17:02:16Z RESULT=PASS"
+  ],
+  "front": [
+    "CC sid=RCD0eeshQstGI_7D event=WS_BOUND revision=R40.8 mono_ns=40",
+    "WD sid=RCD0eeshQstGI_7D event=ARMED revision=R40.9 tasks=1",
+    "CC sid=ZwRig4jSiY17Aiaw event=WS_BOUND revision=R40.8 mono_ns=1889237009",
+    "WD sid=ZwRig4jSiY17Aiaw event=ARMED revision=R40.9 tasks=6",
+    "WD sid=ZwRig4jSiY17Aiaw event=START revision=R40.9 tasks=7",
+    "CC sid=ZwRig4jSiY17Aiaw event=DISCONNECT mono_ns=8687119893",
+    "CC sid=ZwRig4jSiY17Aiaw event=WS_CLOSE_CALL mono_ns=8687140983",
+    "CC sid=ZwRig4jSiY17Aiaw event=WS_SEND_START mono_ns=8687159524",
+    "CC sid=ZwRig4jSiY17Aiaw event=WS_SEND_OK mono_ns=8687226595",
+    "CC sid=ZwRig4jSiY17Aiaw event=WS_WAIT_START mono_ns=8687249905",
+    "CC sid=ZwRig4jSiY17Aiaw event=WS_CLOSE_RX code=NONE mono_ns=8687482407",
+    "CC sid=ZwRig4jSiY17Aiaw event=WS_WAIT_RX mono_ns=8687511607",
+    "CC sid=ZwRig4jSiY17Aiaw event=WS_SINK_OK mono_ns=8687531358",
+    "WD sid=ZwRig4jSiY17Aiaw event=OK revision=R40.9 tasks=7",
+    "CC sid=ZwRig4jSiY17Aiaw event=CLIENT_LAST_DROP mono_ns=8687572788",
+    "CC sid=ZwRig4jSiY17Aiaw event=WS_LAST_DROP mono_ns=8687656809"
+  ],
+  "target": [
+    {
+      "bytes": 1073741824,
+      "sha256": "915a4e2b1fed01251de42b48eab88867d3a01fd9d0e7ebc9a4399f5e72a50455",
+      "expected_sha256": "915a4e2b1fed01251de42b48eab88867d3a01fd9d0e7ebc9a4399f5e72a50455",
+      "match": true
+    }
+  ]
+}
