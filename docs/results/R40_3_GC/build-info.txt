@@ -1,0 +1,35 @@
+R40.3 build information
+
+Reviewer HEAD: 4c5e47c780c158cea6134a5e2e1bc4283235c3f3
+Base commit (R40.2): 11cf9ba9e5682dce955849c4ba245bd635b6b796
+Work branch: fix/r40-3-writer-lifecycle-measured
+
+Fork base commit: cf4a60d (r38-heartbeat)
+Fork location: /home/makoto/wstp-work/forks/socketioxide-r40-3
+Fork base: /home/makoto/wstp-work/forks/socketioxide-r38 (copied then reset)
+
+Applied patches (in order):
+1. patches/R38-engineioxide-control-priority.patch
+2. patches/R39-engineioxide-graceful-close.patch (R40.3 cumulative version)
+
+Cargo features: x3m,yamux-poc,client-bin
+  x3 = engineio-client + ws-control-priority
+  x3m = x3 + ws-metrics + engineio-fork
+  ws-flush-batch: OFF (X3 per-PacketBuf flush path)
+
+Cargo tree (engineioxide):
+  engineioxide v0.18.1 (/home/makoto/wstp-work/forks/socketioxide-r40-3/crates/engineioxide)
+
+Build commands:
+  Fork:  cargo build (in fork dir)
+  WSTP:  ENGINEIO_FORK=/home/makoto/wstp-work/forks/socketioxide-r40-3/crates/engineioxide \
+         OUT=/home/makoto/wstp-work/builds/target/release/wstp-r40-3 \
+         FEATURES=x3m,yamux-poc,client-bin \
+         bash wstp/tests/x3_build.sh
+
+Binary: /home/makoto/wstp-work/builds/target/release/wstp-r40-3
+Binary SHA256: 2834b02d7a39c7868ec277859978fdc8363f3511ae718a15f4df9814d1c6098f
+
+Default build regression: cargo build (repo root) OK
+git diff --check: OK
+test_r40_gc.py: OK

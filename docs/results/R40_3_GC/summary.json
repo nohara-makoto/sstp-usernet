@@ -1,0 +1,29 @@
+{
+  "A": {
+    "early_exit_with_sender": 20,
+    "gc_ok": 0,
+    "gc_pct": 0.0,
+    "harness_ok": 50,
+    "median_gc_us": null,
+    "outcomes": {
+      "Closed": 4,
+      "DrainTimeout": 20,
+      "EVENT_ERROR": 26
+    },
+    "planned": 50,
+    "pump_closed": 11,
+    "timed_writer_sessions": 50,
+    "timeout_early_exit": {
+      "WRITER_CANCELLED": 15,
+      "WRITER_EXIT_ERR": 5
+    },
+    "timeout_last_stage": {
+      "BATCH_FLUSH_START": 5,
+      "CLOSE_ENQUEUED": 15
+    },
+    "timeout_sender_held": {
+      "true": 20
+    },
+    "transfer_ok": 50
+  }
+}
