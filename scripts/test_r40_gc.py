@@ -4,6 +4,27 @@ import unittest
 
 
 class Evidence(unittest.TestCase):
+    def test_fifo(self):
+        event = dict(event="GC_FIFO_END", queued="0", pending="0", uncertain="0", markers="1")
+        self.assertEqual(fifo_snapshot([event])["fifo_state"], "NO_DATA_OBSERVED")
+        for key, status in (("queued", "QUEUED_DATA"), ("pending", "FLUSH_UNCONFIRMED"),
+                            ("uncertain", "UNKNOWN")):
+            self.assertEqual(fifo_snapshot([{**event, key: "1"}])["fifo_state"], status)
+        self.assertEqual(fifo_snapshot([event, event])["fifo_state"], "UNKNOWN")
+
+    def test_session(self):
+        row = classify("A01", {})
+        row.update(transfer_ok=True, rc=0, fifo_state="NO_DATA_OBSERVED", ws_rx="BOTH",
+                   reply_wait="RX", disconnect_result="OK", server_flush="OK", server_close="OK",
+                   DISCONNECT=1, WS_SEND_OK=1, WS_SINK_OK=1, WS_CLOSE_RX=1, gc="OK")
+        self.assertEqual(session_result(row), "GC_AND_WS_OK")
+        row.update(gc="TransportCancelled", peer_order="PEER_NO_ACK")
+        self.assertEqual(session_result(row), "WS_OK_PEER_NO_ACK")
+        row.update(writer_error=True)
+        self.assertEqual(session_result(row), "CLOSE_INCOMPLETE_OR_ERROR")
+        row.update(late_data=1)
+        self.assertEqual(session_result(row), "DATA_AT_RISK")
+
     def test_peer_close_does_not_override_gc(self):
         peer = dict(event="GC_TRANSPORT_PEER_CLOSE", kind="ws", mono_ns="20")
         ack = dict(event="GC_ACK_RECEIVED", mono_ns="10")
