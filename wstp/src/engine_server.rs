@@ -290,13 +290,15 @@ impl EngineIoHandler for WstpHandler {
                                     {
                                         let start = std::time::Instant::now();
                                         let result = sock
-                                            .close_gracefully(
+                                            .close_with_outcome(
                                                 DisconnectReason::TransportClose,
                                                 Duration::from_secs(gc_secs),
                                             )
                                             .await;
                                         let us = start.elapsed().as_micros();
-                                        match result {
+                                        sock.gc_trace(&format!("GC_OUTCOME value={result:?} tasks={}",
+                                            tokio::runtime::Handle::current().metrics().num_alive_tasks()));
+                                        match result.legacy() {
                                             Ok(()) => sock.gc_trace(&format!("GC_RESULT_OK elapsed_us={us}")),
                                             Err(err) => sock.gc_trace(&format!("GC_RESULT_ERR reason={err:?} elapsed_us={us}")),
                                         }
