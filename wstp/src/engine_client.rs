@@ -115,13 +115,16 @@ where
     }
 }
 
+#[cfg(all(test, feature = "engineio-fork"))]
+static HALF_DONE: std::sync::Mutex<Option<oneshot::Sender<bool>>> = std::sync::Mutex::new(None);
+
 fn disconnect_event(client: &socketio_next::engineio::Client, event: &str) {
     use std::io::Write;
     let sid = &client.handshake().sid;
     if std::env::var("WSTP_GC_CLIENT_TRACE").as_deref() == Ok("1")
         && sid.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
     {
-        let _ = writeln!(std::io::stderr().lock(), "WD sid={sid} event={event} revision=R40.7");
+        let _ = writeln!(std::io::stderr().lock(), "WD sid={sid} event={event} revision=R40.8");
     }
 }
 
@@ -272,6 +275,12 @@ pub async fn connect_with_outer_ca(
                         Err(_) => "TIMEOUT",
                     };
                     disconnect_event(&closing, status);
+                    #[cfg(all(test, feature = "engineio-fork"))]
+                    if closing.handshake().sid == "r408half" {
+                        if let Some(done) = HALF_DONE.lock().unwrap().take() {
+                            let _ = done.send(status == "OK");
+                        }
+                    }
                 });
             }
         };
@@ -416,12 +425,12 @@ pub fn apply_path(url_str: &str, path: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// Run in the X3 experiment with the R40.7 client patch. No reverse
+    /// Run in the X3 experiment with the R40.8 client patch. No reverse
     /// bytes are released until AsyncWrite::shutdown has returned.
     #[cfg(feature = "engineio-fork")]
     #[tokio::test]
-    #[ignore = "requires the experimental WS client and R40.7 environment"]
-    async fn r407_ws_half_close() {
+    #[ignore = "requires the experimental WS client and R40.8 environment"]
+    async fn r408_ws_half_close() {
         use futures_util::SinkExt;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio_tungstenite::{accept_async, tungstenite::Message};
@@ -431,16 +440,20 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
+            let eio_first = std::env::var("R408_EIO_FIRST").as_deref() == Ok("1");
             let (release, gate) = oneshot::channel::<()>();
             let peer = tokio::spawn(async move {
                 let (tcp, _) = listener.accept().await.unwrap();
                 let mut ws = accept_async(tcp).await.unwrap();
-                ws.send(Message::Text(r#"0{"sid":"r407half","upgrades":[],"pingInterval":25000,"pingTimeout":20000,"maxPayload":1000000}"#.into())).await.unwrap();
+                ws.send(Message::Text(r#"0{"sid":"r408half","upgrades":[],"pingInterval":25000,"pingTimeout":20000,"maxPayload":1000000}"#.into())).await.unwrap();
                 let first = ws.next().await.unwrap().unwrap();
                 assert_eq!(first, Message::Binary(Bytes::from_static(b"request")));
                 gate.await.unwrap();
                 for i in 0..64u8 {
                     ws.send(Message::Binary(Bytes::from(vec![i; 4096]))).await.unwrap();
+                }
+                if eio_first {
+                    ws.send(Message::Text("1".into())).await.unwrap();
                 }
                 assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
                 ws.flush().await.unwrap();
@@ -457,9 +470,15 @@ mod tests {
                 pipe.read_exact(&mut buf).await.unwrap();
                 assert_eq!(buf, [i; 4096]);
             }
+            if eio_first {
+                assert_eq!(pipe.read(&mut buf).await.unwrap(), 0);
+            }
+            let (done, finished) = oneshot::channel();
+            *HALF_DONE.lock().unwrap() = Some(done);
             drop(pipe);
             peer.await.unwrap();
-            eprintln!("R407_HALF_CLOSE reverse_bytes=262144 match=true peer_close=true");
+            assert!(finished.await.unwrap());
+            eprintln!("R408_HALF_CLOSE reverse_bytes=262144 match=true peer_close=true");
         }).await.expect("half-close stalled");
     }
 
