@@ -440,7 +440,18 @@ async def run_size(front, target, size, mode, timeout, payload_dir, timing_path,
                     pass
                 info["write_eof_ok"] = False
                 info["write_eof_err"] = "sender timeout"
-            eof, eerr = await read_eof_grace(r, 2.0, timing, "bidir")
+            if mode == "hold":
+                # P5-B peer-not-close fixture: complete the transfer, half-close
+                # the write (app TCP EOF), keep the connection/open reverse and
+                # do not close for HOLD_SEC so the peer (front) does not close
+                # the Yamux connection.  Observation-only, harness side.
+                hold = float(os.environ.get("HOLD_SEC", "30"))
+                timing.ev("hold_begin", seconds=hold)
+                await asyncio.sleep(hold)
+                timing.ev("hold_end")
+                eof, eerr = False, "held (no close)"
+            else:
+                eof, eerr = await read_eof_grace(r, 2.0, timing, "bidir")
             print(f"BIDIR_WRITE_EOF ok={info.get('write_eof_ok')} "
                   f"err={info.get('write_eof_err')} "
                   f"elapsed={info.get('write_eof_elapsed',0):.2f}")
@@ -543,7 +554,7 @@ def main():
     payload_dir = sys.argv[6]
     timing_path = sys.argv[7]
     direct = "--direct" in sys.argv[8:]
-    if mode not in ("upload", "download", "full", "full-ab", "bidir"):
+    if mode not in ("upload", "download", "full", "full-ab", "bidir", "hold"):
         print(f"unknown mode {mode}")
         return 2
     sys.exit(asyncio.run(run_size(front, target, size, mode, timeout,

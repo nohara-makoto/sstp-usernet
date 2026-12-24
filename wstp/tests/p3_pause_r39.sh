@@ -17,6 +17,7 @@ PAUSE=${PAUSE:-660}              # seconds per pause window
 MODE=${MODE:-target}             # target | client | both
 REPS=${REPS:-1}
 TMO=${TMO:-1200}
+HOLD_SEC=${HOLD_SEC:-30}
 PAYLOAD_DIR=${PAYLOAD_DIR:-$WORK/payloads}
 FIX=$ROOT/wstp/tests/fixtures
 LOG=$WORK/logs/r39/overnight
@@ -113,16 +114,19 @@ for rep in $(seq 1 "$REPS"); do
   #   client  : bidirectional_target_true sends B, receives A (no echo) -> client "bidir"
   CMODE=full
   TB=""
-  if [ "$MODE" = both ]; then
+  if [ "$MODE" = both ] && [ "$MODE" != hold ]; then
     CMODE=full-ab
     TB="--b $PAYLOAD_DIR/payload-b.bin --b-limit $SIZE"
   fi
-  if [ "$MODE" = client ]; then
-    CMODE=bidir
+  if [ "$MODE" = client ] || [ "$MODE" = hold ]; then
+    if [ "$MODE" = client ]; then CMODE=bidir; else CMODE=hold; fi
     python3 "$FIX/bidirectional_target_true.py" "$TARGET_PORT" \
       "$PAYLOAD_DIR/payload-b.bin" "$PAYLOAD_DIR/payload-a.bin" "$SIZE" \
       "$STATE/target-r$rep.json" >"$STATE/target-r$rep.out" 2>&1 &
     TP=$!
+  elif [ "$MODE" = both ]; then
+    CMODE=full-ab
+    TB="--b $PAYLOAD_DIR/payload-b.bin --b-limit $SIZE"
   else
     python3 "$FIX/target_pause.py" --listen "127.0.0.1:$TARGET_PORT" --pause "$PAUSE" $TB \
       --tag "target-pause-r$rep" >"$STATE/target-r$rep.out" 2>&1 &

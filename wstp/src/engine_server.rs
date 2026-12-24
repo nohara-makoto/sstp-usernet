@@ -288,21 +288,18 @@ impl EngineIoHandler for WstpHandler {
                                     // cleanup when the peer never closes.
                                     #[cfg(feature = "engineio-fork")]
                                     {
-                                        let start = std::time::Instant::now();
-                                        let result = sock
-                                            .close_gracefully(
-                                                DisconnectReason::TransportClose,
-                                                Duration::from_secs(gc_secs),
-                                            )
-                                            .await;
-                                        let us = start.elapsed().as_micros();
+                                        let result = sock.close_gracefully(
+                                            DisconnectReason::TransportClose,
+                                            std::time::Duration::from_secs(gc_secs),
+                                        )
+                                        .await;
                                         match result {
-                                            Ok(()) => eprintln!(
-                                                "GC sid={} event=GC_RESULT_OK elapsed_us={us}", sock.id
-                                            ),
-                                            Err(err) => eprintln!(
-                                                "GC sid={} event=GC_RESULT_ERR reason={err:?} elapsed_us={us}", sock.id
-                                            ),
+                                            Ok(()) => {
+                                                eprintln!("GC sid={} event=GC_RESULT_OK", sock.id);
+                                            }
+                                            Err(e) => {
+                                                eprintln!("GC sid={} event=GC_RESULT_ERR err={:?}", sock.id, e);
+                                            }
                                         }
                                         return;
                                     }
@@ -346,8 +343,6 @@ impl EngineIoHandler for WstpHandler {
                                         // Channel closed without the drain
                                         // notification: drain (should be empty)
                                         // then wait for the peer close as above.
-                                        #[cfg(feature = "engineio-fork")]
-                                        eprintln!("GC sid={} event=GC_OUTBOUND_START", sock.id);
                                         draining = true;
                                         drain_deadline =
                                             std::time::Instant::now() + std::time::Duration::from_secs(10);
