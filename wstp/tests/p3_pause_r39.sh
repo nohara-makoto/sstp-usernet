@@ -188,17 +188,27 @@ end = time.monotonic() + int(sys.argv[3]) + 12
 with (state / "server.out").open("rb") as f:
     f.seek(offset)
     sessions = set()
+    tail_until = None
     while time.monotonic() < end:
-        for line in f:
+        while True:
+            pos = f.tell()
+            line = f.readline()
+            if not line.endswith(b"\n"):
+                f.seek(pos)
+                break
             if not line.startswith(b"GC sid="):
                 continue
             fields = dict(x.split(b"=", 1) for x in line.split() if b"=" in x)
             if fields.get(b"event") == b"GC_SESSION":
                 sessions.add(fields[b"sid"])
             if fields[b"sid"] in sessions and fields.get(b"event") in (
-                b"GC_RESULT_OK", b"GC_RESULT_ERR", b"GC_OUTBOUND_TIMEOUT"
+                b"GC_RESULT_OK", b"GC_RESULT_ERR", b"GC_OUTBOUND_TIMEOUT",
+                b"GC_PUMP_SOCKET_CLOSED", b"GC_PUMP_EMIT_CLOSED",
             ):
-                sys.exit(0)
+                if tail_until is None:
+                    tail_until = time.monotonic() + 1.0
+        if tail_until is not None and time.monotonic() >= tail_until:
+            sys.exit(0)
         time.sleep(0.1)
 print("GC_OBSERVATION_INCOMPLETE")
 PY
