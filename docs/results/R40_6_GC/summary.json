@@ -1,0 +1,92 @@
+{
+  "A": {
+    "client_bound": 50,
+    "client_sessions": {
+      "CLIENT_LAST_DROP": 50,
+      "DISCONNECT": 50,
+      "DISCONNECT_SKIP": 0,
+      "EIO_CLOSE_RX": 0,
+      "WS_CLOSE_CALL": 50,
+      "WS_CLOSE_RX": 0,
+      "WS_EOF": 0,
+      "WS_LAST_DROP": 50,
+      "WS_READ_ERR": 0,
+      "WS_SEND_ERR": 0,
+      "WS_SEND_OK": 50,
+      "WS_SEND_START": 50,
+      "WS_SINK_ERR": 0,
+      "WS_SINK_OK": 50
+    },
+    "close_by_result": {
+      "OK/NONE/WS_SEND_OK/NEITHER": 2,
+      "OK/NONE/WS_SEND_OK/SERVER_ONLY": 31,
+      "TransportCancelled/NONE/WS_SEND_OK/SERVER_ONLY": 8,
+      "WriterTerminated/NONE/WS_SEND_OK/SERVER_ONLY": 9
+    },
+    "disconnect_armed": 50,
+    "disconnect_by_transport": {
+      "OK/WS_SEND_OK/NEITHER/NONE": 2,
+      "OK/WS_SEND_OK/SERVER_ONLY/NONE": 48
+    },
+    "disconnect_result": {
+      "OK": 50
+    },
+    "duplicate_disconnect": 0,
+    "early_exit_with_sender": 0,
+    "explicit_close": {
+      "WS_SEND_OK": 50
+    },
+    "gc_elapsed_samples": 50,
+    "gc_max_us": 496,
+    "gc_ok": 33,
+    "gc_ok_no_read_error": 33,
+    "gc_pct": 66.0,
+    "gc_started": 50,
+    "gc_total_us": 16037,
+    "harness_ok": 50,
+    "io_kind": {},
+    "median_gc_us": 370,
+    "os_code": {},
+    "outcomes": {
+      "OK": 33,
+      "TransportCancelled": 8,
+      "WriterTerminated": 9
+    },
+    "planned": 50,
+    "pump_closed": 0,
+    "read_by_result": {
+      "OK/NONE/NOT_OBSERVED": 33,
+      "TransportCancelled/NONE/NOT_OBSERVED": 8,
+      "WriterTerminated/NONE/NOT_OBSERVED": 9
+    },
+    "read_kind": {
+      "NONE": 50
+    },
+    "read_phase": {
+      "NOT_OBSERVED": 50
+    },
+    "server_ws_rx": 48,
+    "stop_phase": {
+      "ack": 10,
+      "enqueue": 7
+    },
+    "timed_writer_sessions": 50,
+    "timeout_early_exit": {},
+    "timeout_last_stage": {},
+    "timeout_sender_held": {},
+    "transfer_ok": 50,
+    "writer_cancelled": 7,
+    "writer_error_kind": {
+      "Io": 1,
+      "OtherProtocol": 9
+    },
+    "writer_errors": 10,
+    "writer_revision": {
+      "R40.4": 50
+    },
+    "ws_rx": {
+      "NEITHER": 2,
+      "SERVER_ONLY": 48
+    }
+  }
+}

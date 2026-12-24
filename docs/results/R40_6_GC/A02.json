@@ -1,0 +1,59 @@
+{
+  "rc": 0,
+  "events": [
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_SESSION deadline_s=10 mono_ns=311353847",
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_WRITER_START revision=R40.4 mono_ns=311541229",
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_OUTBOUND_START mono_ns=739670419",
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_START mono_ns=739696719",
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_CLOSE_ENQUEUED mono_ns=739707210",
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_WRITER_CLOSE_RECEIVED mono_ns=739720510",
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_BATCH_FLUSH_START mono_ns=739731340",
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_BATCH_FLUSH_OK mono_ns=739780881",
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_FINAL_FLUSH_START mono_ns=739792801",
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_FINAL_FLUSH_OK mono_ns=739802271",
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_ACK_SENT mono_ns=739837211",
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_ACK_SENDER_DROP mono_ns=739848842",
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_WRITER_EXIT_OK mono_ns=739858492",
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_ACK_RECEIVED mono_ns=739892246",
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_LOCAL_CLEANUP mono_ns=739906956",
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_TRANSPORT_PEER_CLOSE kind=ws mono_ns=739932812",
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_WRITER_DROP mono_ns=739962533",
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_TRANSPORT_READ_END mono_ns=739984993",
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_CLOSE_SESSION reason=TransportClose mono_ns=740003018",
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_CANCEL_SENT mono_ns=740017678",
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_OK mono_ns=740058409",
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_RESULT_OK elapsed_us=377 mono_ns=740075229",
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_INTERNAL_RX_CLOSED mono_ns=740091079",
+    "GC sid=Kxzwwj2BHnbOp3jG event=GC_INTERNAL_RX_DROP mono_ns=740172386"
+  ],
+  "client": [
+    "ASYNC_BIDIR size=67108864 ok=True got=67108864 sha256=b5a34f7732f4385155b1abda92932102d9ea87d34ace9d1e53b94c55c25713b2 expected_sha256=b5a34f7732f4385155b1abda92932102d9ea87d34ace9d1e53b94c55c25713b2 first_mismatch=None last_good=0 eof=False sent_a_bytes=67108864 sent_a_sha256=008b7796a49e4aeced43b1332e01f45ab86a3c0c2d37a0b4f30886d9bd9fa2d2 elapsed=0.54s ok"
+  ],
+  "header": {
+    "P3_RUN": "/home/makoto/wstp-work/tmp/wstp_pause.xbRgn1",
+    "BIN": "/home/makoto/wstp-work/builds/target/release/wstp-r40-6",
+    "SIZE": "67108864",
+    "PAUSE": "0",
+    "MODE": "client",
+    "REPS": "1"
+  },
+  "status": [
+    "P3_REP rep=1 rc=0 elapsed=1s mode=client pause=0",
+    "P3_DONE 2026-12-24T12:16:31Z RESULT=PASS"
+  ],
+  "front": [
+    "CC sid=kWetb7WsWtfQL-87 event=WS_BOUND revision=R40.5 mono_ns=50",
+    "WD sid=kWetb7WsWtfQL-87 event=ARMED revision=R40.6",
+    "CC sid=Kxzwwj2BHnbOp3jG event=WS_BOUND revision=R40.5 mono_ns=311386077",
+    "WD sid=Kxzwwj2BHnbOp3jG event=ARMED revision=R40.6",
+    "WD sid=Kxzwwj2BHnbOp3jG event=START revision=R40.6",
+    "CC sid=Kxzwwj2BHnbOp3jG event=DISCONNECT mono_ns=739611867",
+    "CC sid=Kxzwwj2BHnbOp3jG event=WS_CLOSE_CALL mono_ns=739623127",
+    "CC sid=Kxzwwj2BHnbOp3jG event=WS_SEND_START mono_ns=739632857",
+    "CC sid=Kxzwwj2BHnbOp3jG event=WS_SEND_OK mono_ns=739659738",
+    "CC sid=Kxzwwj2BHnbOp3jG event=WS_SINK_OK mono_ns=739670058",
+    "WD sid=Kxzwwj2BHnbOp3jG event=OK revision=R40.6",
+    "CC sid=Kxzwwj2BHnbOp3jG event=CLIENT_LAST_DROP mono_ns=739687958",
+    "CC sid=Kxzwwj2BHnbOp3jG event=WS_LAST_DROP mono_ns=739776439"
+  ]
+}

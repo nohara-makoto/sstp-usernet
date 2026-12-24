@@ -1,0 +1,39 @@
+R40.6 build information
+
+Reviewer HEAD: eef6de491c452b6acc3271ec5af7d0c65d4d9dcb
+Base commit (R40.5): fe78fe8f82805fd5624aa64f3e9c04cd31358252
+Work branch: fix/r40-6-client-disconnect-measured
+
+Server fork: /home/makoto/wstp-work/forks/socketioxide-r40-4 (R40.4, unchanged)
+Client fork: /home/makoto/wstp-work/forks/socketio-next-r40-5 (R40.5, unchanged)
+Client crate SHA256: 531274aab6255d34cd71a3b9b2807d739ce0ce0e874fbaf5bcb01c7e95e0286b
+
+WSTP code changes (R40.6):
+- wstp/src/adapter.rs: +22 lines (disconnect after full drop)
+- wstp/src/engine_client.rs: +61 lines (explicit disconnect logic)
+
+Rust focused tests:
+- full_drop_signal_survives_write_shutdown: ok
+- 28 lib tests: passed
+Python test_r40_gc.py: OK (5 tests)
+
+Cargo features: x3m,yamux-poc,client-bin
+Cargo tree:
+  engineioxide v0.18.1 (/home/makoto/wstp-work/forks/socketioxide-r40-4/crates/engineioxide)
+  socketio-next v0.2.1 (/home/makoto/wstp-work/forks/socketio-next-r40-5)
+
+Build commands:
+  Forks: (reuse R40.4/R40.5, no rebuild needed)
+  WSTP: ENGINEIO_FORK=/home/makoto/wstp-work/forks/socketioxide-r40-4/crates/engineioxide \
+        SOCKETIO_FORK=/home/makoto/wstp-work/forks/socketio-next-r40-5 \
+        EXP=/home/makoto/wstp-work/x3-r40-6 \
+        OUT=/home/makoto/wstp-work/builds/target/release/wstp-r40-6 \
+        EVID=/home/makoto/wstp-work/results/r40-6/build-info.txt \
+        FEATURES=x3m,yamux-poc,client-bin \
+        bash wstp/tests/x3_build.sh
+
+Binary: /home/makoto/wstp-work/builds/target/release/wstp-r40-6
+Binary SHA256: ffd9d000eba288567561d92ddea67c754070ae209c35d053f178bbf9123f1125
+
+Default build regression: OK
+git diff --check: OK
