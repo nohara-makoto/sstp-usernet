@@ -4,6 +4,19 @@ import unittest
 
 
 class Evidence(unittest.TestCase):
+    def test_r409_closed(self):
+        row = dict(gc="Closed", api_outcome="PeerObserved(Closed)", START=1, CLOSE_ENQUEUED=0,
+                   ACK_RECEIVED=0, peer_order="PEER_NO_ACK", ws_rx="BOTH", rc=0, transfer_ok=True,
+                   upload_ok=True, fifo_state="NO_DATA_OBSERVED", session_result="GC_UNRESOLVED")
+        self.assertEqual(verified_result(row), "PEER_CLOSED_BEFORE_ENQUEUE")
+        for k,v in (("api_outcome","Failed(Closed)"), ("ws_rx","CLIENT_ONLY"),
+                    ("fifo_state","UNKNOWN"), ("ACK_RECEIVED",1), ("upload_ok",False)):
+            self.assertNotEqual(verified_result({**row,k:v}), "PEER_CLOSED_BEFORE_ENQUEUE")
+
+    def test_r409_sizes(self):
+        self.assertEqual([SIZES[k] for k in "GHI"], [1<<30,2<<30,67108864])
+        self.assertEqual(CASES["I"], (660,10))
+
     def test_fifo(self):
         event = dict(event="GC_FIFO_END", queued="0", pending="0", uncertain="0", markers="1")
         self.assertEqual(fifo_snapshot([event])["fifo_state"], "NO_DATA_OBSERVED")
