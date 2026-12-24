@@ -242,7 +242,7 @@ impl EngineIoHandler for WstpHandler {
                 .and_then(|v| v.parse::<u64>().ok())
                 .filter(|v| (1..=600).contains(v))
                 .unwrap_or(10);
-            eprintln!("GC sid={} event=GC_SESSION deadline_s={secs}", sock.id);
+            sock.gc_trace(&format!("GC_SESSION deadline_s={secs}"));
             secs
         };
         tokio::spawn(async move {
@@ -260,7 +260,7 @@ impl EngineIoHandler for WstpHandler {
                         "outbound drain deadline; closing socket with queued frames"
                     );
                     #[cfg(feature = "engineio-fork")]
-                    eprintln!("GC sid={} event=GC_OUTBOUND_TIMEOUT", sock.id);
+                    sock.gc_trace("GC_OUTBOUND_TIMEOUT");
                     sock.close(DisconnectReason::TransportClose);
                     return;
                 }
@@ -297,12 +297,8 @@ impl EngineIoHandler for WstpHandler {
                                             .await;
                                         let us = start.elapsed().as_micros();
                                         match result {
-                                            Ok(()) => eprintln!(
-                                                "GC sid={} event=GC_RESULT_OK elapsed_us={us}", sock.id
-                                            ),
-                                            Err(err) => eprintln!(
-                                                "GC sid={} event=GC_RESULT_ERR reason={err:?} elapsed_us={us}", sock.id
-                                            ),
+                                            Ok(()) => sock.gc_trace(&format!("GC_RESULT_OK elapsed_us={us}")),
+                                            Err(err) => sock.gc_trace(&format!("GC_RESULT_ERR reason={err:?} elapsed_us={us}")),
                                         }
                                         return;
                                     }
@@ -323,7 +319,7 @@ impl EngineIoHandler for WstpHandler {
                                 }
                                 Err(_) => {
                                     #[cfg(feature = "engineio-fork")]
-                                    eprintln!("GC sid={} event=GC_OUTBOUND_TIMEOUT", sock.id);
+                                    sock.gc_trace("GC_OUTBOUND_TIMEOUT");
                                     sock.close(DisconnectReason::TransportClose);
                                     return;
                                 }
@@ -331,10 +327,14 @@ impl EngineIoHandler for WstpHandler {
                         } else {
                             tokio::select! {
                                 biased;
-                                _ = sock.closed() => return,
+                                _ = sock.closed() => {
+                                    #[cfg(feature = "engineio-fork")]
+                                    sock.gc_trace("GC_PUMP_SOCKET_CLOSED");
+                                    return;
+                                }
                                 _ = &mut notified => {
                                     #[cfg(feature = "engineio-fork")]
-                                    eprintln!("GC sid={} event=GC_OUTBOUND_START", sock.id);
+                                    sock.gc_trace("GC_OUTBOUND_START");
                                     draining = true;
                                     drain_deadline =
                                         std::time::Instant::now() + OUTBOUND_DRAIN_GRACE;
@@ -347,7 +347,7 @@ impl EngineIoHandler for WstpHandler {
                                         // notification: drain (should be empty)
                                         // then wait for the peer close as above.
                                         #[cfg(feature = "engineio-fork")]
-                                        eprintln!("GC sid={} event=GC_OUTBOUND_START", sock.id);
+                                        sock.gc_trace("GC_OUTBOUND_START");
                                         draining = true;
                                         drain_deadline =
                                             std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -371,10 +371,14 @@ impl EngineIoHandler for WstpHandler {
                         } else {
                             tokio::select! {
                                 biased;
-                                _ = sock.closed() => return,
+                                _ = sock.closed() => {
+                                    #[cfg(feature = "engineio-fork")]
+                                    sock.gc_trace("GC_PUMP_SOCKET_CLOSED");
+                                    return;
+                                }
                                 _ = &mut notified => {
                                     #[cfg(feature = "engineio-fork")]
-                                    eprintln!("GC sid={} event=GC_OUTBOUND_START", sock.id);
+                                    sock.gc_trace("GC_OUTBOUND_START");
                                     draining = true;
                                     drain_deadline =
                                         std::time::Instant::now() + OUTBOUND_DRAIN_GRACE;
@@ -383,7 +387,11 @@ impl EngineIoHandler for WstpHandler {
                             }
                         }
                     }
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        #[cfg(feature = "engineio-fork")]
+                        sock.gc_trace("GC_PUMP_EMIT_CLOSED");
+                        return;
+                    }
                 }
             }
         });
