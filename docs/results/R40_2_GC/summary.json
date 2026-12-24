@@ -1,0 +1,85 @@
+{
+  "A": {
+    "gc_ok": 1,
+    "gc_pct": 8.33,
+    "harness_ok": 12,
+    "median_gc_us": 137,
+    "outcomes": {
+      "Closed": 2,
+      "DrainTimeout": 7,
+      "OK": 1,
+      "UNMEASURED": 2
+    },
+    "planned": 12,
+    "transfer_ok": 12
+  },
+  "B": {
+    "gc_ok": 2,
+    "gc_pct": 16.67,
+    "harness_ok": 12,
+    "median_gc_us": 161.5,
+    "outcomes": {
+      "Closed": 3,
+      "DrainTimeout": 6,
+      "OK": 2,
+      "UNMEASURED": 1
+    },
+    "planned": 12,
+    "transfer_ok": 12
+  },
+  "C": {
+    "gc_ok": 1,
+    "gc_pct": 8.33,
+    "harness_ok": 12,
+    "median_gc_us": 201,
+    "outcomes": {
+      "Closed": 1,
+      "DrainTimeout": 10,
+      "OK": 1
+    },
+    "planned": 12,
+    "transfer_ok": 12
+  },
+  "D": {
+    "gc_ok": 3,
+    "gc_pct": 25.0,
+    "harness_ok": 12,
+    "median_gc_us": 200,
+    "outcomes": {
+      "Closed": 1,
+      "DrainTimeout": 6,
+      "OK": 3,
+      "UNMEASURED": 2
+    },
+    "planned": 12,
+    "transfer_ok": 12
+  },
+  "E": {
+    "gc_ok": 5,
+    "gc_pct": 41.67,
+    "harness_ok": 12,
+    "median_gc_us": 205,
+    "outcomes": {
+      "Closed": 2,
+      "DrainTimeout": 4,
+      "OK": 5,
+      "UNMEASURED": 1
+    },
+    "planned": 12,
+    "transfer_ok": 12
+  },
+  "F": {
+    "gc_ok": 2,
+    "gc_pct": 16.67,
+    "harness_ok": 12,
+    "median_gc_us": 206.0,
+    "outcomes": {
+      "Closed": 3,
+      "DrainTimeout": 6,
+      "OK": 2,
+      "UNMEASURED": 1
+    },
+    "planned": 12,
+    "transfer_ok": 12
+  }
+}
