@@ -131,6 +131,7 @@ type PermitFuture = std::pin::Pin<
 >;
 
 pub struct PipeStream {
+    drop_signal: Option<tokio::sync::watch::Sender<()>>,
     shutdown_notify: std::sync::Arc<tokio::sync::Notify>,
     rx: Inbound,
     tx: Option<std::sync::Arc<mpsc::Sender<Bytes>>>,
@@ -154,6 +155,14 @@ pub struct PipeStream {
 }
 
 impl PipeStream {
+    // Only the stream owns the sender. Its destruction wakes all subscribers,
+    // including those first polled after Drop. Write shutdown leaves it alive.
+    pub(crate) fn subscribe_drop(&mut self) -> tokio::sync::watch::Receiver<()> {
+        self.drop_signal
+            .get_or_insert_with(|| tokio::sync::watch::channel(()).0)
+            .subscribe()
+    }
+
     pub fn new(rx: impl Into<Inbound>, tx: mpsc::Sender<Bytes>, max_message: usize) -> Self {
         Self::new_with_drained(rx, tx, max_message, None)
     }
@@ -170,6 +179,7 @@ impl PipeStream {
         drained: Option<Pin<Box<oneshot::Receiver<Result<(), String>>>>>,
     ) -> Self {
         Self {
+            drop_signal: None,
             shutdown_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             rx: rx.into(),
             tx: Some(std::sync::Arc::new(tx)),
@@ -640,6 +650,18 @@ mod tests {
             Poll::Ready(Ok(()))
         ));
         assert_eq!(rb.filled(), b"");
+    }
+
+    #[tokio::test]
+    async fn full_drop_signal_survives_write_shutdown() {
+        let (mut a, _b) = PipeStream::pair(1, 100);
+        let mut rx = a.subscribe_drop();
+        let mut other = rx.clone();
+        tokio::io::AsyncWriteExt::shutdown(&mut a).await.unwrap();
+        assert_eq!(rx.has_changed().ok(), Some(false));
+        drop(a);
+        assert!(rx.changed().await.is_err());
+        assert!(other.changed().await.is_err());
     }
 
     #[tokio::test]
