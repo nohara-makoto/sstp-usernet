@@ -4,6 +4,24 @@ import unittest
 
 
 class Evidence(unittest.TestCase):
+    def test_transport_is_independent(self):
+        def classify_events(names):
+            events = [f"GC sid=a event=GC_{name} deadline_s=10 elapsed_us=41 mono_ns={i}"
+                      for i, name in enumerate(names)]
+            return classify("A01", dict(events=events, header=dict(
+                SIZE=str(SIZE), PAUSE="0", MODE="client", REPS="1")))
+        read = "TRANSPORT_READ_ERR kind=Io io_kind=ConnectionReset os_code=104"
+        for index, phase in ((0, "PRE_ACK"), (len(REQUIRED), "POST_ACK")):
+            row = classify_events(REQUIRED[:index] + [read] + REQUIRED[index:])
+            self.assertEqual((row["gc"], row["read_phase"], row["io_kind"], row["os_code"]),
+                             ("OK", phase, "ConnectionReset", "104"))
+        row = classify_events(["SESSION", read, "PUMP_SOCKET_CLOSED"])
+        self.assertEqual((row["gc"], row["read_phase"]), ("PUMP_CLOSED", "NO_ACK"))
+        for reason in ("TransportCancelled", "WriterTerminated", "DrainTimeout", "Closed"):
+            row = classify_events(["SESSION", "START", read, "RESULT_ERR reason=" + reason])
+            self.assertEqual(row["gc"], reason)
+        self.assertEqual(classify_events(["SESSION", read])["gc"], "UNMEASURED")
+
     def test_timeout_order(self):
         def sample(names):
             return lifecycle([fields(f"event=GC_{name} mono_ns={i} sender_held=true")
