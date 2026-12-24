@@ -11,7 +11,7 @@ index fb93a0f..023ec10 100644
  
  [[bench]]
 diff --git a/crates/engineioxide/src/socket.rs b/crates/engineioxide/src/socket.rs
-index da68060..550f3dc 100644
+index da68060..cf39215 100644
 --- a/crates/engineioxide/src/socket.rs
 +++ b/crates/engineioxide/src/socket.rs
 @@ -189,6 +189,17 @@ impl InternalRx {
@@ -72,7 +72,7 @@ index da68060..550f3dc 100644
          tracing::debug!(sid = %self.id, ?packet, "sending packet");
  
          match self.internal_tx.try_send(smallvec![packet]) {
-@@ -533,6 +560,65 @@ where
+@@ -533,6 +560,75 @@ where
          (self.close_fn)(self.id, reason);
      }
  
@@ -83,9 +83,10 @@ index da68060..550f3dc 100644
 +    /// sleep; it polls the actual queue depth and bounds the wait by the
 +    /// deadline.
 +    pub async fn close_gracefully(&self, reason: DisconnectReason, drain_deadline: Duration) -> Result<(), CloseError> {
-+        // Idempotent: if already closing, delegate to close() and report.
++        eprintln!("GC sid={} event=GC_START", self.id);
++        // Idempotent: if already closing, just delegate to close().
 +        if self.graceful_closing.swap(true, Ordering::Relaxed) {
-+            self.close(reason);
++            eprintln!("GC sid={} event=GC_ALREADY_CLOSING", self.id);
 +            return Err(CloseError::AlreadyClosing);
 +        }
 +
@@ -101,7 +102,10 @@ index da68060..550f3dc 100644
 +        let mut enqueue_result = Ok(());
 +        loop {
 +            match self.send(Packet::Close) {
-+                Ok(()) => break,
++                Ok(()) => {
++                    eprintln!("GC sid={} event=GC_CLOSE_ENQUEUED", self.id);
++                    break;
++                }
 +                Err(TrySendError::Full(_)) => {
 +                    if std::time::Instant::now() >= abs_deadline {
 +                        enqueue_result = Err(CloseError::EnqueueTimeout);
@@ -122,9 +126,12 @@ index da68060..550f3dc 100644
 +        }
 +
 +        // Wait for the writer to signal drain+flush completion.
-+        let rx_result = tokio::time::timeout(drain_deadline, rx).await;
++        let rx_result = tokio::time::timeout_at(tokio::time::Instant::from_std(abs_deadline), rx).await;
 +        let writer_result = match rx_result {
-+            Ok(Ok(())) => Ok(()),
++            Ok(Ok(())) => {
++                eprintln!("GC sid={} event=GC_ACK_RECEIVED", self.id);
++                Ok(())
++            }
 +            Ok(Err(_)) => Err(CloseError::WriterTerminated),
 +            Err(_) => Err(CloseError::DrainTimeout),
 +        };
@@ -132,13 +139,16 @@ index da68060..550f3dc 100644
 +        // Normal close: cancel + close buffered_rx + on_disconnect.
 +        self.close(reason);
 +
++        if writer_result.is_ok() {
++            eprintln!("GC sid={} event=GC_OK", self.id);
++        }
 +        writer_result
 +    }
 +
      /// Returns true if the socket is closed
      /// It means that no more packets can be sent to the client
      pub fn is_closed(&self) -> bool {
-@@ -677,9 +763,12 @@ where
+@@ -677,9 +773,12 @@ where
              protocol: ProtocolVersion::V4,
              transport: AtomicU8::new(TransportType::Websocket as u8),
              upgrading: AtomicBool::new(false),
@@ -152,18 +162,24 @@ index da68060..550f3dc 100644
  
              volatile_tx,
 diff --git a/crates/engineioxide/src/transport/ws.rs b/crates/engineioxide/src/transport/ws.rs
-index 333769b..effe543 100644
+index 333769b..1a324c8 100644
 --- a/crates/engineioxide/src/transport/ws.rs
 +++ b/crates/engineioxide/src/transport/ws.rs
-@@ -352,6 +352,7 @@ where
+@@ -350,8 +350,13 @@ where
+             }
+             items = buffered_rx.recv() => {
                  let Some(packets) = items else {
++                    eprintln!("GC sid={} event=WRITER_RECV_NONE", socket.id);
                      break Ok(());  // buffered_rx is closed, breaking the task
                  };
 +                let mut has_close = packets.iter().any(|p| matches!(p, Packet::Close));
++                if has_close {
++                    eprintln!("GC sid={} event=WRITER_HAS_CLOSE n={}", socket.id, packets.len());
++                }
                  #[cfg(feature = "ws-metrics")]
                  crate::metrics::normal_recv();
                  // One PacketBuf per iteration; its packets are sent as the
-@@ -360,23 +361,54 @@ where
+@@ -360,23 +365,57 @@ where
                  #[cfg(feature = "ws-flush-batch")]
                  {
                      // Conventional batch baseline (X2): drain the normal queue
@@ -213,24 +229,33 @@ index 333769b..effe543 100644
                      normal_since_flush = 0;
                  }
 +                if has_close {
++                    eprintln!("GC sid={} event=GC_WRITER_CLOSE_RECEIVED", socket.id);
 +                    flush_ws::<S, H>(tx, socket).await?;
++                    eprintln!("GC sid={} event=GC_FINAL_FLUSH_OK", socket.id);
 +                    if let Some(tx) = socket.graceful_drain_tx.lock().unwrap().take() {
 +                        let _ = tx.send(());
++                        eprintln!("GC sid={} event=GC_ACK_SENT", socket.id);
 +                    }
 +                    break Ok(());
 +                }
              }
              Ok(()) = volatile_rx.changed() => {
                  let val = volatile_rx.borrow_and_update().clone();
-@@ -400,6 +432,7 @@ where
+@@ -398,8 +437,13 @@ where
+             biased;
+             items = buffered_rx.recv() => {
                  let Some(packets) = items else {
++                    eprintln!("GC sid={} event=WRITER_RECV_NONE", socket.id);
                      break Ok(());  // buffered_rx is closed, breaking the task
                  };
 +                let mut has_close = packets.iter().any(|p| matches!(p, Packet::Close));
++                if has_close {
++                    eprintln!("GC sid={} event=WRITER_HAS_CLOSE n={}", socket.id, packets.len());
++                }
                  #[cfg(feature = "ws-metrics")]
                  crate::metrics::normal_recv();
                  // One PacketBuf per iteration; its packets are sent as the
-@@ -410,7 +443,10 @@ where
+@@ -410,7 +454,10 @@ where
                      // Conventional batch baseline (X2): drain the normal queue
                      // to empty at this boundary, then flush once. X3 instead
                      // processes one PacketBuf and flushes per packet/idle.
@@ -242,14 +267,17 @@ index 333769b..effe543 100644
                      for packet in packets.into_iter().chain(rem) {
                          emit_ws_message::<S, H>(tx, packet, socket).await?;
                      }
-@@ -425,6 +461,13 @@ where
+@@ -425,6 +472,16 @@ where
                      flush_ws::<S, H>(tx, socket).await?;
                      normal_since_flush = 0;
                  }
 +                if has_close {
++                    eprintln!("GC sid={} event=GC_WRITER_CLOSE_RECEIVED", socket.id);
 +                    flush_ws::<S, H>(tx, socket).await?;
++                    eprintln!("GC sid={} event=GC_FINAL_FLUSH_OK", socket.id);
 +                    if let Some(tx) = socket.graceful_drain_tx.lock().unwrap().take() {
 +                        let _ = tx.send(());
++                        eprintln!("GC sid={} event=GC_ACK_SENT", socket.id);
 +                    }
 +                    break Ok(());
 +                }
