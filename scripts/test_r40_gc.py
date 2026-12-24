@@ -4,6 +4,19 @@ import unittest
 
 
 class Evidence(unittest.TestCase):
+    def test_disconnect_trace(self):
+        def trace(*events):
+            lines = ["WD sid=b event=START revision=R40.6"]
+            lines.extend(f"WD sid=a event={e} revision=R40.6" for e in events)
+            return close_trace(lines, "a", [])
+        for status in ("OK", "ERR", "TIMEOUT"):
+            r = trace("ARMED", "START", status)
+            self.assertEqual(r["disconnect_result"], status)
+            self.assertEqual(r["ws_rx"], "UNMEASURED")
+        self.assertEqual(trace("ARMED", "START")["disconnect_result"], "INCOMPLETE")
+        self.assertEqual(trace("ARMED", "START", "START")["disconnect_result"], "INVALID")
+        self.assertFalse(trace()["disconnect_armed"])
+
     def test_ws_close(self):
         bound = "CC sid=a event=WS_BOUND revision=R40.5 mono_ns=1"
         server = [dict(event="GC_TRANSPORT_PEER_CLOSE", kind="ws")]
