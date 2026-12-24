@@ -9,7 +9,7 @@
 # unlimited queue, no data discard.  Not a product behavior; test fixture only.
 set -uo pipefail
 source /home/makoto/wstp-work/env.sh
-ROOT=/home/makoto/sstp-client
+ROOT=${WSTP_FIXTURE_ROOT:-/home/makoto/sstp-client}
 WORK=/home/makoto/wstp-work
 BIN=${BIN:-$WORK/builds/target/release/wstp-y2c_clean}
 SIZE=${SIZE:-268435456}          # 256MiB default
@@ -161,6 +161,9 @@ if [ "$ready_ok" != 1 ]; then
   kill "$TP" 2>/dev/null; wait "$TP" 2>/dev/null
   overall=1; break
 fi
+if [ -n "${WSTP_GC_DEADLINE_SEC:-}" ]; then
+  wc -c < "$STATE/server.out" > "$STATE/gc-offset-$rep"
+fi
 touch "$STATE/sample_on"
   sample "rep$rep" & SPID=$!
   if [ "$MODE" = client ] || [ "$MODE" = both ]; then export READ_PAUSE="$PAUSE"; else unset READ_PAUSE; fi
@@ -174,6 +177,32 @@ touch "$STATE/sample_on"
   echo "P3_REP rep=$rep rc=$CRC elapsed=$((END-START))s mode=$MODE pause=$PAUSE"
   verify_rep "$STATE/client-r$rep.out" | tee -a "$STATE/results.txt"
   grep -E '(BIDIR|FULL_AB|FULL)_(EOF|SENT|WRITE_EOF)|ASYNC_(BIDIR|FULL_AB|FULL)|read_pause' "$STATE/client-r$rep.out" | tail -6
+  # Keep the server alive for the measured session's terminal event.
+  if [ -n "${WSTP_GC_DEADLINE_SEC:-}" ]; then
+    python3 - "$STATE" "$rep" "$WSTP_GC_DEADLINE_SEC" <<'PY'
+from pathlib import Path
+import sys, time
+state = Path(sys.argv[1])
+offset = int((state / ("gc-offset-" + sys.argv[2])).read_text())
+end = time.monotonic() + int(sys.argv[3]) + 12
+with (state / "server.out").open("rb") as f:
+    f.seek(offset)
+    sessions = set()
+    while time.monotonic() < end:
+        for line in f:
+            if not line.startswith(b"GC sid="):
+                continue
+            fields = dict(x.split(b"=", 1) for x in line.split() if b"=" in x)
+            if fields.get(b"event") == b"GC_SESSION":
+                sessions.add(fields[b"sid"])
+            if fields[b"sid"] in sessions and fields.get(b"event") in (
+                b"GC_RESULT_OK", b"GC_RESULT_ERR", b"GC_OUTBOUND_TIMEOUT"
+            ):
+                sys.exit(0)
+        time.sleep(0.1)
+print("GC_OBSERVATION_INCOMPLETE")
+PY
+  fi
   # cleanup per rep (target), keep front/server for the next rep
   [ -n "$TP" ] && kill "$TP" 2>/dev/null
   wait "$TP" 2>/dev/null
