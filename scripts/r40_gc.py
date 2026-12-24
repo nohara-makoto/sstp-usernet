@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""R40.4 local WS comparison. Run: python3 scripts/r40_gc.py DIR --run A --reps 50 --bin PATH
+"""R40.5 local WS comparison. Run: python3 scripts/r40_gc.py DIR --run A --reps 50 --bin PATH
 Replay: python3 scripts/r40_gc.py DIR. Each trial uses an isolated server.
 """
 import argparse
@@ -23,7 +23,7 @@ def fields(line):
 
 
 def trial(binary, pause, deadline):
-    env = dict(os.environ, WSTP_FIXTURE_ROOT=str(Path.cwd()), MODE="client", SIZE=str(SIZE), REPS="1", TMO="180",
+    env = dict(os.environ, WSTP_FIXTURE_ROOT=str(Path.cwd()), WSTP_GC_CLIENT_TRACE="1", MODE="client", SIZE=str(SIZE), REPS="1", TMO="180",
                R39_RCVBUF="8388608", PAUSE=str(pause), BIN=str(binary),
                WSTP_GC_DEADLINE_SEC=str(deadline))
     proc = subprocess.run(["bash", "wstp/tests/p3_pause_r39.sh"], env=env,
@@ -45,6 +45,11 @@ def trial(binary, pause, deadline):
             evidence["events"] = [s.decode(errors="replace").strip() for s in f if s.startswith(b"GC sid=")]
     except (OSError, ValueError) as exc:
         evidence["capture_error"] = str(exc)
+    try:
+        with (state / "front.out").open(errors="replace") as f:
+            evidence["front"] = [line.strip() for line in f if line.startswith("CC sid=")]
+    except OSError as exc:
+        evidence["front_error"] = type(exc).__name__
     return evidence
 
 
@@ -103,6 +108,35 @@ def lifecycle(group, outcome):
                 timeline=" ".join(f"{k}@{v}" for k, v in zip(names, stamps)))
 
 
+CLIENT_EVENTS = ("DISCONNECT DISCONNECT_SKIP EIO_CLOSE_RX WS_CLOSE_CALL WS_SEND_START "
+                 "WS_SEND_OK WS_SEND_ERR WS_SINK_OK WS_SINK_ERR WS_CLOSE_RX WS_READ_ERR "
+                 "WS_EOF CLIENT_LAST_DROP WS_LAST_DROP").split()
+
+
+def close_trace(lines, sid, group):
+    # Only compare monotonic timestamps within the front process.
+    front = [fields(line) for line in lines if line.startswith("CC sid=")]
+    front = [e for e in front if sid and e.get("sid") == sid]
+    counts = Counter(e.get("event") for e in front)
+    stamps = [e.get("mono_ns", "") for e in front]
+    valid = (counts["WS_BOUND"] == 1 and front[0].get("event") == "WS_BOUND"
+             and front[0].get("revision") == "R40.5"
+             and all(t.isdecimal() for t in stamps)
+             and list(map(int, stamps)) == sorted(map(int, stamps)))
+    server = any(e.get("event") == "GC_TRANSPORT_PEER_CLOSE" and e.get("kind") == "ws"
+                 for e in group)
+    client = bool(counts["WS_CLOSE_RX"])
+    observed = ("BOTH" if server and client else "SERVER_ONLY" if server else
+                "CLIENT_ONLY" if client else "NEITHER")
+    send = next((k for k in ("WS_SEND_ERR", "WS_SEND_OK", "WS_SEND_START", "WS_CLOSE_CALL",
+                             "DISCONNECT_SKIP", "DISCONNECT") if counts[k]),
+                "DROP_NO_CALL" if counts["WS_LAST_DROP"] else "NO_CALL_IN_TRACE")
+    return dict(client_bound=valid, server_ws_rx=server,
+                ws_rx=observed if valid else "UNMEASURED",
+                explicit_close=send if valid else "UNMEASURED",
+                **{k: counts[k] for k in CLIENT_EVENTS})
+
+
 def classify(run, data):
     pause, deadline = CASES[run[0]]
     header = data.get("header", {})
@@ -142,6 +176,7 @@ def classify(run, data):
     return dict(run=run, pause=pause, deadline=deadline, sid=sid, sessions=len(sessions),
                 rc=data.get("rc"), got=c.get("got"), sha=sha, expected=c.get("expected_sha256"),
                 transfer_ok=transfer, gc=result, elapsed_us=elapsed, missing_or_duplicate=" ".join(missing),
+                **close_trace(data.get("front", []), sid, group),
                 **lifecycle(group, result), **{k: counts[k] for k in REQUIRED})
 
 
@@ -161,6 +196,14 @@ def summarize(root, plan):
             return dict(Counter(r[key] for r in group if r[key]))
         all_times = [int(r["elapsed_us"]) for r in group if r["elapsed_us"].isdigit()]
         summary[case] = dict(writer_revision=distribution("writer_revision"),
+                             client_bound=sum(r["client_bound"] for r in group),
+                             ws_rx=distribution("ws_rx"), explicit_close=distribution("explicit_close"),
+                             server_ws_rx=sum(r["server_ws_rx"] for r in group),
+                             client_sessions={k: sum(bool(r[k]) for r in group if r["client_bound"])
+                                              for k in CLIENT_EVENTS},
+                             close_by_result=dict(Counter(
+                                 f"{r['gc']}/{r['read_kind']}/{r['explicit_close']}/{r['ws_rx']}"
+                                 for r in group)),
                              read_kind=distribution("read_kind"),
                              io_kind=distribution("io_kind"), os_code=distribution("os_code"),
                              read_phase=distribution("read_phase"),
@@ -210,7 +253,7 @@ def main():
         digest = hashlib.sha256(binary.read_bytes()).hexdigest()
         root.mkdir(parents=True, exist_ok=False)
         plan = dict(cases=args.run, reps=args.reps, binary_sha256=digest, mode="client",
-                    revision="R40.4", size=SIZE, rcvbuf=8388608, matrix=CASES)
+                    revision="R40.5", size=SIZE, rcvbuf=8388608, matrix=CASES)
         manifest.write_text(json.dumps(plan, indent=2) + "\n")
         for i in range(1, args.reps + 1):
             for case in args.run:
@@ -223,7 +266,11 @@ def main():
                 print(classify(run, data)["gc"], flush=True)
     saved = json.loads(manifest.read_text())
     summarize(root, saved)
-    if saved.get("revision") in ("R40.3", "R40.4"):
+    if saved.get("revision") == "R40.5":
+        report = json.loads((root / "summary.json").read_text())
+        if any(v["client_bound"] != v["planned"] for v in report.values()):
+            raise SystemExit("Missing or invalid client trace: see results.csv")
+    if saved.get("revision") in ("R40.3", "R40.4", "R40.5"):
         for case in saved["cases"]:
             for i in range(1, saved["reps"] + 1):
                 if not (root / f"{case}{i:02}.json").is_file():
