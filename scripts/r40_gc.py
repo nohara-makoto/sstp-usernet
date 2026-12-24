@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""R40.8 local WS comparison. Run: python3 scripts/r40_gc.py DIR --run A --reps 50 --bin PATH
+"""R40.9 local WS comparison. Run: python3 scripts/r40_gc.py DIR --run A --reps 50 --bin PATH
 Replay: python3 scripts/r40_gc.py DIR. Each trial uses an isolated server.
 """
 import argparse
@@ -13,8 +13,9 @@ import statistics
 import subprocess
 from collections import Counter
 
-CASES = dict(A=(0, 10), B=(20, 5), C=(20, 10), D=(20, 30), E=(20, 60), F=(60, 90))
+CASES = dict(A=(0, 10), B=(20, 5), C=(20, 10), D=(20, 30), E=(20, 60), F=(60, 90), G=(0, 10), H=(0, 10), I=(660, 10))
 SIZE = 67108864
+SIZES = {k: {"G": 1 << 30, "H": 2 << 30}.get(k, SIZE) for k in CASES}
 REQUIRED = "SESSION OUTBOUND_START START CLOSE_ENQUEUED WRITER_CLOSE_RECEIVED FINAL_FLUSH_START FINAL_FLUSH_OK ACK_SENT ACK_RECEIVED OK RESULT_OK".split()
 
 
@@ -22,10 +23,11 @@ def fields(line):
     return dict(re.findall(r"(?:^|\s)(\w+)=([^\s]+)", line))
 
 
-def trial(binary, pause, deadline):
-    env = dict(os.environ, WSTP_FIXTURE_ROOT=str(Path.cwd()), WSTP_GC_CLIENT_TRACE="1", WSTP_EXPLICIT_WS_DISCONNECT="1", WSTP_WS_REPLY_WAIT="1", MODE="client", SIZE=str(SIZE), REPS="1", TMO="180",
+def trial(binary, pause, deadline, size=SIZE):
+    env = dict(os.environ, WSTP_FIXTURE_ROOT=str(Path.cwd()), WSTP_GC_CLIENT_TRACE="1", WSTP_EXPLICIT_WS_DISCONNECT="1", WSTP_WS_REPLY_WAIT="1", MODE="client", SIZE=str(size), REPS="1", TMO=str(max(180, pause + 300, 900 if size > SIZE else 0)),
                R39_RCVBUF="8388608", PAUSE=str(pause), BIN=str(binary),
                WSTP_GC_DEADLINE_SEC=str(deadline))
+    env.pop("R409_SOAK_DIR", None)
     proc = subprocess.run(["bash", "wstp/tests/p3_pause_r39.sh"], env=env,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, errors="replace")
@@ -50,6 +52,15 @@ def trial(binary, pause, deadline):
             evidence["front"] = [line.strip() for line in f if line.startswith(("CC sid=", "WD sid="))]
     except OSError as exc:
         evidence["front_error"] = type(exc).__name__
+    # The target sees readiness connections too. Require exactly one full upload.
+    try:
+        with (state / "target-r1.json").open() as trace:
+            evidence["target"] = [
+                {k: e.get(k) for k in ("bytes", "sha256", "expected_sha256", "match")}
+                for e in map(json.loads, trace)
+                if e.get("ev") == "recv_end" and e.get("bytes") == size]
+    except (OSError, ValueError) as exc:
+        evidence["target_error"] = type(exc).__name__
     return evidence
 
 
@@ -116,7 +127,7 @@ CLIENT_EVENTS = ("WS_AFTER_EIO WS_LATE_DATA DISCONNECT DISCONNECT_SKIP EIO_CLOSE
 def disconnect_trace(lines, sid):
     records = [fields(line) for line in lines if line.startswith("WD sid=")]
     seq = [e.get("event", "") for e in records
-           if sid and e.get("sid") == sid and e.get("revision") in ("R40.6", "R40.7", "R40.8")]
+           if sid and e.get("sid") == sid and e.get("revision") in ("R40.6", "R40.7", "R40.8", "R40.9")]
     armed = seq[:1] == ["ARMED"] and seq.count("ARMED") == 1
     if not armed:
         result = "UNMEASURED"
@@ -248,15 +259,31 @@ def session_result(r):
     return "GC_UNRESOLVED"
 
 
+def verified_result(r):
+    # Preserve R40.8 session_result. Closed requires independent peer, FIFO,
+    # two-direction integrity and transport completion evidence.
+    if not r["transfer_ok"] or r["rc"] != 0 or r["session_result"] == "DATA_AT_RISK":
+        return r["session_result"]
+    if not r["upload_ok"]:
+        return "UPLOAD_UNVERIFIED"
+    if r["gc"] == "Closed" and r["session_result"] == "GC_UNRESOLVED" and (
+            r["peer_order"] == "PEER_NO_ACK" and r["api_outcome"] == "PeerObserved(Closed)"
+            and r["START"] == 1 and not r["CLOSE_ENQUEUED"] and not r["ACK_RECEIVED"]
+            and r["fifo_state"] == "NO_DATA_OBSERVED" and r["ws_rx"] == "BOTH"):
+        return "PEER_CLOSED_BEFORE_ENQUEUE"
+    return r["session_result"]
+
+
 def classify(run, data):
     pause, deadline = CASES[run[0]]
+    size = SIZES[run[0]]
     header = data.get("header", {})
     valid = all(header.get(k) == v for k, v in
-                dict(SIZE=str(SIZE), PAUSE=str(pause), MODE="client", REPS="1").items())
+                dict(SIZE=str(size), PAUSE=str(pause), MODE="client", REPS="1").items())
     client = data.get("client", [])
     c = fields(client[0]) if len(client) == 1 else {}
     sha = c.get("sha256", "")
-    transfer = bool(valid and c.get("ok") == "True" and c.get("got") == c.get("size") == str(SIZE)
+    transfer = bool(valid and c.get("ok") == "True" and c.get("got") == c.get("size") == str(size)
                     and re.fullmatch("[0-9a-f]{64}", sha) and sha == c.get("expected_sha256"))
     events = [fields(s) for s in data.get("events", [])]
     sessions = [e for e in events if e.get("event") == "GC_SESSION"]
@@ -297,6 +324,22 @@ def classify(run, data):
     row["late_data"] = counts["TAIL_DATA"] + row["WS_LATE_DATA"]
     row["tail_timeout"] = counts["TAIL_TIMEOUT"]
     row["session_result"] = session_result(row)
+    targets = data.get("target", [])
+    target = targets[0] if len(targets) == 1 else {}
+    row["upload_ok"] = bool(target.get("match") is True and target.get("bytes") == size
+                            and c.get("sent_a_bytes") == str(size)
+                            and re.fullmatch("[0-9a-f]{64}", c.get("sent_a_sha256", ""))
+                            and target.get("sha256") == target.get("expected_sha256") == c["sent_a_sha256"])
+    row["api_outcome"] = next((e.get("value", "") for e in group if e.get("event") == "GC_OUTCOME"), "")
+    failures = [e for e in group if e.get("event") == "GC_X3_FAILURE"]
+    row["failure_batch"] = ""
+    if row["writer_error_kind"] == "SendAfterClosing":
+        f = failures[0] if len(failures) == 1 else {}
+        row["failure_batch"] = ("CLOSE_ONLY" if f.get("only_close") == "true"
+            and f.get("packet") == "close" and f.get("data") == "0" and f.get("total") == "1"
+            else "DATA_PRESENT" if f.get("data", "").isdigit() and int(f["data"]) > 0 else "UNKNOWN")
+    row["failure_phase"] = failures[0].get("phase", "") if len(failures) == 1 else ""
+    row["verified_result"] = verified_result(row)
     return row
 
 
@@ -317,6 +360,11 @@ def summarize(root, plan):
         all_times = [int(r["elapsed_us"]) for r in group if r["elapsed_us"].isdigit()]
         waits = [r["reply_wait_us"] for r in group if r["reply_wait_us"] is not None]
         summary[case] = dict(session_result=distribution("session_result"),
+                             upload_ok=sum(r["upload_ok"] for r in group),
+                             verified_result=distribution("verified_result"),
+                             api_outcome=distribution("api_outcome"),
+                             failure_batch=distribution("failure_batch"),
+                             failure_phase=distribution("failure_phase"),
                              fifo_state=distribution("fifo_state"), reply_error=distribution("reply_error"),
                              reply_io=distribution("reply_io"), reply_os=distribution("reply_os"),
                              tail_kind=distribution("tail_kind"),
@@ -402,12 +450,12 @@ def main():
     manifest = root / "plan.json"
     if args.run:
         if not args.bin or args.reps < 1 or not set(args.run) <= CASES.keys() or len(set(args.run)) != len(args.run):
-            ap.error("Use --bin PATH, unique case letters A-F and positive --reps")
+            ap.error("Use --bin PATH, unique case letters A-I and positive --reps")
         binary = args.bin.resolve(strict=True)
         digest = hashlib.sha256(binary.read_bytes()).hexdigest()
         root.mkdir(parents=True, exist_ok=False)
         plan = dict(cases=args.run, reps=args.reps, binary_sha256=digest, mode="client",
-                    revision="R40.8", reply_wait_ms=1000, size=SIZE, rcvbuf=8388608, matrix=CASES)
+                    revision="R40.9", reply_wait_ms=1000, sizes={k:SIZES[k] for k in args.run}, rcvbuf=8388608, matrix=CASES)
         manifest.write_text(json.dumps(plan, indent=2) + "\n")
         for i in range(1, args.reps + 1):
             for case in args.run:
@@ -415,23 +463,30 @@ def main():
                 print(run, flush=True)
                 if hashlib.sha256(binary.read_bytes()).hexdigest() != digest:
                     raise SystemExit("Binary changed; stopped")
-                data = trial(binary, *CASES[case])
+                data = trial(binary, *CASES[case], SIZES[case])
                 (root / (run + ".json")).write_text(json.dumps(data, indent=2) + "\n")
                 print(classify(run, data)["gc"], flush=True)
     saved = json.loads(manifest.read_text())
+    if saved.get("revision") == "R40.9":
+        if saved.get("sizes") != {k:SIZES[k] for k in saved["cases"]}:
+            raise SystemExit("Case size mismatch")
     summarize(root, saved)
-    if saved.get("revision") in ("R40.5", "R40.6", "R40.7", "R40.8"):
+    if saved.get("revision") in ("R40.5", "R40.6", "R40.7", "R40.8", "R40.9"):
         report = json.loads((root / "summary.json").read_text())
+        if saved["revision"] == "R40.9" and any(
+                v[key] != {rev: v["planned"]} for v in report.values()
+                for key,rev in (("writer_revision","R40.9"),("client_revision","R40.8"),("wd_revision","R40.9"))):
+            raise SystemExit("R40.9 revision mismatch")
         if saved["revision"] in ("R40.7", "R40.8") and any(
                 v[key] != {saved["revision"]: v["planned"]} for v in report.values()
                 for key in ("client_revision", "wd_revision", "writer_revision")):
             raise SystemExit("WS revision mismatch: see results.csv")
-        if saved["revision"] in ("R40.6", "R40.7", "R40.8") and any(
+        if saved["revision"] in ("R40.6", "R40.7", "R40.8", "R40.9") and any(
                 v["disconnect_armed"] != v["planned"] for v in report.values()):
             raise SystemExit("WSTP disconnect probe missing: see results.csv")
         if any(v["client_bound"] != v["planned"] for v in report.values()):
             raise SystemExit("Missing or invalid client trace: see results.csv")
-    if saved.get("revision") in ("R40.3", "R40.4", "R40.5", "R40.6", "R40.7", "R40.8"):
+    if saved.get("revision") in ("R40.3", "R40.4", "R40.5", "R40.6", "R40.7", "R40.8", "R40.9"):
         for case in saved["cases"]:
             for i in range(1, saved["reps"] + 1):
                 if not (root / f"{case}{i:02}.json").is_file():
