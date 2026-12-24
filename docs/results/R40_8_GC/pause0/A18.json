@@ -1,0 +1,67 @@
+{
+  "rc": 0,
+  "events": [
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_SESSION deadline_s=10 mono_ns=314797069",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_WRITER_START revision=R40.8 mono_ns=314982111",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_OUTBOUND_START mono_ns=775330138",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_START mono_ns=775352158",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_CLOSE_ENQUEUED mono_ns=775363528",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_WRITER_CLOSE_RECEIVED mono_ns=775382399",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_BATCH_FLUSH_START mono_ns=775393779",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_BATCH_FLUSH_OK mono_ns=775469690",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_FINAL_FLUSH_START mono_ns=775481460",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_FINAL_FLUSH_OK mono_ns=775491310",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_ACK_SENT mono_ns=775501320",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_ACK_SENDER_DROP mono_ns=775510601",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_WRITER_EXIT_OK mono_ns=775520371",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_FIFO_END queued=0 pending=0 markers=0 uncertain=0 peer=false mono_ns=775532641",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_WS_FLUSH_START mono_ns=775547191",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_TRANSPORT_PEER_CLOSE kind=ws mono_ns=775557181",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_ACK_RECEIVED mono_ns=775581077",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_LOCAL_CLEANUP mono_ns=775595957",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_CLOSE_SESSION reason=TransportClose mono_ns=775608498",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_CANCEL_SENT mono_ns=775623578",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_WS_FLUSH_OK mono_ns=775638862",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_OK mono_ns=775662508",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_RESULT_OK elapsed_us=322 mono_ns=775674769",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_WS_CLOSE_START mono_ns=775695053",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_WS_CLOSE_OK mono_ns=775732114",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_WRITER_DROP mono_ns=775745064",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_TRANSPORT_READ_END mono_ns=775764030",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_INTERNAL_RX_CLOSED mono_ns=775780830",
+    "GC sid=KpSTg9OsuVHqoFFT event=GC_INTERNAL_RX_DROP mono_ns=775903302"
+  ],
+  "client": [
+    "ASYNC_BIDIR size=67108864 ok=True got=67108864 sha256=b5a34f7732f4385155b1abda92932102d9ea87d34ace9d1e53b94c55c25713b2 expected_sha256=b5a34f7732f4385155b1abda92932102d9ea87d34ace9d1e53b94c55c25713b2 first_mismatch=None last_good=0 eof=False sent_a_bytes=67108864 sent_a_sha256=008b7796a49e4aeced43b1332e01f45ab86a3c0c2d37a0b4f30886d9bd9fa2d2 elapsed=0.57s ok"
+  ],
+  "header": {
+    "P3_RUN": "/home/makoto/wstp-work/tmp/wstp_pause.eBl1uP",
+    "BIN": "/home/makoto/wstp-work/builds/target/release/wstp-r40-8",
+    "SIZE": "67108864",
+    "PAUSE": "0",
+    "MODE": "client",
+    "REPS": "1"
+  },
+  "status": [
+    "P3_REP rep=1 rc=0 elapsed=1s mode=client pause=0",
+    "P3_DONE 2026-12-24T14:55:36Z RESULT=PASS"
+  ],
+  "front": [
+    "CC sid=nND5F2ZkCplpwiKg event=WS_BOUND revision=R40.8 mono_ns=30",
+    "WD sid=nND5F2ZkCplpwiKg event=ARMED revision=R40.8",
+    "CC sid=KpSTg9OsuVHqoFFT event=WS_BOUND revision=R40.8 mono_ns=314802080",
+    "WD sid=KpSTg9OsuVHqoFFT event=ARMED revision=R40.8",
+    "WD sid=KpSTg9OsuVHqoFFT event=START revision=R40.8",
+    "CC sid=KpSTg9OsuVHqoFFT event=DISCONNECT mono_ns=775122201",
+    "CC sid=KpSTg9OsuVHqoFFT event=WS_CLOSE_CALL mono_ns=775134231",
+    "CC sid=KpSTg9OsuVHqoFFT event=WS_SEND_START mono_ns=775144271",
+    "CC sid=KpSTg9OsuVHqoFFT event=WS_SEND_OK mono_ns=775200562",
+    "CC sid=KpSTg9OsuVHqoFFT event=WS_WAIT_START mono_ns=775212842",
+    "CC sid=KpSTg9OsuVHqoFFT event=WS_CLOSE_RX code=NONE mono_ns=775688334",
+    "CC sid=KpSTg9OsuVHqoFFT event=WS_WAIT_RX mono_ns=775701824",
+    "CC sid=KpSTg9OsuVHqoFFT event=WS_SINK_OK mono_ns=775712214",
+    "WD sid=KpSTg9OsuVHqoFFT event=OK revision=R40.8",
+    "CC sid=KpSTg9OsuVHqoFFT event=CLIENT_LAST_DROP mono_ns=775731185",
+    "CC sid=KpSTg9OsuVHqoFFT event=WS_LAST_DROP mono_ns=775810136"
+  ]
+}

@@ -1,0 +1,15 @@
+R40.8 patch check
+
+Client patch: patches/R40_8-socketio-next-client.patch
+  Applied to fresh socketio-next 0.2.1 (SHA256: 531274aab6255d34cd71a3b9b2807d739ce0ce0e874fbaf5bcb01c7e95e0286b)
+  git apply --check: OK
+  git apply: OK
+  WS_BOUND revision=R40.8 confirmed
+
+Server patch: patches/R40_8-engineioxide-after-r40-7.patch
+  Applied to R40.7 fork (base blob socket.rs: c590d81..., ws.rs: fbcbff1...)
+  git apply --check: OK
+  git apply: OK
+  After patch socket.rs blob: 5ea825aa93152acc1d308c44a654dd2f10114ac9 (matches expected)
+  After patch ws.rs blob: a010980fee15d5de158e3e8a7f80259ea0c23050 (matches expected)
+  GC_WRITER_START revision=R40.8 confirmed

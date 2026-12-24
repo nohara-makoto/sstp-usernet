@@ -1,0 +1,44 @@
+R40.8 build information
+
+Reviewer HEAD: 3b96a57386971990c69ccffad111c7538d18fceb
+Base commit (R40.7): 8b08f634273726a6a8886a7edf4c32c66bfcc3bc
+Work branch: fix/r40-8-peer-close-measured
+
+Server fork: /home/makoto/wstp-work/forks/socketioxide-r40-8 (base R40.7 + R40_8-engineioxide-after-r40-7.patch)
+  Base blob socket.rs: c590d81f0365d9b56037c5f3b0ee953807589855 (first 7: c590d81)
+  After patch socket.rs: 5ea825aa93152acc1d308c44a654dd2f10114ac9
+  Base blob ws.rs: fbcbff127274550587ab75f0e1a40430f38f7d35
+  After patch ws.rs: a010980fee15d5de158e3e8a7f80259ea0c23050
+Client fork: /home/makoto/wstp-work/forks/socketio-next-r40-8 (fresh socketio-next 0.2.1 + R40_8-socketio-next-client.patch)
+  Client crate SHA256: 531274aab6255d34cd71a3b9b2807d739ce0ce0e874fbaf5bcb01c7e95e0286b
+
+Rust focused tests:
+- 28 lib tests passed
+- r404_* 4 passed
+- r408_peer_rejects_late_writes: 1 passed
+Python test_r40_gc.py: OK (9 tests)
+
+Cargo features: x3m,yamux-poc,client-bin
+Cargo tree:
+  engineioxide v0.18.1 (/home/makoto/wstp-work/forks/socketioxide-r40-8/crates/engineioxide)
+  socketio-next v0.2.1 (/home/makoto/wstp-work/forks/socketio-next-r40-8)
+
+Build commands:
+  Server fork: cargo build (in socketioxide-r40-8)
+  Client fork: cargo build (in socketio-next-r40-8)
+  WSTP: ENGINEIO_FORK=/home/makoto/wstp-work/forks/socketioxide-r40-8/crates/engineioxide \
+        SOCKETIO_FORK=/home/makoto/wstp-work/forks/socketio-next-r40-8 \
+        EXP=/home/makoto/wstp-work/x3-r40-8 \
+        OUT=/home/makoto/wstp-work/builds/target/release/wstp-r40-8 \
+        EVID=/home/makoto/wstp-work/results/r40-8/build-info.txt \
+        FEATURES=x3m,yamux-poc,client-bin \
+        bash wstp/tests/x3_build.sh
+
+Binary: /home/makoto/wstp-work/builds/target/release/wstp-r40-8
+Binary SHA256: 97ba731ef9af03a94c8ede89d08ac26214e61aa080caf6087154dccdca258391
+
+Default build regression: OK
+git diff --check: OK
+R40.7 replay: OK (gc_ok=31, transfer_ok=50, BOTH=43, SendAfterClosing=11)
+Half-close: 10/10 passed (262144 bytes, match=true, peer_close=true)
+EIO_FIRST: passed (EIO_CLOSE_RX → WS_AFTER_EIO → WS_CLOSE_CALL → WS_SEND_OK → WS_CLOSE_RX → WS_WAIT_RX → WS_SINK_OK → OK)
