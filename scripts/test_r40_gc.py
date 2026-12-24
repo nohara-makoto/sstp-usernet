@@ -4,6 +4,32 @@ import unittest
 
 
 class Evidence(unittest.TestCase):
+    def test_peer_close_does_not_override_gc(self):
+        peer = dict(event="GC_TRANSPORT_PEER_CLOSE", kind="ws", mono_ns="20")
+        ack = dict(event="GC_ACK_RECEIVED", mono_ns="10")
+        self.assertEqual(server_close([peer], "WriterTerminated")["peer_gc"],
+                         "PEER_NO_ACK/WriterTerminated")
+        self.assertEqual(server_close([peer, ack], "OK")["peer_order"], "ACK_BEFORE_PEER")
+        ack["mono_ns"] = "30"
+        self.assertEqual(server_close([peer, ack], "OK")["peer_order"], "PEER_BEFORE_ACK")
+        events = [dict(event="GC_WS_FLUSH_ERR", kind="SendAfterClosing"),
+                  dict(event="GC_WS_CLOSE_START"), dict(event="GC_WS_CLOSE_TIMEOUT")]
+        info = server_close(events, "OK")
+        self.assertEqual(info["server_flush"], "ERR_SendAfterClosing")
+        self.assertEqual(info["server_close"], "TIMEOUT")
+
+    def test_reply_wait(self):
+        def trace(*events):
+            lines = ["CC sid=a event=WS_BOUND revision=R40.7 mono_ns=0"]
+            lines += [f"CC sid=a event={ev} mono_ns={i}" for i, ev in enumerate(events, 1)]
+            return close_trace(lines, "a", [])
+        for status in ("ERR", "EOF", "TIMEOUT"):
+            self.assertEqual(trace("WS_WAIT_START", "WS_WAIT_" + status)["reply_wait"], status)
+        self.assertEqual(trace("WS_WAIT_START")["reply_wait"], "INCOMPLETE")
+        self.assertEqual(trace("WS_WAIT_START", "WS_WAIT_RX")["reply_wait"], "INVALID")
+        row = trace("WS_WAIT_START", "WS_CLOSE_RX", "WS_WAIT_RX")
+        self.assertEqual((row["reply_wait"], row["ws_rx"]), ("RX", "CLIENT_ONLY"))
+
     def test_disconnect_trace(self):
         def trace(*events):
             lines = ["WD sid=b event=START revision=R40.6"]
