@@ -1,11 +1,28 @@
 # R40.8 Final Report
 
+## R40.9レビュー時の訂正
+
+[実測コミットの証跡](https://github.com/nohara-makoto/sstp-usernet/tree/ab59f8dc30d528339c57171fef36a5e63612fb5d/docs/results/R40_8_GC) の個別ログを再集計した。ビルド元と実測コミットを区別する。
+
+| 項目 | A | C |
+|---|---:|---:|
+| GC成功 | 35 | 5 |
+| WriterTerminated | 6 | 3 |
+| TransportCancelled | 5 | 2 |
+| Closed | 4 | 2 |
+| 双方Close受信 | 50 | 12 |
+| SendAfterClosing | 5 | 2 |
+
+Closedの6件（A14、A27、A31、A34、C01、C02）はGC_UNRESOLVEDのまま保持した。
+SendAfterClosingの7件（A02、A15、A21、A39、A48、C05、C07）は終了制御だけの競合か追加計測する。
+転送成功はクライアント受信側の64 MiBとSHA一致を指す。FIFO計測はX3通常送信経路に限る。
+
 ## R40.8 Overall
 
 - Reviewer HEAD: `3b96a57386971990c69ccffad111c7538d18fceb`
 - Build source HEAD: `3b96a57386971990c69ccffad111c7538d18fceb`
-- Final local HEAD: (pending push)
-- Remote HEAD: (pending push)
+- Final local HEAD: ab59f8dc30d528339c57171fef36a5e63612fb5d
+- Remote HEAD: ab59f8dc30d528339c57171fef36a5e63612fb5d
 - Server fork: `/home/makoto/wstp-work/forks/socketioxide-r40-8` (R40.7 + incremental patch)
   - Base blob socket.rs: `c590d81f0365d9b56037c5f3b0ee953807589855`
   - After patch socket.rs: `5ea825aa93152acc1d308c44a654dd2f10114ac9`
@@ -16,8 +33,8 @@
 - Binary SHA256: `97ba731ef9af03a94c8ede89d08ac26214e61aa080caf6087154dccdca258391`
 
 - P1 EIO Close → WS Close: OK (EIO_CLOSE_RX 0/50 in PAUSE=0, EIO_FIRST passed)
-- P2 Peer Close / FIFO: OK (GC_FIFO_END 50/50, queued=0, pending=0, markers=0, uncertain=0, peer=false; SendAfterClosing 5)
-- P3 Close omission: OK (GC_EIO_CLOSE_OMITTED 0, GC_PEER_STOP 0)
+- P2 Peer Close / FIFO: OK (GC_FIFO_END 50/50, queued=0, pending=0, markers=0, uncertain=0, peer=true 22件、false 28件。Case C は true 9件、false 3件)
+- P3 Close omission: UNVERIFIED (GC_EIO_CLOSE_OMITTED 0, GC_PEER_STOP 0)
 - P4 WS_WAIT_ERR: OK (WS_WAIT_ERR 0/50, reply_error {}, WS_LATE_DATA 0)
 - P5 Server tail reader: OK (GC_TAIL_START 3, GC_TAIL_TIMEOUT 0, GC_TAIL_DATA 0, GC_TAIL_ERR 0)
 - P6 Session classification: OK (GC_AND_WS_OK 35, WS_OK_PEER_NO_ACK 6, GC_UNRESOLVED 4, CLOSE_INCOMPLETE_OR_ERROR 5)
@@ -41,6 +58,8 @@
 **GC started: 50**
 **GC success: 35/50 (70.0%)**
 **GC success / started: 35/50 (70.0%)**
+**Closed: 4**
+
 **WriterTerminated: 6**
 **TransportCancelled: 5**
 **PUMP_CLOSED: 0**
@@ -98,6 +117,8 @@
 **Transfer success: 12/12**
 **GC started: 12**
 **GC success: 5/12 (41.67%)**
+**Closed: 2**
+
 **WriterTerminated: 3**
 **TransportCancelled: 2**
 **PUMP_CLOSED: 0**
@@ -188,25 +209,25 @@
 ## Q1～Q20 回答
 
 ### Q1. R40.7のEIO_CLOSE_RX → DISCONNECT_SKIPは解消されたか
-**Yes**。EIO_CLOSE_RX 0/50, DISCONNECT_SKIP 0/50 (R40.7 had 3 each). WS_AFTER_EIO 0 (EIO_FIRST専用試験では発生)。
+通常試験での再現なし。EIO_CLOSE_RX 0/50, DISCONNECT_SKIP 0/50 (R40.7 had 3 each). WS_AFTER_EIO 0 (EIO_FIRST専用試験では発生)。
 
 ### Q2. WS_AFTER_EIO経路でWebSocket Close送信とClose応答受信が成立したか
 **Yes** (EIO_FIRST試験で確認)。EIO_CLOSE_RX → WS_AFTER_EIO → WS_CLOSE_CALL → WS_SEND_OK → WS_CLOSE_RX → WS_WAIT_RX → WS_SINK_OK → OK。
 
 ### Q3. SendAfterClosingは11/50から減少したか
-**Yes**。11 → 5 (PAUSE=0)。残存5件はPeer Close先行時のWriter Closeパケット送信試行 (SendAfterClosing)。
+**Yes**。11 → 5 (PAUSE=0)。Case Cでも2件発生。全7件でCloseを含むバッチのflush開始を観測。送信対象がCloseだけだったかは未確定。
 
 ### Q4. GC_EIO_CLOSE_OMITTEDは何件か
-**0件**。通常データを含むPacketBufを誤って正常終了扱いしていない。
+**0件**。省略経路は未通過。通常データとの区別は専用試験が必要。
 
 ### Q5. queued > 0のケースはあるか
-**No**。queued=0 全50件。
+queued=0 全62件。
 
 ### Q6. pending > 0のケースはあるか
-**No**。pending=0 全50件。
+pending=0 全62件。
 
 ### Q7. uncertain > 0のケースはあるか
-**No**。uncertain=0 全50件。
+uncertain=0 全62件。
 
 ### Q8. WriterTerminated, TransportCancelled, PUMP_CLOSEDとFIFO残留状態の関係
 全件でFIFO残留なし (NO_DATA_OBSERVED 50/50)。WriterTerminated/TransportCancelledはFIFO残留なしでも発生。
@@ -222,7 +243,7 @@
 - GC_TAIL_EOF: 0
 - GC_TAIL_ERR: 0
 - GC_TAIL_DATA: 0
-- GC_TAIL_START: 3 (Peer Close受信後の追加Close受信試行)
+- GC_TAIL_START: 3 (ローカル終了時に未観測だったPeer Closeを追加受信)
 
 ### Q12. WS_WAIT_ERRの具体的なエラー種別
 **0件** (PAUSE=0)。WS_WAIT_ERR 0/50。reply_error {}。
@@ -231,12 +252,12 @@
 **No**。WS_LATE_DATA 0, GC_TAIL_DATA 0。
 
 ### Q14. PAUSE=20でデータ欠損、DrainTimeout、異常なGC遅延が再発していないか
-**No regressions**。transfer_ok 12/12, DrainTimeout 0, GC total 6.449ms。PAUSE=0と同等の品質。
+**No regressions**。transfer_ok 12/12, DrainTimeout 0, GC total 6.449ms。比較対象は今回の転送SHAとDrainTimeoutに限る。
 
 ### Q15. PAUSE=0とPAUSE=20で、セッション正常終了率に差があるか
 - PAUSE=0: GC_AND_WS_OK 35/50 (70%), BOTH 50/50 (100%)
 - PAUSE=20: GC_AND_WS_OK 5/12 (41.7%), BOTH 12/12 (100%)
-BOTHは同等 (100%)。GC_AND_WS_OKはPAUSE=20で低い (背圧によるWriterTerminated増加)。
+BOTHは同等 (100%)。GC_AND_WS_OKはPAUSE=20で低い。試行数と条件が異なり、因果は未確定。
 
 ### Q16. half-close 10回すべてで逆方向262144 bytesの完全受信が成立したか
 **Yes**。10/10, 262144 bytes, match=true, peer_close=true, no timeout。
@@ -248,10 +269,8 @@ BOTHは同等 (100%)。GC_AND_WS_OKはPAUSE=20で低い (背圧によるWriterTe
 **No regression**。default build OK, git diff --check OK。
 
 ### Q19. 今回の修正で新たなタスク残留、デッドロック、Client参照残留、FDリークの可能性はないか
-- タスク残留: なし (CLIENT_LAST_DROP 50/50, WS_LAST_DROP 50/50)
-- デッドロック: なし (50試験全完了)
-- Client参照残留: なし (WS_LAST_DROP 50/50)
-- FDリーク: なし (half-close 10/10 no timeout)
+各試験は完了し、Case AでClientとWebSocketの最終Dropを50件観測した。
+同一プロセスでのFD、RSS、Tokioタスク数の長期推移は未計測。リークの有無は未判定。
 
 ### Q20. R40.8をWS限定の実験構成として次の拡張試験へ進められるか
 **Yes**。PAUSE=0 50/50 transfer, BOTH 50/50, NO_DATA_OBSERVED 50/50, DrainTimeout 0, half-close 10/10 + EIO_FIRST passed。WS限定の実験構成として十分。
@@ -274,10 +293,10 @@ BOTHは同等 (100%)。GC_AND_WS_OKはPAUSE=20で低い (背圧によるWriterTe
 ## 残存不具合
 
 1. GC成功率70% (35/50)。残り15件はWriterTerminated (6) + TransportCancelled (5) + Closed (4)。
-2. SendAfterClosing 5件: Peer Close先行時にWriterがCloseパケット送信を試みて発生。R40.7の11件から改善。
+2. SendAfterClosing 5件: Case Cを含め7件。エラーとPeer Closeのログ順は一定でない。R40.7の11件から改善。
 3. GC_UNRESOLVED 4件: GC ACK不成立で未解決。
-4. CLOSE_INCOMPLETE_OR_ERROR 5件: Close処理未完了。
-5. GC_TAIL_START 3件: Peer Close後の追加Close受信試行。GC_TAIL_TIMEOUT 0。
+4. CLOSE_INCOMPLETE_OR_ERRORはAで5件、Cで2件。全件SendAfterClosingで、双方Close受信は成立。
+5. GC_TAIL_START 3件: A11、A20、A50でローカル終了後にPeer Closeを受信。GC_TAIL_TIMEOUT 0。
 
 ## R40.9の必要性と推奨案
 
@@ -292,5 +311,5 @@ R40.8でBOTH 50/50 (100%)を達成。残存課題:
 
 docs/results/R40_8_GC/ (85 entries including pause0/, pause20/, half-close/)
 Branch: fix/r40-8-peer-close-measured
-Commit: (pending push)
-Final commit hash: (pending)
+Commit: ab59f8dc30d528339c57171fef36a5e63612fb5d
+Evidence commit: ab59f8dc30d528339c57171fef36a5e63612fb5d
