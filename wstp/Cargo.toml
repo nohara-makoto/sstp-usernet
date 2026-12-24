@@ -88,6 +88,6 @@ path = "src/bin/wstp-client.rs"
 required-features = ["client-bin", "engineio-client"]
 
 [dev-dependencies]
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "test-util"] }
 tracing-subscriber = "0.3"
-
