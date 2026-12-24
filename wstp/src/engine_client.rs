@@ -121,7 +121,7 @@ fn disconnect_event(client: &socketio_next::engineio::Client, event: &str) {
     if std::env::var("WSTP_GC_CLIENT_TRACE").as_deref() == Ok("1")
         && sid.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
     {
-        let _ = writeln!(std::io::stderr().lock(), "WD sid={sid} event={event} revision=R40.6");
+        let _ = writeln!(std::io::stderr().lock(), "WD sid={sid} event={event} revision=R40.7");
     }
 }
 
@@ -196,7 +196,7 @@ pub async fn connect_with_outer_ca(
     let mut inbound_close = full_close.clone();
     let mut pump_client = client.clone();
     let shutdown_in = shutdown.clone();
-    tokio::spawn(async move {
+    let inbound = tokio::spawn(async move {
         // Register the shutdown waiter once and keep it registered across
         // loop iterations. Notify::notify_waiters (PipeStream::drop) stores
         // no permit, so recreating the future each iteration could lose a
@@ -255,9 +255,17 @@ pub async fn connect_with_outer_ca(
                 // The pump watchdog must not abort an in-progress disconnect.
                 tokio::spawn(async move {
                     let _ = dropped.changed().await;
+                    // Single owner of the split stream during close. The normal
+                    // reader has also been notified by full PipeStream Drop.
                     disconnect_event(&closing, "START");
+                    let closer = closing.clone();
                     let status = match tokio::time::timeout(
-                        Duration::from_secs(2), closing.disconnect()
+                        Duration::from_secs(2), async move {
+                            if inbound.await.is_err() {
+                                return Err(());
+                            }
+                            closer.disconnect().await.map_err(|_| ())
+                        }
                     ).await {
                         Ok(Ok(())) => "OK",
                         Ok(Err(_)) => "ERR",
@@ -408,6 +416,54 @@ pub fn apply_path(url_str: &str, path: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Run in the X3 experiment with the R40.7 client patch. No reverse
+    /// bytes are released until AsyncWrite::shutdown has returned.
+    #[cfg(feature = "engineio-fork")]
+    #[tokio::test]
+    #[ignore = "requires the experimental WS client and R40.7 environment"]
+    async fn r407_ws_half_close() {
+        use futures_util::SinkExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+        for key in ["WSTP_EXPLICIT_WS_DISCONNECT", "WSTP_WS_REPLY_WAIT"] {
+            assert_eq!(std::env::var(key).unwrap(), "1");
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let (release, gate) = oneshot::channel::<()>();
+            let peer = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = accept_async(tcp).await.unwrap();
+                ws.send(Message::Text(r#"0{"sid":"r407half","upgrades":[],"pingInterval":25000,"pingTimeout":20000,"maxPayload":1000000}"#.into())).await.unwrap();
+                let first = ws.next().await.unwrap().unwrap();
+                assert_eq!(first, Message::Binary(Bytes::from_static(b"request")));
+                gate.await.unwrap();
+                for i in 0..64u8 {
+                    ws.send(Message::Binary(Bytes::from(vec![i; 4096]))).await.unwrap();
+                }
+                assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+                ws.flush().await.unwrap();
+            });
+            let (client, mut pipe) = connect(&url, ClientTransport::WebSocket, 4, 8192)
+                .await.unwrap();
+            drop(client);
+            pipe.write_all(b"request").await.unwrap();
+            pipe.shutdown().await.unwrap();
+            assert!(pipe.write_all(b"late").await.is_err());
+            release.send(()).unwrap();
+            let mut buf = [0u8; 4096];
+            for i in 0..64u8 {
+                pipe.read_exact(&mut buf).await.unwrap();
+                assert_eq!(buf, [i; 4096]);
+            }
+            drop(pipe);
+            peer.await.unwrap();
+            eprintln!("R407_HALF_CLOSE reverse_bytes=262144 match=true peer_close=true");
+        }).await.expect("half-close stalled");
+    }
+
+
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
