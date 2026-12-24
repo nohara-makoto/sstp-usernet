@@ -115,6 +115,16 @@ where
     }
 }
 
+fn disconnect_event(client: &socketio_next::engineio::Client, event: &str) {
+    use std::io::Write;
+    let sid = &client.handshake().sid;
+    if std::env::var("WSTP_GC_CLIENT_TRACE").as_deref() == Ok("1")
+        && sid.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+    {
+        let _ = writeln!(std::io::stderr().lock(), "WD sid={sid} event={event} revision=R40.6");
+    }
+}
+
 pub async fn connect(
     url_str: &str,
     transport: ClientTransport,
@@ -166,7 +176,7 @@ pub async fn connect_with_outer_ca(
     let (in_tx, in_rx) = mpsc::channel::<Bytes>(queue_capacity);
     let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(queue_capacity);
     let (drained_tx, drained_rx) = oneshot::channel::<Result<(), String>>();
-    let stream =
+    let mut stream =
         PipeStream::new_with_drained(in_rx, out_tx, max_message, Some(Box::pin(drained_rx)));
     let mut in_tx = InTx::from(in_tx);
     // Pumps exit promptly when the PipeStream is dropped (session
@@ -175,6 +185,15 @@ pub async fn connect_with_outer_ca(
     // underlying Engine.IO transport leak FDs per session.
     let shutdown = stream.shutdown_notify();
 
+    // R40.6 experiment. Never infer a full close from write EOF alone.
+    let full_close = (cfg!(feature = "engineio-fork")
+        && transport == ClientTransport::WebSocket
+        && std::env::var("WSTP_EXPLICIT_WS_DISCONNECT").as_deref() == Ok("1"))
+        .then(|| stream.subscribe_drop());
+    if full_close.is_some() {
+        disconnect_event(&client, "ARMED");
+    }
+    let mut inbound_close = full_close.clone();
     let mut pump_client = client.clone();
     let shutdown_in = shutdown.clone();
     tokio::spawn(async move {
@@ -182,9 +201,16 @@ pub async fn connect_with_outer_ca(
         // loop iterations. Notify::notify_waiters (PipeStream::drop) stores
         // no permit, so recreating the future each iteration could lose a
         // Drop landing between iterations and leave the pump parked (W9).
-        let notified = shutdown_in.notified();
+        let legacy = shutdown_in.notified();
+        tokio::pin!(legacy);
+        let _ = legacy.as_mut().enable();
+        let notified = async {
+            match inbound_close.as_mut() {
+                Some(rx) => { let _ = rx.changed().await; }
+                None => legacy.await,
+            }
+        };
         tokio::pin!(notified);
-        let _ = notified.as_mut().enable();
         loop {
             let item = tokio::select! {
                 biased;
@@ -217,7 +243,30 @@ pub async fn connect_with_outer_ca(
     let emit_client = client.clone();
     let shutdown_watch = shutdown.clone();
     let pump = tokio::spawn(async move {
-        let drained_tx = drained_tx;
+        let close_client = full_close.map(|rx| (rx, emit_client.clone()));
+        let finish = move |result: Result<(), String>| {
+            let drained = result.is_ok();
+            let _ = drained_tx.send(result);
+            if let Some((mut dropped, closing)) = close_client {
+                if !drained {
+                    disconnect_event(&closing, "DRAIN_FAILED");
+                    return;
+                }
+                // The pump watchdog must not abort an in-progress disconnect.
+                tokio::spawn(async move {
+                    let _ = dropped.changed().await;
+                    disconnect_event(&closing, "START");
+                    let status = match tokio::time::timeout(
+                        Duration::from_secs(2), closing.disconnect()
+                    ).await {
+                        Ok(Ok(())) => "OK",
+                        Ok(Err(_)) => "ERR",
+                        Err(_) => "TIMEOUT",
+                    };
+                    disconnect_event(&closing, status);
+                });
+            }
+        };
         // Keep one registered shutdown waiter (W9): re-creating Notified
         // each iteration can miss a Drop between iterations.
         let notified = shutdown.notified();
@@ -253,7 +302,7 @@ pub async fn connect_with_outer_ca(
                         );
                     }
                 }
-                let _ = drained_tx.send(match outcome {
+                finish(match outcome {
                     DrainOutcome::Drained => Ok(()),
                     _ => Err("outbound drain incomplete".to_string()),
                 });
@@ -271,7 +320,7 @@ pub async fn connect_with_outer_ca(
                     None => {
                         // Channel closed with the queue empty: all frames
                         // were emitted.  Report drain completion.
-                        let _ = drained_tx.send(Ok(()));
+                        finish(Ok(()));
                         return;
                     }
                 },
