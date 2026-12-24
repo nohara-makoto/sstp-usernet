@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""R40.2 local WS comparison. Run: python3 scripts/r40_gc.py DIR --run ABCDEF --bin PATH
+"""R40.4 local WS comparison. Run: python3 scripts/r40_gc.py DIR --run A --reps 50 --bin PATH
 Replay: python3 scripts/r40_gc.py DIR. Each trial uses an isolated server.
 """
 import argparse
@@ -75,7 +75,24 @@ def lifecycle(group, outcome):
         ) if name in prior), "UNKNOWN")
     exits = ["WRITER_CANCELLED", "WRITER_EXIT_ERR", "WRITER_EXIT_OK", "WRITER_DROP"]
     exited = next((k for k in names if k in exits and before(k)), "NOT_OBSERVED")
-    return dict(clock_valid=clock, timeout_last_stage=stop, pre_deadline_exit=exited,
+    read = state("TRANSPORT_READ_ERR")
+    phase = "NOT_OBSERVED"
+    if read:
+        phase = "UNKNOWN"
+        if clock and names.count("TRANSPORT_READ_ERR") == 1:
+            if not when("ACK_RECEIVED"):
+                phase = "NO_ACK"
+            else:
+                diff = int(when("TRANSPORT_READ_ERR")) - int(when("ACK_RECEIVED"))
+                phase = "POST_ACK" if diff > 0 else "PRE_ACK" if diff < 0 else "TIED"
+    return dict(writer_revision=state("WRITER_START").get("revision", "UNKNOWN"),
+                read_kind=read.get("kind", "UNTYPED" if read else "NONE"),
+                io_kind=read.get("io_kind", ""), os_code=read.get("os_code", ""),
+                read_phase=phase, writer_error_kind=state("WRITER_EXIT_ERR").get("kind", ""),
+                stop_phase=state("STOP").get("phase", ""), stop_cause=state("STOP").get("cause", ""),
+                writer_cancelled="WRITER_CANCELLED" in names,
+                writer_error="WRITER_EXIT_ERR" in names,
+                clock_valid=clock, timeout_last_stage=stop, pre_deadline_exit=exited,
                 sender_held=held, cancelled_at_sample=state("TIMEOUT_STATE").get("cancelled", ""),
                 tx_closed_at_sample=state("TIMEOUT_STATE").get("tx_closed", ""),
                 close_reason=state("CLOSE_SESSION").get("reason", ""),
@@ -106,11 +123,17 @@ def classify(run, data):
     elapsed = next((e.get("elapsed_us", "") for e in group if e.get("event") in ("GC_RESULT_OK", "GC_RESULT_ERR")), "")
     if not valid or not sid or sessions[0].get("deadline_s") != str(deadline):
         result = "UNMEASURED"
+    elif counts["RESULT_OK"] + counts["RESULT_ERR"] > 1:
+        result = "UNMEASURED"
     elif counts["OUTBOUND_TIMEOUT"]:
         result = "OUTBOUND_TIMEOUT"
     elif reason:
         result = reason
-    elif any(k.endswith(("_ERROR", "_MISSING", "_TIMEOUT", "_ERR", "_CLOSING")) for k in counts):
+    elif counts["PUMP_SOCKET_CLOSED"] or counts["PUMP_EMIT_CLOSED"]:
+        result = "PUMP_CLOSED" if not counts["START"] else "UNMEASURED"
+    # Local FIFO flush/ACK and transport status are independent axes.
+    elif any(counts[k] for k in ("ACK_ERROR", "ACK_MISSING", "FLUSH_ERROR", "ACK_DEADLINE",
+                                  "ALREADY_CLOSING", "STOP")):
         result = "EVENT_ERROR"
     elif missing or not elapsed.isdigit():
         result = "UNMEASURED"
@@ -134,7 +157,23 @@ def summarize(root, plan):
         times = [int(r["elapsed_us"]) for r in group if r["gc"] == "OK"]
         n = len(group)
         timeouts = [r for r in group if r["gc"] == "DrainTimeout"]
-        summary[case] = dict(planned=n, transfer_ok=sum(r["transfer_ok"] for r in group),
+        def distribution(key):
+            return dict(Counter(r[key] for r in group if r[key]))
+        all_times = [int(r["elapsed_us"]) for r in group if r["elapsed_us"].isdigit()]
+        summary[case] = dict(writer_revision=distribution("writer_revision"),
+                             read_kind=distribution("read_kind"),
+                             io_kind=distribution("io_kind"), os_code=distribution("os_code"),
+                             read_phase=distribution("read_phase"),
+                             read_by_result=dict(Counter(f"{r['gc']}/{r['read_kind']}/{r['read_phase']}" for r in group)),
+                             writer_error_kind=distribution("writer_error_kind"),
+                             writer_cancelled=sum(r["writer_cancelled"] for r in group),
+                             writer_errors=sum(r["writer_error"] for r in group),
+                             stop_phase=distribution("stop_phase"),
+                             gc_elapsed_samples=len(all_times),
+                             gc_total_us=sum(all_times), gc_max_us=max(all_times, default=None),
+                             gc_started=sum(r["START"] == 1 for r in group),
+                             gc_ok_no_read_error=sum(r["gc"] == "OK" and r["read_kind"] == "NONE" for r in group),
+                             planned=n, transfer_ok=sum(r["transfer_ok"] for r in group),
                              gc_ok=len(times), gc_pct=round(100 * len(times) / n, 2),
                              outcomes=dict(Counter(r["gc"] for r in group)),
                              timed_writer_sessions=sum(r["clock_valid"] and r["writer_started"] for r in group),
@@ -171,7 +210,7 @@ def main():
         digest = hashlib.sha256(binary.read_bytes()).hexdigest()
         root.mkdir(parents=True, exist_ok=False)
         plan = dict(cases=args.run, reps=args.reps, binary_sha256=digest, mode="client",
-                    revision="R40.3", size=SIZE, rcvbuf=8388608, matrix=CASES)
+                    revision="R40.4", size=SIZE, rcvbuf=8388608, matrix=CASES)
         manifest.write_text(json.dumps(plan, indent=2) + "\n")
         for i in range(1, args.reps + 1):
             for case in args.run:
@@ -184,7 +223,7 @@ def main():
                 print(classify(run, data)["gc"], flush=True)
     saved = json.loads(manifest.read_text())
     summarize(root, saved)
-    if saved.get("revision") == "R40.3":
+    if saved.get("revision") in ("R40.3", "R40.4"):
         for case in saved["cases"]:
             for i in range(1, saved["reps"] + 1):
                 if not (root / f"{case}{i:02}.json").is_file():
