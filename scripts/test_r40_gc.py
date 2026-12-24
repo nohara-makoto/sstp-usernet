@@ -4,6 +4,21 @@ import unittest
 
 
 class Evidence(unittest.TestCase):
+    def test_timeout_order(self):
+        def sample(names):
+            return lifecycle([fields(f"event=GC_{name} mono_ns={i} sender_held=true")
+                              for i, name in enumerate(names.split())], "DrainTimeout")
+        early = sample("CLOSE_ENQUEUED WRITER_CANCELLED ACK_DEADLINE TIMEOUT_STATE")
+        self.assertEqual(early["pre_deadline_exit"], "WRITER_CANCELLED")
+        self.assertEqual(early["timeout_last_stage"], "CLOSE_ENQUEUED")
+        self.assertEqual(early["sender_held"], "true")
+        late = sample("BATCH_FLUSH_START ACK_DEADLINE TIMEOUT_STATE WRITER_CANCELLED")
+        self.assertEqual(late["pre_deadline_exit"], "NOT_OBSERVED")
+        self.assertEqual(late["timeout_last_stage"], "BATCH_FLUSH_START")
+        missing = sample("WRITER_CANCELLED")
+        self.assertEqual(missing["timeout_last_stage"], "UNKNOWN")
+        self.assertFalse(lifecycle([{"event":"GC_SESSION"}], "OK")["clock_valid"])
+
     def test_denominator(self):
         sha = "a"*64
         data = dict(header=dict(SIZE=str(SIZE), PAUSE="20", MODE="client", REPS="1"),
