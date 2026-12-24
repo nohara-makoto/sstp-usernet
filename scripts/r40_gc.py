@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""R40.5 local WS comparison. Run: python3 scripts/r40_gc.py DIR --run A --reps 50 --bin PATH
+"""R40.6 local WS comparison. Run: python3 scripts/r40_gc.py DIR --run A --reps 50 --bin PATH
 Replay: python3 scripts/r40_gc.py DIR. Each trial uses an isolated server.
 """
 import argparse
@@ -23,7 +23,7 @@ def fields(line):
 
 
 def trial(binary, pause, deadline):
-    env = dict(os.environ, WSTP_FIXTURE_ROOT=str(Path.cwd()), WSTP_GC_CLIENT_TRACE="1", MODE="client", SIZE=str(SIZE), REPS="1", TMO="180",
+    env = dict(os.environ, WSTP_FIXTURE_ROOT=str(Path.cwd()), WSTP_GC_CLIENT_TRACE="1", WSTP_EXPLICIT_WS_DISCONNECT="1", MODE="client", SIZE=str(SIZE), REPS="1", TMO="180",
                R39_RCVBUF="8388608", PAUSE=str(pause), BIN=str(binary),
                WSTP_GC_DEADLINE_SEC=str(deadline))
     proc = subprocess.run(["bash", "wstp/tests/p3_pause_r39.sh"], env=env,
@@ -47,7 +47,7 @@ def trial(binary, pause, deadline):
         evidence["capture_error"] = str(exc)
     try:
         with (state / "front.out").open(errors="replace") as f:
-            evidence["front"] = [line.strip() for line in f if line.startswith("CC sid=")]
+            evidence["front"] = [line.strip() for line in f if line.startswith(("CC sid=", "WD sid="))]
     except OSError as exc:
         evidence["front_error"] = type(exc).__name__
     return evidence
@@ -113,6 +113,26 @@ CLIENT_EVENTS = ("DISCONNECT DISCONNECT_SKIP EIO_CLOSE_RX WS_CLOSE_CALL WS_SEND_
                  "WS_EOF CLIENT_LAST_DROP WS_LAST_DROP").split()
 
 
+def disconnect_trace(lines, sid):
+    records = [fields(line) for line in lines if line.startswith("WD sid=")]
+    seq = [e.get("event", "") for e in records
+           if sid and e.get("sid") == sid and e.get("revision") == "R40.6"]
+    armed = seq[:1] == ["ARMED"] and seq.count("ARMED") == 1
+    if not armed:
+        result = "UNMEASURED"
+    elif seq == ["ARMED"]:
+        result = "NO_START"
+    elif seq == ["ARMED", "DRAIN_FAILED"]:
+        result = "DRAIN_FAILED"
+    elif seq == ["ARMED", "START"]:
+        result = "INCOMPLETE"
+    elif len(seq) == 3 and seq[1] == "START" and seq[2] in ("OK", "ERR", "TIMEOUT"):
+        result = seq[2]
+    else:
+        result = "INVALID"
+    return dict(disconnect_armed=armed, disconnect_result=result, disconnect_calls=seq.count("START"))
+
+
 def close_trace(lines, sid, group):
     # Only compare monotonic timestamps within the front process.
     front = [fields(line) for line in lines if line.startswith("CC sid=")]
@@ -131,7 +151,7 @@ def close_trace(lines, sid, group):
     send = next((k for k in ("WS_SEND_ERR", "WS_SEND_OK", "WS_SEND_START", "WS_CLOSE_CALL",
                              "DISCONNECT_SKIP", "DISCONNECT") if counts[k]),
                 "DROP_NO_CALL" if counts["WS_LAST_DROP"] else "NO_CALL_IN_TRACE")
-    return dict(client_bound=valid, server_ws_rx=server,
+    return dict(**disconnect_trace(lines, sid), client_bound=valid, server_ws_rx=server,
                 ws_rx=observed if valid else "UNMEASURED",
                 explicit_close=send if valid else "UNMEASURED",
                 **{k: counts[k] for k in CLIENT_EVENTS})
@@ -196,6 +216,12 @@ def summarize(root, plan):
             return dict(Counter(r[key] for r in group if r[key]))
         all_times = [int(r["elapsed_us"]) for r in group if r["elapsed_us"].isdigit()]
         summary[case] = dict(writer_revision=distribution("writer_revision"),
+                             disconnect_armed=sum(r["disconnect_armed"] for r in group),
+                             disconnect_result=distribution("disconnect_result"),
+                             duplicate_disconnect=sum(r["disconnect_calls"] > 1 or r["DISCONNECT"] > 1 for r in group),
+                             disconnect_by_transport=dict(Counter(
+                                 f"{r['disconnect_result']}/{r['explicit_close']}/{r['ws_rx']}/{r['read_kind']}"
+                                 for r in group)),
                              client_bound=sum(r["client_bound"] for r in group),
                              ws_rx=distribution("ws_rx"), explicit_close=distribution("explicit_close"),
                              server_ws_rx=sum(r["server_ws_rx"] for r in group),
@@ -253,7 +279,7 @@ def main():
         digest = hashlib.sha256(binary.read_bytes()).hexdigest()
         root.mkdir(parents=True, exist_ok=False)
         plan = dict(cases=args.run, reps=args.reps, binary_sha256=digest, mode="client",
-                    revision="R40.5", size=SIZE, rcvbuf=8388608, matrix=CASES)
+                    revision="R40.6", size=SIZE, rcvbuf=8388608, matrix=CASES)
         manifest.write_text(json.dumps(plan, indent=2) + "\n")
         for i in range(1, args.reps + 1):
             for case in args.run:
@@ -266,11 +292,14 @@ def main():
                 print(classify(run, data)["gc"], flush=True)
     saved = json.loads(manifest.read_text())
     summarize(root, saved)
-    if saved.get("revision") == "R40.5":
+    if saved.get("revision") in ("R40.5", "R40.6"):
         report = json.loads((root / "summary.json").read_text())
+        if saved["revision"] == "R40.6" and any(
+                v["disconnect_armed"] != v["planned"] for v in report.values()):
+            raise SystemExit("R40.6 disconnect probe missing: see results.csv")
         if any(v["client_bound"] != v["planned"] for v in report.values()):
             raise SystemExit("Missing or invalid client trace: see results.csv")
-    if saved.get("revision") in ("R40.3", "R40.4", "R40.5"):
+    if saved.get("revision") in ("R40.3", "R40.4", "R40.5", "R40.6"):
         for case in saved["cases"]:
             for i in range(1, saved["reps"] + 1):
                 if not (root / f"{case}{i:02}.json").is_file():
