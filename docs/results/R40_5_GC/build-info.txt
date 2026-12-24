@@ -1,0 +1,39 @@
+R40.5 build information
+
+Reviewer HEAD: 697d381e1222adbc01eff66d46e3d74d571d0497
+Base commit (R40.4): 155d69f6e5e33a3f5354a2aafd890bd49df2f929
+Work branch: fix/r40-5-client-close-measured
+
+Server fork: /home/makoto/wstp-work/forks/socketioxide-r40-4 (base cf4a60d, R38 + cumulative R39 patch, R40.4)
+Client crate SHA256: 531274aab6255d34cd71a3b9b2807d739ce0ce0e874fbaf5bcb01c7e95e0286b
+Client fork: /home/makoto/wstp-work/forks/socketio-next-r40-5 (socketio-next 0.2.1 + R40_5 patch)
+Client patch: patches/R40_5-socketio-next-client.patch
+
+Applied patches (in order):
+1. patches/R38-engineioxide-control-priority.patch (server)
+2. patches/R39-engineioxide-graceful-close.patch (server, R40.4 cumulative)
+3. patches/R40_5-socketio-next-client.patch (client)
+
+Rust focused tests: 4 passed (r404_*)
+Python test_r40_gc.py: OK
+Cargo features: x3m,yamux-poc,client-bin
+Cargo tree:
+  engineioxide v0.18.1 (/home/makoto/wstp-work/forks/socketioxide-r40-4/crates/engineioxide)
+  socketio-next v0.2.1 (/home/makoto/wstp-work/forks/socketio-next-r40-5)
+
+Build commands:
+  Fork (server): cargo build (in socketioxide-r40-4)
+  Fork (client): cargo build (in socketio-next-r40-5)
+  WSTP: ENGINEIO_FORK=/home/makoto/wstp-work/forks/socketioxide-r40-4/crates/engineioxide \
+        SOCKETIO_FORK=/home/makoto/wstp-work/forks/socketio-next-r40-5 \
+        EXP=/home/makoto/wstp-work/x3-r40-5 \
+        OUT=/home/makoto/wstp-work/builds/target/release/wstp-r40-5 \
+        EVID=/home/makoto/wstp-work/results/r40-5/build-info.txt \
+        FEATURES=x3m,yamux-poc,client-bin \
+        bash wstp/tests/x3_build.sh
+
+Binary: /home/makoto/wstp-work/builds/target/release/wstp-r40-5
+Binary SHA256: 881ca378e9372b898642daa910d112f635a0219541ec977bb9045b6e849db894
+
+Default build regression: OK
+git diff --check: OK
