@@ -1,0 +1,126 @@
+diff --git a/crates/engineioxide/src/socket.rs b/crates/engineioxide/src/socket.rs
+index 5ea825a..2733fb6 100644
+--- a/crates/engineioxide/src/socket.rs
++++ b/crates/engineioxide/src/socket.rs
+@@ -218,6 +218,23 @@ pub enum CloseError {
+     FlushError,
+ }
+ 
++/// Local evidence at return time, not a claim about peer delivery.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum CloseOutcome {
++    LocalAck,
++    PeerObserved(CloseError),
++    Failed(CloseError),
++}
++
++impl CloseOutcome {
++    pub fn legacy(self) -> Result<(), CloseError> {
++        match self {
++            Self::LocalAck => Ok(()),
++            Self::PeerObserved(e) | Self::Failed(e) => Err(e),
++        }
++    }
++}
++
+ pub struct Socket<D>
+ where
+     D: Default + Send + Sync + 'static,
+@@ -597,6 +614,16 @@ where
+         (self.close_fn)(self.id, reason);
+     }
+ 
++    /// Preserve the exact legacy result, plus the peer state at completion.
++    pub async fn close_with_outcome(&self, reason: DisconnectReason, budget: Duration) -> CloseOutcome {
++        let result = self.close_gracefully(reason, budget).await;
++        match result {
++            Ok(()) => CloseOutcome::LocalAck,
++            Err(e) if self.ws_peer_closed.load(Ordering::Acquire) => CloseOutcome::PeerObserved(e),
++            Err(e) => CloseOutcome::Failed(e),
++        }
++    }
++
+     /// Gracefully close the socket: stop accepting new emits, drain the internal
+     /// queue (up to `drain_deadline`), then perform the normal close.
+     ///
+diff --git a/crates/engineioxide/src/transport/ws.rs b/crates/engineioxide/src/transport/ws.rs
+index a010980..e204cf1 100644
+--- a/crates/engineioxide/src/transport/ws.rs
++++ b/crates/engineioxide/src/transport/ws.rs
+@@ -343,7 +343,7 @@ async fn forward_to_socket<H: EngineIoHandler, S>(
+     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+ {
+     let _writer_guard = crate::socket::GcDrop(socket.id, "GC_WRITER_DROP");
+-    socket.gc_trace("GC_WRITER_START revision=R40.8");
++    socket.gc_trace("GC_WRITER_START revision=R40.9");
+     // A polling request that was in progress during the upgrade may still hold the lock.
+     let lock = socket
+         .internal_rx
+@@ -539,13 +539,29 @@ where
+                         }
+                         break Ok(());
+                     }
++                    let total = packets.len();
++                    let only_close = has_close && packets.iter().all(|p| matches!(p, Packet::Close));
++                    let mut last = "empty";
+                     for packet in packets {
+-                        emit_ws_message::<S, H>(tx, packet, socket).await?;
++                        last = match &packet {
++                            Packet::Close => "close",
++                            Packet::Message(_) => "text",
++                            Packet::Binary(_) | Packet::BinaryV3(_) => "binary",
++                            Packet::Noop => "noop",
++                            _ => "control",
++                        };
++                        if let Err(err) = emit_ws_message::<S, H>(tx, packet, socket).await {
++                            socket.gc_trace(&format!("GC_X3_FAILURE phase=feed packet={last} total={total} data={data} only_close={only_close}"));
++                            return Err(err);
++                        }
+                     }
+                     if has_close {
+-                        socket.gc_trace("GC_BATCH_FLUSH_START");
++                        socket.gc_trace(&format!("GC_BATCH_FLUSH_START packet={last} total={total} data={data} only_close={only_close}"));
++                    }
++                    if let Err(err) = flush_ws::<S, H>(tx, socket).await {
++                        socket.gc_trace(&format!("GC_X3_FAILURE phase=flush packet={last} total={total} data={data} only_close={only_close}"));
++                        return Err(err);
+                     }
+-                    flush_ws::<S, H>(tx, socket).await?;
+                     socket.ws_pending_data.store(0, std::sync::atomic::Ordering::Release);
+                     if has_close {
+                         socket.gc_trace("GC_BATCH_FLUSH_OK");
+@@ -912,6 +928,34 @@ mod tests {
+         )
+     }
+ 
++    // Force the state immediately after WS peer close and before the
++    // first dequeue. No timers or scheduling guesses to establish order.
++    #[cfg(all(feature = "ws-control-priority", not(feature = "ws-flush-batch"), not(feature = "ws-flush-bounded")))]
++    #[tokio::test]
++    async fn r409_close_only_vs_data() {
++        for data in [false, true] {
++            let socket = socket();
++            let (mut server, mut client) = ws_pair().await;
++            if data {
++                socket.emit_binary(Bytes::from_static(b"pending")).unwrap();
++            }
++            socket.send(Packet::Close).unwrap();
++            client.send(Message::Close(None)).await.unwrap();
++            assert!(matches!(server.next().await, Some(Ok(Message::Close(_)))));
++            socket.ws_peer_closed.store(true, std::sync::atomic::Ordering::Release);
++            let (mut tx, _rx) = server.split();
++            let mut q = socket.internal_rx.lock().await;
++            let result = tokio::time::timeout(TIMEOUT,
++                run_forward_task::<StubHandler, _>(&mut q, &socket, &mut tx)).await.unwrap();
++            assert!(result.is_ok());
++            assert_eq!(q.buffered_rx.len(), data as usize);
++            assert_eq!(socket.ws_pending_data.load(std::sync::atomic::Ordering::Acquire), data as usize);
++            tx.flush().await.unwrap();
++            assert!(matches!(tokio::time::timeout(TIMEOUT, client.next()).await.unwrap(),
++                             Some(Ok(Message::Close(_)))));
++        }
++    }
++
+     /// A polling request can still hold the lock at the end of an upgrade.
+     #[tokio::test]
+     async fn writer_waits_for_the_lock_of_a_polling_request() {
