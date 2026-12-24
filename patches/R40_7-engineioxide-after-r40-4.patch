@@ -1,0 +1,50 @@
+diff --git a/crates/engineioxide/src/transport/ws.rs b/crates/engineioxide/src/transport/ws.rs
+index 0d5aef5..fbcbff1 100644
+--- a/crates/engineioxide/src/transport/ws.rs
++++ b/crates/engineioxide/src/transport/ws.rs
+@@ -222,6 +222,8 @@ fn gc_error_detail(err: &Error) -> String {
+             Ws::ConnectionClosed => "ConnectionClosed",
+             Ws::AlreadyClosed => "AlreadyClosed",
+             Ws::Protocol(ProtocolError::ResetWithoutClosingHandshake) => "ResetWithoutClosingHandshake",
++            Ws::Protocol(ProtocolError::SendAfterClosing) => "SendAfterClosing",
++            Ws::Protocol(ProtocolError::ReceivedAfterClosing) => "ReceivedAfterClosing",
+             Ws::Protocol(_) => "OtherProtocol",
+             Ws::Capacity(_) => "Capacity",
+             Ws::Utf8(..) => "Utf8",
+@@ -311,7 +313,7 @@ async fn forward_to_socket<H: EngineIoHandler, S>(
+     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+ {
+     let _writer_guard = crate::socket::GcDrop(socket.id, "GC_WRITER_DROP");
+-    socket.gc_trace("GC_WRITER_START revision=R40.4");
++    socket.gc_trace("GC_WRITER_START revision=R40.7");
+     // A polling request that was in progress during the upgrade may still hold the lock.
+     let lock = socket
+         .internal_rx
+@@ -345,10 +347,24 @@ async fn forward_to_socket<H: EngineIoHandler, S>(
+ 
+     // Same here, the client may not read anything anymore.
+     let close = async {
+-        tx.flush().await.ok();
+-        tx.close().await.ok();
++        // A peer Close may already have queued an automatic reply. A local
++        // flush alone does not prove delivery. Correlate with client RX by sid.
++        socket.gc_trace("GC_WS_FLUSH_START");
++        match tx.flush().await {
++            Ok(()) => socket.gc_trace("GC_WS_FLUSH_OK"),
++            Err(e) => socket.gc_trace(&format!("GC_WS_FLUSH_ERR {}",
++                gc_error_detail(&Error::WsTransport(Box::new(e))))),
++        }
++        socket.gc_trace("GC_WS_CLOSE_START");
++        match tx.close().await {
++            Ok(()) => socket.gc_trace("GC_WS_CLOSE_OK"),
++            Err(e) => socket.gc_trace(&format!("GC_WS_CLOSE_ERR {}",
++                gc_error_detail(&Error::WsTransport(Box::new(e))))),
++        }
+     };
+-    tokio::time::timeout(WS_CLOSE_TIMEOUT, close).await.ok();
++    if tokio::time::timeout(WS_CLOSE_TIMEOUT, close).await.is_err() {
++        socket.gc_trace("GC_WS_CLOSE_TIMEOUT");
++    }
+ }
+ 
+ async fn run_forward_task<H: EngineIoHandler, S>(
