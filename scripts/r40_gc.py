@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""R40.7 local WS comparison. Run: python3 scripts/r40_gc.py DIR --run A --reps 50 --bin PATH
+"""R40.8 local WS comparison. Run: python3 scripts/r40_gc.py DIR --run A --reps 50 --bin PATH
 Replay: python3 scripts/r40_gc.py DIR. Each trial uses an isolated server.
 """
 import argparse
@@ -108,7 +108,7 @@ def lifecycle(group, outcome):
                 timeline=" ".join(f"{k}@{v}" for k, v in zip(names, stamps)))
 
 
-CLIENT_EVENTS = ("DISCONNECT DISCONNECT_SKIP EIO_CLOSE_RX WS_CLOSE_CALL WS_SEND_START "
+CLIENT_EVENTS = ("WS_AFTER_EIO WS_LATE_DATA DISCONNECT DISCONNECT_SKIP EIO_CLOSE_RX WS_CLOSE_CALL WS_SEND_START "
                  "WS_SEND_OK WS_SEND_ERR WS_SINK_OK WS_SINK_ERR WS_CLOSE_RX WS_READ_ERR "
                  "WS_EOF WS_WAIT_START WS_WAIT_RX WS_WAIT_EOF WS_WAIT_ERR WS_WAIT_TIMEOUT CLIENT_LAST_DROP WS_LAST_DROP").split()
 
@@ -116,7 +116,7 @@ CLIENT_EVENTS = ("DISCONNECT DISCONNECT_SKIP EIO_CLOSE_RX WS_CLOSE_CALL WS_SEND_
 def disconnect_trace(lines, sid):
     records = [fields(line) for line in lines if line.startswith("WD sid=")]
     seq = [e.get("event", "") for e in records
-           if sid and e.get("sid") == sid and e.get("revision") in ("R40.6", "R40.7")]
+           if sid and e.get("sid") == sid and e.get("revision") in ("R40.6", "R40.7", "R40.8")]
     armed = seq[:1] == ["ARMED"] and seq.count("ARMED") == 1
     if not armed:
         result = "UNMEASURED"
@@ -142,7 +142,7 @@ def close_trace(lines, sid, group):
     counts = Counter(e.get("event") for e in front)
     stamps = [e.get("mono_ns", "") for e in front]
     valid = (counts["WS_BOUND"] == 1 and front[0].get("event") == "WS_BOUND"
-             and front[0].get("revision") in ("R40.5", "R40.7")
+             and front[0].get("revision") in ("R40.5", "R40.7", "R40.8")
              and all(t.isdecimal() for t in stamps)
              and list(map(int, stamps)) == sorted(map(int, stamps)))
     server = any(e.get("event") == "GC_TRANSPORT_PEER_CLOSE" and e.get("kind") == "ws"
@@ -168,7 +168,9 @@ def close_trace(lines, sid, group):
         status = "INVALID"
     times = [int(e["mono_ns"]) for e in front if valid and e.get("event", "").startswith("WS_WAIT_")]
     wait_us = (times[1] - times[0]) // 1000 if len(times) == 2 and status != "INVALID" else None
-    return dict(reply_wait_us=wait_us, client_revision=front[0].get("revision") if valid else "UNKNOWN",
+    detail = next((e for e in front if e.get("event") == "WS_REPLY_ERROR"), {})
+    return dict(reply_error=detail.get("kind", ""), reply_io=detail.get("io_kind", ""),
+                reply_os=detail.get("os_code", ""), reply_wait_us=wait_us, client_revision=front[0].get("revision") if valid else "UNKNOWN",
                 reply_wait=status, **disconnect_trace(lines, sid), client_bound=valid, server_ws_rx=server,
                 ws_rx=observed if valid else "UNMEASURED",
                 explicit_close=send if valid else "UNMEASURED",
@@ -203,6 +205,47 @@ def server_close(group, result):
     return dict(peer_order=order, peer_gc=order + "/" + result,
                 server_flush=stage("FLUSH"), server_close=stage("CLOSE"),
                 server_close_timeout=bool(matches("WS_CLOSE_TIMEOUT")))
+
+
+def fifo_snapshot(group):
+    ends = [e for e in group if e.get("event") == "GC_FIFO_END"]
+    keys = ("queued", "pending", "markers", "uncertain")
+    end = ends[0] if len(ends) == 1 else {}
+    vals = {k: int(end[k]) if end.get(k, "").isdigit() else None for k in keys}
+    if None in vals.values():
+        state = "UNKNOWN"
+    elif vals["queued"]:
+        state = "QUEUED_DATA"
+    elif vals["pending"]:
+        state = "FLUSH_UNCONFIRMED"
+    elif vals["uncertain"]:
+        state = "UNKNOWN"
+    else:
+        state = "NO_DATA_OBSERVED"
+    return dict(fifo_state=state, **{"fifo_" + k: v for k, v in vals.items()})
+
+
+def session_result(r):
+    # Strict observed outcome, not a proof of remote delivery or close initiator.
+    if not r["transfer_ok"] or r["rc"] != 0:
+        return "TRANSFER_OR_HARNESS_FAILED"
+    if r["fifo_state"] in ("QUEUED_DATA", "FLUSH_UNCONFIRMED") or r["late_data"]:
+        return "DATA_AT_RISK"
+    if r["fifo_state"] == "UNKNOWN" or r["ws_rx"] == "UNMEASURED":
+        return "UNMEASURED"
+    if r["server_close_timeout"] or r["tail_timeout"] or "TIMEOUT" in (r["disconnect_result"], r["reply_wait"]):
+        return "CLOSE_TIMEOUT"
+    if (r["ws_rx"] != "BOTH" or r["reply_wait"] != "RX" or r["disconnect_result"] != "OK"
+            or r["server_flush"] != "OK" or r["server_close"] != "OK"
+            or r["read_kind"] != "NONE" or r["tail_error"] or r["writer_error"]
+            or r["WS_SEND_OK"] != 1 or r["WS_SINK_OK"] != 1 or r["WS_CLOSE_RX"] != 1
+            or r["DISCONNECT"] != 1 or r["DISCONNECT_SKIP"] or r["WS_SEND_ERR"] or r["WS_SINK_ERR"]):
+        return "CLOSE_INCOMPLETE_OR_ERROR"
+    if r["gc"] == "OK":
+        return "GC_AND_WS_OK"
+    if r["gc"] in ("TransportCancelled", "WriterTerminated") and r["peer_order"] == "PEER_NO_ACK":
+        return "WS_OK_PEER_NO_ACK"
+    return "GC_UNRESOLVED"
 
 
 def classify(run, data):
@@ -241,11 +284,20 @@ def classify(run, data):
         result = "UNMEASURED"
     else:
         result = "OK"
-    return dict(run=run, pause=pause, deadline=deadline, sid=sid, sessions=len(sessions),
+    row = dict(**fifo_snapshot(group),
+                omitted=counts["EIO_CLOSE_OMITTED"], peer_stop=counts["PEER_STOP"],
+                tail_started=counts["TAIL_START"], tail_error=counts["TAIL_ERR"] + counts["TAIL_EOF"],
+                tail_kind=next((e.get("kind", "") for e in group if e.get("event") == "GC_TAIL_ERR"), ""),
+                run=run, pause=pause, deadline=deadline, sid=sid, sessions=len(sessions),
                 rc=data.get("rc"), got=c.get("got"), sha=sha, expected=c.get("expected_sha256"),
                 transfer_ok=transfer, gc=result, elapsed_us=elapsed, missing_or_duplicate=" ".join(missing),
                 **server_close(group, result), **close_trace(data.get("front", []), sid, group),
                 **lifecycle(group, result), **{k: counts[k] for k in REQUIRED})
+
+    row["late_data"] = counts["TAIL_DATA"] + row["WS_LATE_DATA"]
+    row["tail_timeout"] = counts["TAIL_TIMEOUT"]
+    row["session_result"] = session_result(row)
+    return row
 
 
 def summarize(root, plan):
@@ -264,7 +316,19 @@ def summarize(root, plan):
             return dict(Counter(r[key] for r in group if r[key]))
         all_times = [int(r["elapsed_us"]) for r in group if r["elapsed_us"].isdigit()]
         waits = [r["reply_wait_us"] for r in group if r["reply_wait_us"] is not None]
-        summary[case] = dict(reply_wait_samples=len(waits),
+        summary[case] = dict(session_result=distribution("session_result"),
+                             fifo_state=distribution("fifo_state"), reply_error=distribution("reply_error"),
+                             reply_io=distribution("reply_io"), reply_os=distribution("reply_os"),
+                             tail_kind=distribution("tail_kind"),
+                             tail_started=sum(r["tail_started"] for r in group),
+                             tail_timeout=sum(r["tail_timeout"] for r in group),
+                             late_data_sessions=sum(bool(r["late_data"]) for r in group),
+                             omitted_sessions=sum(bool(r["omitted"]) for r in group),
+                             peer_stop_sessions=sum(bool(r["peer_stop"]) for r in group),
+                             session_by_gc=dict(Counter(
+                                 f"{r['session_result']}/{r['gc']}/{r['ws_rx']}/{r['fifo_state']}"
+                                 for r in group)),
+                             reply_wait_samples=len(waits),
                              reply_wait_median_us=statistics.median(waits) if waits else None,
                              reply_wait_max_us=max(waits, default=None),
                              writer_revision=distribution("writer_revision"),
@@ -343,7 +407,7 @@ def main():
         digest = hashlib.sha256(binary.read_bytes()).hexdigest()
         root.mkdir(parents=True, exist_ok=False)
         plan = dict(cases=args.run, reps=args.reps, binary_sha256=digest, mode="client",
-                    revision="R40.7", reply_wait_ms=1000, size=SIZE, rcvbuf=8388608, matrix=CASES)
+                    revision="R40.8", reply_wait_ms=1000, size=SIZE, rcvbuf=8388608, matrix=CASES)
         manifest.write_text(json.dumps(plan, indent=2) + "\n")
         for i in range(1, args.reps + 1):
             for case in args.run:
@@ -356,18 +420,18 @@ def main():
                 print(classify(run, data)["gc"], flush=True)
     saved = json.loads(manifest.read_text())
     summarize(root, saved)
-    if saved.get("revision") in ("R40.5", "R40.6", "R40.7"):
+    if saved.get("revision") in ("R40.5", "R40.6", "R40.7", "R40.8"):
         report = json.loads((root / "summary.json").read_text())
-        if saved["revision"] == "R40.7" and any(
-                v[key] != {"R40.7": v["planned"]} for v in report.values()
+        if saved["revision"] in ("R40.7", "R40.8") and any(
+                v[key] != {saved["revision"]: v["planned"]} for v in report.values()
                 for key in ("client_revision", "wd_revision", "writer_revision")):
-            raise SystemExit("R40.7 revision mismatch: see results.csv")
-        if saved["revision"] in ("R40.6", "R40.7") and any(
+            raise SystemExit("WS revision mismatch: see results.csv")
+        if saved["revision"] in ("R40.6", "R40.7", "R40.8") and any(
                 v["disconnect_armed"] != v["planned"] for v in report.values()):
             raise SystemExit("WSTP disconnect probe missing: see results.csv")
         if any(v["client_bound"] != v["planned"] for v in report.values()):
             raise SystemExit("Missing or invalid client trace: see results.csv")
-    if saved.get("revision") in ("R40.3", "R40.4", "R40.5", "R40.6", "R40.7"):
+    if saved.get("revision") in ("R40.3", "R40.4", "R40.5", "R40.6", "R40.7", "R40.8"):
         for case in saved["cases"]:
             for i in range(1, saved["reps"] + 1):
                 if not (root / f"{case}{i:02}.json").is_file():
