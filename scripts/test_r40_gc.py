@@ -4,6 +4,22 @@ import unittest
 
 
 class Evidence(unittest.TestCase):
+    def test_ws_close(self):
+        bound = "CC sid=a event=WS_BOUND revision=R40.5 mono_ns=1"
+        server = [dict(event="GC_TRANSPORT_PEER_CLOSE", kind="ws")]
+        def check(*names, peer=()):
+            lines = [bound, "CC sid=b event=WS_CLOSE_RX mono_ns=2"]
+            lines.extend(f"CC sid=a event={name} mono_ns={i}" for i, name in enumerate(names, 2))
+            return close_trace(lines, "a", peer)
+        self.assertEqual(check("WS_LAST_DROP")["explicit_close"], "DROP_NO_CALL")
+        self.assertEqual(check("WS_SEND_OK")["ws_rx"], "NEITHER")
+        self.assertEqual(check("WS_CLOSE_RX", peer=server)["ws_rx"], "BOTH")
+        self.assertEqual(check("EIO_CLOSE_RX", peer=server)["ws_rx"], "SERVER_ONLY")
+        self.assertEqual(check("WS_CLOSE_RX", peer=[dict(event="GC_TRANSPORT_PEER_CLOSE",
+                                                        kind="engineio")])["ws_rx"], "CLIENT_ONLY")
+        self.assertEqual(close_trace([bound], "b", server)["ws_rx"], "UNMEASURED")
+        self.assertFalse(close_trace([bound, bound], "a", [])["client_bound"])
+
     def test_transport_is_independent(self):
         def classify_events(names):
             events = [f"GC sid=a event=GC_{name} deadline_s=10 elapsed_us=41 mono_ns={i}"
