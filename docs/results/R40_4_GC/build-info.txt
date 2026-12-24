@@ -1,0 +1,34 @@
+R40.4 build information
+
+Reviewer HEAD: 0fe29d63bcc79e1321e196b721ee1d93346f8df5
+Base commit (R40.3): 36f7aba02460856979c192ff6885e62e4bb096f7
+Work branch: fix/r40-4-close-cancellation-measured
+
+Fork: /home/makoto/wstp-work/forks/socketioxide-r40-4 (base cf4a60d)
+Applied patches (in order):
+1. patches/R38-engineioxide-control-priority.patch
+2. patches/R39-engineioxide-graceful-close.patch (R40.4 cumulative version)
+
+Rust focused tests (cargo test -p engineioxide --lib r404 -- --nocapture):
+  r404_writer_already_gone ... ok
+  r404_ack_and_exit_races ... ok
+  r404_real_deadline ... ok
+  r404_read_error_types ... ok
+  4 passed; 0 failed
+
+Cargo features: x3m,yamux-poc,client-bin
+Cargo tree: engineioxide v0.18.1 (/home/makoto/wstp-work/forks/socketioxide-r40-4/crates/engineioxide)
+
+Build commands:
+  Fork: cargo build
+  WSTP: ENGINEIO_FORK=/home/makoto/wstp-work/forks/socketioxide-r40-4/crates/engineioxide \
+        OUT=/home/makoto/wstp-work/builds/target/release/wstp-r40-4 \
+        FEATURES=x3m,yamux-poc,client-bin \
+        bash wstp/tests/x3_build.sh
+
+Binary: /home/makoto/wstp-work/builds/target/release/wstp-r40-4
+Binary SHA256: ded2e4f5c417573857f007fe92e1be20dcb1153f106833459f209f27c8e9f9f7
+
+Default build regression: OK
+git diff --check: OK
+Python test_r40_gc.py: OK

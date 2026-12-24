@@ -1,0 +1,35 @@
+{
+  "rc": 0,
+  "events": [
+    "GC sid=V4bUUSUZh2V_n1o_ event=GC_SESSION deadline_s=10 mono_ns=317244269",
+    "GC sid=V4bUUSUZh2V_n1o_ event=GC_WRITER_START revision=R40.4 mono_ns=317423842",
+    "GC sid=V4bUUSUZh2V_n1o_ event=GC_TRANSPORT_READ_ERR kind=ResetWithoutClosingHandshake mono_ns=835543095",
+    "GC sid=V4bUUSUZh2V_n1o_ event=GC_CLOSE_SESSION reason=TransportError mono_ns=835566875",
+    "GC sid=V4bUUSUZh2V_n1o_ event=GC_CANCEL_SENT mono_ns=835610006",
+    "GC sid=V4bUUSUZh2V_n1o_ event=GC_OUTBOUND_START mono_ns=835654647",
+    "GC sid=V4bUUSUZh2V_n1o_ event=GC_START mono_ns=835666047",
+    "GC sid=V4bUUSUZh2V_n1o_ event=GC_STOP phase=enqueue cause=TransportCancelled mono_ns=835702807",
+    "GC sid=V4bUUSUZh2V_n1o_ event=GC_ACK_SENDER_DROP mono_ns=835714977",
+    "GC sid=V4bUUSUZh2V_n1o_ event=GC_LOCAL_CLEANUP mono_ns=835751288",
+    "GC sid=V4bUUSUZh2V_n1o_ event=GC_RESULT_ERR reason=TransportCancelled elapsed_us=97 mono_ns=835764578",
+    "GC sid=V4bUUSUZh2V_n1o_ event=GC_WRITER_CANCELLED phase=forward mono_ns=835822864",
+    "GC sid=V4bUUSUZh2V_n1o_ event=GC_WRITER_DROP mono_ns=835842774",
+    "GC sid=V4bUUSUZh2V_n1o_ event=GC_INTERNAL_RX_CLOSED mono_ns=835962716",
+    "GC sid=V4bUUSUZh2V_n1o_ event=GC_INTERNAL_RX_DROP mono_ns=835979176"
+  ],
+  "client": [
+    "ASYNC_BIDIR size=67108864 ok=True got=67108864 sha256=b5a34f7732f4385155b1abda92932102d9ea87d34ace9d1e53b94c55c25713b2 expected_sha256=b5a34f7732f4385155b1abda92932102d9ea87d34ace9d1e53b94c55c25713b2 first_mismatch=None last_good=0 eof=False sent_a_bytes=67108864 sent_a_sha256=008b7796a49e4aeced43b1332e01f45ab86a3c0c2d37a0b4f30886d9bd9fa2d2 elapsed=0.63s ok"
+  ],
+  "header": {
+    "P3_RUN": "/home/makoto/wstp-work/tmp/wstp_pause.74epzx",
+    "BIN": "/home/makoto/wstp-work/builds/target/release/wstp-r40-4",
+    "SIZE": "67108864",
+    "PAUSE": "0",
+    "MODE": "client",
+    "REPS": "1"
+  },
+  "status": [
+    "P3_REP rep=1 rc=0 elapsed=1s mode=client pause=0",
+    "P3_DONE 2026-12-24T09:07:59Z RESULT=PASS"
+  ]
+}

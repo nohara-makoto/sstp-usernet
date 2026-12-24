@@ -1,0 +1,54 @@
+{
+  "A": {
+    "early_exit_with_sender": 0,
+    "gc_elapsed_samples": 41,
+    "gc_max_us": 538,
+    "gc_ok": 14,
+    "gc_ok_no_read_error": 0,
+    "gc_pct": 28.0,
+    "gc_started": 41,
+    "gc_total_us": 7465,
+    "harness_ok": 50,
+    "io_kind": {},
+    "median_gc_us": 336.5,
+    "os_code": {},
+    "outcomes": {
+      "OK": 14,
+      "PUMP_CLOSED": 9,
+      "TransportCancelled": 4,
+      "WriterTerminated": 23
+    },
+    "planned": 50,
+    "pump_closed": 9,
+    "read_by_result": {
+      "OK/ResetWithoutClosingHandshake/POST_ACK": 14,
+      "PUMP_CLOSED/ResetWithoutClosingHandshake/NO_ACK": 9,
+      "TransportCancelled/ResetWithoutClosingHandshake/NO_ACK": 4,
+      "WriterTerminated/ResetWithoutClosingHandshake/NO_ACK": 23
+    },
+    "read_kind": {
+      "ResetWithoutClosingHandshake": 50
+    },
+    "read_phase": {
+      "NO_ACK": 36,
+      "POST_ACK": 14
+    },
+    "stop_phase": {
+      "ack": 2,
+      "enqueue": 25
+    },
+    "timed_writer_sessions": 50,
+    "timeout_early_exit": {},
+    "timeout_last_stage": {},
+    "timeout_sender_held": {},
+    "transfer_ok": 50,
+    "writer_cancelled": 34,
+    "writer_error_kind": {
+      "AlreadyClosed": 2
+    },
+    "writer_errors": 2,
+    "writer_revision": {
+      "R40.4": 50
+    }
+  }
+}
