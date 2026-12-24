@@ -33,7 +33,7 @@ index a29dbaa..42379a5 100644
              tracing::debug!(sid = %socket.id, "session closed, notifying handler");
              handler.on_disconnect(socket, reason);
 diff --git a/crates/engineioxide/src/socket.rs b/crates/engineioxide/src/socket.rs
-index da68060..2aaf269 100644
+index da68060..c590d81 100644
 --- a/crates/engineioxide/src/socket.rs
 +++ b/crates/engineioxide/src/socket.rs
 @@ -79,6 +79,23 @@ use tokio::sync::{
@@ -60,7 +60,7 @@ index da68060..2aaf269 100644
  /// A [`DisconnectReason`] represents the reason why a [`Socket`] was closed.
  #[derive(Debug, Clone, PartialEq, Eq)]
  pub enum DisconnectReason {
-@@ -189,6 +206,17 @@ impl InternalRx {
+@@ -189,6 +206,18 @@ impl InternalRx {
  ///   and the user defined [`Handler`](crate::handler::EngineIoHandler).
  /// * the user defined [`Data`](crate::handler::EngineIoHandler::Data) bound to the socket.
  /// * the heartbeat job that verify that the connection is still up by sending packets periodically.
@@ -71,6 +71,7 @@ index da68060..2aaf269 100644
 +    EnqueueTimeout,
 +    Closed,
 +    WriterTerminated,
++    TransportCancelled,
 +    DrainTimeout,
 +    FlushError,
 +}
@@ -78,7 +79,7 @@ index da68060..2aaf269 100644
  pub struct Socket<D>
  where
      D: Default + Send + Sync + 'static,
-@@ -207,6 +235,14 @@ where
+@@ -207,6 +236,14 @@ where
      /// Whether the socket is currently upgrading to a new transport.
      upgrading: AtomicBool,
  
@@ -93,7 +94,7 @@ index da68060..2aaf269 100644
      /// Channel to send [`PacketBuf`] to the connection
      ///
      /// It is used and managed by the [`EngineIo`](crate::engine) struct depending on the transport type
-@@ -219,6 +255,8 @@ where
+@@ -219,6 +256,8 @@ where
      ///
      /// The channel is made of a [`SmallVec`] of [`Packet`]s so that adjacent packets can be sent atomically.
      pub(crate) internal_rx: Mutex<InternalRx>,
@@ -102,7 +103,15 @@ index da68060..2aaf269 100644
  
      /// Channel to send [PacketBuf] to the internal connection
      pub(crate) internal_tx: mpsc::Sender<PacketBuf>,
-@@ -262,6 +300,11 @@ impl<D> Socket<D>
+@@ -239,6 +278,7 @@ where
+     pub(crate) heartbeat_tx: mpsc::Sender<()>,
+ 
+     /// A cancellation token that will be triggered when the socket is being closed.
++    pub(crate) writer_done: CancellationToken,
+     pub(crate) cancellation_token: CancellationToken,
+ 
+     /// Function to call when the socket is closed
+@@ -262,6 +302,11 @@ impl<D> Socket<D>
  where
      D: Default + Send + Sync + 'static,
  {
@@ -114,7 +123,7 @@ index da68060..2aaf269 100644
      pub(crate) fn new(
          protocol: ProtocolVersion,
          transport: TransportType,
-@@ -275,14 +318,19 @@ where
+@@ -275,20 +320,26 @@ where
          let (heartbeat_tx, heartbeat_rx) = mpsc::channel(1);
          let (volatile_tx, volatile_rx) = watch::channel(None);
  
@@ -135,7 +144,14 @@ index da68060..2aaf269 100644
              control_tx,
  
              volatile_tx,
-@@ -302,6 +350,11 @@ where
+ 
+             heartbeat_rx: Mutex::new(heartbeat_rx),
+             heartbeat_tx,
++            writer_done: CancellationToken::new(),
+             cancellation_token: CancellationToken::new(),
+ 
+             close_fn,
+@@ -302,6 +353,11 @@ where
  
      /// Sends a packet to the connection.
      pub(crate) fn send(&self, packet: Packet) -> Result<(), TrySendError<Packet>> {
@@ -147,7 +163,7 @@ index da68060..2aaf269 100644
          tracing::debug!(sid = %self.id, ?packet, "sending packet");
  
          match self.internal_tx.try_send(smallvec![packet]) {
-@@ -533,6 +586,82 @@ where
+@@ -533,6 +589,104 @@ where
          (self.close_fn)(self.id, reason);
      }
  
@@ -165,72 +181,94 @@ index da68060..2aaf269 100644
 +            return Err(CloseError::AlreadyClosing);
 +        }
 +
-+        let (tx, rx) = tokio::sync::oneshot::channel();
-+        {
-+            let mut guard = self.graceful_drain_tx.lock().unwrap();
-+            *guard = Some((tx, GcDrop(self.id, "GC_ACK_SENDER_DROP")));
++        let deadline = tokio::time::Instant::now() + drain_deadline;
++        let result = self.wait_for_close_ack(deadline).await;
++        // The marker was already sent or no longer has a live consumer.
++        // Use the session cleanup callback directly, without sending a second marker.
++        self.gc_trace("GC_LOCAL_CLEANUP");
++        (self.close_fn)(self.id, reason);
++        if result.is_ok() {
++            self.gc_trace("GC_OK");
++        }
++        result
++    }
++
++    async fn wait_for_close_ack(&self, deadline: tokio::time::Instant) -> Result<(), CloseError> {
++        use tokio::sync::oneshot;
++        struct Pending<'a>(&'a std::sync::Mutex<Option<(oneshot::Sender<()>, GcDrop)>>);
++        impl Drop for Pending<'_> {
++            fn drop(&mut self) {
++                // Also release the socket-owned sender if the waiting future is dropped.
++                let pending = self.0.lock().unwrap().take();
++                drop(pending);
++            }
 +        }
 +
-+        // Enqueue Packet::Close under the send lock, retrying on Full until
-+        // the deadline. Distinguish QueueFull / Closed / Ok.
-+        let abs_deadline = std::time::Instant::now() + drain_deadline;
-+        let mut enqueue_result = Ok(());
++        let (tx, mut rx) = oneshot::channel();
++        *self.graceful_drain_tx.lock().unwrap() =
++            Some((tx, GcDrop(self.id, "GC_ACK_SENDER_DROP")));
++        let _pending = Pending(&self.graceful_drain_tx);
 +        loop {
++            if self.writer_done.is_cancelled() {
++                self.gc_trace("GC_STOP phase=enqueue cause=WriterTerminated");
++                return Err(CloseError::WriterTerminated);
++            }
++            if self.cancellation_token.is_cancelled() {
++                self.gc_trace("GC_STOP phase=enqueue cause=TransportCancelled");
++                return Err(CloseError::TransportCancelled);
++            }
++            if tokio::time::Instant::now() >= deadline {
++                return Err(CloseError::EnqueueTimeout);
++            }
 +            match self.send(Packet::Close) {
 +                Ok(()) => {
 +                    self.gc_trace("GC_CLOSE_ENQUEUED");
 +                    break;
 +                }
++                Err(TrySendError::Closed(_)) => return Err(CloseError::Closed),
 +                Err(TrySendError::Full(_)) => {
-+                    if std::time::Instant::now() >= abs_deadline {
-+                        enqueue_result = Err(CloseError::EnqueueTimeout);
-+                        break;
++                    tokio::select! {
++                        _ = self.writer_done.cancelled() => {},
++                        _ = self.cancellation_token.cancelled() => {},
++                        _ = tokio::time::sleep_until(deadline) => {},
++                        _ = tokio::time::sleep(Duration::from_millis(5)) => {},
 +                    }
-+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-+                }
-+                Err(TrySendError::Closed(_)) => {
-+                    enqueue_result = Err(CloseError::Closed);
-+                    break;
 +                }
 +            }
 +        }
-+        if let Err(e) = enqueue_result {
-+            // Cleanup: close normally.
-+            self.close(reason);
-+            return Err(e);
-+        }
 +
-+        // Wait for the writer to signal drain+flush completion.
-+        let rx_result = tokio::time::timeout_at(tokio::time::Instant::from_std(abs_deadline), rx).await;
-+        let writer_result = match rx_result {
-+            Ok(Ok(())) => {
++        // An ACK already queued wins even if the task exited in the same poll.
++        let stopped = tokio::select! {
++            biased;
++            ack = &mut rx => {
++                ack.map_err(|_| CloseError::WriterTerminated)?;
 +                self.gc_trace("GC_ACK_RECEIVED");
-+                Ok(())
++                return Ok(());
 +            }
-+            Ok(Err(_)) => Err(CloseError::WriterTerminated),
-+            Err(_) => {
-+                self.gc_trace("GC_ACK_DEADLINE");
-+                let held = self.graceful_drain_tx.lock().unwrap().is_some();
-+                self.gc_trace(&format!("GC_TIMEOUT_STATE sender_held={held} cancelled={} tx_closed={}",
-+                    self.cancellation_token.is_cancelled(), self.internal_tx.is_closed()));
-+                Err(CloseError::DrainTimeout)
-+            }
++            _ = self.writer_done.cancelled() => CloseError::WriterTerminated,
++            _ = self.cancellation_token.cancelled() => CloseError::TransportCancelled,
++            _ = tokio::time::sleep_until(deadline) => CloseError::DrainTimeout,
 +        };
-+
-+        // Normal close: cancel + close buffered_rx + on_disconnect.
-+        self.gc_trace("GC_LOCAL_CLEANUP");
-+        self.close(reason);
-+
-+        if writer_result.is_ok() {
-+            self.gc_trace("GC_OK");
++        // Close admission on this oneshot, then check for a racing successful send.
++        rx.close();
++        if rx.try_recv().is_ok() {
++            self.gc_trace("GC_ACK_RECEIVED");
++            return Ok(());
 +        }
-+        writer_result
++        if stopped == CloseError::DrainTimeout {
++            self.gc_trace("GC_ACK_DEADLINE");
++            let held = self.graceful_drain_tx.lock().unwrap().is_some();
++            self.gc_trace(&format!("GC_TIMEOUT_STATE sender_held={held} cancelled={} tx_closed={}",
++                self.cancellation_token.is_cancelled(), self.internal_tx.is_closed()));
++        }
++        self.gc_trace(&format!("GC_STOP phase=ack cause={stopped:?}"));
++        Err(stopped)
 +    }
 +
      /// Returns true if the socket is closed
      /// It means that no more packets can be sent to the client
      pub fn is_closed(&self) -> bool {
-@@ -677,9 +806,13 @@ where
+@@ -677,15 +831,20 @@ where
              protocol: ProtocolVersion::V4,
              transport: AtomicU8::new(TransportType::Websocket as u8),
              upgrading: AtomicBool::new(false),
@@ -244,19 +282,138 @@ index da68060..2aaf269 100644
              control_tx,
  
              volatile_tx,
+ 
+             heartbeat_rx: Mutex::new(heartbeat_rx),
+             heartbeat_tx,
++            writer_done: CancellationToken::new(),
+             cancellation_token: CancellationToken::new(),
+             close_fn,
+ 
+@@ -738,6 +897,52 @@ mod heartbeat_insert_tests {
+         test_socket_with_transport(cap, TransportType::Websocket)
+     }
+ 
++    #[tokio::test]
++    async fn r404_writer_already_gone() {
++        let sock = test_socket(1);
++        sock.writer_done.cancel();
++        let result = sock.close_gracefully(DisconnectReason::TransportClose, Duration::from_secs(10)).await;
++        assert_eq!(result, Err(CloseError::WriterTerminated));
++        assert!(sock.graceful_drain_tx.lock().unwrap().is_none());
++        assert!(sock.internal_rx.lock().await.buffered_rx.try_recv().is_err());
++    }
++
++    #[tokio::test]
++    async fn r404_ack_and_exit_races() {
++        for mode in 0..3 {
++            let sock = test_socket(1);
++            let close = sock.close_gracefully(DisconnectReason::TransportClose, Duration::from_secs(10));
++            let writer = async {
++                let mut queue = sock.internal_rx.lock().await;
++                let packets = queue.buffered_rx.recv().await.unwrap();
++                assert!(matches!(packets.first(), Some(Packet::Close)));
++                if mode == 0 {
++                    let (tx, _guard) = sock.graceful_drain_tx.lock().unwrap().take().unwrap();
++                    tx.send(()).unwrap();
++                }
++                if mode != 2 { sock.writer_done.cancel(); }
++                if mode != 1 { sock.cancellation_token.cancel(); }
++            };
++            let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
++                tokio::join!(close, writer)
++            }).await.expect("must finish before the ten-second deadline");
++            assert_eq!(result, match mode {
++                0 => Ok(()),
++                1 => Err(CloseError::WriterTerminated),
++                _ => Err(CloseError::TransportCancelled),
++            });
++            assert!(sock.graceful_drain_tx.lock().unwrap().is_none());
++        }
++    }
++
++    #[tokio::test]
++    async fn r404_real_deadline() {
++        let sock = test_socket(1);
++        let result = sock.close_gracefully(DisconnectReason::TransportClose, Duration::from_millis(30)).await;
++        assert_eq!(result, Err(CloseError::DrainTimeout));
++        assert!(sock.graceful_drain_tx.lock().unwrap().is_none());
++    }
++
+     fn fill(sock: &Socket<()>, n: usize) {
+         for i in 0..n {
+             sock.send(Packet::Binary(Bytes::from(vec![b'a' + i as u8])))
 diff --git a/crates/engineioxide/src/transport/ws.rs b/crates/engineioxide/src/transport/ws.rs
-index 333769b..cbaf35d 100644
+index 333769b..0d5aef5 100644
 --- a/crates/engineioxide/src/transport/ws.rs
 +++ b/crates/engineioxide/src/transport/ws.rs
-@@ -191,6 +191,7 @@ where
+@@ -179,7 +179,13 @@ where
+     let (tx, rx) = ws.split();
+ 
+     // Pipe between websocket and internal socket channel.
+-    tokio::spawn(forward_to_socket::<H, S>(socket.clone(), tx));
++    // Register before spawning so even abort-before-first-poll wakes a waiter.
++    let done = socket.writer_done.clone().drop_guard();
++    let outgoing = forward_to_socket::<H, S>(socket.clone(), tx);
++    tokio::spawn(async move {
++        let _done = done;
++        outgoing.await;
++    });
+ 
+     // pipe between internal socket channel and websocket
+     match forward_to_handler(&engine, rx, &socket)
+@@ -191,6 +197,7 @@ where
                  Option::<DisconnectReason>::from(e).unwrap_or(DisconnectReason::TransportError);
  
              tracing::debug!(sid = %socket.id, ?e, "error when handling packet");
-+            socket.gc_trace("GC_TRANSPORT_READ_ERR");
++            socket.gc_trace(&format!("GC_TRANSPORT_READ_ERR {}", gc_error_detail(e)));
              engine.close_session(socket.id, reason);
          }
          Some(Ok(())) => {
-@@ -217,6 +218,7 @@ where
+@@ -204,6 +211,43 @@ where
+     Ok(())
+ }
+ 
++// Report typed errors without dumping frames, URLs, headers or raw error strings.
++fn gc_error_detail(err: &Error) -> String {
++    use tungstenite::Error as Ws;
++    use tungstenite::error::ProtocolError;
++    let kind = match err {
++        Error::WsTransport(ws) => match ws.as_ref() {
++            Ws::Io(io) => return format!("kind=Io io_kind={:?} os_code={}",
++                io.kind(), io.raw_os_error().map(|n| n.to_string()).unwrap_or_else(|| "none".into())),
++            Ws::ConnectionClosed => "ConnectionClosed",
++            Ws::AlreadyClosed => "AlreadyClosed",
++            Ws::Protocol(ProtocolError::ResetWithoutClosingHandshake) => "ResetWithoutClosingHandshake",
++            Ws::Protocol(_) => "OtherProtocol",
++            Ws::Capacity(_) => "Capacity",
++            Ws::Utf8(..) => "Utf8",
++            _ => "OtherWebSocket",
++        },
++        Error::PacketParse(_) => "PacketParse",
++        Error::BadPacket(_) => "BadPacket",
++        Error::HeartbeatTimeout => "HeartbeatTimeout",
++        _ => "OtherEngineIo",
++    };
++    format!("kind={kind}")
++}
++
++#[cfg(test)]
++#[test]
++fn r404_read_error_types() {
++    let io = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
++    let detail = gc_error_detail(&Error::WsTransport(Box::new(tungstenite::Error::Io(io))));
++    assert!(detail.contains("io_kind=ConnectionReset"));
++    let reset = tungstenite::Error::Protocol(
++        tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
++    );
++    assert_eq!(gc_error_detail(&Error::WsTransport(Box::new(reset))),
++        "kind=ResetWithoutClosingHandshake");
++}
++
+ /// Forwards all packets received from a websocket to a EngineIo [`Socket`]
+ async fn forward_to_handler<H: EngineIoHandler, S>(
+     engine: &Arc<EngineIo<H>>,
+@@ -217,6 +261,7 @@ where
          match msg {
              Message::Text(msg) => match Packet::parse(socket.protocol, ws_bytes_to_str(msg))? {
                  Packet::Close => {
@@ -264,7 +421,7 @@ index 333769b..cbaf35d 100644
                      tracing::debug!(sid = %socket.id, "received close packet, closing session");
                      engine.close_session(socket.id, DisconnectReason::TransportClose);
                      break;
-@@ -241,6 +243,7 @@ where
+@@ -241,6 +286,7 @@ where
                  Ok(())
              }
              Message::Close(_) => {
@@ -272,7 +429,7 @@ index 333769b..cbaf35d 100644
                  tracing::debug!(sid = %socket.id, "websocket closed, closing session");
                  engine.close_session(socket.id, DisconnectReason::TransportClose);
                  break;
-@@ -251,6 +254,7 @@ where
+@@ -251,6 +297,7 @@ where
              }
          }?
      }
@@ -280,16 +437,16 @@ index 333769b..cbaf35d 100644
      Ok(())
  }
  
-@@ -263,6 +267,8 @@ async fn forward_to_socket<H: EngineIoHandler, S>(
+@@ -263,6 +310,8 @@ async fn forward_to_socket<H: EngineIoHandler, S>(
  ) where
      S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
  {
 +    let _writer_guard = crate::socket::GcDrop(socket.id, "GC_WRITER_DROP");
-+    socket.gc_trace("GC_WRITER_START");
++    socket.gc_trace("GC_WRITER_START revision=R40.4");
      // A polling request that was in progress during the upgrade may still hold the lock.
      let lock = socket
          .internal_rx
-@@ -271,6 +277,7 @@ async fn forward_to_socket<H: EngineIoHandler, S>(
+@@ -271,6 +320,7 @@ async fn forward_to_socket<H: EngineIoHandler, S>(
          .await;
  
      let Some(mut internal_rx) = lock else {
@@ -297,7 +454,7 @@ index 333769b..cbaf35d 100644
          tracing::debug!(sid = %socket.id, "session closed before starting the ws writer");
          return;
      };
-@@ -280,9 +287,10 @@ async fn forward_to_socket<H: EngineIoHandler, S>(
+@@ -280,14 +330,17 @@ async fn forward_to_socket<H: EngineIoHandler, S>(
          .with_cancellation_token(&socket.cancellation_token)
          .await
      {
@@ -306,11 +463,18 @@ index 333769b..cbaf35d 100644
 +        None => socket.gc_trace("GC_WRITER_CANCELLED phase=forward"),
 +        Some(Ok(())) => socket.gc_trace("GC_WRITER_EXIT_OK"),
          Some(Err(e)) => {
-+            socket.gc_trace("GC_WRITER_EXIT_ERR");
++            socket.gc_trace(&format!("GC_WRITER_EXIT_ERR {}", gc_error_detail(&e)));
              tracing::warn!(sid = %socket.id, %e, "ws forward task failed; closing session");
              socket.close(DisconnectReason::TransportError);
          }
-@@ -350,8 +358,13 @@ where
+     }
+ 
++    // No more FIFO processing is possible during the WS close handshake.
++    socket.writer_done.cancel();
+     tracing::trace!(sid = %socket.id, "ws closing flush");
+ 
+     // Same here, the client may not read anything anymore.
+@@ -350,8 +403,13 @@ where
              }
              items = buffered_rx.recv() => {
                  let Some(packets) = items else {
@@ -324,7 +488,7 @@ index 333769b..cbaf35d 100644
                  #[cfg(feature = "ws-metrics")]
                  crate::metrics::normal_recv();
                  // One PacketBuf per iteration; its packets are sent as the
-@@ -360,23 +373,73 @@ where
+@@ -360,23 +418,73 @@ where
                  #[cfg(feature = "ws-flush-batch")]
                  {
                      // Conventional batch baseline (X2): drain the normal queue
@@ -402,7 +566,7 @@ index 333769b..cbaf35d 100644
              }
              Ok(()) = volatile_rx.changed() => {
                  let val = volatile_rx.borrow_and_update().clone();
-@@ -398,8 +461,13 @@ where
+@@ -398,8 +506,13 @@ where
              biased;
              items = buffered_rx.recv() => {
                  let Some(packets) = items else {
@@ -416,7 +580,7 @@ index 333769b..cbaf35d 100644
                  #[cfg(feature = "ws-metrics")]
                  crate::metrics::normal_recv();
                  // One PacketBuf per iteration; its packets are sent as the
-@@ -410,7 +478,11 @@ where
+@@ -410,7 +523,11 @@ where
                      // Conventional batch baseline (X2): drain the normal queue
                      // to empty at this boundary, then flush once. X3 instead
                      // processes one PacketBuf and flushes per packet/idle.
@@ -429,7 +593,7 @@ index 333769b..cbaf35d 100644
                      for packet in packets.into_iter().chain(rem) {
                          emit_ws_message::<S, H>(tx, packet, socket).await?;
                      }
-@@ -422,9 +494,31 @@ where
+@@ -422,9 +539,31 @@ where
                      for packet in packets {
                          emit_ws_message::<S, H>(tx, packet, socket).await?;
                      }
