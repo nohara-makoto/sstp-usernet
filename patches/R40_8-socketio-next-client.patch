@@ -1,0 +1,275 @@
+diff --git a/src/engineio/client.rs b/src/engineio/client.rs
+index c654532..6260108 100644
+--- a/src/engineio/client.rs
++++ b/src/engineio/client.rs
+@@ -15,13 +15,23 @@ use crate::engineio::{HandshakePacket, Packet, TransportKind};
+ /// from one task at a time; two tasks polling concurrently would steal each other's wakeups.
+ #[derive(Clone)]
+ pub struct Client {
++    _handles: std::sync::Arc<ClientHandles>,
+     socket: InnerSocket,
+     generator: StreamGenerator<Packet>,
+ }
+ 
++struct ClientHandles(String);
++
++impl Drop for ClientHandles {
++    fn drop(&mut self) {
++        crate::engineio::gc_client(&self.0, "CLIENT_LAST_DROP");
++    }
++}
++
+ impl Client {
+     pub(crate) fn new(socket: InnerSocket) -> Self {
+         Client {
++            _handles: std::sync::Arc::new(ClientHandles(socket.handshake().sid.clone())),
+             socket: socket.clone(),
+             generator: StreamGenerator::new(Self::stream(socket)),
+         }
+diff --git a/src/engineio/mod.rs b/src/engineio/mod.rs
+index 55dd72f..f39d887 100644
+--- a/src/engineio/mod.rs
++++ b/src/engineio/mod.rs
+@@ -87,3 +87,18 @@ pub(crate) mod test {
+         url("ENGINE_IO_SECURE_SERVER", "https://localhost:4202")
+     }
+ }
++
++pub(crate) fn gc_client(sid: &str, event: &str) {
++    use std::io::Write;
++    use std::sync::OnceLock;
++    use std::time::Instant;
++    static START: OnceLock<Instant> = OnceLock::new();
++    if std::env::var("WSTP_GC_CLIENT_TRACE").as_deref() != Ok("1")
++        || !sid.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
++    {
++        return;
++    }
++    let mut out = std::io::stderr().lock();
++    let ns = START.get_or_init(Instant::now).elapsed().as_nanos();
++    let _ = writeln!(out, "CC sid={sid} event={event} mono_ns={ns}");
++}
+diff --git a/src/engineio/socket.rs b/src/engineio/socket.rs
+index 1775cfe..9a0be86 100644
+--- a/src/engineio/socket.rs
++++ b/src/engineio/socket.rs
+@@ -30,6 +30,7 @@ enum Phase {
+ #[derive(Debug)]
+ struct SessionState {
+     phase: Phase,
++    peer_eio_end: bool,
+     /// The last ping (or the open), on the monotonic clock and on the wall clock: the
+     /// monotonic one stops while the machine sleeps, the wall clock does not.
+     last_ping: (Instant, SystemTime),
+@@ -59,12 +60,16 @@ impl Socket {
+         callbacks: Callbacks,
+         pending: Vec<Packet>,
+     ) -> Self {
++        if let Transport::Websocket(ws) = &transport {
++            ws.gc_bind(&handshake.sid);
++        }
+         Socket {
+             writer: Arc::default(),
+             transport,
+             callbacks: Dispatcher::start(callbacks),
+             state: Arc::new(Mutex::new(SessionState {
+                 phase: Phase::Idle,
++                peer_eio_end: false,
+                 last_ping: (Instant::now(), SystemTime::now()),
+                 wake_check: None,
+             })),
+@@ -115,7 +120,16 @@ impl Socket {
+                 self.callbacks.fire(Event::Data(packet.data));
+             }
+             PacketId::Close => {
++                crate::engineio::gc_client(&self.handshake.sid, "EIO_CLOSE_RX");
+                 tracing::debug!(sid = %self.handshake.sid, "engine.io closed by the server");
++                {
++                    let mut state = self.state();
++                    if state.phase == Phase::Open && matches!(&self.transport, Transport::Websocket(_))
++                        && std::env::var("WSTP_WS_REPLY_WAIT").as_deref() == Ok("1")
++                    {
++                        state.peer_eio_end = true;
++                    }
++                }
+                 self.close_once();
+             }
+             // Already checked during the handshake.
+@@ -178,12 +192,21 @@ impl Socket {
+     /// even when the packet cannot be sent. Only the first caller sends it; from its start no
+     /// other write goes out, so nothing follows the close packet.
+     pub(crate) async fn disconnect(&self) -> Result<()> {
++        crate::engineio::gc_client(&self.handshake.sid, "DISCONNECT");
+         {
+             let mut state = self.state();
+-            if state.phase != Phase::Open {
++            if state.phase == Phase::Closed && state.peer_eio_end {
++                // The Engine.IO callback already fired. Claim only the WS
++                // close, exactly once, without reopening the session.
++                state.peer_eio_end = false;
++                crate::engineio::gc_client(&self.handshake.sid, "WS_AFTER_EIO");
++            } else if state.phase == Phase::Open {
++                state.peer_eio_end = false;
++                state.phase = Phase::Closing;
++            } else {
++                crate::engineio::gc_client(&self.handshake.sid, "DISCONNECT_SKIP");
+                 return Ok(());
+             }
+-            state.phase = Phase::Closing;
+         }
+         // Like engine.io-client: a close packet over polling, a close frame over websocket.
+         let result = {
+diff --git a/src/engineio/transports/websocket.rs b/src/engineio/transports/websocket.rs
+index d69136f..b32bd00 100644
+--- a/src/engineio/transports/websocket.rs
++++ b/src/engineio/transports/websocket.rs
+@@ -30,13 +30,37 @@ pub struct WebsocketTransport {
+     /// `poll_next` and dropped while Pending would lose its waker (the reader would hang).
+     receiver: Arc<StdMutex<SplitStream<WsStream>>>,
+     base_url: Arc<Url>,
++    gc: Arc<WsHandles>,
+ }
+ 
+ fn ws_scheme(secure: bool) -> &'static str {
+     if secure { "wss" } else { "ws" }
+ }
+ 
++#[derive(Default)]
++struct WsHandles(std::sync::OnceLock<String>);
++
++impl WsHandles {
++    fn log(&self, event: &str) {
++        if let Some(sid) = self.0.get() {
++            crate::engineio::gc_client(sid, event);
++        }
++    }
++}
++
++impl Drop for WsHandles {
++    fn drop(&mut self) {
++        self.log("WS_LAST_DROP");
++    }
++}
++
+ impl WebsocketTransport {
++    pub(crate) fn gc_bind(&self, sid: &str) {
++        if self.gc.0.set(sid.to_owned()).is_ok() {
++            self.gc.log("WS_BOUND revision=R40.8");
++        }
++    }
++
+     /// Opens the websocket. `tls_config` is used for `wss` (default: the backend's default roots).
+     pub async fn new(
+         base_url: Url,
+@@ -98,6 +122,7 @@ impl WebsocketTransport {
+             sender: Arc::new(Mutex::new(sender)),
+             receiver: Arc::new(StdMutex::new(receiver)),
+             base_url: Arc::new(url),
++            gc: Arc::default(),
+         })
+     }
+ 
+@@ -174,9 +199,70 @@ impl WebsocketTransport {
+     /// Closes the websocket (close frame). engine.io-client sends no close packet over a
+     /// websocket; the server sees the socket close.
+     pub(crate) async fn close(&self) -> Result<()> {
++        self.gc.log("WS_CLOSE_CALL");
+         let mut sender = self.sender.lock().await;
+-        sender.send(Message::Close(None)).await?;
+-        sender.close().await?;
++        self.gc.log("WS_SEND_START");
++        if let Err(err) = sender.send(Message::Close(None)).await {
++            self.gc.log("WS_SEND_ERR");
++            return Err(err.into());
++        }
++        self.gc.log("WS_SEND_OK");
++        // WSTP has retired the sole inbound reader before opting in.
++        // Read the split stream directly: Engine.IO is already Closing.
++        if std::env::var("WSTP_WS_REPLY_WAIT").as_deref() == Ok("1") {
++            self.gc.log("WS_WAIT_START");
++            let wait = async {
++                loop {
++                    match self.next_message().await {
++                        Some(Ok(Message::Close(frame))) => {
++                            if let Some(f) = frame {
++                                self.gc.log(&format!("WS_CLOSE_RX code={}", u16::from(f.code)));
++                            } else {
++                                self.gc.log("WS_CLOSE_RX code=NONE");
++                            }
++                            break "WS_WAIT_RX";
++                        }
++                        Some(Ok(Message::Binary(_))) => {
++                            self.gc.log("WS_LATE_DATA");
++                            tokio::task::yield_now().await;
++                        }
++                        Some(Ok(Message::Text(t))) if t.starts_with('4') => {
++                            self.gc.log("WS_LATE_DATA");
++                            tokio::task::yield_now().await;
++                        }
++                        Some(Ok(_)) => {
++                            // Also enforce the wall deadline for a busy stream.
++                            tokio::task::yield_now().await;
++                        }
++                        Some(Err(e)) => {
++                            use tokio_tungstenite::tungstenite::{Error as Ws, error::ProtocolError};
++                            let kind = match e {
++                                Ws::Io(io) => format!("Io io_kind={:?} os_code={}", io.kind(),
++                                    io.raw_os_error().map(|v| v.to_string()).unwrap_or_else(|| "none".into())),
++                                Ws::ConnectionClosed => "ConnectionClosed".into(),
++                                Ws::AlreadyClosed => "AlreadyClosed".into(),
++                                Ws::Protocol(ProtocolError::ResetWithoutClosingHandshake) => "ResetWithoutClosingHandshake".into(),
++                                Ws::Protocol(ProtocolError::SendAfterClosing) => "SendAfterClosing".into(),
++                                Ws::Protocol(ProtocolError::ReceivedAfterClosing) => "ReceivedAfterClosing".into(),
++                                Ws::Protocol(_) => "OtherProtocol".into(),
++                                _ => "Other".into(),
++                            };
++                            self.gc.log(&format!("WS_REPLY_ERROR kind={kind}"));
++                            break "WS_WAIT_ERR";
++                        }
++                        None => break "WS_WAIT_EOF",
++                    }
++                }
++            };
++            let status = tokio::time::timeout(std::time::Duration::from_secs(1), wait)
++                .await.unwrap_or("WS_WAIT_TIMEOUT");
++            self.gc.log(status);
++        }
++        if let Err(err) = sender.close().await {
++            self.gc.log("WS_SINK_ERR");
++            return Err(err.into());
++        }
++        self.gc.log("WS_SINK_OK");
+         Ok(())
+     }
+ 
+@@ -211,14 +297,27 @@ impl Stream for WebsocketTransport {
+     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+         loop {
+             match ready!(self.poll_message(cx)) {
+-                Some(Ok(Message::Close(frame))) => return Poll::Ready(closed(frame).map(Err)),
++                Some(Ok(Message::Close(frame))) => {
++                    if let Some(f) = &frame {
++                        self.gc.log(&format!("WS_CLOSE_RX code={}", u16::from(f.code)));
++                    } else {
++                        self.gc.log("WS_CLOSE_RX code=NONE");
++                    }
++                    return Poll::Ready(closed(frame).map(Err));
++                }
+                 Some(Ok(message)) => {
+                     if let Some(frame) = frame_to_packet_bytes(message) {
+                         return Poll::Ready(Some(Ok(frame)));
+                     }
+                 }
+-                Some(Err(err)) => return Poll::Ready(Some(Err(err.into()))),
+-                None => return Poll::Ready(None),
++                Some(Err(err)) => {
++                    self.gc.log("WS_READ_ERR");
++                    return Poll::Ready(Some(Err(err.into())));
++                }
++                None => {
++                    self.gc.log("WS_EOF");
++                    return Poll::Ready(None);
++                }
+             }
+         }
+     }
