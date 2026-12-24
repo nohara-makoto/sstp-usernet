@@ -1,5 +1,4 @@
 diff --git a/crates/engineioxide/Cargo.toml b/crates/engineioxide/Cargo.toml
-index fb93a0f..023ec10 100644
 --- a/crates/engineioxide/Cargo.toml
 +++ b/crates/engineioxide/Cargo.toml
 @@ -57,6 +57,7 @@ __test_harness = []
@@ -11,7 +10,6 @@ index fb93a0f..023ec10 100644
  
  [[bench]]
 diff --git a/crates/engineioxide/src/socket.rs b/crates/engineioxide/src/socket.rs
-index da68060..cf39215 100644
 --- a/crates/engineioxide/src/socket.rs
 +++ b/crates/engineioxide/src/socket.rs
 @@ -189,6 +189,17 @@ impl InternalRx {
@@ -79,12 +77,12 @@ index da68060..cf39215 100644
 +    /// Gracefully close the socket: stop accepting new emits, drain the internal
 +    /// queue (up to `drain_deadline`), then perform the normal close.
 +    ///
-+    /// This is the P3-G experimental graceful close. It does not add a fixed
-+    /// sleep; it polls the actual queue depth and bounds the wait by the
-+    /// deadline.
++    /// Wait for the Writer to acknowledge the FIFO Close marker after flush.
++    /// Queue admission and acknowledgement share one timeout budget.
++    /// This does not imply remote receipt.
 +    pub async fn close_gracefully(&self, reason: DisconnectReason, drain_deadline: Duration) -> Result<(), CloseError> {
 +        eprintln!("GC sid={} event=GC_START", self.id);
-+        // Idempotent: if already closing, just delegate to close().
++        // Leave the first caller in charge of shutdown.
 +        if self.graceful_closing.swap(true, Ordering::Relaxed) {
 +            eprintln!("GC sid={} event=GC_ALREADY_CLOSING", self.id);
 +            return Err(CloseError::AlreadyClosing);
@@ -162,7 +160,6 @@ index da68060..cf39215 100644
  
              volatile_tx,
 diff --git a/crates/engineioxide/src/transport/ws.rs b/crates/engineioxide/src/transport/ws.rs
-index 333769b..1a324c8 100644
 --- a/crates/engineioxide/src/transport/ws.rs
 +++ b/crates/engineioxide/src/transport/ws.rs
 @@ -350,8 +350,13 @@ where
@@ -174,12 +171,12 @@ index 333769b..1a324c8 100644
                  };
 +                let mut has_close = packets.iter().any(|p| matches!(p, Packet::Close));
 +                if has_close {
-+                    eprintln!("GC sid={} event=WRITER_HAS_CLOSE n={}", socket.id, packets.len());
++                    eprintln!("GC sid={} event=GC_WRITER_CLOSE_RECEIVED n={}", socket.id, packets.len());
 +                }
                  #[cfg(feature = "ws-metrics")]
                  crate::metrics::normal_recv();
                  // One PacketBuf per iteration; its packets are sent as the
-@@ -360,23 +365,57 @@ where
+@@ -360,23 +365,72 @@ where
                  #[cfg(feature = "ws-flush-batch")]
                  {
                      // Conventional batch baseline (X2): drain the normal queue
@@ -188,13 +185,20 @@ index 333769b..1a324c8 100644
 -                    let rem = std::iter::from_fn(|| buffered_rx.try_recv().ok()).flatten();
 +                    // to empty at this boundary, then flush once.
 +                    let rem: Vec<_> = std::iter::from_fn(|| buffered_rx.try_recv().ok()).flatten().collect();
-+                    if rem.iter().any(|p| matches!(p, Packet::Close)) {
++                    if !has_close && rem.iter().any(|p| matches!(p, Packet::Close)) {
++                        eprintln!("GC sid={} event=GC_WRITER_CLOSE_RECEIVED", socket.id);
 +                        has_close = true;
 +                    }
                      for packet in packets.into_iter().chain(rem) {
                          emit_ws_message::<S, H>(tx, packet, socket).await?;
                      }
++                    if has_close {
++                        eprintln!("GC sid={} event=GC_BATCH_FLUSH_START", socket.id);
++                    }
                      flush_ws::<S, H>(tx, socket).await?;
++                    if has_close {
++                        eprintln!("GC sid={} event=GC_BATCH_FLUSH_OK", socket.id);
++                    }
                      normal_since_flush = 0;
                  }
 -                #[cfg(not(feature = "ws-flush-batch"))]
@@ -206,9 +210,6 @@ index 333769b..1a324c8 100644
 +                    const WS_BOUNDED_BATCH: usize = 16;
 +                    for packet in packets {
 +                        emit_ws_message::<S, H>(tx, packet, socket).await?;
-+                        if matches!(packet, Packet::Close) {
-+                            has_close = true;
-+                        }
 +                    }
 +                    normal_since_flush += 1;
 +                    if normal_since_flush >= WS_BOUNDED_BATCH {
@@ -225,23 +226,34 @@ index 333769b..1a324c8 100644
                      for packet in packets {
                          emit_ws_message::<S, H>(tx, packet, socket).await?;
                      }
++                    if has_close {
++                        eprintln!("GC sid={} event=GC_BATCH_FLUSH_START", socket.id);
++                    }
                      flush_ws::<S, H>(tx, socket).await?;
++                    if has_close {
++                        eprintln!("GC sid={} event=GC_BATCH_FLUSH_OK", socket.id);
++                    }
                      normal_since_flush = 0;
                  }
 +                if has_close {
-+                    eprintln!("GC sid={} event=GC_WRITER_CLOSE_RECEIVED", socket.id);
-+                    flush_ws::<S, H>(tx, socket).await?;
++                    eprintln!("GC sid={} event=GC_FINAL_FLUSH_START", socket.id);
++                    if let Err(err) = flush_ws::<S, H>(tx, socket).await {
++                        eprintln!("GC sid={} event=GC_FLUSH_ERROR", socket.id);
++                        return Err(err);
++                    }
 +                    eprintln!("GC sid={} event=GC_FINAL_FLUSH_OK", socket.id);
 +                    if let Some(tx) = socket.graceful_drain_tx.lock().unwrap().take() {
-+                        let _ = tx.send(());
-+                        eprintln!("GC sid={} event=GC_ACK_SENT", socket.id);
++                        let event = if tx.send(()).is_ok() { "GC_ACK_SENT" } else { "GC_ACK_ERROR" };
++                        eprintln!("GC sid={} event={event}", socket.id);
++                    } else {
++                        eprintln!("GC sid={} event=GC_ACK_MISSING", socket.id);
 +                    }
 +                    break Ok(());
 +                }
              }
              Ok(()) = volatile_rx.changed() => {
                  let val = volatile_rx.borrow_and_update().clone();
-@@ -398,8 +437,13 @@ where
+@@ -398,8 +452,13 @@ where
              biased;
              items = buffered_rx.recv() => {
                  let Some(packets) = items else {
@@ -250,34 +262,46 @@ index 333769b..1a324c8 100644
                  };
 +                let mut has_close = packets.iter().any(|p| matches!(p, Packet::Close));
 +                if has_close {
-+                    eprintln!("GC sid={} event=WRITER_HAS_CLOSE n={}", socket.id, packets.len());
++                    eprintln!("GC sid={} event=GC_WRITER_CLOSE_RECEIVED n={}", socket.id, packets.len());
 +                }
                  #[cfg(feature = "ws-metrics")]
                  crate::metrics::normal_recv();
                  // One PacketBuf per iteration; its packets are sent as the
-@@ -410,7 +454,10 @@ where
+@@ -410,7 +469,11 @@ where
                      // Conventional batch baseline (X2): drain the normal queue
                      // to empty at this boundary, then flush once. X3 instead
                      // processes one PacketBuf and flushes per packet/idle.
 -                    let rem = std::iter::from_fn(|| buffered_rx.try_recv().ok()).flatten();
 +                    let rem: Vec<_> = std::iter::from_fn(|| buffered_rx.try_recv().ok()).flatten().collect();
-+                    if rem.iter().any(|p| matches!(p, Packet::Close)) {
++                    if !has_close && rem.iter().any(|p| matches!(p, Packet::Close)) {
++                        eprintln!("GC sid={} event=GC_WRITER_CLOSE_RECEIVED", socket.id);
 +                        has_close = true;
 +                    }
                      for packet in packets.into_iter().chain(rem) {
                          emit_ws_message::<S, H>(tx, packet, socket).await?;
                      }
-@@ -425,6 +472,16 @@ where
+@@ -425,6 +488,27 @@ where
++                    if has_close {
++                        eprintln!("GC sid={} event=GC_BATCH_FLUSH_START", socket.id);
++                    }
                      flush_ws::<S, H>(tx, socket).await?;
++                    if has_close {
++                        eprintln!("GC sid={} event=GC_BATCH_FLUSH_OK", socket.id);
++                    }
                      normal_since_flush = 0;
                  }
 +                if has_close {
-+                    eprintln!("GC sid={} event=GC_WRITER_CLOSE_RECEIVED", socket.id);
-+                    flush_ws::<S, H>(tx, socket).await?;
++                    eprintln!("GC sid={} event=GC_FINAL_FLUSH_START", socket.id);
++                    if let Err(err) = flush_ws::<S, H>(tx, socket).await {
++                        eprintln!("GC sid={} event=GC_FLUSH_ERROR", socket.id);
++                        return Err(err);
++                    }
 +                    eprintln!("GC sid={} event=GC_FINAL_FLUSH_OK", socket.id);
 +                    if let Some(tx) = socket.graceful_drain_tx.lock().unwrap().take() {
-+                        let _ = tx.send(());
-+                        eprintln!("GC sid={} event=GC_ACK_SENT", socket.id);
++                        let event = if tx.send(()).is_ok() { "GC_ACK_SENT" } else { "GC_ACK_ERROR" };
++                        eprintln!("GC sid={} event={event}", socket.id);
++                    } else {
++                        eprintln!("GC sid={} event=GC_ACK_MISSING", socket.id);
 +                    }
 +                    break Ok(());
 +                }
