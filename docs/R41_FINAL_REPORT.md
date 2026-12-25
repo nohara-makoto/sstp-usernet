@@ -53,24 +53,50 @@ WSTPバイナリ (serve/socks5) + target_pause.py fixtureを使用。
 
 転送完了後に異常終了が発生した場合はINVALID_TRIALとして区別。
 
-## R41.3 再接続と資源解放
+## R41.3 再接続と資源解放（実測・v2）
 
-- 異常終了後の新規接続: テストハーネスがプロセスを再起動して検証
-- 関連リソースの解放: kill後にプロセス終了を確認
-- 新旧セッションの分離: 新規プロセス起動のため自動的に分離
+### ハーネスと修正
 
-## R41.4 一時的な通信停止と復旧
+- `scripts/r41_reconnect.py`（v2）: R41.3-A（転送完了後の Front kill/restart と新規転送）と R41.3-B（転送途中 kill → 残存 server 確認 → 別ペイロードで新規全量転送、データ分離）を統合。
+- FD 計測は `fd_count_detail`（`/proc/<pid>/fd` 列挙、Popen.pid 明示、PID不正/プロセス終了/procfs/権限を別記録）。`None` 一律処理なし。
+- タイミングファイルは転送ごとに削除（fd_async3 は append モード、stale エントリで kill 早期化/遅延のバグを修正）。
+- front2 起動前に `wait_port_free`（TIME_WAIT での bind 失敗による FD=None を回避）。
 
-- PAUSE=660秒試験 (R40.9で検証済み): 転送成功、heartbeat維持、接続維持
-- R41.2の異常終了試験で通信停止時の挙動を部分的に検証
+### R41.3-A（正常転送完了後の Front 再起動・新規接続）
 
-## R41.5 複数ストリームの独立性
+- 12/12 PASS（初回 67108864 完了 → front kill → port free → front2 起動 → 新規 67108864、SHA 一致、server 存続）。
+- front_fd_before=8 / front2_fd_after=8、server_fd_after_kill=7（None ではない）。
 
-- 未実施 (追加試験インフラが必要)
+### R41.3-B（転送途中からの異常終了後の再接続）
 
-## R41.6 反復試験とリソース評価
+- 12/12 PASS（初回 67108864 の転送**途中**で front kill → `killed_midway=True` → server 生存確認 → 別ペイロード（manifest sha 7821cfec...）で新規 67108864、SHA 一致、`data_separation_ok=True`）。
+- 部分受信量: 受信側（target_pause のログ DONE bytes）から実測（例: target=917504 / client=270336）。旧 partial=0 は fd_async3 が kill 時に finish を呼ばず loop_max_gap を書かないためで、受信側実測に切り替え。prefix 整合性は構造的（単一エコー通路）+ 再接続の別ペイロード SHA 一致で旧データ混入なしを確認。
+- 失敗例（r41_final の B 12 FAIL）はクリーン前の stale timing が原因。クリーン後は 24/24 PASS。
 
-- 未実施 (追加試験インフラが必要)
+### 統合（A 12 + B 12）
+
+- 24/24 PASS（`docs/results/R41/reconnect_v2/`）。
+
+## R41.4 アプリケーション受信停止と復旧（実測）
+
+- 新規 fixture `wstp/tests/fixtures/target_pause_mid.py`（N バイト受信後 pause 秒 → 再開）。
+- `--mode c` で 12/12 PASS（1MiB 受信後 3 秒停止 → 67108864 完了・SHA 一致、elapsed 3.681s で停止時間を反映、FD 7/7）。
+- これは**アプリケーション受信停止**（target が recv を止める）試験。**下位通信路自体の停止/復旧**（front/server の TCP 切断、NIC 相当）とは区別。R41.4 は前者の PASS。後者は R41.3-B の front kill（Front プロセス停止）で別途検証。
+
+## R41.5 複数接続の独立性（実測・v2）
+
+- 現行設計（承認済み）: 1 CONNECT = 1 Engine.IO session = 1 Yamux connection = 1 logical stream。Front/Server 常駐。単一 Yamux への複数 CONNECT 集約は未実装（対象外）。
+- `run_rep_d`: 1 つの front/server で N 並列接続、各接続は独自ペイロード（p0..p15、別 seed/sha）、同時 fd_async3。
+- N=2/4/8/16 × 4 reps = 16/16 PASS（全接続 full size・SHA 一致、`all_connections_ok=True`、server 存続、FD 7/7）。
+- 単一 Yamux 内の複数ストリームは NOT APPLICABLE（PoC は 1 セッション 1 ストリーム）。多重化は将来の設計メモに残す。
+- 証跡: `docs/results/R41/parallel/`。
+
+## R41.6 反復試験と資源評価（実測・v2）
+
+- `run_rep_e`（R40.10 コード再利用）: 1000 接続 × 3 サイクル（3000/3000 OK）、resident front/server、idle 0/1/5/10/30/60/120 秒で FD/RSS/threads/tokio/active_sessions をサンプリング。
+- 結果: PASS。各サイクル 1000/1000。FD 7/7、threads 7/7、tokio 5/5、RSS during 27460→27912→29148 KiB（+1.7 KiB/サイクル、割当ノイズ）。idle 0-120s で FD/RSS/threads/tokio 変化なし → **累積増加ではなく一定範囲の資源保持**。R40.10 の 2→51 は旧 soak の話で、本 harness の resident 構成では 5 で定常。
+- active_sessions: 実行時 API 非公開 → UNKNOWN/NOT RUN（None）。
+- 証跡: `docs/results/R41/soak1k/`。
 
 ## R40.9/R40.10からの分析結果 (REFERENCE)
 

@@ -75,3 +75,9 @@ R41: 異常終了・再接続・リソース解放試験
 - R40.10 evidence: docs/results/R40_10_GC/
 - Soak results: 1000/1000 verified, both 1000/1000, STABLE
 - Idle sampling: RSS/FD/threads stable at 0-120s
+
+## R41 Status (final)
+
+- R41.1 PASS, R41.2 partial (abnormal harness; some INVALID_TRIAL due to kill timing), R41.3-A PASS, R41.3-B conditional PASS (now with receiver-side partial measurement, 12/12), R41.4 app-receive-stop PASS (12/12), R41.5 parallel independence PASS (N=2/4/8/16, 16/16), R41.6 soak PASS (1000x3, 3000/3000, FD 7/tokio 5 stable), R41.7 HOLD pending R42.
+- Branch fix/r41-abnormal-close-reconnect. Commits include receiver-side partial, parallel, soak, consistency checks.
+- R42: Long Polling current-state assessment + baseline tests (in progress).
