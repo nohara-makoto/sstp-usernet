@@ -1,0 +1,7 @@
+target-pause LISTEN 127.0.0.1:29209 pid=778225 pause=5.0
+target-pause ACCEPT ('127.0.0.1', 53874) pid=778225 pause=5.0
+target-pause ACCEPT ('127.0.0.1', 53878) pid=778225 pause=5.0
+target-pause DONE bytes=0 pid=778225
+target-pause DONE bytes=67108864 pid=778225
+target-pause ACCEPT ('127.0.0.1', 38860) pid=778225 pause=5.0
+target-pause DONE bytes=67108864 pid=778225

@@ -1,0 +1,299 @@
+{
+  "reps": [
+    {
+      "rep": 1,
+      "size": 67108864,
+      "first_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.375,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "server_alive_after_kill": true,
+      "reconnect_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.372,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "front_fd_before": null,
+      "front_fd_after": null,
+      "status": "PASS"
+    },
+    {
+      "rep": 2,
+      "size": 67108864,
+      "first_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.372,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "server_alive_after_kill": true,
+      "reconnect_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.377,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "front_fd_before": null,
+      "front_fd_after": null,
+      "status": "PASS"
+    },
+    {
+      "rep": 3,
+      "size": 67108864,
+      "first_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.373,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "server_alive_after_kill": true,
+      "reconnect_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.375,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "front_fd_before": null,
+      "front_fd_after": null,
+      "status": "PASS"
+    },
+    {
+      "rep": 4,
+      "size": 67108864,
+      "first_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.371,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "server_alive_after_kill": true,
+      "reconnect_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.371,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "front_fd_before": null,
+      "front_fd_after": null,
+      "status": "PASS"
+    },
+    {
+      "rep": 5,
+      "size": 67108864,
+      "first_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.372,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "server_alive_after_kill": true,
+      "reconnect_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.371,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "front_fd_before": null,
+      "front_fd_after": null,
+      "status": "PASS"
+    },
+    {
+      "rep": 6,
+      "size": 67108864,
+      "first_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.385,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "server_alive_after_kill": true,
+      "reconnect_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.376,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "front_fd_before": null,
+      "front_fd_after": null,
+      "status": "PASS"
+    },
+    {
+      "rep": 7,
+      "size": 67108864,
+      "first_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.372,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "server_alive_after_kill": true,
+      "reconnect_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.377,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "front_fd_before": null,
+      "front_fd_after": null,
+      "status": "PASS"
+    },
+    {
+      "rep": 8,
+      "size": 67108864,
+      "first_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.371,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "server_alive_after_kill": true,
+      "reconnect_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.37,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "front_fd_before": null,
+      "front_fd_after": null,
+      "status": "PASS"
+    },
+    {
+      "rep": 9,
+      "size": 67108864,
+      "first_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.372,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "server_alive_after_kill": true,
+      "reconnect_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.372,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "front_fd_before": null,
+      "front_fd_after": null,
+      "status": "PASS"
+    },
+    {
+      "rep": 10,
+      "size": 67108864,
+      "first_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.374,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "server_alive_after_kill": true,
+      "reconnect_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.373,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "front_fd_before": null,
+      "front_fd_after": null,
+      "status": "PASS"
+    },
+    {
+      "rep": 11,
+      "size": 67108864,
+      "first_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.371,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "server_alive_after_kill": true,
+      "reconnect_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.376,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "front_fd_before": null,
+      "front_fd_after": null,
+      "status": "PASS"
+    },
+    {
+      "rep": 12,
+      "size": 67108864,
+      "first_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.371,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "server_alive_after_kill": true,
+      "reconnect_transfer": {
+        "ok": true,
+        "received": 67108864,
+        "size": 67108864,
+        "elapsed": 5.372,
+        "recv_end": 1,
+        "eof": 1
+      },
+      "front_fd_before": null,
+      "front_fd_after": null,
+      "status": "PASS"
+    }
+  ],
+  "aggregate": {
+    "total": 12,
+    "pass": 12,
+    "fail": 0,
+    "invalid": 0,
+    "harness_error": 0
+  }
+}
