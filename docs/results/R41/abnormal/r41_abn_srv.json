@@ -1,0 +1,6 @@
+{
+  "kill_target": "server",
+  "size": 268435456,
+  "result_dir": "/tmp/scratchpad/r41abn_hftaplsx",
+  "timing": "56\":\"c86ae690c36b3f73981cb9f9e561e80b9e3ec8e13b05c348d4aaa3e6dd6b7be6\",\"match\":true,\"first_mismatch\":null,\"last_good\":0,\"elapsed_ms\":659.609}\n{\"ev\":\"full_write_eof\",\"mono\":1.355035,\"wall_us\":1798173101900196.8,\"ok\":true,\"err\":null,\"elapsed\":6.763101555407047e-05}\n{\"ev\":\"full_eof\",\"mono\":1.355213,\"wall_us\":1798173101900375.2}\n{\"ev\":\"loop_max_gap\",\"mono\":1.355271,\"wall_us\":1798173101900435.5,\"max_gap_ms\":101.267,\"ticks\":7,\"mode\":\"full\",\"size\":268435456,\"received\":268435456,\"max_recv_gap_ms\":null}\n"
+}

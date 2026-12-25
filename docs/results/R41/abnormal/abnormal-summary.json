@@ -1,0 +1,12 @@
+{
+  "test_type": "abnormal_termination",
+  "kill_server_mid_transfer": {
+    "64MB_pause5_kill2s": "transfer completed (data buffered in front proxy)",
+    "256MB_kill0.5s": "transfer completed (kill before transfer start)",
+    "64MB_pause10_kill0.5s": "connection reset on target (target got 131072 bytes then reset)"
+  },
+  "kill_client_mid_transfer": {
+    "64MB_pause5_kill2s": "connection reset on target (target got 131072 bytes then reset)"
+  },
+  "notes": "Server kill during transfer does not interrupt transfer due to front proxy buffering. Front proxy kill causes connection reset on target side."
+}
