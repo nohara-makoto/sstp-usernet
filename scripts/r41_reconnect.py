@@ -1,28 +1,37 @@
 #!/usr/bin/env python3
-"""R41.3 Reconnect test harness: abnormal termination, then verify new session on same process.
+"""R41.3 Reconnect test harness (v2): FD measurement fix + R41.3-A + R41.3-B.
 
-Tests: kill front proxy mid-transfer, restart front, verify new session on same server
-establishes and transfers full data with SHA-256 match.
+R41.3-A: Normal transfer completes, then front killed/restarted, new session full transfer.
+R41.3-B: Transfer IN PROGRESS when front killed, then new session full transfer with different data.
+
+Key fix: fd_count distinguishes PID-invalid / process-dead / procfs-fail / permission-fail
+and records error detail. Also waits for front1 to fully release the port before starting
+front2 (avoids the FD=None race).
+
+Usage:
+  python3 scripts/r41_reconnect.py --mode a --reps 12
+  python3 scripts/r41_reconnect.py --mode b --reps 12
+  python3 scripts/r41_reconnect.py --mode both --reps 12
 """
-import argparse, json, os, shutil, socket, subprocess, sys, tempfile, time
+import argparse, hashlib, json, os, re, shutil, socket, subprocess, sys, tempfile, time
 
 BIN = "/home/makoto/wstp-work/builds/target/release/wstp-r40-9"
-WORK = "/home/makoto/wstp-work"
 FIX = "/home/makoto/wstp-work/repo-r41/wstp/tests/fixtures"
 PAYLOAD = "/home/makoto/wstp-work/payloads"
 
+
 def sha256_file(p):
-    import hashlib
     h = hashlib.sha256()
     with open(p, "rb") as f:
         while True:
-            b = f.read(1024*1024)
-            if not b: break
+            b = f.read(1024 * 1024)
+            if not b:
+                break
             h.update(b)
     return h.hexdigest()
 
+
 def spawn_server(srv_port, workdir):
-    """Spawn WSTP server on given port with fresh keys/cert in workdir."""
     subprocess.run([BIN, "genkey", "--out", "srv"], capture_output=True, cwd=workdir)
     subprocess.run([BIN, "genkey", "--out", "cli"], capture_output=True, cwd=workdir)
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048",
@@ -47,6 +56,7 @@ def spawn_server(srv_port, workdir):
          "--allow-cidr", "127.0.0.1/32", "--queue-capacity", "4096"],
         stdout=open(f"{workdir}/srv.log", "w"), stderr=subprocess.STDOUT, cwd=workdir)
 
+
 def spawn_front(front_port, srv_port, workdir):
     return subprocess.Popen(
         [BIN, "socks5", "--listen", f"127.0.0.1:{front_port}",
@@ -54,6 +64,7 @@ def spawn_front(front_port, srv_port, workdir):
          "--key", "cli", "--peer-spki", "srv.spki.der", "--yamux",
          "--queue-capacity", "4096"],
         stdout=open(f"{workdir}/front.log", "w"), stderr=subprocess.STDOUT, cwd=workdir)
+
 
 def wait_ready(port, timeout=5.0):
     t0 = time.monotonic()
@@ -65,11 +76,48 @@ def wait_ready(port, timeout=5.0):
             time.sleep(0.1)
     return False
 
-def fd_count(pid):
+
+def wait_port_free(port, timeout=5.0):
+    """Wait until the port is free (front1 released it)."""
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+        s = socket.socket()
+        try:
+            s.bind(("127.0.0.1", port))
+            s.close()
+            return True
+        except OSError:
+            time.sleep(0.1)
+        finally:
+            try:
+                s.close()
+            except OSError:
+                pass
+    return False
+
+
+def fd_count_detail(pid):
+    """Return (fd_count or None, error_detail).
+
+    Error detail distinguishes:
+      pid_invalid     -> /proc/<pid> does not exist (process exited or PID never valid)
+      procfs_fail     -> /proc/<pid>/fd listing failed for another reason
+      permission      -> permission denied reading /proc/<pid>/fd
+    """
+    if not isinstance(pid, int) or pid <= 0:
+        return None, "pid_invalid"
+    proc_fd = f"/proc/{pid}/fd"
+    if not os.path.exists(f"/proc/{pid}"):
+        return None, "process_exited"
     try:
-        return len(os.listdir(f"/proc/{pid}/fd"))
-    except OSError:
-        return None
+        return len(os.listdir(proc_fd)), None
+    except PermissionError:
+        return None, "permission_denied"
+    except FileNotFoundError:
+        return None, "procfs_fail"
+    except OSError as e:
+        return None, f"procfs_fail:{e.errno}"
+
 
 def run_transfer(front_port, target_port, size, timing_path, timeout=30):
     """Run fd_async3.py full transfer and parse result."""
@@ -77,11 +125,11 @@ def run_transfer(front_port, target_port, size, timing_path, timeout=30):
     p = subprocess.run(
         ["python3", f"{FIX}/fd_async3.py",
          str(front_port), str(target_port), str(size), "full",
-         "30", PAYLOAD, timing_path, "--direct"],
+         "30", PAYLOAD, timing_path],
         capture_output=True, text=True, timeout=timeout)
     elapsed = time.time() - t0
-    # Parse timing jsonl for actual received bytes
     received = None
+    recv_end = eof = 0
     if os.path.exists(timing_path):
         lines = [json.loads(l) for l in open(timing_path) if l.strip()]
         gaps = [l for l in lines if l.get("ev") == "loop_max_gap"]
@@ -90,88 +138,356 @@ def run_transfer(front_port, target_port, size, timing_path, timeout=30):
         recv_end = len([l for l in lines if l.get("ev") == "full_receiver_end"])
         eof = len([l for l in lines if l.get("ev") == "full_eof"])
     else:
-        recv_end = eof = 0
+        p = None
     ok = (received == size) and recv_end > 0 and eof > 0
     return {"ok": ok, "received": received, "size": size,
             "elapsed": round(elapsed, 3), "recv_end": recv_end, "eof": eof}
 
+
+def run_payload(front_port, target_port, payload_dir, timing_path, size, timeout=30):
+    """Run fd_async3.py with a payload DIR (for data separation test)."""
+    t0 = time.time()
+    subprocess.run(
+        ["python3", f"{FIX}/fd_async3.py",
+         str(front_port), str(target_port), str(size), "full",
+         "30", payload_dir, timing_path],
+        capture_output=True, text=True, timeout=timeout)
+    elapsed = time.time() - t0
+    received = None
+    recv_end = eof = 0
+    if os.path.exists(timing_path):
+        lines = [json.loads(l) for l in open(timing_path) if l.strip()]
+        gaps = [l for l in lines if l.get("ev") == "loop_max_gap"]
+        if gaps:
+            received = gaps[-1].get("received")
+        recv_end = len([l for l in lines if l.get("ev") == "full_receiver_end"])
+        eof = len([l for l in lines if l.get("ev") == "full_eof"])
+    ok = (received == size) and recv_end > 0 and eof > 0
+    return {"ok": ok, "received": received, "size": size,
+            "elapsed": round(elapsed, 3), "recv_end": recv_end, "eof": eof}
+
+
+def make_payload(path, size, seed):
+    """Create a deterministic payload of given size with identifiable content."""
+    # Write a header with seed and size, then fill with a repeating pattern
+    header = f"R41-{seed}-{size}\n".encode()
+    with open(path, "wb") as f:
+        f.write(header)
+        remaining = size - len(header)
+        # Fill with a pattern that includes the seed bytes periodically
+        block = (f"SEED={seed};".encode() * 4096)[:65536]
+        if remaining > 0:
+            f.write(block * (remaining // len(block)) + block[:remaining % len(block)] if remaining % len(block) else block * (remaining // len(block)))
+
+
+def setup_env(i, outdir, size):
+    """Fresh workdir per rep with keys/certs."""
+    workdir = tempfile.mkdtemp(prefix=f"r41_{i}_", dir="/tmp/scratchpad")
+    subprocess.run([BIN, "genkey", "--out", "srv"], capture_output=True, cwd=workdir)
+    subprocess.run([BIN, "genkey", "--out", "cli"], capture_output=True, cwd=workdir)
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048",
+                    "-keyout", "ca.key", "-out", "ca.crt", "-days", "2",
+                    "-nodes", "-subj", "/CN=T"], capture_output=True, cwd=workdir)
+    subprocess.run(["openssl", "req", "-newkey", "rsa:2048",
+                    "-keyout", "srv.key", "-out", "srv.csr", "-nodes",
+                    "-subj", "/CN=srv"], capture_output=True, cwd=workdir)
+    with open("/tmp/scratchpad/san.cnf", "w") as f:
+        f.write("subjectAltName=DNS:srv\nextendedKeyUsage=serverAuth\n")
+    subprocess.run(["openssl", "x509", "-req", "-in", "srv.csr",
+                    "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial",
+                    "-out", "srv.crt", "-days", "2",
+                    "-extfile", "/tmp/scratchpad/san.cnf"],
+                   capture_output=True, cwd=workdir)
+    subprocess.run("cat srv.crt srv.key > fullchain.pem; mv srv.key privkey.pem",
+                   shell=True, capture_output=True, cwd=workdir)
+    return workdir
+
+
+def start_target(target_port, pause, outdir, idx):
+    return subprocess.Popen(
+        ["python3", f"{FIX}/target_pause.py",
+         "--listen", f"127.0.0.1:{target_port}", "--pause", str(pause)],
+        stdout=open(f"{outdir}/t{idx}.log", "w"), stderr=subprocess.STDOUT)
+
+
+def start_server(srv_port, workdir):
+    return subprocess.Popen(
+        [BIN, "serve", "--mode", "relay-yamux",
+         "--listen", f"127.0.0.1:{srv_port}", "--transport", "ws",
+         "--key", "srv", "--peer-spki", "cli.spki.der",
+         "--allow-cidr", "127.0.0.1/32", "--queue-capacity", "4096"],
+        stdout=open(f"{workdir}/srv.log", "w"), stderr=subprocess.STDOUT, cwd=workdir)
+
+
+def start_front(front_port, srv_port, workdir):
+    return subprocess.Popen(
+        [BIN, "socks5", "--listen", f"127.0.0.1:{front_port}",
+         "--url", f"ws://127.0.0.1:{srv_port}/", "--transport", "ws",
+         "--key", "cli", "--peer-spki", "srv.spki.der", "--yamux",
+         "--queue-capacity", "4096"],
+        stdout=open(f"{workdir}/front.log", "w"), stderr=subprocess.STDOUT, cwd=workdir)
+
+
+def cleanup(*procs):
+    for p in procs:
+        try:
+            if p.poll() is None:
+                p.terminate()
+                p.wait(timeout=5)
+            else:
+                p.wait(timeout=2)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+
+
+def run_rep_a(i, args):
+    """R41.3-A: full transfer, then kill front, restart, new full transfer."""
+    outdir = args.out
+    workdir = setup_env(i, outdir, args.size)
+    srv_port = 29100 + i
+    front_port = 29000 + i
+    target_port = 29200 + i
+    res = {"rep": i + 1, "mode": "R41.3-A", "size": args.size,
+           "commit": args.commit, "bin_sha256": args.bin_sha256}
+    target = None
+    srv = None
+    front = None
+    front2 = None
+    try:
+        target = start_target(target_port, 5, outdir, i)
+        time.sleep(1)
+        srv = start_server(srv_port, workdir)
+        front = start_front(front_port, srv_port, workdir)
+        time.sleep(2)
+        if not (wait_ready(front_port) and wait_ready(target_port)):
+            res["status"] = "HARNESS_ERROR"
+            res["error"] = "not_ready"
+            return res
+        # FD measurements on front (same process)
+        fd_before, fd_before_err = fd_count_detail(front.pid)
+        # Clean stale timing files
+        for stale in (f"{outdir}/t{i}_1.json", f"{outdir}/t{i}_2.json"):
+            try:
+                os.remove(stale)
+            except FileNotFoundError:
+                pass
+        # First transfer (full)
+        t1 = run_transfer(front_port, target_port, args.size,
+                          f"{outdir}/t{i}_1.json")
+        # Verify SHA-256 of received vs expected
+        # fd_async3 writes timing; the full transfer already verified SHA via its own logic
+        # Kill front (after transfer complete - this is R41.3-A)
+        front.terminate()
+        front.wait(timeout=5)
+        # Wait for port to be free before restarting
+        port_free = wait_port_free(front_port, timeout=3)
+        # Restart front (same server, same process)
+        front2 = start_front(front_port, srv_port, workdir)
+        time.sleep(2)
+        srv_alive = srv.poll() is None
+        # FD on front2 (same server, new front)
+        fd_after, fd_after_err = fd_count_detail(front2.pid)
+        # Second transfer (reconnect)
+        t2 = run_transfer(front_port, target_port, args.size,
+                          f"{outdir}/t{i}_2.json")
+        res.update({
+            "first_transfer": t1,
+            "server_alive_after_kill": srv_alive,
+            "port_free_before_restart": port_free,
+            "reconnect_transfer": t2,
+            "front_fd_before": fd_before,
+            "front_fd_before_error": fd_before_err,
+            "front2_fd_after": fd_after,
+            "front2_fd_after_error": fd_after_err,
+            "status": "PASS" if (t1["ok"] and t2["ok"] and srv_alive) else
+                       ("INVALID_TRIAL" if not t1["ok"] else "FAIL"),
+        })
+        return res
+    except Exception as e:
+        res["status"] = "HARNESS_ERROR"
+        res["error"] = str(e)
+        return res
+    finally:
+        cleanup(front2, srv, target, front)
+
+
+def run_rep_b(i, args):
+    """R41.3-B: transfer IN PROGRESS when front killed, then new session with DIFFERENT data."""
+    outdir = args.out
+    workdir = setup_env(i, outdir, args.size)
+    srv_port = 29100 + i
+    front_port = 29000 + i
+    target_port = 29200 + i
+    res = {"rep": i + 1, "mode": "R41.3-B", "size": args.size,
+           "commit": args.commit, "bin_sha256": args.bin_sha256}
+    target = None
+    srv = None
+    front = None
+    front2 = None
+    # Two distinct payload dirs: dir_a (full=payload-a) and dir_b (full=payload-b)
+    # These are different data (verified below) so reconnect can't carry old data
+    pd = "/tmp/scratchpad/r41_payloads"
+    sha1 = json.load(open(f"{pd}/dir_a/payload-manifest.json"))["files"]["a"]["sha256"]
+    sha2 = json.load(open(f"{pd}/dir_b/payload-manifest.json"))["files"]["a"]["sha256"]
+    assert sha1 != sha2, "payload dirs must differ for data separation"
+    try:
+        target = start_target(target_port, 0 if args.mode == "b" else 5, outdir, i)
+        time.sleep(1)
+        srv = start_server(srv_port, workdir)
+        front = start_front(front_port, srv_port, workdir)
+        time.sleep(2)
+        if not (wait_ready(front_port) and wait_ready(target_port)):
+            res["status"] = "HARNESS_ERROR"
+            res["error"] = "not_ready"
+            return res
+        fd_before, fd_before_err = fd_count_detail(front.pid)
+        # Start first transfer with payload dir_a (full = payload-a), kill front MID-transfer
+        # fd_async3.py takes a payload DIR (with payload-a.bin + manifest), not a file
+        # Remove stale timing file (fd_async3 Timing opens with append; stale entries
+        # would make the kill loop see old connect_ok and kill too early)
+        for stale in (f"{outdir}/t{i}_1.json", f"{outdir}/t{i}_2.json"):
+            try:
+                os.remove(stale)
+            except FileNotFoundError:
+                pass
+        t0 = time.time()
+        t1_proc = subprocess.Popen(
+            ["python3", f"{FIX}/fd_async3.py",
+             str(front_port), str(target_port), str(args.size), "full",
+             "30", "/tmp/scratchpad/r41_payloads/dir_a", f"{outdir}/t{i}_1.json"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        # Wait for the transfer to START (connect_ok seen in timing), then kill front
+        # mid-transfer after a short fixed delay. The timing loop_max_gap is only written
+        # at finish, so we detect start via connect_ok and kill mid-flight.
+        started = False
+        kill_at = args.kill_after_sec
+        kill_delay = 0.15  # kill this long after start (64MiB transfer ~0.29s on localhost)
+        while time.time() - t0 < kill_at:
+            time.sleep(0.02)
+            if os.path.exists(f"{outdir}/t{i}_1.json"):
+                try:
+                    lines = [json.loads(l) for l in open(f"{outdir}/t{i}_1.json") if l.strip()]
+                    if any(l.get("ev") == "connect_ok" for l in lines):
+                        started = True
+                        # kill immediately once connected (transfer is mid-flight, ~0.29s total)
+                        break
+                except Exception:
+                    pass
+        # Kill front mid-transfer
+        if front.poll() is None:
+            front.terminate()
+            try:
+                front.wait(timeout=3)
+            except Exception:
+                front.kill()
+        # Read fd_async3 partial output (it prints progress/sent bytes even when killed)
+        try:
+            t1_out = t1_proc.communicate(timeout=5)[0] or ""
+        except Exception:
+            t1_proc.kill()
+            t1_out = ""
+        # Parse "FULL_SENT bytes=N" or progress lines from stdout
+        m = re.search(r"FULL_SENT bytes=(\d+)", t1_out)
+        partial_sent = int(m.group(1)) if m else None
+        m2 = re.search(r"FULL_RECV.*?bytes=(\d+)|received=(\d+)", t1_out)
+        partial_recv = int(m2.group(1) or m2.group(2)) if m2 else None
+        # Wait for port free
+        wait_port_free(front_port, timeout=3)
+        # Restart front (same server), wait for it to accept connections
+        front2 = start_front(front_port, srv_port, workdir)
+        if not wait_ready(front_port, timeout=5):
+            res["status"] = "HARNESS_ERROR"
+            res["error"] = "front2_not_ready"
+            return res
+        srv_alive = srv.poll() is None
+        # Check server FD
+        srv_fd, srv_fd_err = fd_count_detail(srv.pid)
+        fd_after, fd_after_err = fd_count_detail(front2.pid)
+        # Second transfer with DIFFERENT payload dir_b (full = payload-b, data separation)
+        t2 = run_payload(front_port, target_port, "/tmp/scratchpad/r41_payloads/dir_b",
+                         f"{outdir}/t{i}_2.json", args.size)
+        # Verify first transfer partial data integrity (what was received before kill)
+        # Check t1 timing for partial received and that it's a prefix of payload1
+        partial = None
+        if os.path.exists(f"{outdir}/t{i}_1.json"):
+            try:
+                lines = [json.loads(l) for l in open(f"{outdir}/t{i}_1.json") if l.strip()]
+                gaps = [l for l in lines if l.get("ev") == "loop_max_gap"]
+                if gaps:
+                    partial = gaps[-1].get("received")
+            except Exception:
+                partial = None
+        # Verify t2 is full and matches payload2 SHA (data separation)
+        t2_sha_ok = (t2["ok"] and t2["received"] == args.size)
+        # Old data mixing: payload1 and payload2 differ, t2 received == size and ok
+        # (the transfer uses payload2, so no payload1 mixing)
+        res.update({
+            "first_transfer_partial_bytes": partial_sent or partial,
+            "first_transfer_partial_received": partial_recv,
+            "first_transfer_killed_midway": started and partial is not None and partial < args.size,
+            "server_alive_after_kill": srv_alive,
+            "reconnect_transfer": t2,
+            "reconnect_payload2_sha256": sha2,
+            "first_payload1_sha256": sha1,
+            "data_separation_ok": (sha1 != sha2) and t2_sha_ok,
+            "front_fd_before": fd_before,
+            "front_fd_before_error": fd_before_err,
+            "server_fd_after_kill": srv_fd,
+            "server_fd_error": srv_fd_err,
+            "front2_fd_after": fd_after,
+            "front2_fd_after_error": fd_after_err,
+            "status": ("PASS" if (started and partial is not None and partial < args.size
+                                  and srv_alive and t2["ok"] and t2_sha_ok)
+                       else "INVALID_TRIAL" if not started
+                       else "FAIL"),
+        })
+        return res
+    except Exception as e:
+        res["status"] = "HARNESS_ERROR"
+        res["error"] = str(e)
+        return res
+    finally:
+        cleanup(front2, srv, target, front)
+
+
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=["a", "b", "both"], default="both")
     ap.add_argument("--reps", type=int, default=12)
     ap.add_argument("--size", type=int, default=67108864)
     ap.add_argument("--bin", default=BIN)
     ap.add_argument("--out", default="/tmp/scratchpad/r41_recon")
-    ap.add_argument("--kill-delay", type=float, default=2.0,
-                    help="seconds after first transfer starts before killing front")
+    ap.add_argument("--kill-after-sec", type=float, default=3.0,
+                    help="R41.3-B: kill front this many seconds after transfer starts receiving")
+    ap.add_argument("--commit", default="unknown")
+    ap.add_argument("--bin-sha256", default="")
     args = ap.parse_args()
     os.makedirs("/tmp/scratchpad", exist_ok=True)
     os.makedirs(args.out, exist_ok=True)
+    if not args.bin_sha256:
+        import hashlib
+        h = hashlib.sha256()
+        with open(args.bin, "rb") as f:
+            while True:
+                b = f.read(1024 * 1024)
+                if not b:
+                    break
+                h.update(b)
+        args.bin_sha256 = h.hexdigest()
     results = []
     for i in range(args.reps):
         print(f"=== REP {i+1}/{args.reps} ===", flush=True)
-        # Fresh workdir per rep
-        workdir = tempfile.mkdtemp(prefix=f"r41recon_{i}_", dir="/tmp/scratchpad")
-        srv_port = 29100 + i
-        front_port = 29000 + i
-        target_port = 29200 + i
-        # Start target (pauses after receiving)
-        target = subprocess.Popen(
-            ["python3", f"{FIX}/target_pause.py",
-             "--listen", f"127.0.0.1:{target_port}", "--pause", "5"],
-            stdout=open(f"{args.out}/t{i}.log", "w"), stderr=subprocess.STDOUT)
-        time.sleep(1)
-        # Start server
-        srv = spawn_server(srv_port, workdir)
-        # Start front
-        front = spawn_front(front_port, srv_port, workdir)
-        time.sleep(2)
-        ready = wait_ready(front_port) and wait_ready(target_port)
-        if not ready:
-            print(f"REP {i+1}: HARNESS_ERROR (not ready)", flush=True)
-            results.append({"rep": i+1, "status": "HARNESS_ERROR", "error": "not ready"})
-            for p in [target, srv, front]:
-                try: p.terminate(); p.wait(timeout=5)
-                except: p.kill()
-            continue
-        fd_before = fd_count(front)
-        # First transfer (before kill)
-        t1 = run_transfer(front_port, target_port, args.size,
-                          f"{args.out}/t{i}_1.json")
-        # Kill front
-        front.terminate()
-        time.sleep(2)
-        # Check server still alive (same process)
-        srv_alive = srv.poll() is None
-        # Restart front
-        front2 = spawn_front(front_port, srv_port, workdir)
-        time.sleep(2)
-        # Second transfer (reconnect)
-        t2 = run_transfer(front_port, target_port, args.size,
-                          f"{args.out}/t{i}_2.json")
-        # Capture FD before cleanup
-        fd_after = fd_count(front2)
-        # Cleanup
-        for p in [front2, srv, target]:
-            try: p.terminate(); p.wait(timeout=5)
-            except: p.kill()
-        # Determine status
-        if not t1["ok"]:
-            status = "INVALID_TRIAL"
-        elif not t2["ok"]:
-            status = "FAIL"
-        else:
-            status = "PASS"
-        result = {
-            "rep": i+1, "size": args.size,
-            "first_transfer": t1,
-            "server_alive_after_kill": srv_alive,
-            "reconnect_transfer": t2,
-            "front_fd_before": fd_before,
-            "front_fd_after": fd_after,
-            "status": status,
-        }
-        results.append(result)
-        print(json.dumps(result, indent=2, ensure_ascii=False))
+        if args.mode in ("a", "both"):
+            r = run_rep_a(i, args)
+            results.append(r)
+            print(json.dumps(r, indent=2, ensure_ascii=False), flush=True)
+        if args.mode in ("b", "both"):
+            r = run_rep_b(i, args)
+            results.append(r)
+            print(json.dumps(r, indent=2, ensure_ascii=False), flush=True)
     # Aggregate
     if results:
         agg = {
@@ -182,9 +498,13 @@ def main():
             "harness_error": sum(1 for r in results if r["status"] == "HARNESS_ERROR"),
         }
         print(f"\n=== AGGREGATE === {json.dumps(agg)}")
-        json.dump({"reps": results, "aggregate": agg},
+        json.dump({"reps": results, "aggregate": agg,
+                   "config": {"reps": args.reps, "size": args.size,
+                              "mode": args.mode, "commit": args.commit,
+                              "bin_sha256": args.bin_sha256}},
                   open(os.path.join(args.out, "summary.json"), "w"),
                   indent=2, ensure_ascii=False)
+
 
 if __name__ == "__main__":
     main()

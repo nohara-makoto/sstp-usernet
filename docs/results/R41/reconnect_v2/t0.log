@@ -1,0 +1,8 @@
+target-pause LISTEN 127.0.0.1:29200 pid=797983 pause=5.0
+target-pause ACCEPT ('127.0.0.1', 60952) pid=797983 pause=5.0
+target-pause ACCEPT ('127.0.0.1', 60954) pid=797983 pause=5.0
+target-pause ACCEPT ('127.0.0.1', 60956) pid=797983 pause=5.0
+target-pause DONE bytes=0 pid=797983
+target-pause ERR [Errno 104] Connection reset by peer bytes=119104
+target-pause DONE bytes=119104 pid=797983
+target-pause DONE bytes=67108864 pid=797983
