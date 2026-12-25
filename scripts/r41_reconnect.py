@@ -550,9 +550,107 @@ def run_rep_c(i, args):
         cleanup(front, srv, target)
 
 
+def run_rep_d(i, args):
+    """R41.5: N parallel independent connections through one front/server, distinct payloads."""
+    outdir = args.out
+    n = args.parallel_n
+    workdir = setup_env(i, outdir, args.size)
+    srv_port = 29100 + i
+    front_port = 29000 + i
+    target_port = 29200 + i
+    res = {"rep": i + 1, "mode": "R41.5", "n": n, "size": args.size,
+           "commit": args.commit, "bin_sha256": args.bin_sha256}
+    target = None
+    srv = None
+    front = None
+    procs = []
+    try:
+        target = subprocess.Popen(
+            ["python3", f"{FIX}/target_pause.py",
+             "--listen", f"127.0.0.1:{target_port}", "--pause", "0"],
+            stdout=open(f"{outdir}/t{i}.log", "w"), stderr=subprocess.STDOUT)
+        time.sleep(1)
+        srv = start_server(srv_port, workdir)
+        front = start_front(front_port, srv_port, workdir)
+        time.sleep(2)
+        if not (wait_ready(front_port) and wait_ready(target_port)):
+            res["status"] = "HARNESS_ERROR"
+            res["error"] = "not_ready"
+            return res
+        fd_before, fd_before_err = fd_count_detail(front.pid)
+        srv_fd_before, srv_fd_before_err = fd_count_detail(srv.pid)
+        # Launch N concurrent transfers, each its own payload dir
+        procs = []
+        for k in range(n):
+            pdir = f"/tmp/scratchpad/r41_parallel_payloads/p{k}"
+            timing = f"{outdir}/t{i}_{k}.json"
+            try:
+                os.remove(timing)
+            except FileNotFoundError:
+                pass
+            p = subprocess.Popen(
+                ["python3", f"{FIX}/fd_async3.py",
+                 str(front_port), str(target_port), str(args.size), "full",
+                 "30", pdir, timing],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            procs.append((k, p, timing))
+        # Wait for all
+        results = []
+        for k, p, timing in procs:
+            try:
+                p.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                p.kill()
+            received = None
+            recv_end = eof = 0
+            if os.path.exists(timing):
+                lines = [json.loads(l) for l in open(timing) if l.strip()]
+                gaps = [l for l in lines if l.get("ev") == "loop_max_gap"]
+                if gaps:
+                    received = gaps[-1].get("received")
+                recv_end = len([l for l in lines if l.get("ev") == "full_receiver_end"])
+                eof = len([l for l in lines if l.get("ev") == "full_eof"])
+            ok = (received == args.size) and recv_end > 0 and eof > 0
+            results.append({"conn": k, "ok": ok, "received": received, "size": args.size,
+                            "recv_end": recv_end, "eof": eof})
+        # Cleanup procs
+        for k, p, timing in procs:
+            if p.poll() is None:
+                p.kill()
+        # Resources after
+        fd_after, fd_after_err = fd_count_detail(front.pid)
+        srv_fd_after, srv_fd_after_err = fd_count_detail(srv.pid)
+        all_ok = all(r["ok"] for r in results)
+        # Independence: each received full size and no cross-contamination (each used its own dir)
+        # Data separation: distinct payload dirs per connection (generated with distinct seeds)
+        res.update({
+            "per_connection": results,
+            "all_connections_ok": all_ok,
+            "server_alive": srv.poll() is None,
+            "front_fd_before": fd_before, "front_fd_before_error": fd_before_err,
+            "front_fd_after": fd_after, "front_fd_after_error": fd_after_err,
+            "server_fd_before": srv_fd_before, "server_fd_before_error": srv_fd_before_err,
+            "server_fd_after": srv_fd_after, "server_fd_after_error": srv_fd_after_err,
+            "status": "PASS" if all_ok and srv.poll() is None else "FAIL",
+        })
+        return res
+    except Exception as e:
+        res["status"] = "HARNESS_ERROR"
+        res["error"] = str(e)
+        return res
+    finally:
+        for p in procs:
+            try:
+                if p.poll() is None:
+                    p.kill()
+            except Exception:
+                pass
+        cleanup(front, srv, target)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["a", "b", "c", "both", "abc"], default="both")
+    ap.add_argument("--mode", choices=["a", "b", "c", "d", "both", "abc", "abcd"], default="both")
     ap.add_argument("--reps", type=int, default=12)
     ap.add_argument("--size", type=int, default=67108864)
     ap.add_argument("--bin", default=BIN)
@@ -565,6 +663,8 @@ def main():
                     help="R41.4: pause target after receiving N bytes")
     ap.add_argument("--pause-sec", type=float, default=3.0,
                     help="R41.4: pause duration in seconds")
+    ap.add_argument("--parallel-n", type=int, default=8,
+                    help="R41.5: number of parallel connections")
     args = ap.parse_args()
     os.makedirs("/tmp/scratchpad", exist_ok=True)
     os.makedirs(args.out, exist_ok=True)
@@ -591,6 +691,10 @@ def main():
             print(json.dumps(r, indent=2, ensure_ascii=False), flush=True)
         if args.mode in ("c", "both", "abc"):
             r = run_rep_c(i, args)
+            results.append(r)
+            print(json.dumps(r, indent=2, ensure_ascii=False), flush=True)
+        if args.mode in ("d", "both", "abc", "abcd"):
+            r = run_rep_d(i, args)
             results.append(r)
             print(json.dumps(r, indent=2, ensure_ascii=False), flush=True)
     # Aggregate

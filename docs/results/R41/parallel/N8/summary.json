@@ -1,0 +1,358 @@
+{
+  "reps": [
+    {
+      "rep": 1,
+      "mode": "R41.5",
+      "n": 8,
+      "size": 67108864,
+      "commit": "unknown",
+      "bin_sha256": "2d6e7717ef49e0fc9bed973f38e43c81b10522949ef2913cc0352c151ada5a47",
+      "per_connection": [
+        {
+          "conn": 0,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 1,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 2,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 3,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 4,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 5,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 6,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 7,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        }
+      ],
+      "all_connections_ok": true,
+      "server_alive": true,
+      "front_fd_before": 8,
+      "front_fd_before_error": null,
+      "front_fd_after": 7,
+      "front_fd_after_error": null,
+      "server_fd_before": 7,
+      "server_fd_before_error": null,
+      "server_fd_after": 7,
+      "server_fd_after_error": null,
+      "status": "PASS"
+    },
+    {
+      "rep": 2,
+      "mode": "R41.5",
+      "n": 8,
+      "size": 67108864,
+      "commit": "unknown",
+      "bin_sha256": "2d6e7717ef49e0fc9bed973f38e43c81b10522949ef2913cc0352c151ada5a47",
+      "per_connection": [
+        {
+          "conn": 0,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 1,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 2,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 3,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 4,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 5,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 6,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 7,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        }
+      ],
+      "all_connections_ok": true,
+      "server_alive": true,
+      "front_fd_before": 8,
+      "front_fd_before_error": null,
+      "front_fd_after": 7,
+      "front_fd_after_error": null,
+      "server_fd_before": 7,
+      "server_fd_before_error": null,
+      "server_fd_after": 7,
+      "server_fd_after_error": null,
+      "status": "PASS"
+    },
+    {
+      "rep": 3,
+      "mode": "R41.5",
+      "n": 8,
+      "size": 67108864,
+      "commit": "unknown",
+      "bin_sha256": "2d6e7717ef49e0fc9bed973f38e43c81b10522949ef2913cc0352c151ada5a47",
+      "per_connection": [
+        {
+          "conn": 0,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 1,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 2,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 3,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 4,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 5,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 6,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 7,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        }
+      ],
+      "all_connections_ok": true,
+      "server_alive": true,
+      "front_fd_before": 8,
+      "front_fd_before_error": null,
+      "front_fd_after": 7,
+      "front_fd_after_error": null,
+      "server_fd_before": 7,
+      "server_fd_before_error": null,
+      "server_fd_after": 7,
+      "server_fd_after_error": null,
+      "status": "PASS"
+    },
+    {
+      "rep": 4,
+      "mode": "R41.5",
+      "n": 8,
+      "size": 67108864,
+      "commit": "unknown",
+      "bin_sha256": "2d6e7717ef49e0fc9bed973f38e43c81b10522949ef2913cc0352c151ada5a47",
+      "per_connection": [
+        {
+          "conn": 0,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 1,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 2,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 3,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 4,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 5,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 6,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        },
+        {
+          "conn": 7,
+          "ok": true,
+          "received": 67108864,
+          "size": 67108864,
+          "recv_end": 1,
+          "eof": 1
+        }
+      ],
+      "all_connections_ok": true,
+      "server_alive": true,
+      "front_fd_before": 8,
+      "front_fd_before_error": null,
+      "front_fd_after": 7,
+      "front_fd_after_error": null,
+      "server_fd_before": 7,
+      "server_fd_before_error": null,
+      "server_fd_after": 7,
+      "server_fd_after_error": null,
+      "status": "PASS"
+    }
+  ],
+  "aggregate": {
+    "total": 4,
+    "pass": 4,
+    "fail": 0,
+    "invalid": 0,
+    "harness_error": 0
+  },
+  "config": {
+    "reps": 4,
+    "size": 67108864,
+    "mode": "d",
+    "commit": "unknown",
+    "bin_sha256": "2d6e7717ef49e0fc9bed973f38e43c81b10522949ef2913cc0352c151ada5a47"
+  }
+}
