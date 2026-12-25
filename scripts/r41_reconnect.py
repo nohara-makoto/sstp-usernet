@@ -648,9 +648,129 @@ def run_rep_d(i, args):
         cleanup(front, srv, target)
 
 
+def run_rep_e(i, args):
+    """R41.6: 1000 connections x 3 cycles, resource sampling (FD/RSS/threads/tokio/active)."""
+    outdir = args.out
+    n = args.soak_n
+    cycles = args.soak_cycles
+    workdir = setup_env(i, outdir, 65536)
+    srv_port = 29100 + i
+    front_port = 29000 + i
+    target_port = 29200 + i
+    res = {"rep": i + 1, "mode": "R41.6", "n": n, "cycles": cycles,
+           "commit": args.commit, "bin_sha256": args.bin_sha256}
+    target = None
+    srv = None
+    front = None
+    try:
+        # Simple echo target (localhost TCP) - the WSTP front/server relay to it
+        target = subprocess.Popen(
+            ["python3", f"{FIX}/target_pause.py",
+             "--listen", f"127.0.0.1:{target_port}", "--pause", "0"],
+            stdout=open(f"{outdir}/t{i}.log", "w"), stderr=subprocess.STDOUT)
+        time.sleep(1)
+        srv = start_server(srv_port, workdir)
+        front = start_front(front_port, srv_port, workdir)
+        time.sleep(2)
+        if not (wait_ready(front_port) and wait_ready(target_port)):
+            res["status"] = "HARNESS_ERROR"
+            res["error"] = "not_ready"
+            return res
+        def proc_metrics(pid):
+            if pid is None or not os.path.exists(f"/proc/{pid}"):
+                return {"fd": None, "rss_kib": None, "threads": None}
+            try:
+                root = f"/proc/{pid}"
+                rss = None
+                for line in open(f"{root}/status"):
+                    if line.startswith("VmRSS:"):
+                        rss = int(line.split()[1]); break
+                return {"fd": len(os.listdir(f"{root}/fd")),
+                        "rss_kib": rss,
+                        "threads": len(os.listdir(f"{root}/task"))}
+            except Exception:
+                return {"fd": None, "rss_kib": None, "threads": None}
+        def sample_tokio():
+            # Parse GC log lines for tasks=N (front.log and srv.log)
+            vals = []
+            for lg in (f"{workdir}/front.log", f"{workdir}/srv.log"):
+                if not os.path.exists(lg):
+                    continue
+                try:
+                    for line in open(lg, errors="replace"):
+                        if "GC sid=" in line and "tasks=" in line:
+                            m = re.search(r"tasks=(\d+)", line)
+                            if m:
+                                vals.append(int(m.group(1)))
+                except Exception:
+                    pass
+            return max(vals) if vals else None
+        def sample_all():
+            return {"front": proc_metrics(front.pid), "server": proc_metrics(srv.pid),
+                    "tokio_front": sample_tokio(), "active_sessions": None}
+        # Idle sampling schedule (seconds)
+        idle_schedule = sorted(set([0, 1, 5, 10, 30, 60, args.idle_max]))
+        cycle_reports = []
+        for c in range(cycles):
+            # Before
+            before = sample_all()
+            # Run N connections sequentially
+            ok_count = 0
+            conn_log = []
+            for k in range(n):
+                pdir = f"/tmp/scratchpad/r41_parallel_payloads/p{k % 16}"
+                timing = f"{outdir}/t{i}_c{c}_k{k}.json"
+                try:
+                    os.remove(timing)
+                except FileNotFoundError:
+                    pass
+                try:
+                    r = subprocess.run(["python3", f"{FIX}/fd_async3.py",
+                                       str(front_port), str(target_port), str(args.size), "full",
+                                       "30", pdir, timing],
+                                      capture_output=True, text=True, timeout=60)
+                    # parse received
+                    received = None
+                    if os.path.exists(timing):
+                        lines = [json.loads(l) for l in open(timing) if l.strip()]
+                        gaps = [l for l in lines if l.get("ev") == "loop_max_gap"]
+                        if gaps:
+                            received = gaps[-1].get("received")
+                    ok = (received == args.size)
+                    ok_count += 1 if ok else 0
+                except Exception:
+                    ok_count += 0
+                conn_log.append({"k": k, "ok": ok})
+            # During (right after connections)
+            during = sample_all()
+            # Idle sampling
+            idle_samples = []
+            t0 = time.monotonic()
+            for sec in idle_schedule:
+                # wait until sec
+                wait = sec - (time.monotonic() - t0)
+                if wait > 0:
+                    time.sleep(wait)
+                idle_samples.append({"t_sec": sec, **sample_all()})
+            cycle_reports.append({"cycle": c, "before": before, "during": during,
+                                 "idle": idle_samples, "ok_count": ok_count, "n": n})
+            # Clean up conn timing files to save space (keep summary)
+        res["cycles"] = cycle_reports
+        res["total_ok"] = sum(cr["ok_count"] for cr in cycle_reports)
+        res["total_n"] = n * cycles
+        res["status"] = "PASS" if all(cr["ok_count"] == n for cr in cycle_reports) else "FAIL"
+        return res
+    except Exception as e:
+        res["status"] = "HARNESS_ERROR"
+        res["error"] = str(e)
+        return res
+    finally:
+        cleanup(front, srv, target)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["a", "b", "c", "d", "both", "abc", "abcd"], default="both")
+    ap.add_argument("--mode", choices=["a", "b", "c", "d", "e", "both", "abc", "abcd", "abcde"], default="both")
     ap.add_argument("--reps", type=int, default=12)
     ap.add_argument("--size", type=int, default=67108864)
     ap.add_argument("--bin", default=BIN)
@@ -665,6 +785,12 @@ def main():
                     help="R41.4: pause duration in seconds")
     ap.add_argument("--parallel-n", type=int, default=8,
                     help="R41.5: number of parallel connections")
+    ap.add_argument("--soak-n", type=int, default=1000,
+                    help="R41.6: connections per cycle")
+    ap.add_argument("--soak-cycles", type=int, default=3,
+                    help="R41.6: number of cycles")
+    ap.add_argument("--idle-max", type=int, default=120,
+                    help="R41.6: cap for idle sampling schedule (default 120 per spec)")
     args = ap.parse_args()
     os.makedirs("/tmp/scratchpad", exist_ok=True)
     os.makedirs(args.out, exist_ok=True)
@@ -695,6 +821,10 @@ def main():
             print(json.dumps(r, indent=2, ensure_ascii=False), flush=True)
         if args.mode in ("d", "both", "abc", "abcd"):
             r = run_rep_d(i, args)
+            results.append(r)
+            print(json.dumps(r, indent=2, ensure_ascii=False), flush=True)
+        if args.mode in ("e", "both", "abc", "abcd", "abcde"):
+            r = run_rep_e(i, args)
             results.append(r)
             print(json.dumps(r, indent=2, ensure_ascii=False), flush=True)
     # Aggregate

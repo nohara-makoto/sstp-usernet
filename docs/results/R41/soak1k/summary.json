@@ -1,0 +1,450 @@
+{
+  "reps": [
+    {
+      "rep": 1,
+      "mode": "R41.6",
+      "n": 1000,
+      "cycles": [
+        {
+          "cycle": 0,
+          "before": {
+            "front": {
+              "fd": 8,
+              "rss_kib": 6368,
+              "threads": 7
+            },
+            "server": {
+              "fd": 7,
+              "rss_kib": 6604,
+              "threads": 7
+            },
+            "tokio_front": null,
+            "active_sessions": null
+          },
+          "during": {
+            "front": {
+              "fd": 7,
+              "rss_kib": 27460,
+              "threads": 7
+            },
+            "server": {
+              "fd": 7,
+              "rss_kib": 19792,
+              "threads": 7
+            },
+            "tokio_front": 5,
+            "active_sessions": null
+          },
+          "idle": [
+            {
+              "t_sec": 0,
+              "front": {
+                "fd": 7,
+                "rss_kib": 27460,
+                "threads": 7
+              },
+              "server": {
+                "fd": 7,
+                "rss_kib": 19792,
+                "threads": 7
+              },
+              "tokio_front": 5,
+              "active_sessions": null
+            },
+            {
+              "t_sec": 1,
+              "front": {
+                "fd": 7,
+                "rss_kib": 27460,
+                "threads": 7
+              },
+              "server": {
+                "fd": 7,
+                "rss_kib": 19792,
+                "threads": 7
+              },
+              "tokio_front": 5,
+              "active_sessions": null
+            },
+            {
+              "t_sec": 5,
+              "front": {
+                "fd": 7,
+                "rss_kib": 27460,
+                "threads": 7
+              },
+              "server": {
+                "fd": 7,
+                "rss_kib": 19792,
+                "threads": 7
+              },
+              "tokio_front": 5,
+              "active_sessions": null
+            },
+            {
+              "t_sec": 10,
+              "front": {
+                "fd": 7,
+                "rss_kib": 27460,
+                "threads": 7
+              },
+              "server": {
+                "fd": 7,
+                "rss_kib": 19792,
+                "threads": 7
+              },
+              "tokio_front": 5,
+              "active_sessions": null
+            },
+            {
+              "t_sec": 30,
+              "front": {
+                "fd": 7,
+                "rss_kib": 27460,
+                "threads": 7
+              },
+              "server": {
+                "fd": 7,
+                "rss_kib": 19792,
+                "threads": 7
+              },
+              "tokio_front": 5,
+              "active_sessions": null
+            },
+            {
+              "t_sec": 60,
+              "front": {
+                "fd": 7,
+                "rss_kib": 27460,
+                "threads": 7
+              },
+              "server": {
+                "fd": 7,
+                "rss_kib": 19792,
+                "threads": 7
+              },
+              "tokio_front": 5,
+              "active_sessions": null
+            },
+            {
+              "t_sec": 120,
+              "front": {
+                "fd": 7,
+                "rss_kib": 27460,
+                "threads": 7
+              },
+              "server": {
+                "fd": 7,
+                "rss_kib": 19792,
+                "threads": 7
+              },
+              "tokio_front": 5,
+              "active_sessions": null
+            }
+          ],
+          "ok_count": 1000,
+          "n": 1000
+        },
+        {
+          "cycle": 1,
+          "before": {
+            "front": {
+              "fd": 7,
+              "rss_kib": 27460,
+              "threads": 7
+            },
+            "server": {
+              "fd": 7,
+              "rss_kib": 19792,
+              "threads": 7
+            },
+            "tokio_front": 5,
+            "active_sessions": null
+          },
+          "during": {
+            "front": {
+              "fd": 7,
+              "rss_kib": 27912,
+              "threads": 7
+            },
+            "server": {
+              "fd": 7,
+              "rss_kib": 21828,
+              "threads": 7
+            },
+            "tokio_front": 5,
+            "active_sessions": null
+          },
+          "idle": [
+            {
+              "t_sec": 0,
+              "front": {
+                "fd": 7,
+                "rss_kib": 27912,
+                "threads": 7
+              },
+              "server": {
+                "fd": 7,
+                "rss_kib": 21828,
+                "threads": 7
+              },
+              "tokio_front": 5,
+              "active_sessions": null
+            },
+            {
+              "t_sec": 1,
+              "front": {
+                "fd": 7,
+                "rss_kib": 27912,
+                "threads": 7
+              },
+              "server": {
+                "fd": 7,
+                "rss_kib": 21828,
+                "threads": 7
+              },
+              "tokio_front": 5,
+              "active_sessions": null
+            },
+            {
+              "t_sec": 5,
+              "front": {
+                "fd": 7,
+                "rss_kib": 27912,
+                "threads": 7
+              },
+              "server": {
+                "fd": 7,
+                "rss_kib": 21828,
+                "threads": 7
+              },
+              "tokio_front": 5,
+              "active_sessions": null
+            },
+            {
+              "t_sec": 10,
+              "front": {
+                "fd": 7,
+                "rss_kib": 27912,
+                "threads": 7
+              },
+              "server": {
+                "fd": 7,
+                "rss_kib": 21828,
+                "threads": 7
+              },
+              "tokio_front": 5,
+              "active_sessions": null
+            },
+            {
+              "t_sec": 30,
+              "front": {
+                "fd": 7,
+                "rss_kib": 27912,
+                "threads": 7
+              },
+              "server": {
+                "fd": 7,
+                "rss_kib": 21828,
+                "threads": 7
+              },
+              "tokio_front": 5,
+              "active_sessions": null
+            },
+            {
+              "t_sec": 60,
+              "front": {
+                "fd": 7,
+                "rss_kib": 27912,
+                "threads": 7
+              },
+              "server": {
+                "fd": 7,
+                "rss_kib": 21828,
+                "threads": 7
+              },
+              "tokio_front": 5,
+              "active_sessions": null
+            },
+            {
+              "t_sec": 120,
+              "front": {
+                "fd": 7,
+                "rss_kib": 27912,
+                "threads": 7
+              },
+              "server": {
+                "fd": 7,
+                "rss_kib": 21828,
+                "threads": 7
+              },
+              "tokio_front": 5,
+              "active_sessions": null
+            }
+          ],
+          "ok_count": 1000,
+          "n": 1000
+        },
+        {
+          "cycle": 2,
+          "before": {
+            "front": {
+              "fd": 7,
+              "rss_kib": 27912,
+              "threads": 7
+            },
+            "server": {
+              "fd": 7,
+              "rss_kib": 21828,
+              "threads": 7
+            },
+            "tokio_front": 5,
+            "active_sessions": null
+          },
+          "during": {
+            "front": {
+              "fd": 7,
+              "rss_kib": 29148,
+              "threads": 7
+            },
+            "server": {
+              "fd": 7,
+              "rss_kib": 22980,
+              "threads": 7
+            },
+            "tokio_front": 5,
+            "active_sessions": null
+          },
+          "idle": [
+            {
+              "t_sec": 0,
+              "front": {
+                "fd": 7,
+                "rss_kib": 29148,
+                "threads": 7
+              },
+              "server": {
+                "fd": 7,
+                "rss_kib": 22980,
+                "threads": 7
+              },
+              "tokio_front": 5,
+              "active_sessions": null
+            },
+            {
+              "t_sec": 1,
+              "front": {
+                "fd": 7,
+                "rss_kib": 29148,
+                "threads": 7
+              },
+              "server": {
+                "fd": 7,
+                "rss_kib": 22980,
+                "threads": 7
+              },
+              "tokio_front": 5,
+              "active_sessions": null
+            },
+            {
+              "t_sec": 5,
+              "front": {
+                "fd": 7,
+                "rss_kib": 29148,
+                "threads": 7
+              },
+              "server": {
+                "fd": 7,
+                "rss_kib": 22980,
+                "threads": 7
+              },
+              "tokio_front": 5,
+              "active_sessions": null
+            },
+            {
+              "t_sec": 10,
+              "front": {
+                "fd": 7,
+                "rss_kib": 29148,
+                "threads": 7
+              },
+              "server": {
+                "fd": 7,
+                "rss_kib": 22980,
+                "threads": 7
+              },
+              "tokio_front": 5,
+              "active_sessions": null
+            },
+            {
+              "t_sec": 30,
+              "front": {
+                "fd": 7,
+                "rss_kib": 29148,
+                "threads": 7
+              },
+              "server": {
+                "fd": 7,
+                "rss_kib": 22980,
+                "threads": 7
+              },
+              "tokio_front": 5,
+              "active_sessions": null
+            },
+            {
+              "t_sec": 60,
+              "front": {
+                "fd": 7,
+                "rss_kib": 29148,
+                "threads": 7
+              },
+              "server": {
+                "fd": 7,
+                "rss_kib": 22980,
+                "threads": 7
+              },
+              "tokio_front": 5,
+              "active_sessions": null
+            },
+            {
+              "t_sec": 120,
+              "front": {
+                "fd": 7,
+                "rss_kib": 29148,
+                "threads": 7
+              },
+              "server": {
+                "fd": 7,
+                "rss_kib": 22980,
+                "threads": 7
+              },
+              "tokio_front": 5,
+              "active_sessions": null
+            }
+          ],
+          "ok_count": 1000,
+          "n": 1000
+        }
+      ],
+      "commit": "unknown",
+      "bin_sha256": "2d6e7717ef49e0fc9bed973f38e43c81b10522949ef2913cc0352c151ada5a47",
+      "total_ok": 3000,
+      "total_n": 3000,
+      "status": "PASS"
+    }
+  ],
+  "aggregate": {
+    "total": 1,
+    "pass": 1,
+    "fail": 0,
+    "invalid": 0,
+    "harness_error": 0
+  },
+  "config": {
+    "reps": 1,
+    "size": 67108864,
+    "mode": "e",
+    "commit": "unknown",
+    "bin_sha256": "2d6e7717ef49e0fc9bed973f38e43c81b10522949ef2913cc0352c151ada5a47"
+  }
+}
