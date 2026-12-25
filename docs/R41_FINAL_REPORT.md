@@ -125,5 +125,5 @@ R40.9/R40.10の安定した基盤の上で継続可能。
 
 docs/results/R41/
 Branch: fix/r41-abnormal-close-reconnect
-- Commit: 0e36b3ad2a0767e8b5a0695128f1331d998328f1
-- Final commit hash: 0e36b3ad2a0767e8b5a0695128f1331d998328f1
+- Commit: 98e6f01032bbf11091a34dd26ad1a406752f0f33
+- Final commit hash: 98e6f01032bbf11091a34dd26ad1a406752f0f33
