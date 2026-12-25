@@ -768,6 +768,68 @@ def run_rep_e(i, args):
         cleanup(front, srv, target)
 
 
+def check_consistency(reps, aggregate, modes_expected):
+    """Auto-check trial integrity; return (ok, list_of_problems)."""
+    problems = []
+    ids = [r.get("rep") for r in reps]
+    if len(ids) != len(set(ids)):
+        problems.append("duplicate trial IDs")
+    from collections import Counter
+    mc = Counter(r.get("mode") for r in reps)
+    for m, n in modes_expected.items():
+        if mc.get(m, 0) != n:
+            problems.append(f"mode {m}: expected {n}, got {mc.get(m, 0)}")
+    if aggregate.get("total") != len(reps):
+        problems.append(f"aggregate.total {aggregate.get('total')} != reps {len(reps)}")
+    status_map = {"pass": "PASS", "fail": "FAIL", "invalid": "INVALID_TRIAL",
+                  "harness_error": "HARNESS_ERROR"}
+    for key, status in status_map.items():
+        expected = sum(1 for r in reps if r.get("status") == status)
+        if aggregate.get(key) != expected:
+            problems.append(f"aggregate.{key} {aggregate.get(key)} != reps {expected}")
+    s = sum(aggregate.get(k, 0) for k in ("pass", "fail", "invalid", "harness_error"))
+    if s != aggregate.get("total"):
+        problems.append(f"aggregate sum {s} != total {aggregate.get('total')}")
+    for r in reps:
+        m = r.get("mode")
+        for f in ("rep", "mode", "status", "size", "commit"):
+            if f not in r:
+                problems.append(f"rep {r.get('rep')}: missing {f}")
+        # Required fields: base always; mode-specific only for PASS (or HARNESS_ERROR records may omit)
+        if r.get("status") == "PASS":
+            if m in ("R41.3-A", "R41.3-B"):
+                for f in ("reconnect_transfer", "data_separation_ok", "first_transfer_killed_midway"):
+                    if f not in r:
+                        problems.append(f"rep {r.get('rep')}: missing {f} (PASS)")
+            if m == "R41.4":
+                for f in ("first_transfer", "front_fd_before", "server_fd_before"):
+                    if f not in r:
+                        problems.append(f"rep {r.get('rep')}: missing {f} (PASS)")
+            if m == "R41.5":
+                for f in ("per_connection", "all_connections_ok"):
+                    if f not in r:
+                        problems.append(f"rep {r.get('rep')}: missing {f} (PASS)")
+            if m == "R41.6":
+                for f in ("cycles", "total_ok", "total_n"):
+                    if f not in r:
+                        problems.append(f"rep {r.get('rep')}: missing {f} (PASS)")
+        if r.get("status") == "PASS":
+            if m in ("R41.3-A", "R41.3-B"):
+                rt = r.get("reconnect_transfer")
+                if not rt or rt.get("received") != r.get("size"):
+                    problems.append(f"rep {r.get('rep')}: reconnect not full on PASS")
+                if m == "R41.3-B" and r.get("first_transfer_killed_midway") is not True:
+                    problems.append(f"rep {r.get('rep')}: B not killed_midway on PASS")
+            if m == "R41.5":
+                for c in r.get("per_connection", []):
+                    if not c.get("ok"):
+                        problems.append(f"rep {r.get('rep')}: connection {c.get('conn')} not ok on PASS")
+            if m == "R41.6":
+                if r.get("total_ok") != r.get("total_n"):
+                    problems.append(f"rep {r.get('rep')}: soak not fully ok on PASS")
+    return (len(problems) == 0, problems)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["a", "b", "c", "d", "e", "both", "abc", "abcd", "abcde"], default="both")
@@ -837,6 +899,16 @@ def main():
             "harness_error": sum(1 for r in results if r["status"] == "HARNESS_ERROR"),
         }
         print(f"\n=== AGGREGATE === {json.dumps(agg)}")
+        # Consistency check (auto)
+        modes_expected = {}
+        for r in results:
+            modes_expected[r.get("mode")] = modes_expected.get(r.get("mode"), 0) + 1
+        ok, problems = check_consistency(results, agg, modes_expected)
+        print(f"=== CONSISTENCY === {'OK' if ok else 'PROBLEMS'}")
+        for p in problems:
+            print("  -", p)
+        if not ok:
+            print("WARNING: consistency problems detected (aggregate may be misleading)")
         json.dump({"reps": results, "aggregate": agg,
                    "config": {"reps": args.reps, "size": args.size,
                               "mode": args.mode, "commit": args.commit,
