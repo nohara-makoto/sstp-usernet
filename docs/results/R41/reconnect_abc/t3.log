@@ -1,0 +1,9 @@
+T listening on 127.0.0.1:29203 pause_after=1048576 pause=3.0
+T ACCEPT ('127.0.0.1', 50936) pause_after=1048576 pause=3.0
+T PAUSE_AT 0 pid=801291
+T ACCEPT ('127.0.0.1', 50940) pause_after=1048576 pause=3.0
+T PAUSE_AT 1048576 pid=801291
+T RESUME pid=801291
+T DONE bytes=0 pid=801291
+T RESUME pid=801291
+T DONE bytes=67108864 pid=801291

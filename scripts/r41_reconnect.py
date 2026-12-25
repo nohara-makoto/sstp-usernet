@@ -453,9 +453,67 @@ def run_rep_b(i, args):
         cleanup(front2, srv, target, front)
 
 
+def run_rep_c(i, args):
+    """R41.4: temporary target-side pause mid-transfer, then resume; verify full integrity + resources."""
+    outdir = args.out
+    workdir = setup_env(i, outdir, args.size)
+    srv_port = 29100 + i
+    front_port = 29000 + i
+    target_port = 29200 + i
+    res = {"rep": i + 1, "mode": "R41.4", "size": args.size,
+           "pause_after": args.pause_after, "pause_sec": args.pause_sec,
+           "commit": args.commit, "bin_sha256": args.bin_sha256}
+    target = None
+    srv = None
+    front = None
+    try:
+        target = subprocess.Popen(
+            ["python3", f"{FIX}/target_pause_mid.py",
+             "--listen", f"127.0.0.1:{target_port}",
+             "--pause-after", str(args.pause_after),
+             "--pause", str(args.pause_sec)],
+            stdout=open(f"{outdir}/t{i}.log", "w"), stderr=subprocess.STDOUT)
+        time.sleep(1)
+        srv = start_server(srv_port, workdir)
+        front = start_front(front_port, srv_port, workdir)
+        time.sleep(2)
+        if not (wait_ready(front_port) and wait_ready(target_port)):
+            res["status"] = "HARNESS_ERROR"
+            res["error"] = "not_ready"
+            return res
+        fd_before, fd_before_err = fd_count_detail(front.pid)
+        srv_fd_before, srv_fd_before_err = fd_count_detail(srv.pid)
+        # Clean stale timing
+        try:
+            os.remove(f"{outdir}/t{i}_1.json")
+        except FileNotFoundError:
+            pass
+        # Transfer full; target pauses mid-way after pause_after bytes, then resumes
+        t1 = run_transfer(front_port, target_port, args.size, f"{outdir}/t{i}_1.json")
+        # Measure resources during/after
+        fd_after, fd_after_err = fd_count_detail(front.pid)
+        srv_fd_after, srv_fd_after_err = fd_count_detail(srv.pid)
+        # Verify integrity: full received + SHA match (run_transfer checks via fd_async3)
+        res.update({
+            "first_transfer": t1,
+            "front_fd_before": fd_before, "front_fd_before_error": fd_before_err,
+            "front_fd_after": fd_after, "front_fd_after_error": fd_after_err,
+            "server_fd_before": srv_fd_before, "server_fd_before_error": srv_fd_before_err,
+            "server_fd_after": srv_fd_after, "server_fd_after_error": srv_fd_after_err,
+            "status": "PASS" if t1["ok"] else "FAIL",
+        })
+        return res
+    except Exception as e:
+        res["status"] = "HARNESS_ERROR"
+        res["error"] = str(e)
+        return res
+    finally:
+        cleanup(front, srv, target)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["a", "b", "both"], default="both")
+    ap.add_argument("--mode", choices=["a", "b", "c", "both", "abc"], default="both")
     ap.add_argument("--reps", type=int, default=12)
     ap.add_argument("--size", type=int, default=67108864)
     ap.add_argument("--bin", default=BIN)
@@ -464,6 +522,10 @@ def main():
                     help="R41.3-B: kill front this many seconds after transfer starts receiving")
     ap.add_argument("--commit", default="unknown")
     ap.add_argument("--bin-sha256", default="")
+    ap.add_argument("--pause-after", type=int, default=1048576,
+                    help="R41.4: pause target after receiving N bytes")
+    ap.add_argument("--pause-sec", type=float, default=3.0,
+                    help="R41.4: pause duration in seconds")
     args = ap.parse_args()
     os.makedirs("/tmp/scratchpad", exist_ok=True)
     os.makedirs(args.out, exist_ok=True)
@@ -480,12 +542,16 @@ def main():
     results = []
     for i in range(args.reps):
         print(f"=== REP {i+1}/{args.reps} ===", flush=True)
-        if args.mode in ("a", "both"):
+        if args.mode in ("a", "both", "abc"):
             r = run_rep_a(i, args)
             results.append(r)
             print(json.dumps(r, indent=2, ensure_ascii=False), flush=True)
-        if args.mode in ("b", "both"):
+        if args.mode in ("b", "both", "abc"):
             r = run_rep_b(i, args)
+            results.append(r)
+            print(json.dumps(r, indent=2, ensure_ascii=False), flush=True)
+        if args.mode in ("c", "both", "abc"):
+            r = run_rep_c(i, args)
             results.append(r)
             print(json.dumps(r, indent=2, ensure_ascii=False), flush=True)
     # Aggregate
