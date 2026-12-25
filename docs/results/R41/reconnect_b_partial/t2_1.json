@@ -1,0 +1,12 @@
+{"ev":"run_start","mono":0.110945,"wall_us":1798207779528042.5,"mode":"full","size":67108864,"direct":false,"payload_dir":"/tmp/scratchpad/r41_payloads/dir_a","sha_a":"008b7796a49e4aeced43b1332e01f45ab86a3c0c2d37a0b4f30886d9bd9fa2d2","sha_b":"b5a34f7732f4385155b1abda92932102d9ea87d34ace9d1e53b94c55c25713b2"}
+{"ev":"connect_start","mono":0.111039,"wall_us":1798207779528125.8}
+{"ev":"loop_tick","mono":0.111449,"wall_us":1798207779528535.2}
+{"ev":"loop_tick","mono":0.212248,"wall_us":1798207779629340.2}
+{"ev":"connect_ok","mono":0.218466,"wall_us":1798207779635554.5}
+{"ev":"full_sender_start","mono":0.218587,"wall_us":1798207779635673.0,"file":"payload-a.bin","bytes":67108864}
+{"ev":"full_send_mib","mono":0.219469,"wall_us":1798207779636550.8,"mib":0,"bytes":262144,"sha256":"04d1c07e00e2beab3e4c91ac27f81485d7dcb46d46ba5b74bbc2a2a361d30d50","elapsed_ms":0.883,"file_read_ms":0.171,"drain_ms":0.128,"max_chunk_gap_ms":0.299}
+{"ev":"full_receiver_start","mono":0.219515,"wall_us":1798207779636600.5,"file":"payload-a.bin","bytes":67108864}
+{"ev":"full_send_mib","mono":0.220536,"wall_us":1798207779637618.5,"mib":1,"bytes":1048576,"sha256":"32305c8448f0fbd8cf436704a83427ee26eff85fa356bc38ccbea7fa22f403da","elapsed_ms":1.951,"file_read_ms":0.037,"drain_ms":0.047,"max_chunk_gap_ms":0.299}
+{"ev":"full_send_mib","mono":0.221744,"wall_us":1798207779638825.5,"mib":2,"bytes":2097152,"sha256":"79c7b1f6d7704d9f51407e97822f5d17c26c6c67c3b77fcba0d225a6400ac8e6","elapsed_ms":3.157,"file_read_ms":0.062,"drain_ms":0.052,"max_chunk_gap_ms":0.299}
+{"ev":"full_recv_mib","mono":0.222978,"wall_us":1798207779640059.0,"mib":0,"bytes":40960,"sha256":"c9f09f838dc7a5f1f1e9091bb2e6c0b9996defe5b32ec5116ca98ddef9eb94ac","expected_sha256":null,"match":false,"first_mismatch":null,"last_good":0,"elapsed_ms":3.457,"read_ms":3.351}
+{"ev":"loop_max_gap","mono":0.22398,"wall_us":1798207779641064.8,"max_gap_ms":100.798,"ticks":2,"mode":"full","size":67108864,"received":40960,"max_recv_gap_ms":null}

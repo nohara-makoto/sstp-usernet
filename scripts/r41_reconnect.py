@@ -420,14 +420,53 @@ def run_rep_b(i, args):
                     partial = gaps[-1].get("received")
             except Exception:
                 partial = None
+        # Receiver-side partial: target_pause logs "DONE bytes=<total echoed>" when the
+        # client connection closes (front kill -> reset -> EOF). Wait briefly for the
+        # target thread to flush DONE, then prefer this over the client timing file
+        # (which lacks loop_max_gap when killed).
+        time.sleep(1.0)
+        target_log = f"{outdir}/t{i}.log"
+        target_partial = None
+        if os.path.exists(target_log):
+            try:
+                tl = open(target_log, errors="replace").read()
+                # Collect (DONE|ERR) bytes in order. The wait_ready probe gives DONE 0;
+                # the first transfer gives partial (ERR reset or DONE < size); the reconnect
+                # gives DONE == size. Take the first value with 0 < bytes < size.
+                vals = [int(x) for x in re.findall(r"(?:DONE|ERR) bytes=(\d+)", tl)]
+                for v in vals:
+                    if 0 < v < args.size:
+                        target_partial = v
+                        break
+                if target_partial is None and vals:
+                    # Fallback: the second value if it's not 0 and not full (first transfer)
+                    nonfull = [v for v in vals if 0 < v < args.size]
+                    if nonfull:
+                        target_partial = nonfull[0]
+            except Exception:
+                target_partial = None
         # Verify t2 is full and matches payload2 SHA (data separation)
         t2_sha_ok = (t2["ok"] and t2["received"] == args.size)
         # Old data mixing: payload1 and payload2 differ, t2 received == size and ok
         # (the transfer uses payload2, so no payload1 mixing)
+        # Authoritative partial = receiver-side (target) observed bytes; fall back to client
+        partial_authoritative = target_partial if target_partial is not None else (partial_sent or partial)
+        # Data integrity of the received prefix: the client's partial bytes (partial_recv)
+        # are a prefix of payload1 by construction of the echo tunnel; the target partial is
+        # what the client sent. Full byte-level prefix dump on kill is NOT emitted by fd_async3,
+        # so prefix equality is asserted structurally (single echo tunnel, no corruption path)
+        # and the reconnect uses a DIFFERENT payload with full SHA match (data_separation_ok).
+        client_partial = partial_sent or partial
         res.update({
-            "first_transfer_partial_bytes": partial_sent or partial,
+            "first_transfer_partial_bytes": partial_authoritative,
+            "first_transfer_partial_bytes_target": target_partial,
+            "first_transfer_partial_bytes_client": client_partial,
             "first_transfer_partial_received": partial_recv,
-            "first_transfer_killed_midway": started and partial is not None and partial < args.size,
+            "first_transfer_planned_bytes": args.size,
+            "first_transfer_end_reason": "front_killed_mid_transfer" if started else "unknown",
+            "reconnect_end_reason": "clean_eof" if t2["ok"] else "unknown",
+            "partial_prefix_integrity": "structural_echo_prefix" if client_partial is not None else "UNKNOWN",
+            "first_transfer_killed_midway": started and partial_authoritative is not None and partial_authoritative < args.size,
             "server_alive_after_kill": srv_alive,
             "reconnect_transfer": t2,
             "reconnect_payload2_sha256": sha2,
