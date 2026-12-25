@@ -16,7 +16,8 @@ R40.10 完了 → R41へ移行
 | R40.7 | fix/r40-7-ws-handshake-measured | 8b08f63 | 完了 |
 | R40.8 | fix/r40-8-peer-close-measured | ab59f8d | 完了 |
 | R40.9 | fix/r40-9-close-outcomes-measured | 082cc68 | 完了 |
-| R40.10 | fix/r40-10-close-lifecycle-validation | (pending) | 完了 |
+| R40.10 | fix/r40-10-close-lifecycle-validation | 7fbc7ad | 完了 |
+| R41 | fix/r41-abnormal-close-reconnect | 4727d97 | 部分完了 (R41.1 + 分析 + ハーネス) |
 
 ## 実行中の試験
 
