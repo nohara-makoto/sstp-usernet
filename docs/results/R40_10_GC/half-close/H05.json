@@ -1,0 +1,26 @@
+{
+  "trial": "H05",
+  "rc": 0,
+  "seconds": 0.236143,
+  "reverse_bytes": 262144,
+  "content_match": true,
+  "peer_close": true,
+  "late_write_rejected": true,
+  "events": [
+    "WS_BOUND",
+    "ARMED",
+    "START",
+    "DISCONNECT",
+    "WS_CLOSE_CALL",
+    "WS_SEND_START",
+    "WS_SEND_OK",
+    "WS_WAIT_START",
+    "WS_CLOSE_RX",
+    "WS_WAIT_RX",
+    "WS_SINK_OK",
+    "OK",
+    "CLIENT_LAST_DROP",
+    "WS_LAST_DROP"
+  ],
+  "passed": true
+}

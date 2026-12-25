@@ -1,0 +1,17 @@
+R40.10 build information
+
+Reviewer HEAD: (R40.9 base: 082cc68f458703ebe288697eb326183561597bf6)
+Work branch: fix/r40-10-close-lifecycle-validation
+
+Server fork: /home/makoto/wstp-work/forks/socketioxide-r40-9 (R40.8 + incremental patch, reused from R40.9)
+Client fork: /home/makoto/wstp-work/forks/socketio-next-r40-8 (unchanged from R40.8/R40.9)
+Binary: /home/makoto/wstp-work/builds/target/release/wstp-r40-9
+Binary SHA256: 2d6e7717ef49e0fc9bed973f38e43c81b10522949ef2913cc0352c151ada5a47
+
+Rust unit tests: 28 passed + r404 4 + r408 1 + r409 10 passed
+Python test_r40_gc.py: OK (11 tests)
+
+R40.9 replay: OK (gc_ok=35, transfer_ok=50, BOTH=50, SendAfterClosing=5)
+R40.8 replay: OK (gc_ok=35, transfer_ok=50, BOTH=50, SendAfterClosing=5)
+Soak 1000: 1000/1000 verified, unique_sids=1000, both=1000 (improved from 999)
+Idle sampling: 0,1,5,10,30,60,120s - RSS/FD/threads stable (no growth during idle)

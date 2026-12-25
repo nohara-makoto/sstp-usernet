@@ -129,6 +129,19 @@ async def run(out, front, server, port):
     listener.close()
     await listener.wait_closed()
 
+    # Idle sampling after all connections complete.
+    idle_samples = []
+    for delay in (0, 1, 5, 10, 30, 60, 120):
+        if delay:
+            await asyncio.sleep(delay)
+        idle_sample = dict(delay=delay, front=sample(front), server=sample(server))
+        # tokio task counts not available post-hoc; record None
+        for side in ("front", "server"):
+            idle_sample[side]["tokio"] = None
+        idle_samples.append(idle_sample)
+        print("IDLE_SAMPLE", delay, idle_sample["front"]["rss_kib"], idle_sample["server"]["rss_kib"], flush=True)
+    (out / "idle-samples.json").write_text(json.dumps(idle_samples, indent=2) + "\n")
+
 
 if __name__ == "__main__":
     ap=argparse.ArgumentParser()

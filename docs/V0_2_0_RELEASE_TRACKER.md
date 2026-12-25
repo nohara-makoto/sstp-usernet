@@ -1,0 +1,77 @@
+# V0.2.0 Release Tracker
+
+## 現在のフェーズ
+
+R40.10 完了 → R41へ移行
+
+## 完了済みフェーズ
+
+| フェーズ | ブランチ | コミット | 状態 |
+|---------|---------|---------|------|
+| R40.2 | fix/r40-2-measured-retry | 11cf9ba | 完了 |
+| R40.3 | fix/r40-3-writer-lifecycle-measured | 36f7aba | 完了 |
+| R40.4 | fix/r40-4-close-cancellation-measured | 155d69f | 完了 |
+| R40.5 | fix/r40-5-client-close-measured | fe78fe8 | 完了 |
+| R40.6 | fix/r40-6-client-disconnect-measured | 9428cc1 | 完了 |
+| R40.7 | fix/r40-7-ws-handshake-measured | 8b08f63 | 完了 |
+| R40.8 | fix/r40-8-peer-close-measured | ab59f8d | 完了 |
+| R40.9 | fix/r40-9-close-outcomes-measured | 082cc68 | 完了 |
+| R40.10 | fix/r40-10-close-lifecycle-validation | (pending) | 完了 |
+
+## 実行中の試験
+
+なし (R40.10 soak完了)
+
+## PASS / FAIL / BLOCKED / NOT RUN
+
+- R40.9 PAUSE=0: PASS (50/50 transfer, 35/50 GC, BOTH 50/50)
+- R40.9 PAUSE=20: PASS (12/12 transfer, 10/12 GC, BOTH 12/12)
+- R40.9 1GiB: PASS
+- R40.9 2GiB: PASS
+- R40.9 PAUSE=660: PASS
+- R40.9 Half-close: 10/10 PASS
+- R40.9 EIO_FIRST: 1/1 PASS
+- R40.9 Close omission: 10/10 PASS
+- R40.9 Soak: 1000/1000 PASS
+- R40.10 Soak: 1000/1000 PASS, BOTH 1000/1000, idle stable
+
+## 未解決事項
+
+1. GC成功率70% (35/50)。残り30%はWriterTerminated/TransportCancelled/Closed/PUMP_CLOSED。
+2. SendAfterClosing 7件 (PAUSE=0), 1件 (PAUSE=20)。
+3. GC_UNRESOLVED 2件 (PUMP_CLOSED)。
+4. CLOSE_INCOMPLETE_OR_ERROR 7件 (PAUSE=0) + 1件 (PAUSE=20)。
+5. GC_TAIL_START 4件 (Peer Close後の追加Close受信試行)。
+6. Front Tokio task +1 (51 vs 2-3) — bounded retention, not leak.
+
+## 対応するコミット
+
+- R40.9: 082cc68f458703ebe288697eb326183561597bf6
+- R40.10: (pending)
+
+## 証跡ディレクトリ
+
+- R40.9: docs/results/R40_9_GC/
+- R40.10: docs/results/R40_10_GC/
+
+## 次に実行すべき具体的作業
+
+R41: 異常終了・再接続・リソース解放試験
+- 転送途中の通信路切断
+- Client/Serverプロセス停止
+- 片方向通信停止
+- 下位通信路の一時的な停止と復旧
+- 複数ストリーム通信中のセッション終了
+- 切断後の新規接続
+
+## 再開に必要な情報
+
+- Server fork: /home/makoto/wstp-work/forks/socketioxide-r40-9
+- Client fork: /home/makoto/wstp-work/forks/socketio-next-r40-8
+- Binary: /home/makoto/wstp-work/builds/target/release/wstp-r40-9 (SHA256: 2d6e7717...)
+- Worktree: /home/makoto/wstp-work/repo-r40-10
+- Branch: fix/r40-10-close-lifecycle-validation
+- R40.9 evidence: docs/results/R40_9_GC/
+- R40.10 evidence: docs/results/R40_10_GC/
+- Soak results: 1000/1000 verified, both 1000/1000, STABLE
+- Idle sampling: RSS/FD/threads stable at 0-120s

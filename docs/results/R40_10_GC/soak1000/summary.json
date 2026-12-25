@@ -1,0 +1,83 @@
+{
+  "both": 1000,
+  "completed": 1000,
+  "planned": 1000,
+  "resources": {
+    "front": {
+      "fd": {
+        "first": 7,
+        "last": 7,
+        "median_first100": 7.0,
+        "median_last100": 7.0,
+        "n": 1000,
+        "peak": 7
+      },
+      "pids": [
+        759370
+      ],
+      "rss_kib": {
+        "first": 12064,
+        "last": 13596,
+        "median_first100": 13286.0,
+        "median_last100": 13596.0,
+        "n": 1000,
+        "peak": 13596
+      },
+      "threads": {
+        "first": 7,
+        "last": 7,
+        "median_first100": 7.0,
+        "median_last100": 7.0,
+        "n": 1000,
+        "peak": 7
+      },
+      "tokio": {
+        "first": 2,
+        "last": 51,
+        "median_first100": 51.0,
+        "median_last100": 51.0,
+        "n": 1000,
+        "peak": 52
+      }
+    },
+    "server": {
+      "fd": {
+        "first": 7,
+        "last": 7,
+        "median_first100": 7.0,
+        "median_last100": 7.0,
+        "n": 1000,
+        "peak": 7
+      },
+      "pids": [
+        759369
+      ],
+      "rss_kib": {
+        "first": 10656,
+        "last": 12260,
+        "median_first100": 11598.0,
+        "median_last100": 12260.0,
+        "n": 1000,
+        "peak": 12260
+      },
+      "threads": {
+        "first": 8,
+        "last": 8,
+        "median_first100": 8.0,
+        "median_last100": 8.0,
+        "n": 1000,
+        "peak": 8
+      },
+      "tokio": {
+        "first": 2,
+        "last": 5,
+        "median_first100": 3.0,
+        "median_last100": 3.0,
+        "n": 998,
+        "peak": 7
+      }
+    }
+  },
+  "unique_sids": 1000,
+  "verified": 1000
+}
