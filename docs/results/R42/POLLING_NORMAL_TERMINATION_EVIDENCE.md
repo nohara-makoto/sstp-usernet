@@ -19,14 +19,15 @@ Purpose: record the outcome of the single item requested by the latest PR #2 dot
 
 - Test: `polling_transport_normal_data_then_termination` (`wstp/tests/polling_termination.rs`)
 - Command: `cargo test -p wstp-experimental --features engineio-client --test polling_termination`
-- Contract:
+- Contract (test-only fixture; no product runtime change):
   - Normal data exchange: the client sends b"ping" over the polling transport; the echo handler returns b"ping" (data completeness).
   - After the exchange, the client half-closes its write side (`tls.shutdown()`).
-  - The client stream must not return further data after the echoed data was consumed; the observed close is either a clean EOF (Ok(0)) or a connection error (the server side dropped the connection).
+  - The client stream must not return further data after the echoed data was consumed; the observed close is recorded as either a clean EOF (Ok(0)) or a connection error.
+  - The server-side echo handler task distinguishes a clean TLS EOF (read Ok(0)) from a connection error (read Err), and checks each echo write_all/flush result (a failure fails the task).
   - The server-side per-connection task joins Ok within a bounded deadline (5s).
 - Result: 1 passed; 0 failed (1 run).
 - Verified boundary: via the actual polling transport, normal data exchange (ping echo) is complete; after the client write half-close, no further data follows the consumed echo; the server-side task joins Ok (clean resource release) within 5s.
-- Observed detail: after the client write half-close, the client stream read returned a connection error (peer closed connection without TLS close_notify) rather than a clean EOF (Ok(0)), because the server-side echo handler task ended by dropping the connection. The test accepts either a clean EOF (Ok(0)) or a connection error as "no further data".
+- Observed detail (explicit determination): after the client write half-close, the client stream read returned a connection error (client side: ConnectionLost; the peer closed the connection without a TLS close_notify), not a clean EOF (Ok(0)); the server-side echo handler task exit was CleanEof (the server side observed a clean TLS EOF, Ok(0)); the observed pair was (client=ConnectionLost, server=CleanEof). The test asserts this observed pair.
 
 ## Small-payload local regression (1MiB) via the no-Yamux polling transport
 
@@ -36,6 +37,6 @@ Purpose: record the outcome of the single item requested by the latest PR #2 dot
 
 ## Interpretation
 
-- Confirmed boundaries (actual polling transport, Engine.IO Polling over loopback TCP): normal data exchange (ping echo) is complete; after the client write half-close, no further data follows the consumed echo; the server-side per-connection task joins Ok (clean resource release) within a 5s deadline.
-- Unconfirmed boundaries: the client stream did not observe a clean TLS EOF (Ok(0)) in this run; it observed an abrupt connection close (UnexpectedEof). Graceful client-facing EOF propagation at the TLS layer remains unconfirmed.
+- Confirmed boundaries (actual polling transport, Engine.IO Polling over loopback TCP): normal data exchange (ping echo) is complete; after the client write half-close, no further data follows the consumed echo; the server-side task joins Ok (clean resource release) within the 5s deadline; the server-side echo handler task exit was CleanEof (clean TLS EOF) while the client stream observed a connection error (ConnectionLost), so a clean client-facing EOF (Ok(0)) was not observed in this run.
+- Unconfirmed boundaries: graceful client-facing EOF propagation at the TLS layer (the client did not observe a clean EOF (Ok(0))); the cause (server side dropping the connection without a TLS close_notify) remains unconfirmed. Clean EOF on the client side remains unachieved.
 - The 64MiB no-Yamux mismatch remains unresolved (not treated as proven product corruption).

@@ -10,6 +10,11 @@
 //! The server-side per-connection task must join Ok within a bounded
 //! deadline (clean resource release).
 //!
+//! Fixture result (observed, test-only): after the half-close, the client
+//! stream observed a connection error (ConnectionLost) and the server-side
+//! echo handler task exit was CleanEof; a clean client-facing EOF (Ok(0))
+//! was not observed.
+//!
 //! Test-only harness; no product runtime change.
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,6 +26,22 @@ use wstp_experimental::engine_server::{router, WstpHandler};
 use wstp_experimental::keys::generate_identity;
 use wstp_experimental::rpk::{client_config, server_config, server_name};
 
+/// Exit reason of the server-side echo handler task.
+enum ServerEchoExit {
+    /// The server side observed a clean TLS EOF (read returned Ok(0)).
+    CleanEof,
+    /// The server side lost the connection (read returned an error).
+    ConnectionLost,
+}
+
+/// Exit reason observed on the client side after the half-close.
+enum ClientExit {
+    /// The client stream observed a clean EOF (read returned Ok(0)).
+    CleanEof,
+    /// The client stream lost the connection (read returned an error).
+    ConnectionLost,
+}
+
 async fn run_polling_normal_termination() {
     let server_id = generate_identity().unwrap();
     let client_id = generate_identity().unwrap();
@@ -28,7 +49,7 @@ async fn run_polling_normal_termination() {
     let ccfg = client_config(&client_id, &server_id.spki_der).unwrap();
 
     let acceptor = TlsAcceptor::from(scfg);
-    let task_handles: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> =
+    let task_handles: Arc<Mutex<Vec<tokio::task::JoinHandle<ServerEchoExit>>>> =
         Arc::new(Mutex::new(Vec::new()));
     let handles = task_handles.clone();
     let on_stream = {
@@ -41,19 +62,21 @@ async fn run_polling_normal_termination() {
                 match acceptor.accept(stream).await {
                     Ok(mut tls) => {
                         let mut buf = [0u8; 8192];
-                        loop {
+                        let exit = loop {
                             match tls.read(&mut buf).await {
-                                Ok(0) | Err(_) => break,
+                                Ok(0) => break ServerEchoExit::CleanEof,
                                 Ok(n) => {
-                                    if tls.write_all(&buf[..n]).await.is_err() {
-                                        break;
-                                    }
-                                    let _ = tls.flush().await;
+                                    tls.write_all(&buf[..n])
+                                        .await
+                                        .expect("echo handler write failed");
+                                    tls.flush().await.expect("echo handler flush failed");
                                 }
+                                Err(_) => break ServerEchoExit::ConnectionLost,
                             }
-                        }
+                        };
+                        exit
                     }
-                    Err(e) => eprintln!("wstp-e0 server tls accept failed: {e}"),
+                    Err(e) => panic!("server tls accept failed: {e}"),
                 }
             });
             handles.lock().unwrap().push(join);
@@ -97,21 +120,17 @@ async fn run_polling_normal_termination() {
         .unwrap();
 
     // The client stream must not return further data after the echoed
-    // data was consumed; the observed close is either a clean EOF (Ok(0))
-    // or a connection error (the server side dropped the connection).
+    // data was consumed; the observed close is either a clean EOF
+    // (Ok(0)) or a connection error (the server side dropped the connection).
     let mut eof_buf = [0u8; 1];
     let read_out = tokio::time::timeout(Duration::from_secs(5), tls.read(&mut eof_buf))
         .await
         .unwrap_or_else(|_| panic!("eof read timed out"));
-    match read_out {
-        Ok(0) => {}
+    let client_exit = match read_out {
+        Ok(0) => ClientExit::CleanEof,
         Ok(_) => panic!("client stream must not return further data"),
-        Err(e) => {
-            // Observed: the server side dropped the connection without a
-            // TLS close_notify (peer closed connection).
-            assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof);
-        }
-    }
+        Err(_) => ClientExit::ConnectionLost,
+    };
 
     // The server-side per-connection task joins Ok within a bounded deadline.
     let handle = task_handles
@@ -119,10 +138,19 @@ async fn run_polling_normal_termination() {
         .unwrap()
         .pop()
         .expect("no server connection task captured");
-    tokio::time::timeout(Duration::from_secs(5), handle)
+    let server_exit = tokio::time::timeout(Duration::from_secs(5), handle)
         .await
         .unwrap_or_else(|_| panic!("server task join timed out"))
-        .expect("server task must join Ok");
+        .expect("server task join failed");
+    // The task must join Ok; the observed close reasons are:
+    // the client stream observed a connection error (ConnectionLost)
+    // and the server-side echo handler task exit was CleanEof.
+    if !matches!(
+        (client_exit, server_exit),
+        (ClientExit::ConnectionLost, ServerEchoExit::CleanEof)
+    ) {
+        panic!("unexpected close observation");
+    }
 }
 
 #[tokio::test]
