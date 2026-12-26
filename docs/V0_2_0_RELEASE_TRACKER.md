@@ -90,3 +90,9 @@ R41: 異常終了・再接続・リソース解放試験
 - R41.5-style isolation (kill one client mid-transfer): conn0 partial (~45/36 MiB), conns 1-3 full 64/64 -> isolation PASS.
 - OPEN: EOF/graceful close propagation (echo PoC server does not close -> full_eof_timeout; data OK). Yamux flow control not yet exercised with --yamux.
 - R41.2 INVALID_TRIAL retest + R41.3-B partial-data byte-level completeness remain OPEN (tracker).
+
+## R42 Yamux 有効（yamux-poc + --yamux, Long Polling）— 初期
+- 64MiB full polling+yamux: SENT/RECV 64MiB, SHA 一致, ok=True（eof False=echo_target 非 close, データOK）
+- 4 parallel 64MiB: 全て 64/64。runtime TCP: 29302 に12（distinct local port）、29200 に4（CONNECT/ごと）
+- Isolation（conn0 kill 64MiB）: 150s で conn1/2/3 全て 64/64 完了。90s では一部遅延→完成。**kill 中に他が遅延（yamux relay teardown/backpressure）、恒久ブロックは未観測**（要特性化）
+- OPEN: Yamux teardown 遅延の特性化/修正、close するフィクスチャで half-close/graceful close 確定、Yamux フロー制御/Heartbeat の個別検証
