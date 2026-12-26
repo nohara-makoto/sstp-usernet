@@ -60,12 +60,12 @@ Conclusion: for a small known payload, no-Yamux polling/WS relays preserve conte
 - WS 64MiB full: got 67108864, SHA e2fdcc10... received cd8d6517... (match:false, first_mismatch:0) — NOT PASS/UNVERIFIED (same as §1).
 - EOF/close timeout is NOT polling-specific: both WS and polling echo PoC servers do not close after echo.
   So full_eof_timeout reflects the echo server's non-closing behavior, not a polling transport bug.
-- To test half-close/graceful close properly, need a closing server fixture (not the raw echo); §7 now provides that.
+- To test half-close/graceful close properly, need a closing server fixture (not the raw echo); §7 provides that at 1MiB only. Do not mix §7's small payload (`32305c...`) with §1's 64MiB payloads (`b605...`/`e2fd...`); the 64MiB EOF item remains unmeasured with a closing fixture.
 
 ## Conclusion (少数試行)
 - no-Yamux polling/WS 64MiB: full bytes received but terminal SHA MISMATCH (match:false, first_mismatch:0) on t64/t_recon/ws64. Data integrity NOT PASS / UNVERIFIED. Cause of mismatch unresolved (not reproduced at 1MiB in §7).
 - no-Yamux 1MiB closing_echo: content SHA matches; peer close not propagated (open item).
-- Abnormal reset (server kill): ECONNRESET correct. Reconnect with different payload: full 64MiB + SHA + separation PASS.
+- Abnormal reset (server kill): ECONNRESET correct. Reconnect with a DIFFERENT payload (p1): full 64MiB was claimed on both sides, but terminal NDJSON is not committed and `t_recon.json` itself mismatches; treat SHA/separation as UNVERIFIED, not PASS. See docs/results/R42/EVIDENCE_1MIB_CONTROLLED.md for the evidence standard.
 - Parallel 4x64MiB: byte-count independence observed (content SHA not verified).
 - EOF/graceful close propagation: open (transport does not propagate peer close; direct does).
 - Yamux flow control not yet exercised with --yamux in this echo baseline.
