@@ -17,3 +17,7 @@
 - Isolation in yamux relay: non-deterministic stall when one CONNECT is killed (possible yamux head-of-line / shared-relay issue). Must be characterized/fixed before Yamux isolation PASS.
 - EOF/close: echo_target doesn't close (data OK; close behavior separate).
 - Yamux flow control / heartbeat / half-close not yet isolated with yamux relay (data path works).
+
+## Isolation re-test (150s timeout, 64MiB, polling+yamux)
+- Run: conn0 killed at 2s (reached 28/22 MiB), conn1/2/3 eventually all completed 64/64 within 150s.
+- Earlier 90s run: conn1/3 appeared "timeout" at 90s but complete later. So **isolation functionally holds, but killing one CONNECT introduces a teardown/latency delay on others (yamux relay head-of-line/backpressure during stream teardown)**. Not a permanent block; needs latency characterization.
