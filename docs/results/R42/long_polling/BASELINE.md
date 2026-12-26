@@ -5,6 +5,7 @@
 - Keys: RPK (srv/cli genkey). All local 127.0.0.1.
 - Payloads: /home/makoto/wstp-work/payloads/payload-a.bin / payload-b.bin (manifest-verified prefix SHA). R42 64MiB runs use /tmp/scratchpad/r41_parallel_payloads/p0..p3 (64MiB, distinct seeds/sha).
 - Evidence files: t64.json, t_recon.json, ws64.json (NDJSON), t64d.json (direct, incomplete), plus small-scale closing_echo runs (see §7). 64MiB no-Yamux comparison (direct vs polling relay vs WS relay, same payload): docs/results/R42/EVIDENCE_64M_NOYAMUX_COMPARISON.md.
+- Old t64/t_recon re-classification: old baseline (cb68b2e) used serve echo + SOCKS front (different contract from the normal relay); t64→p0, t_recon→p1 verified; terminal data shows first-byte mismatch; classified INVALID/統合不 applicable for the normal relay path. See docs/results/R42/EVIDENCE_64M_NOYAMUX_COMPARISON.md (Old run re-classification).
 
 ## 1. Basic bidirectional + 64MiB + SHA (no-Yamux)
 

@@ -93,12 +93,57 @@ Details:
   The serve log recorded "wstp-relay: relay ended: cannot decrypt
   peer's message". WS relay at 64MiB fails in this environment.
 
+## Old run re-classification (t64/t_recon)
+
+The old baseline (cb68b2e version of
+docs/results/R42/long_polling/BASELINE.md) records were produced with
+the serve echo mode plus a SOCKS5 front:
+
+- "Binary: wstp-e0 (--features engineio-client), server
+  `--transport polling --mode echo`, socks5 front `--transport polling`."
+
+The serve echo mode is a different transport contract from the
+normal relay path used by this comparison (Engine.IO polling
+relay with a real TCP target; see Setup above). Therefore the
+old t64/t_recon runs are not valid evidence for the normal
+relay path.
+
+Payload ID check (not swapped):
+- t64: payload_dir=/tmp/scratchpad/r41_parallel_payloads/p0,
+  sha_a=b6054cd67b05cc51327529c95519e791b40ea48993ad231c2aac21d155ec73a4.
+- t_recon: payload_dir=/tmp/scratchpad/r41_parallel_payloads/p1,
+  sha_a=1400e20ba39f0ce6e1506e935c98a4844beafb6dfbcda0177f79945736a87bbf.
+
+Terminal data (t64, t_recon) - both show a first-byte content
+mismatch (match=false, first_mismatch=0):
+
+- t64: full_receiver_end bytes=67108864,
+  sha256=984c664d16a83154a6a6dce8c2ec419fb0b2333859a22178a5dd4a66baefe323,
+  expected_sha256=b6054cd6..., match=false, first_mismatch=0,
+  eof=false; then full_eof_timeout.
+- t_recon: full_receiver_end bytes=67108864,
+  sha256=b983573cd9e9ef21e9a7174e80b0e12aed0646cc87626e9afa75dc41a9bf3954,
+  expected_sha256=1400e20b..., match=false, first_mismatch=0,
+  eof=false; then full_eof_timeout.
+
+Conclusion: old t64/t_recon are INVALID/比較不能 for the
+normal relay path: (a) they used the serve echo + SOCKS front
+contract (echo-mode target, no close), and (b) their terminal
+data already shows a first-byte content mismatch.
+
 ## Interpretation
 
 - Content verification at 64MiB: the direct path and the polling relay
   path both preserve the full 64MiB content (SHA-256 match, no first
   mismatch). The WS relay path does not complete at 64MiB (connection
   reset / relay crypto error).
+- Contrast: the Yamux paths (polling+yamux, ws+yamux) do
+  propagate the closing_echo peer close (full_eof event,
+  ok=true) per docs/results/R42/yamux/ISOLATION_DEFECT.md;
+  the no-Yamux polling path does not (full_eof_timeout).
+  This makes the no-Yamux polling close non-propagation a
+  candidate defect, separate from the no-Yamux content-mismatch
+  question.
 - EOF/close propagation: the direct path propagates the peer close
   (full_eof received=true); the polling relay does not (full_eof_timeout
   within the observed window). This matches the 1MiB controlled evidence
@@ -112,6 +157,13 @@ Details:
   (full_eof_timeout) therefore apply only within this
   closing-contract comparison; they do not retroactively change
   the old runs' EOF status.
+- WS relay error classification: the WS 64MiB client failed with
+  ConnectionResetError ([Errno 104] Connection reset by peer)
+  (client-side reset); the serve log recorded
+  "wstp-relay: relay ended: cannot decrypt peer's message"
+  (relay-side abort). This is a distinct failure from the
+  polling path's EOF timeout (the WS path produced no terminal
+  record, so its data integrity is not claimed).
 - These controlled 64MiB runs (direct, polling) did not reproduce the
   first-byte content mismatch reported by the original no-Yamux 64MiB
   runs (t64/t_recon with payload p0). The mismatch remains not

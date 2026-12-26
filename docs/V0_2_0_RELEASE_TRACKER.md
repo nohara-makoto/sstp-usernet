@@ -97,6 +97,7 @@ R41: 異常終了・再接続・リソース解放試験
 - Direct 64MiB (payload p0, existing run): bytes=67108864, SHA match, FULL_EOF received=true. Recorded: docs/results/R42/EVIDENCE_DIRECT_64M.md.
 - no-Yamux 64MiB comparison (payload p1; p0 on-disk files regenerated, so p1 is used for equal terms): direct preserves full 64MiB content + EOF propagation; polling relay preserves full 64MiB content but no EOF within the window (full_eof_timeout ~4.53s); WS relay fails (client ConnectionResetError / relay crypto error). Recorded: docs/results/R42/EVIDENCE_64M_NOYAMUX_COMPARISON.md.
 - Yamux iso7/9/10 terminal data static check (no new runs): recorded docs/results/R42/YAMUX_ISOLATION_STATIC_CHECK.md.
+- Old t64/t_recon re-classification: old baseline (cb68b2e) used serve echo + SOCKS front (different contract from the normal relay); t64→p0, t_recon→p1 verified; terminal data shows first-byte mismatch; classified INVALID/統合不 applicable for the normal relay path. Recorded: docs/results/R42/EVIDENCE_64M_NOYAMUX_COMPARISON.md (Old run re-classification).
 
 ## R42 Yamux 有効（yamux-poc + --yamux, Long Polling）— 初期
 - 64MiB full polling+yamux: SENT/RECV 64MiB, SHA 一致, ok=True（eof False=echo_target 非 close, データOK）
