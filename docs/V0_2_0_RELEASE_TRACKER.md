@@ -81,3 +81,12 @@ R41: 異常終了・再接続・リソース解放試験
 - R41.1 PASS, R41.2 partial (abnormal harness; some INVALID_TRIAL due to kill timing), R41.3-A PASS, R41.3-B conditional PASS (now with receiver-side partial measurement, 12/12), R41.4 app-receive-stop PASS (12/12), R41.5 parallel independence PASS (N=2/4/8/16, 16/16), R41.6 soak PASS (1000x3, 3000/3000, FD 7/tokio 5 stable), R41.7 HOLD pending R42.
 - Branch fix/r41-abnormal-close-reconnect. Commits include receiver-side partial, parallel, soak, consistency checks.
 - R42: Long Polling current-state assessment + baseline tests (in progress).
+
+## R42 Long Polling baseline (少数試行)
+
+- 64MiB full echo over polling: SENT+RECV complete, SHA match both sides (data PASS). 
+- Abnormal server kill mid-64MiB: client ECONNRESET (correct). Reconnect with DIFFERENT payload: full+SHA+separation PASS.
+- Parallel 4x64MiB: all 64/64 (independence at this scale). Runtime /proc/net/tcp: 12 distinct ESTABLISHED to server (per-CONNECT HTTP pools, not one shared TCP).
+- R41.5-style isolation (kill one client mid-transfer): conn0 partial (~45/36 MiB), conns 1-3 full 64/64 -> isolation PASS.
+- OPEN: EOF/graceful close propagation (echo PoC server does not close -> full_eof_timeout; data OK). Yamux flow control not yet exercised with --yamux.
+- R41.2 INVALID_TRIAL retest + R41.3-B partial-data byte-level completeness remain OPEN (tracker).
