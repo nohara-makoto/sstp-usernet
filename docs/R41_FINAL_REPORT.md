@@ -153,3 +153,18 @@ docs/results/R41/
 Branch: fix/r41-abnormal-close-reconnect
 - Commit: 98e6f01032bbf11091a34dd26ad1a406752f0f33
 - Final commit hash: 98e6f01032bbf11091a34dd26ad1a406752f0f33
+
+## R41.5 接続間障害分離（実測・v3）
+
+- `target_pause_first.py`: 最初の1接続のみ `--pause-after` バイト受信後 `--pause` 秒停止、他は通常エコー。
+- `run_rep_f`（--mode f）: N 並列（conn0 が停止、他は継続）。8 reps × N=4 で **8/8 PASS**（conn0 は停止→再開後に full 完了 `conn0_ok_after_resume=True`、`others_ok=True`、`all_ok=True`、server 存続、FD 7/7）。
+- 確認: 1接続の受信停止が他接続の転送をブロックしない（per-CONNECT 分離）。Long Polling 版は未実施（同じ fixture を reqwest プール経路に適用予定）。
+
+## R41.3-B 部分受信の完全性（訂正）
+
+- 部分受信**量**は receiver（target log）から実測。ただし受信**バイト内容**は kill 時に fd_async3 から取得しないため、部分プレフィックスのハッシュは `UNVERIFIED`（`partial_prefix_hash: None`, `partial_prefix_hash_status: UNVERIFIED`）。エコー通路の構造的保証と再接続の別ペイロード SHA 一致は「混在なし」を示すが、異常終了前の受信済み部分の完全性を直接証明しない。実測していない整合性は UNKNOWN/UNVERIFIED として記録。
+- R41.2 の未完了試験（kill タイミング由来の INVALID_TRIAL）は継続補完対象。
+
+## R41.6 RSS 記載修正
+
+- RSS during: 27460 → 27912 → 29148 KiB = 合計 **+1688 KiB（約 +1.65 MiB）**。「+1.7 KiB/サイクル」は誤り（合計の誤記）。3000 接続で FD/threads/Tokio の累積増加は観測されず。RSS 増加は記録するがリーク断定せず長期監視。active_sessions は API 非公開で UNKNOWN。
