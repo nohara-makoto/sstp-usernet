@@ -166,7 +166,7 @@ data already shows a first-byte content mismatch.
   record, so its data integrity is not claimed).
 - These controlled 64MiB runs (direct, polling) did not reproduce the
   first-byte content mismatch reported by the original no-Yamux 64MiB
-  runs (t64/t_recon with payload p0). The mismatch remains not
+  runs (t64 with payload p0; t_recon with payload p1). The mismatch remains not
   reproduced for the direct and polling paths with payload p1; the WS
   path fails outright at 64MiB.
 
