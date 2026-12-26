@@ -2414,6 +2414,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relay_bidirectional_normal_data_receive_eof_task_join() {
+        // Normal data exchange followed by clean half-closes: verify data
+        // completeness (both directions), receive-side EOF after all data
+        // is consumed, and the relay task joining Ok, all under finite
+        // deadlines.
+        let (ab, ba) = PipeStream::pair(16, 1024);
+        let (cd, dc) = PipeStream::pair(16, 1024);
+        // The peers are split so the test can half-close only their write
+        // sides, which is what makes the relay observe EOF.
+        let (mut ba_read, mut ba_write) = tokio::io::split(ba);
+        let (mut dc_read, mut dc_write) = tokio::io::split(dc);
+
+        let relay = tokio::spawn(async move {
+            relay_bidirectional(ab, cd, RelayLimits::disabled(), 0).await
+        });
+
+        // A -> B: ping.
+        ba_write.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        dc_read.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+
+        // B -> A: pong.
+        dc_write.write_all(b"pong").await.unwrap();
+        let mut buf2 = [0u8; 4];
+        ba_read.read_exact(&mut buf2).await.unwrap();
+        assert_eq!(&buf2, b"pong");
+
+        // Normal data exchange does not terminate the relay task.
+        assert!(
+            !relay.is_finished(),
+            "relay must stay pending while no EOF has occurred"
+        );
+
+        // Half-close both write sides (A EOF, B EOF).
+        ba_write.shutdown().await.unwrap();
+        dc_write.shutdown().await.unwrap();
+
+        // The receive side of B (dc_read) observes EOF only after the
+        // A -> B data was consumed; ba_read likewise after B -> A data.
+        let mut eof_buf = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(5), dc_read.read(&mut eof_buf))
+            .await
+            .expect("dc_read EOF read timed out")
+            .expect("dc_read read");
+        assert_eq!(n, 0, "dc_read must observe EOF after consuming all A->B data");
+        let n2 = tokio::time::timeout(Duration::from_secs(5), ba_read.read(&mut eof_buf))
+            .await
+            .expect("ba_read EOF read timed out")
+            .expect("ba_read read");
+        assert_eq!(n2, 0, "ba_read must observe EOF after consuming all B->A data");
+
+        // Relay task joins Ok within a finite deadline (clean resource release).
+        let res = tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .expect("relay did not finish")
+            .expect("relay task join");
+        res.expect("relay should return Ok after clean half-closes");
+    }
+
+    #[tokio::test]
     async fn relay_bidirectional_one_way_abnormal_cancels_reverse() {
         use std::pin::Pin;
         use std::sync::atomic::{AtomicBool, Ordering};
