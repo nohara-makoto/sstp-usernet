@@ -4,7 +4,7 @@
 - Binary: wstp-e0 (--features engineio-client), server `--transport polling --mode echo` (and `--mode relay` for closing_echo comparison), socks5 front `--transport polling`.
 - Keys: RPK (srv/cli genkey). All local 127.0.0.1.
 - Payloads: /home/makoto/wstp-work/payloads/payload-a.bin / payload-b.bin (manifest-verified prefix SHA). R42 64MiB runs use /tmp/scratchpad/r41_parallel_payloads/p0..p3 (64MiB, distinct seeds/sha).
-- Evidence files: t64.json, t_recon.json, ws64.json (NDJSON), t64d.json (direct, incomplete), plus small-scale closing_echo runs (see §7).
+- Evidence files: t64.json, t_recon.json, ws64.json (NDJSON), t64d.json (direct, incomplete), plus small-scale closing_echo runs (see §7). 64MiB no-Yamux comparison (direct vs polling relay vs WS relay, same payload): docs/results/R42/EVIDENCE_64M_NOYAMUX_COMPARISON.md.
 
 ## 1. Basic bidirectional + 64MiB + SHA (no-Yamux)
 
@@ -19,6 +19,7 @@ Terminal (`full_receiver_end`) values, all runs received the full 67108864 bytes
 - `full_write_eof` reported ok=True on all three; `full_eof_timeout` (~2s/4s) occurred because the echo PoC server does not close after echo (DATA complete, EOF/close propagation is a separate open item, see §6).
 - Abnormal notification: none of the three recorded a transport error; all completed the full 64MiB send/receive.
 - Direct TCP baseline `t64d.json` did NOT complete (connect_ok absent, received=0); it is NOT a valid comparison and must not be cited as a passing direct reference.
+- New direct 64MiB evidence (direct, size=67108864, same target contract): content verification PASS (bytes=67108864, SHA-256 match, first_mismatch=null) and EOF propagation observed; recorded in docs/results/R42/EVIDENCE_DIRECT_64M.md.
 - Yamux paths (`t_direct`/`t_poll_yamux`/`t_ws_yamux` 1MiB and `yamux/t64.json` 64MiB) show match:true / full_eof; these are separate paths/sizes and do not retroactively validate the no-Yamux 64MiB runs. Note: the "direct 1MiB" entry is a plain direct TCP baseline, NOT via Yamux.
 
 ## 2. Yamux flow control

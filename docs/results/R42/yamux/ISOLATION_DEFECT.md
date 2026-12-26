@@ -15,3 +15,6 @@
 ## Note
 - No-yamux front + relay-yamux server gave ECONNRESET/0-byte (combo seems incompatible/needs front --yamux). The clean comparison is front --yamux vs no-yamux on echo/relay-yamux.
 - EOF/close: closing_echo propagates EOF (full_eof event, ok=True) through polling+yamux and ws+yamux (data OK; close works).
+
+## See also
+- Static terminal-data check: docs/results/R42/YAMUX_ISOLATION_STATIC_CHECK.md

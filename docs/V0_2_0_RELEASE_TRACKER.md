@@ -92,6 +92,12 @@ R41: 異常終了・再接続・リソース解放試験
 - OPEN: EOF/graceful close propagation (echo PoC server does not close -> full_eof_timeout; data OK). Yamux flow control not yet exercised with --yamux.
 - R41.2 INVALID_TRIAL retest + R41.3-B partial-data byte-level completeness remain OPEN (tracker).
 
+## R42 64MiB no-Yamux comparison (direct vs polling/WS relay) + direct 64MiB evidence
+
+- Direct 64MiB (payload p0, existing run): bytes=67108864, SHA match, FULL_EOF received=true. Recorded: docs/results/R42/EVIDENCE_DIRECT_64M.md.
+- no-Yamux 64MiB comparison (payload p1; p0 on-disk files regenerated, so p1 is used for equal terms): direct preserves full 64MiB content + EOF propagation; polling relay preserves full 64MiB content but no EOF within the window (full_eof_timeout ~4.53s); WS relay fails (client ConnectionResetError / relay crypto error). Recorded: docs/results/R42/EVIDENCE_64M_NOYAMUX_COMPARISON.md.
+- Yamux iso7/9/10 terminal data static check (no new runs): recorded docs/results/R42/YAMUX_ISOLATION_STATIC_CHECK.md.
+
 ## R42 Yamux 有効（yamux-poc + --yamux, Long Polling）— 初期
 - 64MiB full polling+yamux: SENT/RECV 64MiB, SHA 一致, ok=True（eof False=echo_target 非 close, データOK）
 - 4 parallel 64MiB: 全て 64/64。runtime TCP: 29302 に12（distinct local port）、29200 に4（CONNECT/ごと）
