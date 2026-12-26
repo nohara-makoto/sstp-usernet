@@ -6,8 +6,9 @@
 - Payloads: /tmp/scratchpad/r41_parallel_payloads/p0..p3 (64MiB, distinct seeds/sha).
 
 ## 1. Basic bidirectional + 64MiB + SHA
-- 1MiB and 64MiB full (echo): FULL_SENT and full RECV both complete with matching SHA256 (e.g. 64MiB sha b6054cd6.../sent, received 67108864 got). 
-- **Data integrity PASS** (both sides full, SHA match).
+- Long-polling no-Yamux 64MiB (`t64.json`): full bytes received (67108864) but terminal SHA MISMATCH (sent e2fdcc10... vs received cd8d6517..., first_mismatch 0). Therefore data integrity for this run is **NOT PASS / UNVERIFIED**, not PASS. Do not conflate with Yamux results.
+- `t_recon.json` and `ws64.json` (no-Yamux) likewise show full recv with SHA mismatch (match:false, first_mismatch:0).
+- 1MiB direct/polling/ws with Yamux (`t_direct.json`, `t_poll_yamux.json`, `t_ws_yamux.json`) and Yamux 64MiB (`yamux/t64.json`) show match:true / full_eof. These are separate paths/sizes and do not retroactively validate the no-Yamux 64MiB run.
 - Note: fd_async3 "full" reports ok=False on `full_eof_timeout` because the echo PoC server does not close after echo. DATA is complete/correct; EOF/close propagation is the separate item (see 6).
 
 ## 2. Yamux flow control
