@@ -1,0 +1,5 @@
+{"ev":"run_start","mono":0.003545,"wall_us":1798263527041956.0,"mode":"full","size":1048576,"direct":false,"payload_dir":"/tmp/scratchpad/r42_lp/small","sha_a":"90483e6b124e6b6fc65dbfe7e724209435278965e32cbaeaed42bd8c90d8e6ce","sha_b":"442c6765b73b2514a46664ac603caa5b621a8c9d29a83932bce9018427fe09d2"}
+{"ev":"connect_start","mono":0.003596,"wall_us":1798263527042000.2}
+{"ev":"loop_tick","mono":0.003987,"wall_us":1798263527042397.2}
+{"ev":"loop_tick","mono":0.104619,"wall_us":1798263527143030.8}
+{"ev":"loop_max_gap","mono":0.106396,"wall_us":1798263527144801.2,"max_gap_ms":100.63,"ticks":2,"mode":"full","size":1048576,"received":0,"max_recv_gap_ms":null}

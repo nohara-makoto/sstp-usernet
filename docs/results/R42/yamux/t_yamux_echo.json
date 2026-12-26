@@ -1,0 +1,9 @@
+{"ev":"run_start","mono":0.003542,"wall_us":1798263458780592.0,"mode":"full","size":1048576,"direct":false,"payload_dir":"/tmp/scratchpad/r42_lp/small","sha_a":"90483e6b124e6b6fc65dbfe7e724209435278965e32cbaeaed42bd8c90d8e6ce","sha_b":"442c6765b73b2514a46664ac603caa5b621a8c9d29a83932bce9018427fe09d2"}
+{"ev":"connect_start","mono":0.003597,"wall_us":1798263458780640.5}
+{"ev":"loop_tick","mono":0.003945,"wall_us":1798263458780993.2}
+{"ev":"loop_tick","mono":0.104666,"wall_us":1798263458881714.5}
+{"ev":"connect_ok","mono":0.106676,"wall_us":1798263458883724.2}
+{"ev":"full_sender_start","mono":0.10678,"wall_us":1798263458883823.8,"file":"payload-a.bin","bytes":1048576}
+{"ev":"full_send_mib","mono":0.107196,"wall_us":1798263458884235.0,"mib":0,"bytes":262144,"sha256":"64ca1c5710a72011e72536d32cff06ee30871c8331e20bb575ad370cab8be4a8","elapsed_ms":0.411,"file_read_ms":0.065,"drain_ms":0.11,"max_chunk_gap_ms":0.175}
+{"ev":"full_receiver_start","mono":0.107237,"wall_us":1798263458884279.8,"file":"payload-a.bin","bytes":1048576}
+{"ev":"loop_max_gap","mono":0.107507,"wall_us":1798263458884549.0,"max_gap_ms":100.719,"ticks":2,"mode":"full","size":1048576,"received":0,"max_recv_gap_ms":null}

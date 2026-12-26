@@ -1,0 +1,6 @@
+wstp-e0 socks5: listening on 127.0.0.1:29402 (loopback only)
+wstp-socks5: yamux relay ended: Connection reset by peer (os error 104)
+wstp-socks5: yamux relay ended: Connection reset by peer (os error 104)
+wstp-socks5: yamux relay ended: Connection reset by peer (os error 104)
+wstp-socks5: yamux relay ended: Connection reset by peer (os error 104)
+wstp-socks5: yamux relay ended: Connection reset by peer (os error 104)

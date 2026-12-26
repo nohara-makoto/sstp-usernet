@@ -1,0 +1,8 @@
+Traceback (most recent call last):
+  File "/home/makoto/wstp-work/repo-r41/wstp/tests/fixtures/echo_target.py", line 27, in <module>
+    run(int(sys.argv[1]))
+    ~~~^^^^^^^^^^^^^^^^^^
+  File "/home/makoto/wstp-work/repo-r41/wstp/tests/fixtures/echo_target.py", line 6, in run
+    srv.bind(("127.0.0.1", port))
+    ~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+OSError: [Errno 98] Address already in use

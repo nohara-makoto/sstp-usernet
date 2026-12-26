@@ -1,0 +1,16 @@
+{"ev":"run_start","mono":0.003547,"wall_us":1798263636552099.0,"mode":"full","size":1048576,"direct":false,"payload_dir":"/tmp/scratchpad/r42_lp/small","sha_a":"90483e6b124e6b6fc65dbfe7e724209435278965e32cbaeaed42bd8c90d8e6ce","sha_b":"442c6765b73b2514a46664ac603caa5b621a8c9d29a83932bce9018427fe09d2"}
+{"ev":"connect_start","mono":0.003622,"wall_us":1798263636552165.8}
+{"ev":"loop_tick","mono":0.003985,"wall_us":1798263636552534.5}
+{"ev":"loop_tick","mono":0.104837,"wall_us":1798263636653386.8}
+{"ev":"connect_ok","mono":0.106156,"wall_us":1798263636654703.0}
+{"ev":"full_sender_start","mono":0.106252,"wall_us":1798263636654796.0,"file":"payload-a.bin","bytes":1048576}
+{"ev":"full_send_mib","mono":0.106718,"wall_us":1798263636655258.2,"mib":0,"bytes":262144,"sha256":"64ca1c5710a72011e72536d32cff06ee30871c8331e20bb575ad370cab8be4a8","elapsed_ms":0.461,"file_read_ms":0.112,"drain_ms":0.112,"max_chunk_gap_ms":0.225}
+{"ev":"full_receiver_start","mono":0.106764,"wall_us":1798263636655307.8,"file":"payload-a.bin","bytes":1048576}
+{"ev":"full_send_mib","mono":0.107786,"wall_us":1798263636656325.5,"mib":1,"bytes":1048576,"sha256":"90483e6b124e6b6fc65dbfe7e724209435278965e32cbaeaed42bd8c90d8e6ce","elapsed_ms":1.458,"file_read_ms":0.068,"drain_ms":0.049,"max_chunk_gap_ms":0.225}
+{"ev":"full_sender_end","mono":0.107842,"wall_us":1798263636656383.0,"bytes":1048576,"sha256":"90483e6b124e6b6fc65dbfe7e724209435278965e32cbaeaed42bd8c90d8e6ce","elapsed_ms":1.595,"max_chunk_gap_ms":0.225,"received":0}
+{"ev":"full_recv_mib","mono":0.108251,"wall_us":1798263636656790.8,"mib":0,"bytes":8192,"sha256":"12a21e5be69c7ad1e7eb0e4fb56ee3354676d92c3870992df0c5401ce91a25c2","expected_sha256":null,"match":false,"first_mismatch":null,"last_good":0,"elapsed_ms":1.484,"read_ms":1.403}
+{"ev":"full_recv_mib","mono":0.165561,"wall_us":1798263636714099.2,"mib":1,"bytes":1048576,"sha256":"90483e6b124e6b6fc65dbfe7e724209435278965e32cbaeaed42bd8c90d8e6ce","expected_sha256":null,"match":false,"first_mismatch":null,"last_good":0,"elapsed_ms":58.789,"read_ms":0.006}
+{"ev":"full_receiver_end","mono":0.165634,"wall_us":1798263636714174.5,"bytes":1048576,"eof":false,"read_error":null,"sha256":"90483e6b124e6b6fc65dbfe7e724209435278965e32cbaeaed42bd8c90d8e6ce","expected_sha256":"90483e6b124e6b6fc65dbfe7e724209435278965e32cbaeaed42bd8c90d8e6ce","match":true,"first_mismatch":null,"last_good":0,"elapsed_ms":58.87}
+{"ev":"full_write_eof","mono":0.165784,"wall_us":1798263636714324.8,"ok":true,"err":null,"elapsed":5.5979995522648096e-05}
+{"ev":"full_eof","mono":0.166561,"wall_us":1798263636715101.5}
+{"ev":"loop_max_gap","mono":0.166625,"wall_us":1798263636715167.8,"max_gap_ms":100.85,"ticks":2,"mode":"full","size":1048576,"received":1048576,"max_recv_gap_ms":null}
