@@ -38,3 +38,9 @@
 - Connectors 1-3 completed 64MiB send + 64MiB recv each (rc 1, full_eof_timeout only on close).
 - **Isolation PASS**: aborting one CONNECT did not block the others' transfers.
 - (Server-side pause per CONNECT is not exposed by wstp-e0 echo; client-abort used as the isolation trigger.)
+
+## 6b. WebSocket regression (64MiB)
+- WS 64MiB full: got 67108864, SHA e2fdcc10... match (data PASS), eof=False (same server-no-close behavior). 
+- EOF/close timeout is NOT polling-specific: both WS and polling echo PoC servers do not close after echo. 
+  So full_eof_timeout reflects the echo server's non-closing behavior, not a polling transport bug.
+- To test half-close/graceful close properly, need a closing server fixture (not the raw echo).
