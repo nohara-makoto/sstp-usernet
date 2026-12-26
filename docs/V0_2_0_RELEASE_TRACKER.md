@@ -86,7 +86,7 @@ R41: 異常終了・再接続・リソース解放試験
 
 - R42 Long Polling no-Yamux 64MiB (`t64.json`/`t_recon.json`/`ws64.json`): full bytes received but terminal SHA MISMATCH (match:false, first_mismatch:0). Data integrity for these runs is **NOT PASS / UNVERIFIED**, not PASS. Do not conflate with Yamux results.
 - Yamux path: 1MiB polling/ws via --yamux (`t_poll_yamux`/`t_ws_yamux`) and 64MiB (`yamux/t64.json`) show match:true / full_eof. The `t_direct` 1MiB entry is a plain direct TCP baseline and is NOT via Yamux; separate paths/sizes.
-- Abnormal server kill mid-64MiB: client ECONNRESET (correct). Reconnect with DIFFERENT payload (p1): full 64MiB both sides, SHA match, data separation from p0 (PASS).
+- Abnormal server kill mid-64MiB: client ECONNRESET (correct). Reconnect with DIFFERENT payload (p1): full 64MiB both sides claimed, SHA match and data separation from p0, but the claimed SHA PASS is UNVERIFIED (no terminal NDJSON cited; `t_recon.json` itself mismatches). See docs/results/R42/EVIDENCE_1MIB_CONTROLLED.md.
 - Parallel 4x64MiB: all 64/64 (independence at this scale, byte-count only; content SHA not verified per-connection). Runtime /proc/net/tcp: 12 distinct ESTABLISHED to server (per-CONNECT HTTP pools, not one shared TCP).
 - R41.5-style isolation (kill one client mid-transfer): conn0 partial (~45/36 MiB), conns 1-3 full 64/64 -> isolation PASS.
 - OPEN: EOF/graceful close propagation (echo PoC server does not close -> full_eof_timeout; data OK). Yamux flow control not yet exercised with --yamux.

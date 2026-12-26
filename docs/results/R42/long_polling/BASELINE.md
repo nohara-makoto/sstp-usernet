@@ -26,8 +26,8 @@ Terminal (`full_receiver_end`) values, all runs received the full 67108864 bytes
 
 ## 3. Abrupt server kill mid-transfer + reconnect
 - Kill server (29300) mid-64MiB: client got ECONNRESET (correct abnormal).
-- Restart server; reconnect with DIFFERENT payload (p1, sha 1400e20b...): full 64MiB both sides, SHA match, data separation from p0 (PASS). (Source: t_recon sender SHA 1400e20b... matched its own expected; this refers to a separate reconnect run, not the t_recon.json SHA-mismatch run above — keep distinct.)
-- Polling: abnormal reset OK, reconnect full+SHA+separation OK.
+- Restart server; reconnect with DIFFERENT payload (p1, sha 1400e20b...): claimed full 64MiB both sides, SHA match, data separation from p0 (PASS), but no terminal evidence is present in the committed logs for that separate reconnect run. `t_recon.json` itself terminates with a SHA mismatch. Treat the reconnect SHA PASS as UNVERIFIED unless a terminal NDJSON is committed and cited (see docs/results/R42/EVIDENCE_1MIB_CONTROLLED.md for the evidence standard).
+- Polling: abnormal reset OK; reconnect content SHA/separation remains UNVERIFIED.
 
 ## 4. Parallel 4x64MiB (data independence)
 - 4 concurrent 64MiB polling transfers: all sent 64MiB and received 64MiB (64/64 each) — no cross-connection corruption observed at byte-count level at this scale (少数試行). Content SHA was not verified per-connection in this run (same mismatch caveat as §1 applies); byte counts and separation only.
@@ -36,7 +36,7 @@ Terminal (`full_receiver_end`) values, all runs received the full 67108864 bytes
 - During 4x64MiB polling, /proc/net/tcp showed 12 ESTABLISHED conns to server port 29300 with 12 distinct local ports (e.g. 0100007F:B73C etc.). Multiple distinct TCP per CONNECT (HTTP pool: handshake GET/POST + reuse) and not a single shared TCP across CONNECTs. Consistent with per-CONNECT reqwest pool (source-confirmed). Same-port time-reuse counted as new connection.
 
 ## 6. EOF/close (half-close / graceful close) — OPEN ITEM
-- fd_async3 full mode reports full_eof_timeout (~4.3s) because the echo PoC server does not close after echo. DATA complete/SHA ok. Need a server that closes (or explicit half-close) to test EOF/graceful close propagation in polling; not yet isolated to transport vs server-close expectation.
+- fd_async3 full mode reports full_eof_timeout (~4.3s) because the echo PoC server does not close after echo. For no-Yamux 64MiB, data integrity is NOT PASS (SHA mismatch, see §1); small-scale 1MiB content SHA matches (§7 and docs/results/R42/EVIDENCE_1MIB_CONTROLLED.md). EOF/close propagation remains an open item and is separate from content integrity.
 - Small-scale closing_echo comparison (see §7) confirms: direct TCP propagates peer close (FULL_EOF received=True); polling and WS relays do NOT propagate close within 2s (FULL_EOF received=False, timeout) for a 1MiB payload, even though content SHA matches. This is a known open item, not a data-integrity failure.
 
 ## 7. Small-scale closing_echo comparison (1MiB, isolated local fixture)
