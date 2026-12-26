@@ -1,0 +1,11 @@
+T listening on 127.0.0.1:29207 pause_after=2097152 pause=2.0
+T ACCEPT idx=0 addr=('127.0.0.1', 51806) pause_after=2097152 pause=2.0
+T PAUSE_AT idx=0 bytes=0 pid=845961
+T ACCEPT idx=1 addr=('127.0.0.1', 45274) pause_after=2097152 pause=2.0
+T ACCEPT idx=2 addr=('127.0.0.1', 45286) pause_after=2097152 pause=2.0
+T ACCEPT idx=3 addr=('127.0.0.1', 45288) pause_after=2097152 pause=2.0
+T ACCEPT idx=4 addr=('127.0.0.1', 45300) pause_after=2097152 pause=2.0
+T DONE idx=1 bytes=67108864 pid=845961
+T DONE idx=3 bytes=67108864 pid=845961
+T DONE idx=2 bytes=67108864 pid=845961
+T DONE idx=4 bytes=67108864 pid=845961

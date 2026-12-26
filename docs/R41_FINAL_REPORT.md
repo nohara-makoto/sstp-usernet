@@ -94,7 +94,7 @@ WSTPバイナリ (serve/socks5) + target_pause.py fixtureを使用。
 ## R41.6 反復試験と資源評価（実測・v2）
 
 - `run_rep_e`（R40.10 コード再利用）: 1000 接続 × 3 サイクル（3000/3000 OK）、resident front/server、idle 0/1/5/10/30/60/120 秒で FD/RSS/threads/tokio/active_sessions をサンプリング。
-- 結果: PASS。各サイクル 1000/1000。FD 7/7、threads 7/7、tokio 5/5、RSS during 27460→27912→29148 KiB（+1.7 KiB/サイクル、割当ノイズ）。idle 0-120s で FD/RSS/threads/tokio 変化なし → **累積増加ではなく一定範囲の資源保持**。R40.10 の 2→51 は旧 soak の話で、本 harness の resident 構成では 5 で定常。
+- 結果: PASS。各サイクル 1000/1000。FD 7/7、threads 7/7、tokio 5/5、RSS during 27460→27912→29148 KiB（合計 +1688 KiB ≈ +1.65 MiB、割当ノイズ。リーク断定せず長期監視）。idle 0-120s で FD/RSS/threads/tokio 変化なし → **累積増加ではなく一定範囲の資源保持**。R40.10 の 2→51 は旧 soak の話で、本 harness の resident 構成では 5 で定常。
 - active_sessions: 実行時 API 非公開 → UNKNOWN/NOT RUN（None）。
 - 証跡: `docs/results/R41/soak1k/`。
 

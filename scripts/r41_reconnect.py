@@ -465,7 +465,12 @@ def run_rep_b(i, args):
             "first_transfer_planned_bytes": args.size,
             "first_transfer_end_reason": "front_killed_mid_transfer" if started else "unknown",
             "reconnect_end_reason": "clean_eof" if t2["ok"] else "unknown",
-            "partial_prefix_integrity": "structural_echo_prefix" if client_partial is not None else "UNKNOWN",
+            "partial_prefix_hash": None,
+            "partial_prefix_hash_status": "UNVERIFIED",
+            "partial_prefix_integrity": ("UNVERIFIED: received byte content not captured on kill; "
+                                        "count + reconnect full-SHA with different payload only show "
+                                        "no cross-mixing, not prefix integrity of the killed connection"
+                                        if client_partial is not None else "UNKNOWN"),
             "first_transfer_killed_midway": started and partial_authoritative is not None and partial_authoritative < args.size,
             "server_alive_after_kill": srv_alive,
             "reconnect_transfer": t2,
@@ -830,9 +835,105 @@ def check_consistency(reps, aggregate, modes_expected):
     return (len(problems) == 0, problems)
 
 
+def run_rep_f(i, args):
+    """R41.5 isolation: N parallel, first connection paused mid-transfer, others continue."""
+    outdir = args.out
+    n = args.isolation_n
+    workdir = setup_env(i, outdir, args.size)
+    srv_port = 29100 + i
+    front_port = 29000 + i
+    target_port = 29200 + i
+    res = {"rep": i + 1, "mode": "R41.5-isolation", "n": n, "size": args.size,
+           "pause_after": args.pause_after, "pause_sec": args.pause_sec,
+           "commit": args.commit, "bin_sha256": args.bin_sha256}
+    target = None
+    srv = None
+    front = None
+    procs = []
+    try:
+        target = subprocess.Popen(
+            ["python3", f"{FIX}/target_pause_first.py",
+             "--listen", f"127.0.0.1:{target_port}",
+             "--pause-after", str(args.pause_after),
+             "--pause", str(args.pause_sec)],
+            stdout=open(f"{outdir}/t{i}.log", "w"), stderr=subprocess.STDOUT)
+        time.sleep(1)
+        srv = start_server(srv_port, workdir)
+        front = start_front(front_port, srv_port, workdir)
+        time.sleep(2)
+        if not (wait_ready(front_port) and wait_ready(target_port)):
+            res["status"] = "HARNESS_ERROR"
+            res["error"] = "not_ready"
+            return res
+        fd_before, fd_before_err = fd_count_detail(front.pid)
+        srv_fd_before, srv_fd_before_err = fd_count_detail(srv.pid)
+        # Launch N concurrent transfers. Connection order = accept order; conn0 (first) pauses.
+        for k in range(n):
+            pdir = f"/tmp/scratchpad/r41_parallel_payloads/p{k % 16}"
+            timing = f"{outdir}/t{i}_k{k}.json"
+            try:
+                os.remove(timing)
+            except FileNotFoundError:
+                pass
+            p = subprocess.Popen(
+                ["python3", f"{FIX}/fd_async3.py",
+                 str(front_port), str(target_port), str(args.size), "full",
+                 "60", pdir, timing],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            procs.append((k, p, timing))
+        # Wait for all, but conn0 is paused so it takes longer; give it the pause+transfer time
+        results = {}
+        for k, p, timing in procs:
+            try:
+                p.wait(timeout=args.size // (1024*1024) + 120)
+            except subprocess.TimeoutExpired:
+                p.kill()
+            received = None
+            if os.path.exists(timing):
+                lines = [json.loads(l) for l in open(timing) if l.strip()]
+                gaps = [l for l in lines if l.get("ev") == "loop_max_gap"]
+                if gaps:
+                    received = gaps[-1].get("received")
+            results[k] = {"ok": received == args.size, "received": received, "size": args.size}
+        # Cleanup
+        for k, p, timing in procs:
+            if p.poll() is None:
+                p.kill()
+        fd_after, fd_after_err = fd_count_detail(front.pid)
+        srv_fd_after, srv_fd_after_err = fd_count_detail(srv.pid)
+        others_ok = all(results[k]["ok"] for k in results if k != 0)
+        conn0_ok = results.get(0, {}).get("ok", False)
+        all_ok = all(r["ok"] for r in results.values())
+        res.update({
+            "per_connection": [{"conn": k, **results[k]} for k in sorted(results)],
+            "others_ok": others_ok,
+            "conn0_ok_after_resume": conn0_ok,
+            "all_ok": all_ok,
+            "server_alive": srv.poll() is None,
+            "front_fd_before": fd_before, "front_fd_before_error": fd_before_err,
+            "front_fd_after": fd_after, "front_fd_after_error": fd_after_err,
+            "server_fd_before": srv_fd_before, "server_fd_before_error": srv_fd_before_err,
+            "server_fd_after": srv_fd_after, "server_fd_after_error": srv_fd_after_err,
+            "status": "PASS" if (others_ok and all_ok and srv.poll() is None) else "FAIL",
+        })
+        return res
+    except Exception as e:
+        res["status"] = "HARNESS_ERROR"
+        res["error"] = str(e)
+        return res
+    finally:
+        for p in procs:
+            try:
+                if p.poll() is None:
+                    p.kill()
+            except Exception:
+                pass
+        cleanup(front, srv, target)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["a", "b", "c", "d", "e", "both", "abc", "abcd", "abcde"], default="both")
+    ap.add_argument("--mode", choices=["a", "b", "c", "d", "e", "f", "both", "abc", "abcd", "abcde", "abf"], default="both")
     ap.add_argument("--reps", type=int, default=12)
     ap.add_argument("--size", type=int, default=67108864)
     ap.add_argument("--bin", default=BIN)
@@ -853,6 +954,9 @@ def main():
                     help="R41.6: number of cycles")
     ap.add_argument("--idle-max", type=int, default=120,
                     help="R41.6: cap for idle sampling schedule (default 120 per spec)")
+    ap.add_argument("--isolation-n", type=int, default=4,
+                    help="R41.5-isolation: number of parallel connections (1 paused)")
+    # Reuses --pause-after / --pause-sec from R41.4 (same meaning: pause conn0 after N bytes, for N sec)
     args = ap.parse_args()
     os.makedirs("/tmp/scratchpad", exist_ok=True)
     os.makedirs(args.out, exist_ok=True)
@@ -887,6 +991,10 @@ def main():
             print(json.dumps(r, indent=2, ensure_ascii=False), flush=True)
         if args.mode in ("e", "both", "abc", "abcd", "abcde"):
             r = run_rep_e(i, args)
+            results.append(r)
+            print(json.dumps(r, indent=2, ensure_ascii=False), flush=True)
+        if args.mode in ("f", "both", "abc", "abcd", "abcde", "abf"):
+            r = run_rep_f(i, args)
             results.append(r)
             print(json.dumps(r, indent=2, ensure_ascii=False), flush=True)
     # Aggregate
