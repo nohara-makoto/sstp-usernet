@@ -22,7 +22,7 @@ Purpose: record the outcome of the single item requested by the latest PR #2 dot
 - Contract (test-only fixture; no product runtime change):
   - Normal data exchange: the client sends b"ping" over the polling transport; the echo handler returns b"ping" (data completeness).
   - After the exchange, the client half-closes its write side (`tls.shutdown()`).
-  - The client stream must not return further data after the echoed data was consumed; the observed close is recorded as either a clean EOF (Ok(0)) or a connection error.
+  - The client stream must not return further data after the echoed data was consumed; the observed close is either a clean EOF (Ok(0)) or a connection error.
   - The server-side echo handler task distinguishes a clean TLS EOF (read Ok(0)) from a connection error (read Err), and checks each echo write_all/flush result (a failure fails the task).
   - The server-side per-connection task joins Ok within a bounded deadline (5s).
 - Result: 1 passed; 0 failed (1 run).
