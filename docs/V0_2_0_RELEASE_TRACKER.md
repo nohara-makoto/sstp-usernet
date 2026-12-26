@@ -96,3 +96,7 @@ R41: 異常終了・再接続・リソース解放試験
 - 4 parallel 64MiB: 全て 64/64。runtime TCP: 29302 に12（distinct local port）、29200 に4（CONNECT/ごと）
 - Isolation（conn0 kill 64MiB）: 150s で conn1/2/3 全て 64/64 完了。90s では一部遅延→完成。**kill 中に他が遅延（yamux relay teardown/backpressure）、恒久ブロックは未観測**（要特性化）
 - OPEN: Yamux teardown 遅延の特性化/修正、close するフィクスチャで half-close/graceful close 確定、Yamux フロー制御/Heartbeat の個別検証
+
+## R42 Yamux isolation — DEFECT (R42 review point)
+- Yamux relay (socks5 --yamux + server relay-yamux, polling/ws, closing_echo): killing one CONNECT causes ≥1 other connection to stall/reset non-deterministically (iso7: conn3 timeout; iso9: conn1 timeout; iso10 ws: conn2/3 failed). FAIL / BLOCKED. Root-cause layer not pinned (front yamux teardown vs server relay-yamux). Clean data path (64MiB SHA, 4 parallel, EOF via closing_echo) PASS.
+- See docs/results/R42/yamux/ISOLATION_DEFECT.md (iso7/iso9/iso10).

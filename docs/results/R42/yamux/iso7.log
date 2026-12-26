@@ -1,0 +1,2 @@
+killed conn0 at 2.0s
+RESULT [{"conn": 0, "send_mib": 27, "recv_mib": 21, "eof": false}, {"conn": 1, "send_mib": 64, "recv_mib": 64, "eof": true}, {"conn": 2, "send_mib": 64, "recv_mib": 64, "eof": true}, {"conn": 3, "timeout": true}]
