@@ -1,0 +1,4 @@
+{"ev":"run_start","mono":0.111778,"wall_us":1798256819643638.2,"mode":"full","size":67108864,"direct":true,"payload_dir":"/tmp/scratchpad/r41_parallel_payloads/p0","sha_a":"b6054cd67b05cc51327529c95519e791b40ea48993ad231c2aac21d155ec73a4","sha_b":"726f9b2347f8eab5973e601b01ab37028161a73b3d4e4876a3f743b566b4a805"}
+{"ev":"connect_start","mono":0.111848,"wall_us":1798256819643700.0}
+{"ev":"loop_tick","mono":0.112175,"wall_us":1798256819644031.5}
+{"ev":"loop_max_gap","mono":0.112326,"wall_us":1798256819644178.0,"max_gap_ms":0.0,"ticks":1,"mode":"full","size":67108864,"received":0,"max_recv_gap_ms":null}
