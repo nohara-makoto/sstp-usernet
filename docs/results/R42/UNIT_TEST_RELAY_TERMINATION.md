@@ -23,13 +23,14 @@ New test (`relay_bidirectional_normal_data_receive_eof_task_join`):
 - After the normal data exchange, the relay task stays pending (no EOF yet).
 - After half-closing both write sides, the receive side of B (dc_read) observes EOF (0 bytes) only after the A -> B data was consumed; ba_read likewise after B -> A data.
 - The relay task joins Ok within a finite deadline (clean resource release).
-- All receive-side EOF observations and the task join are bounded by a 5s deadline.
+- Each receive-side EOF observation (dc_read/ba_read) and the relay task join has its own 5s deadline; the preceding data exchange (write/read_exact/shutdown) operations are not bounded by that deadline.
 
 ## Interpretation
 
 - The relay-level half-close semantics are: one direction's clean EOF does not terminate the transport stream (the reverse direction stays open), and the relay task finishes only after both sides half-close.
 - The new test additionally characterizes the clean normal termination: after both directions' data is fully received, the peer receive sides observe EOF, and the relay task joins Ok.
-- These unit tests characterize the relay path used by the no-Yamux polling relay (mode "relay", RelayKind::Raw). They do not by themselves establish the client-facing peer-close propagation observed in the EVIDENCE docs (full_eof_timeout for the no-Yamux polling path); that observation is unchanged.
+- Confirmed boundaries (relay path, mode "relay", RelayKind::Raw): normal data send/receive in both directions (ping/pong) is complete; after half-closing both write sides, the receive sides (dc_read/ba_read) observe EOF (0 bytes) only after the data was consumed; the relay task joins Ok (clean resource release) after both sides half-close.
+- Unconfirmed boundaries: client-facing peer-close propagation through the actual no-Yamux polling transport is not established by these PipeStream unit tests (the EVIDENCE docs record full_eof_timeout for the polling/WS paths).
 
 ## Changes in this iteration
 
