@@ -517,3 +517,67 @@ review指示により、l2モジュール全体（`l2_standing_drop_policies` �
 - docs/V0_2_0_RELEASE_TRACKER.md（U4行・内部L2行の更新）
 
 秘密情報・認証情報・生ログ全文は含めていない。
+
+## 13. 第6単位 (review 8127613103) — 有限FDBの通常の寿命管理（観測専用）
+
+review 8127613103 のCONTINUE指示（仕様§2の内部L2の未実装のうち有限FDBの通常の寿命管理へ進む／既存のメモリ内静的登録モデルを保存／明示された独立セグメント内の登録済み通常端末からの通常フレームで、学習エントリの有限な観測・管理・通常の更新・期限切れを小さな内部モデルとして実装／既存静的登録自体を失わせず配送・所有者判断の既定動作を変えない／実ネットワーク入力・新たな信頼源・未登録端末の学習・実VNI配線に接続しない／登録済み通常端末2〜3個と制御されたテスト時刻で、記録・期限・通常離脱の資源解放を個別に確認／実時間の長い待機・異常入力・詐称やアクセス回避の試行は不要／既存の帳簿を再利用／学習情報の記録と実配送での利用を区別／未知宛先や既定アクセス範囲を広げない／U4の通常モデル機能・試験のまとまりとして進め同じ調査を繰り返さない）に対応。
+
+### 13.1 スコープと設計判断
+
+- 学習エントリ: `FdbEntry { port, last_seen, hits }`（`hits` は saturating）と `FdbTable`（`BTreeMap<Mac, FdbEntry>`、有限）。1エントリ1MAC。
+- `FDB_CAP == PORT_CAP` (64)。エントリは登録済みポートのMACにのみ作られ、`register()` は `PORT_CAP` 超過を拒否するため、FDBはポート表を超えられない（構成上証明可能）。上限到達時の `observe` は `false` を返すが、既存エントリの追い出し・キュー投入・新規挿入は行わない（将来 CAP を分離する単位のための明示的ポリシー。現状は到達不能）。
+- 送信元識別は入力ポートの登録MAC（既存のモデル契約。Ethernetの送信元フィールドは再解析しない）＝新たな信頼源を追加しない。学習対象は**通常ユニキャスト**フレームのみ（グループビット/ブロードキャストは学習源にしない。`l2_fdb_learning_source_selection` で固定）。明示BC配送の挙動は変えない。
+- 配送判断は `mac_owners`（静的登録）のみで、FDBは参照しない。未知ユニキャストは `DroppedUnknown` のまま（学習済み送信元でも未登録宛先は落とす）。エントリは当該ポートの `unregister` で同時に削除（離脱時の資源解放）、セグメント除去でまとめて消える。
+- 時間は実時間を使わない: `EthernetSwitch::now` は仮想秒で `advance_time(delta)` でのみ進む。期限は `last_seen + 60` 秒（`FDB_OBSERVE_WINDOW_SECS`、モデル設計値。統合単位で設定から導出）。境界は「経過 < ウィンドウ」で生存、ちょうど60で期限切れ。
+- 観測用API: `advance_time -> 期限切れ件数`、`fdb_entry(mac) -> Option<FdbEntry>`、`fdb_entries() -> usize`、`L2Network::fdb_entries_total() -> usize`（per-segment `fdb_entries` の計算和、キャッシュなし）。`forward` の戻り値・配送先・inbox/キュー計数の意味は不変。`FdbEntry` の `Debug/Display` は秘密を含まない（MAC/ポート/時刻/回数のみ）。
+
+### 13.2 実装（src/l2.rs）
+
+- 新規: `FdbEntry`、`FdbTable`（`new/len/is_empty/get/remove/private observe/expire`）、`FDB_CAP`/`FDB_OBSERVE_WINDOW_SECS` 定数、`EthernetSwitch::advance_time` / `fdb_entry` / `fdb_entries`、`L2Network::fdb_entries_total`。
+- 既存: `EthernetSwitch` に `now`（u64）と `fdb: FdbTable` を追加（`Default` で 0/空）。`unregister` に当該MACのエントリ削除1行。`forward` はグループ/ブロードキャスト判定を通過した通常ユニキャスト経路で `self.fdb.observe(sender_mac, from, self.now)` を1回呼ぶ（`DroppedGroup` 経路では呼ばない）。
+- 既存の登録/配送/折返し/BC/資源計数/キュー計数のロジックは変更なし。既存13テストは無改変で通過。
+- `l2` は `pub mod l2` のみで製品経路からの呼び出しは 0（`router.rs`/`serve.rs`/`vxlan.rs` 等に配線なし）。配線は将来の統合単位の担当。
+
+### 13.3 新規単体fixture（5件・メモリ内・固定フレーム・通常系のみ）
+
+1. `l2_fdb_records_updates_and_delivery_is_unchanged` — 3端末・4フレーム。学習ON/OFF（同一登録・同一フレーム）で outcome 列と受信（port, bytes）列が完全一致（学習は配送を変えない）。エントリ3件、A=(1,0,2)/B=(2,0,1)/C=(3,0,1)。t=10 でAを再観測 → (1,10,3) のまま1件（重複なし）。未登録MAC宛ては `DroppedUnknown` のまま、そのMACのエントリは作られず件数3のまま。受信はバイト一致・重複なし。
+2. `l2_fdb_expiry_boundary_and_delivery_unchanged` — t=59 で生存（期限切れ0）、t=60 で1件期限切れ（境界は経過<60で生存）。期限後も同じフレームは静的登録でバイト一致配送（配送不変）。再観測で (1,60,1) の新規エントリ（古い窓は復活しない）。t=119 生存、t=120 期限切れ。
+3. `l2_fdb_released_on_normal_leave_and_segment_removal` — port2離脱でBのエントリのみ削除（3→2）、A/Cは残る。B宛ては `DroppedUnknown` のまま・エントリ増なし（学習は所有者を作らない）。再登録はエントリなしから開始し、Bの再観測で (port2) が復活して3件。`L2Network` で同一MACを2セグメントに登録 → `fdb_entries_total=2`、セグメント1のみ t=60 で期限切れ（1/0/1）と独立、`remove_segment(2)` で全体0。
+4. `l2_fdb_capacity_bounded_by_port_table` — 64ポート登録・64フレームで `FDB_CAP=64` 件、先頭/末尾エントリが正しい。65番目の登録は `PortTableFull` で拒否され件数不変、未登録ポートからのフレームは `PortNotRegistered`（学習前に拒否）。退避・キューなし。
+5. `l2_fdb_learning_source_selection` — 明示BCスイッチでブロードキャスト配送（recipients 1・バイト一致）はそのままだがエントリ0。デフォルトスイッチでマルチキャストは `DroppedGroup` のままエントリ0。同じ送信元の次のユニキャストで1件1ヒット（グループフレームが寄与していないこと）。
+
+（5件。）
+
+### 13.4 実測（すべて実コマンド）
+
+- `rustfmt --edition 2021 --check src/l2.rs`: 0（変更ファイルのみ。workspace全体のfmtは既存の未修正ブロックがあるため対象外）
+- `cargo clippy --locked -p sstp-usernet --lib --no-deps`: exit 0（依存側の既存 `type_complexity` は `--no-deps` で回避。stash比較による帰属確認は不要な範囲）
+- `cargo test --locked -p sstp-usernet --lib l2::`: 18 passed / 0 failed（既存13 + 新規5）を3回連続: 各回 18/18、exit 0
+- `cargo test --locked --workspace --lib`: sstp-usernet 228/0/2、wstp-experimental 36/0/0（exit 0）
+- `cargo test --locked -p sstp-usernet --lib`: 228/0/2（+5。lib全体の最終実測。既存の 223 は 05f13cd 時点）
+- `cargo test --locked -p sstp-usernet --features fault-injection --lib`: 228/0/2（exit 0）
+- `cargo test --locked -p wstp-experimental --test gateway_relay`: 7/7（exit 0、約33s）
+- `cargo build --locked --release --target x86_64-unknown-linux-musl`: exit 0（1m57s、増分）。成果物 13,049,232 B、SHA-256 `caf00d069c9afea6f5a8888172aecc5545c9519b5eb1c1ecb186d9041c5d22bc`、`file` static-pie/stripped、PT_INTERP 0 / DT_NEEDED 0、`--version` → `sstp-usernet 0.1.0`。
+  - 注意: `l2` は製品経路から呼び出されないため（13.2）、LTO/死コード除去で最終バイナリに含まれず、サイズは 94c3536 のビルド（13,049,232 B）と同一。これは新コードが製品バイナリで動くことを意味しない（テストとモデル実装の確認に留まる）。
+- 事前容量: /home 空き 71 G（AGENTS §17 の警告/停止しきい値内）。削除は一切なし。`builds/target` は既存共有targetへの増分更新のみ。
+
+### 13.5 未達・未測定（完了扱いにしない）
+
+- モデルは依然どの製品経路からも実使用されていない（`pub mod l2` のみ、配線なし）。本単位は「モデル内の通常寿命管理」であり、VXLAN/WSTP実配線・実対向VTEP・実NAT・実NIC・TUN/TAPは未実装・未測定。リリースバイナリに本コードはリンクされない（13.4）。
+- 未知ユニキャストflooding・マルチキャスト配送・VNI別（VXLAN統合）学習/FDB期限・VNIスコープは引き続き未実装／設計整理のまま。学習はセグメント単位でVNI非対応。
+- 60秒ウィンドウと64件のFDB上限はモデル設計値（統合単位で設定値から導出）。負荷・スループット・メモリ実測は未実施（小規模fixtureのみ）。
+- ブロードキャスト/グループを学習源にしない選択は実ブリッジの一般挙動（通常BCの送信元も学習する）と異なり得る。統合単位で必要なら別判断（本単位では「通常ユニキャストのみ」を明示）。
+- U1残要件・U2実コネクター統合・U3/U5 NOT RUN・R42 standing NOT PASS・Soak INTERRUPTED は不変。依存込みclippyの依存側既存失敗（wstp-experimental `type_complexity`）も不変（`--no-deps` でクリーン）。
+
+### 13.6 訂正（過去記述の扱い）
+
+§8.2（第2単位）、§11.5（第4単位）、§12.5（第5単位）、およびファイル冒頭の「Deliberately NOT」にあった「動的MAC学習・FDB caps/expiry」は、第6単位で**観測専用の有限FDB＋通常の更新＋期限＋離脱/セグメント除去時の解放**として実装済み。以下は引き続き未実装: 配送判断への利用、flooding、マルチキャスト、VNIスコープ。過去節は歴史として書き換えず、本節で訂正する（`DroppedUnknown`/`DroppedGroup` の既定動作は不変）。
+
+### 13.7 証跡
+
+- 本ファイル §13/§13.6（新規）
+- src/l2.rs（FdbEntry/FdbTable、`advance_time`/`fdb_entry`/`fdb_entries`、`unregister` の1行、`forward` の observe 1呼び出し、`L2Network::fdb_entries_total`、fixture 5件）
+- docs/V0_2_0_RELEASE_TRACKER.md（U4行・内部L2行の更新）
+- ビルド: `/home/makoto/wstp-work/builds/target/x86_64-unknown-linux-musl/release/sstp-usernet`（上記SHA・サイズ、参考。l2は未リンク）
+
+秘密情報・認証情報・生ログ全文は含めていない。

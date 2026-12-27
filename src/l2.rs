@@ -53,16 +53,27 @@
 //! counts as computed sums reusing the per-segment sums.
 //!
 //! Multicast (any other group-bit MAC), unknown-unicast flooding and
-//! dynamic MAC learning remain out of scope and keep their standing
+//! dynamic MAC learning are out of scope and keep their standing
 //! drop outcomes — only the broadcast form of group delivery is
 //! implemented, and only under explicit selection.
 //!
+//! Unit 6 (review 8127613103) adds a finite, purely observational
+//! learning table (FDB) with normal update and expiry, plus its
+//! release on a normal port leave and on segment removal. Learning
+//! records which port last observed an ordinary unicast frame from a
+//! registered MAC; it never feeds the delivery decision (static
+//! registration stays the only owner truth) and never widens
+//! unknown-unicast or group handling. Virtual time is explicit
+//! (`advance_time`), so expiry is deterministic and needs no real
+//! waiting.
+//!
 //! Deliberately NOT in this unit (mapping tracked in
-//! docs/V0_2_0_U4_INTERNAL_L2.md): dynamic MAC learning, FDB caps and
-//! expiry, VNI-scoped forwarding (VXLAN integration), unknown-unicast
-//! flooding, and multicast delivery scope. Frames in those classes are
-//! dropped with a distinct outcome so a later unit changes observable
-//! behavior, not a silent default.
+//! docs/V0_2_0_U4_INTERNAL_L2.md): VNI-scoped forwarding (VXLAN
+//! integration), unknown-unicast flooding, and multicast delivery
+//! scope. The FDB is per segment (not per VNI) and is not consulted
+//! for forwarding. Frames in those classes keep their distinct
+//! outcome so a later unit changes observable behavior, not a silent
+//! default.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -80,6 +91,23 @@ const PORT_CAP: usize = 64;
 
 /// Maximum segments in one `L2Network` (finite segment contract).
 const SEGMENT_CAP: usize = 16;
+
+/// Maximum learning entries in one segment's finite FDB (unit 6).
+/// Equal to `PORT_CAP` by construction: an entry is only ever created
+/// for a MAC bound to a registered port, and `register()` refuses new
+/// ports beyond `PORT_CAP`, so the FDB cannot outgrow the port table.
+/// The equal values keep the bound finite and provable while the two
+/// tables stay in one-to-one correspondence; the integration unit may
+/// decouple them and then needs an explicit overflow policy.
+const FDB_CAP: usize = PORT_CAP;
+
+/// Observation/management window (virtual seconds) of a learning
+/// entry (unit 6). An entry not observed again within this window is
+/// expired by `advance_time`. Model-level design value: the integration
+/// unit derives the real window from configuration
+/// (AGENTS.md §15.3 / §11.2), exactly as the frame and queue bounds
+/// are tied to the underlay MTU.
+const FDB_OBSERVE_WINDOW_SECS: u64 = 60;
 
 /// Maximum accepted frame length in bytes. A finite memory bound for
 /// the in-memory model, deliberately above common Ethernet and jumbo
@@ -148,6 +176,104 @@ struct PortEntry {
     inbox: VecDeque<Vec<u8>>,
 }
 
+/// One finite FDB learning entry (unit 6): the port that last observed
+/// an ordinary unicast frame from `mac`, the virtual time of that
+/// observation, and a saturating observation count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FdbEntry {
+    /// Ingress port that last observed the frame carrying `mac`.
+    pub port: u32,
+    /// Virtual time (`EthernetSwitch::now`) of the last observation.
+    pub last_seen: u64,
+    /// Observations of this (mac, port) pair; saturating at `u64::MAX`.
+    pub hits: u64,
+}
+
+/// Finite per-segment learning table (unit 6).
+///
+/// Observational only: nothing in this crate consults a table entry to
+/// decide forwarding. Delivery remains on the static registration
+/// (`EthernetSwitch::mac_owners`), so the FDB can record and expire
+/// without changing what is delivered or to whom, and it never
+/// introduces an owner for an unregistered MAC.
+#[derive(Debug, Default)]
+pub struct FdbTable {
+    entries: BTreeMap<Mac, FdbEntry>,
+}
+
+impl FdbTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Live (unexpired) entry count. Computed, never cached.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The entry for `mac`, if it is still live (unit 6).
+    pub fn get(&self, mac: &Mac) -> Option<FdbEntry> {
+        self.entries.get(mac).copied()
+    }
+
+    /// Remove one entry (normal port leave, unit 6). Returns whether
+    /// an entry was present.
+    pub fn remove(&mut self, mac: &Mac) -> bool {
+        self.entries.remove(mac).is_some()
+    }
+
+    /// Record or refresh one observation of `mac` arriving at `port`
+    /// at virtual time `now` (unit 6).
+    ///
+    /// Returns `false` only when the table is at its finite bound
+    /// (`FDB_CAP`) and `mac` has no entry. That state is unreachable
+    /// by construction: entries are inserted only for MACs bound to a
+    /// registered port, and `register()` refuses ports beyond
+    /// `PORT_CAP == FDB_CAP`. The refusal keeps the contract explicit
+    /// if a later unit decouples the caps; it neither evicts nor
+    /// queues, and leaves all existing entries untouched.
+    fn observe(&mut self, mac: Mac, port: u32, now: u64) -> bool {
+        match self.entries.get_mut(&mac) {
+            Some(entry) => {
+                entry.port = port;
+                entry.last_seen = now;
+                entry.hits = entry.hits.saturating_add(1);
+                true
+            }
+            None => {
+                if self.entries.len() >= FDB_CAP {
+                    return false;
+                }
+                self.entries.insert(
+                    mac,
+                    FdbEntry {
+                        port,
+                        last_seen: now,
+                        hits: 1,
+                    },
+                );
+                true
+            }
+        }
+    }
+
+    /// Drop every entry whose observation window has elapsed at `now`
+    /// (unit 6) and return how many were dropped. Pure removal: no
+    /// forwarding decision reads the table, so expiry cannot change a
+    /// delivery. `now` is never before an entry's `last_seen` (time
+    /// only advances), so no wrap or backdating is possible.
+    pub fn expire(&mut self, now: u64) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|_, entry| now.saturating_sub(entry.last_seen) < FDB_OBSERVE_WINDOW_SECS);
+        before - self.entries.len()
+    }
+}
+
 /// In-memory single-segment Ethernet port model.
 ///
 /// Broadcast delivery is an explicit selection (`with_broadcast()`),
@@ -164,6 +290,13 @@ pub struct EthernetSwitch {
     /// `false` on `new()`/`Default`: broadcast frames are declined
     /// with `DroppedGroup` exactly as in units 1/2.
     broadcast: bool,
+    /// Deterministic model clock in virtual seconds (unit 6). Never
+    /// read from a real clock: expiry is driven only by explicit
+    /// `advance_time` calls, so tests and the next unit control it.
+    now: u64,
+    /// Finite observational learning table (unit 6). Never consulted
+    /// for delivery; `mac_owners` above stays the only owner truth.
+    fdb: FdbTable,
 }
 
 impl EthernetSwitch {
@@ -231,12 +364,15 @@ impl EthernetSwitch {
     /// the whole port entry is released immediately: those pending
     /// frames are dropped with the entry, never handed to a later
     /// incarnation (a re-registration of the same port/MAC starts
-    /// with an empty inbox). Returns whether the port had been
-    /// registered.
+    /// with an empty inbox). The port's finite FDB learning entry is
+    /// released in the same operation (unit 6), so a departed terminal
+    /// leaves no stale window behind. Returns whether the port had
+    /// been registered.
     pub fn unregister(&mut self, port: u32) -> bool {
         match self.ports.remove(&port) {
             Some(entry) => {
                 self.mac_owners.remove(&entry.mac);
+                self.fdb.remove(&entry.mac);
                 true
             }
             None => false,
@@ -246,6 +382,32 @@ impl EthernetSwitch {
     /// Whether the port is currently registered.
     pub fn is_registered(&self, port: u32) -> bool {
         self.ports.contains_key(&port)
+    }
+
+    /// Advance the model clock by `delta_secs` and expire every FDB
+    /// entry whose observation window has elapsed (unit 6). Returns
+    /// the number of expired entries.
+    ///
+    /// The clock is virtual and only moves by explicit calls: this
+    /// model never reads a real clock, so tests and the next unit
+    /// drive expiry with controlled times and no waiting. Delivery does
+    /// not read the clock and is unaffected by advancing it.
+    pub fn advance_time(&mut self, delta_secs: u64) -> usize {
+        self.now = self.now.saturating_add(delta_secs);
+        self.fdb.expire(self.now)
+    }
+
+    /// The live finite learning entry for `mac`, if one has been
+    /// observed and not expired (unit 6). Observational only: the
+    /// delivery decision never reads it.
+    pub fn fdb_entry(&self, mac: &Mac) -> Option<FdbEntry> {
+        self.fdb.get(mac)
+    }
+
+    /// Number of live (unexpired) learning entries in this segment
+    /// (unit 6). Computed from the table, never cached.
+    pub fn fdb_entries(&self) -> usize {
+        self.fdb.len()
     }
 
     /// Forward one Ethernet II frame entered at port `from`. Delivery
@@ -309,6 +471,18 @@ impl EthernetSwitch {
             // explicit `with_broadcast()` selection was made above.
             return Ok(ForwardOutcome::DroppedGroup);
         }
+        // Unit 6 (finite FDB normal lifecycle): record or refresh one
+        // learning entry for this ordinary unicast frame's sender.
+        // The sender identity is the ingress port's registered MAC —
+        // the model never re-parses the Ethernet source field (the
+        // units 1/2 contract), so no new trust source is introduced:
+        // the learned MAC is already a statically registered owner.
+        // This is purely observational: the delivery decision below
+        // still uses `mac_owners` alone, so learning never changes
+        // what is delivered, to whom, or the unknown-unicast drop
+        // (a learned MAC always has a registered port, and its entry
+        // is dropped when that port leaves).
+        self.fdb.observe(sender_mac, from, self.now);
         if dst == sender_mac {
             // Never deliver a frame back to its ingress port.
             return Ok(ForwardOutcome::DroppedFoldback);
@@ -437,6 +611,15 @@ impl L2Network {
     /// per-frame bookkeeping memory is not counted).
     pub fn queued_bytes(&self) -> usize {
         self.segments.values().map(|s| s.queued_bytes()).sum()
+    }
+
+    /// Total live (unexpired) learning entries across all segments
+    /// (unit 6): a computed sum reusing each segment's per-segment
+    /// count, with no cached state of its own. Bounded by
+    /// `SEGMENT_CAP × FDB_CAP`; a segment-level normal leave drops
+    /// that segment's entries from the total immediately.
+    pub fn fdb_entries_total(&self) -> usize {
+        self.segments.values().map(|s| s.fdb_entries()).sum()
     }
 }
 
@@ -1043,5 +1226,422 @@ mod tests {
         assert_eq!(net.queued_frames(), 0);
         assert_eq!(net.queued_bytes(), 0);
         assert_eq!(net.segment_count(), 1, "segment 1 unaffected");
+    }
+
+    // ---- U4 unit 6 (review 8127613103): finite FDB normal lifecycle
+    // management — observation, normal update, expiry, release ----
+    //
+    // Purely in-memory, fixed frames, normal paths only. The model
+    // clock is virtual and only moved by explicit `advance_time`
+    // calls, so every expiry below is exact and needs no real wait.
+    // No abnormal input, spoofing, flooding or real network input is
+    // involved, and no delivery outcome is expected to change.
+
+    /// Drain the listed ports' inboxes and return (port, frame) pairs
+    /// in port order. Used to compare two switches' full delivery
+    /// sequences byte-exact.
+    fn drain_ports(sw: &mut EthernetSwitch, ports: &[u32]) -> Vec<(u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        for &port in ports {
+            while let Some(frame) = sw.recv(port) {
+                out.push((port, frame));
+            }
+        }
+        out
+    }
+
+    /// Fixed MAC of the i-th model terminal (i in 1..=64, so the
+    /// u8 last octet is in range).
+    fn mac_of_port(port: u32) -> Mac {
+        [0x02, 0, 0, 0, 0, port as u8]
+    }
+
+    /// Forward every (ingress port, frame) pair and collect the
+    /// outcomes, failing the test on any `Err`. These fixtures only
+    /// use registered ports and well-formed unicast frames.
+    fn run_frames(sw: &mut EthernetSwitch, frames: &[(u32, Vec<u8>)]) -> Vec<ForwardOutcome> {
+        frames
+            .iter()
+            .map(|(from, frame)| sw.forward(*from, frame).expect("normal frame delivery"))
+            .collect()
+    }
+
+    /// Ordinary unicast frames from three registered terminals record
+    /// one finite learning entry each (mac, last-observed port,
+    /// virtual time, observation count) and update the existing entry
+    /// on re-observation without duplicating it. The FDB never feeds
+    /// delivery: a control switch with the same registrations and the
+    /// same frames produces an identical outcome sequence and an
+    /// identical byte-exact receive sequence, an unknown destination
+    /// is still dropped even though its sender is learned, and a
+    /// dropped frame creates no entry for the unknown destination.
+    #[test]
+    fn l2_fdb_records_updates_and_delivery_is_unchanged() {
+        // (ingress port, frame); the sender is the ingress port's
+        // registered MAC, which is the model's sender identity.
+        let frames: Vec<(u32, Vec<u8>)> = vec![
+            (1, eth_frame(MAC_B, MAC_A, ETHERTYPE_IPV4, &PAYLOAD)),
+            (2, eth_frame(MAC_C, MAC_B, ETHERTYPE_IPV4, &[0x11; 46])),
+            (1, eth_frame(MAC_C, MAC_A, ETHERTYPE_ARP, &[0x22; 46])),
+            (3, eth_frame(MAC_B, MAC_C, ETHERTYPE_IPV4, &[0x33; 46])),
+        ];
+
+        // Control: static registration only, no learning table use.
+        let mut control = EthernetSwitch::new();
+        control.register(1, MAC_A).unwrap();
+        control.register(2, MAC_B).unwrap();
+        control.register(3, MAC_C).unwrap();
+        let control_out = run_frames(&mut control, &frames);
+        let control_seen = drain_ports(&mut control, &[1, 2, 3]);
+
+        // Learning active: the same registrations and the same frames.
+        let mut learned = EthernetSwitch::new();
+        learned.register(1, MAC_A).unwrap();
+        learned.register(2, MAC_B).unwrap();
+        learned.register(3, MAC_C).unwrap();
+        let learned_out = run_frames(&mut learned, &frames);
+        let learned_seen = drain_ports(&mut learned, &[1, 2, 3]);
+
+        assert_eq!(
+            learned_out, control_out,
+            "learning never changes a delivery outcome"
+        );
+        assert_eq!(
+            learned_seen, control_seen,
+            "learning never changes a delivery (byte-exact)"
+        );
+        assert_eq!(
+            learned.fdb_entries(),
+            3,
+            "one entry per distinct sender MAC"
+        );
+
+        // A: two observations from port 1; B: one from port 2;
+        // C: one from port 3 (frames 1..4 in order).
+        let a = learned.fdb_entry(&MAC_A).expect("A learned");
+        assert_eq!((a.port, a.last_seen, a.hits), (1, 0, 2));
+        let b = learned.fdb_entry(&MAC_B).expect("B learned");
+        assert_eq!((b.port, b.last_seen, b.hits), (2, 0, 1));
+        let c = learned.fdb_entry(&MAC_C).expect("C learned");
+        assert_eq!((c.port, c.last_seen, c.hits), (3, 0, 1));
+
+        // A normal re-observation updates the existing entry in place:
+        // hits grows, last_seen moves to the current virtual time, and
+        // the entry count stays 3 (no duplicate entry).
+        assert_eq!(learned.advance_time(10), 0, "nothing expired at t=10");
+        // Sender A (port 1) is observed again: its entry is refreshed
+        // rather than duplicated, and delivery is unchanged.
+        let refresh = eth_frame(MAC_B, MAC_A, ETHERTYPE_IPV4, &[0x44; 46]);
+        assert_eq!(
+            learned.forward(1, &refresh),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        let a = learned.fdb_entry(&MAC_A).expect("A still learned");
+        assert_eq!(
+            (a.port, a.last_seen, a.hits),
+            (1, 10, 3),
+            "normal update refreshes"
+        );
+        assert_eq!(
+            learned.fdb_entries(),
+            3,
+            "update does not duplicate the entry"
+        );
+
+        // The unknown-unicast drop is untouched by learning: learned
+        // sender A still cannot deliver to an unregistered MAC, the
+        // drop creates no entry for it, and the entry count is stable.
+        let unk = eth_frame([0x02, 0, 0, 0, 0, 0xEE], MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        assert_eq!(learned.forward(1, &unk), Ok(ForwardOutcome::DroppedUnknown));
+        assert_eq!(
+            learned.fdb_entries(),
+            3,
+            "a dropped frame learns no new entry"
+        );
+        assert!(learned.fdb_entry(&[0x02, 0, 0, 0, 0, 0xEE]).is_none());
+
+        // Byte-exact delivery still works after the update and the
+        // declined frame: drain the earlier copy, re-forward, and
+        // receive exactly one byte-exact copy.
+        assert_eq!(learned.recv(2).as_deref(), Some(&refresh[..]));
+        assert_eq!(
+            learned.forward(1, &refresh),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        assert_eq!(learned.recv(2).as_deref(), Some(&refresh[..]));
+        assert_eq!(learned.recv(2), None, "no duplicate delivery");
+    }
+
+    /// Normal expiry with controlled virtual time: the window boundary
+    /// is exact (59s keeps the entry, 60s expires it), expiry never
+    /// changes delivery (static registration still forwards the same
+    /// frame byte-exact), and re-observation after expiry re-creates
+    /// the entry at the current time with a fresh hit count instead of
+    /// reviving a stale window.
+    #[test]
+    fn l2_fdb_expiry_boundary_and_delivery_unchanged() {
+        let mut sw = EthernetSwitch::new();
+        sw.register(1, MAC_A).unwrap();
+        sw.register(2, MAC_B).unwrap();
+
+        let frame = eth_frame(MAC_B, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        assert_eq!(
+            sw.forward(1, &frame),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        assert_eq!(sw.fdb_entry(&MAC_A).map(|e| e.last_seen), Some(0));
+
+        // Inside the window: still live at t=59.
+        assert_eq!(sw.advance_time(59), 0, "no entry expired at t=59");
+        assert!(
+            sw.fdb_entry(&MAC_A).is_some(),
+            "entry live before the window elapses"
+        );
+        assert_eq!(sw.fdb_entries(), 1);
+
+        // Exactly the window: expired at t=60.
+        assert_eq!(sw.advance_time(1), 1, "60s total elapsed == window");
+        assert_eq!(sw.fdb_entries(), 0, "entry expired at the boundary");
+        assert!(sw.fdb_entry(&MAC_A).is_none());
+
+        // Expiry is not a delivery change: the same frame still
+        // reaches B byte-exact through static registration.
+        assert_eq!(
+            sw.forward(1, &frame),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        assert_eq!(sw.recv(2).as_deref(), Some(&frame[..]));
+        assert_eq!(
+            sw.fdb_entries(),
+            1,
+            "the new observation recorded a fresh entry"
+        );
+
+        // The fresh entry carries the current virtual time and a fresh
+        // hit count; the old window is not revived.
+        let entry = sw.fdb_entry(&MAC_A).expect("fresh entry");
+        assert_eq!((entry.port, entry.last_seen, entry.hits), (1, 60, 1));
+
+        // Advancing without any observation does not resurrect it.
+        assert_eq!(sw.advance_time(59), 0, "live at t=119");
+        assert!(sw.fdb_entry(&MAC_A).is_some());
+        assert_eq!(sw.advance_time(1), 1, "expired at t=120");
+        assert_eq!(sw.fdb_entries(), 0);
+    }
+
+    /// Normal release: unregistering a port drops that terminal's FDB
+    /// entry together with its registration (no stale window, and an
+    /// entry cannot keep a MAC alive after its port leaves), other
+    /// terminals' entries are untouched, and re-registration starts
+    /// with no entry until that terminal is observed again. Segment
+    /// removal drops that segment's entries from the whole-model
+    /// total, and the FDB is per segment: the same MAC in two
+    /// independent segments has two independent entries with
+    /// independent expiry.
+    #[test]
+    fn l2_fdb_released_on_normal_leave_and_segment_removal() {
+        let mut sw = EthernetSwitch::new();
+        sw.register(1, MAC_A).unwrap();
+        sw.register(2, MAC_B).unwrap();
+        sw.register(3, MAC_C).unwrap();
+
+        let f_ab = eth_frame(MAC_B, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        let f_bc = eth_frame(MAC_C, MAC_B, ETHERTYPE_IPV4, &[0x51; 46]);
+        let f_ca = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &[0x52; 46]);
+        assert_eq!(
+            sw.forward(1, &f_ab),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        assert_eq!(
+            sw.forward(2, &f_bc),
+            Ok(ForwardOutcome::Delivered { to: 3 })
+        );
+        assert_eq!(
+            sw.forward(3, &f_ca),
+            Ok(ForwardOutcome::Delivered { to: 1 })
+        );
+        assert_eq!(sw.fdb_entries(), 3);
+
+        // Normal leave of port 2 (MAC_B): its entry is released with
+        // the registration; A and C entries remain.
+        assert!(sw.unregister(2));
+        assert_eq!(sw.fdb_entries(), 2, "B's entry released with port 2");
+        assert!(sw.fdb_entry(&MAC_B).is_none());
+        assert!(sw.fdb_entry(&MAC_A).is_some());
+        assert!(sw.fdb_entry(&MAC_C).is_some());
+
+        // B's MAC is no longer an owner: delivery drops it, and
+        // learning does not re-create an owner.
+        assert_eq!(sw.forward(1, &f_ab), Ok(ForwardOutcome::DroppedUnknown));
+        assert_eq!(sw.fdb_entries(), 2, "a dropped frame learns no entry for B");
+
+        // Re-registration starts empty: B's entry reappears only when
+        // B is observed again, and delivery resumes.
+        sw.register(2, MAC_B).unwrap();
+        assert!(
+            sw.fdb_entry(&MAC_B).is_none(),
+            "re-registered port starts with no entry"
+        );
+        assert_eq!(
+            sw.forward(2, &f_bc),
+            Ok(ForwardOutcome::Delivered { to: 3 })
+        );
+        assert_eq!(sw.fdb_entry(&MAC_B).map(|e| e.port), Some(2));
+        assert_eq!(sw.fdb_entries(), 3);
+
+        // Whole-model accounting across independent segments: the same
+        // MAC in segment 1 and segment 2 has two entries, and
+        // per-segment expiry affects only its own segment.
+        let mut net = L2Network::new();
+        net.add_segment(1).unwrap();
+        net.add_segment(2).unwrap();
+        for seg in [1u32, 2] {
+            let segment = net.segment(seg).unwrap();
+            segment.register(1, MAC_A).unwrap();
+            segment.register(2, MAC_B).unwrap();
+            let frame = eth_frame(MAC_B, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+            assert_eq!(
+                segment.forward(1, &frame),
+                Ok(ForwardOutcome::Delivered { to: 2 })
+            );
+        }
+        assert_eq!(
+            net.fdb_entries_total(),
+            2,
+            "two independent entries, one per segment"
+        );
+
+        // Expire segment 1 only; segment 2 keeps its entry.
+        assert_eq!(net.segment(1).unwrap().advance_time(60), 1);
+        assert_eq!(net.segment(1).unwrap().fdb_entries(), 0);
+        assert_eq!(
+            net.segment(2).unwrap().fdb_entries(),
+            1,
+            "segment 2 unaffected"
+        );
+        assert_eq!(net.fdb_entries_total(), 1);
+
+        // Segment-level normal leave drops that segment's entries.
+        assert!(net.remove_segment(2));
+        assert_eq!(net.fdb_entries_total(), 0);
+        assert_eq!(net.segment_count(), 1);
+    }
+
+    /// Finite capacity: the FDB is bounded by the port table, so the
+    /// maximum live entries equals the maximum registered ports (64),
+    /// all of them live and correct, and the 65th registration is
+    /// refused by the existing `PortTableFull` bound — no overflow,
+    /// no eviction, no queued state. A frame from a never-registered
+    /// port is refused before any learning.
+    #[test]
+    fn l2_fdb_capacity_bounded_by_port_table() {
+        const PORTS: u32 = 64;
+        let mut sw = EthernetSwitch::new();
+        for port in 1..=PORTS {
+            sw.register(port, mac_of_port(port))
+                .expect("normal registration within the finite contract");
+        }
+        assert_eq!(sw.fdb_entries(), 0, "empty FDB before any observation");
+
+        // One ordinary unicast frame per terminal: exactly FDB_CAP
+        // entries, and no earlier entry evicted.
+        for port in 1..=PORTS {
+            let dst = if port == PORTS { 1 } else { port + 1 };
+            let frame = eth_frame(
+                mac_of_port(dst),
+                mac_of_port(port),
+                ETHERTYPE_IPV4,
+                &PAYLOAD,
+            );
+            assert_eq!(
+                sw.forward(port, &frame),
+                Ok(ForwardOutcome::Delivered { to: dst })
+            );
+        }
+        assert_eq!(sw.fdb_entries(), FDB_CAP, "FDB finite bound == PORT_CAP");
+        assert_eq!(sw.fdb_entry(&mac_of_port(1)).map(|e| e.port), Some(1));
+        assert_eq!(
+            sw.fdb_entry(&mac_of_port(PORTS)).map(|e| e.port),
+            Some(PORTS)
+        );
+
+        // The bound is a contract, not a measured limit: a 65th port
+        // is refused by the existing registration bound.
+        assert_eq!(
+            sw.register(PORTS + 1, mac_of_port(PORTS + 1)),
+            Err(L2Error::PortTableFull)
+        );
+        assert_eq!(
+            sw.fdb_entries(),
+            FDB_CAP,
+            "refused registration adds no entry"
+        );
+
+        // A frame from the new, never-registered port is refused
+        // before any learning: the ingress is not a registered port.
+        let frame = eth_frame(
+            mac_of_port(1),
+            mac_of_port(PORTS + 1),
+            ETHERTYPE_IPV4,
+            &PAYLOAD,
+        );
+        assert_eq!(
+            sw.forward(PORTS + 1, &frame),
+            Err(L2Error::PortNotRegistered)
+        );
+        assert_eq!(sw.fdb_entries(), FDB_CAP);
+    }
+
+    /// Learning source selection (unit 6): only ordinary unicast
+    /// frames from a registered port create or update an entry. A
+    /// broadcast (even with the explicit `with_broadcast()` delivery
+    /// selection) and a group-addressed destination are not learning
+    /// sources, so the table stays empty for them and their delivery
+    /// paths are unchanged.
+    #[test]
+    fn l2_fdb_learning_source_selection() {
+        // Broadcast on the explicit-broadcast switch: delivered to the
+        // other port byte-exact as before, but no learning entry.
+        let mut bc = EthernetSwitch::with_broadcast();
+        bc.register(1, MAC_A).unwrap();
+        bc.register(2, MAC_B).unwrap();
+        let request = eth_frame(BROADCAST_MAC, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        assert_eq!(
+            bc.forward(1, &request),
+            Ok(ForwardOutcome::Broadcasted { recipients: 1 })
+        );
+        assert_eq!(bc.fdb_entries(), 0, "broadcast is not a learning source");
+        assert_eq!(
+            bc.recv(2).as_deref(),
+            Some(&request[..]),
+            "broadcast delivery unchanged"
+        );
+
+        // Group-addressed (multicast) on the default switch: declined
+        // as before, and still no learning entry — and the next
+        // unicast from the same sender records exactly one hit,
+        // proving the group frame contributed nothing.
+        let mut mc = EthernetSwitch::new();
+        mc.register(1, MAC_A).unwrap();
+        mc.register(2, MAC_B).unwrap();
+        let group = eth_frame([0x01, 0, 0, 0, 0, 0x01], MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        assert_eq!(mc.forward(1, &group), Ok(ForwardOutcome::DroppedGroup));
+        assert_eq!(
+            mc.fdb_entries(),
+            0,
+            "group destination is not a learning source"
+        );
+
+        let unicast = eth_frame(MAC_B, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        assert_eq!(
+            mc.forward(1, &unicast),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        assert_eq!(mc.fdb_entries(), 1);
+        assert_eq!(
+            mc.fdb_entry(&MAC_A).map(|e| (e.port, e.hits)),
+            Some((1, 1)),
+            "one entry, one hit: the group frame was not a learning source"
+        );
     }
 }
