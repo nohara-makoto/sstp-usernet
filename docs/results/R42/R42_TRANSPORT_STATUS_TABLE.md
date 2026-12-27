@@ -33,7 +33,16 @@ Purpose: concise current-status table for the R42 normal data-exchange contrast 
 - New test-only observation `adapter::tests::write_shutdown_wakes_shutdown_notify_while_read_side_alive`: a registered `shutdown_notify` waiter is woken by the write-side shutdown within 1s while the peer read path is still alive (data then clean EOF) — 3/3 PASS / 実測. This is the unit-level independent observation of the conflation; the client clean EOF item above remains NOT PASS (no product change this round).
 - Local regression: `cargo test -p wstp-experimental --lib` 31 passed / 0 failed; rustfmt clean. Pre-existing compile errors in test targets `gateway_relay` (E0061) and `fuzz_smoke` (E0433) verified identical at baseline 43654e8 — not caused by this change, repair deferred as a next-item candidate.
 
+## Unit-layer normal contract completion + gateway_relay repair (review 8120358284)
+
+- New boundary test `adapter::tests::half_closed_writer_still_receives_reverse_data_then_clean_eof` (the boundary NOT measured in the previous round): after `a` ends its write side, `a` still fully receives reverse-direction normal data from `b` (a's own receive path survives its local write shutdown), and the whole-pair normal release is a separate observation — clean EOF (Ok(0)) only after BOTH write sides end. Deterministic readiness (forward exchange fully received before shutdown), finite 2 s deadlines, no sleep — 3/3 PASS / 実測 (docs/results/R42/ADAPTER_BOUNDARY_REVERSE_RECEIVE.md §1).
+- `cargo test -p wstp-experimental --lib` 32 passed / 0 failed (31 + 1 new).
+- `gateway_relay` E0061 repaired fixture-only (6th argument `CancellationToken::new()`, mirroring the product's own `handle_stream` wrapper; product API and execution conditions unchanged): `--test gateway_relay` 7 passed / 0 failed (33.27s) — the ordinary gateway relay regression is green again (docs/results/R42/ADAPTER_BOUNDARY_REVERSE_RECEIVE.md §2). `fuzz_smoke` (E0433) intentionally untouched (review scoped fuzz out; separate candidate).
+- Pre-existing workspace-wide fmt drift at baseline f7b565e (87 diff blocks in untouched files, pinned toolchain 1.100.1) recorded; only this round's two changed files are rustfmt-clean; unrelated files not reformatted.
+- Standing items unchanged: client-side clean EOF on the actual polling/WebSocket transports remains NOT PASS / 実測 (no product change; pump-selection decision is the owner's, per ADAPTER_TERMINATION_CONTRACT.md §4).
+
 ## Next candidate (one independent unverified item)
 
 1. クライアント側 clean EOF (Ok(0)) の残る未達は製品クライアントアダプタの write-shutdown 時の受信パス終了という設計的事項に局所化された（review 8119555882 section参照）。製品コード変更は本試験側反復の範囲外のため、所有者の判断事項。実測を変えずに追加の独立対照とするなら server-initiated close（クライアント書込み shutdown なしでサーバ側からの close_notify を受ける）という別契約の小規模対照が候補だが、今回は未実施。
+2. `fuzz_smoke` テストターゲットの既存E0433コンパイルエラーの修復（test-only）は次項目候補として残置（review 8120358284 では対象外）。
 

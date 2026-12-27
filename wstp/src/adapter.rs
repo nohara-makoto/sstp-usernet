@@ -734,4 +734,62 @@ mod tests {
         .expect("peer read path must finish within the deadline");
         assert_eq!(got, b"one");
     }
+
+    /// R42 (review 8120358284): the boundary the previous round did NOT
+    /// measure — the side that ended its WRITE side still fully receives
+    /// normal data flowing in the opposite direction (its own receive
+    /// path is unaffected by its local write shutdown), and the
+    /// whole-pair normal release is observed separately: only after BOTH
+    /// write sides shut down does the receive side see a clean EOF.
+    /// Readiness is confirmed deterministically (the forward data is
+    /// fully received BEFORE the shutdown, so the reverse data cannot be
+    /// confused with it) and every open-ended await has a finite
+    /// deadline. No sleep-based synchronization.
+    #[tokio::test]
+    async fn half_closed_writer_still_receives_reverse_data_then_clean_eof() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut a, mut b) = PipeStream::pair(4, 1024);
+
+        // Deterministic readiness: complete a normal forward exchange and
+        // confirm b received it in full before any shutdown happens.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            a.write_all(b"forward").await.expect("forward write");
+            let mut pre = [0u8; 7];
+            b.read_exact(&mut pre).await.expect("forward read");
+            assert_eq!(&pre, b"forward");
+        })
+        .await
+        .expect("forward exchange must complete within the deadline");
+
+        // a ends ONLY its write side (half-close), like a client-side
+        // shutdown after sending a request.
+        a.shutdown().await.expect("write-side shutdown");
+
+        // b sends normal data in the reverse direction AFTER a's write EOF.
+        tokio::time::timeout(Duration::from_secs(2), b.write_all(b"reverse"))
+            .await
+            .expect("reverse write must complete within the deadline")
+            .expect("reverse write");
+
+        // THE boundary: a's own receive path must still be fully open after
+        // its write shutdown — it receives the reverse data completely.
+        let mut rev = [0u8; 7];
+        tokio::time::timeout(Duration::from_secs(2), a.read_exact(&mut rev))
+            .await
+            .expect("a must still receive after its own write shutdown")
+            .expect("reverse read");
+        assert_eq!(&rev, b"reverse");
+
+        // Whole-pair normal release, distinguished from the mid state
+        // above: only after b also ends its write side does a observe a
+        // clean EOF (Ok(0)), not an error and not before.
+        b.shutdown().await.expect("peer write-side shutdown");
+        let n = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut buf = [0u8; 16];
+            a.read(&mut buf).await.expect("post-close read must be Ok")
+        })
+        .await
+        .expect("clean EOF must arrive within the deadline");
+        assert_eq!(n, 0, "whole-pair release is a clean EOF after all data");
+    }
 }

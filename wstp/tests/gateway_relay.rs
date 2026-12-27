@@ -59,12 +59,20 @@ async fn spawn_server(policy: EgressPolicy, gateway: GatewayConfig) -> SocketAdd
             let gateway = gateway.clone();
             tokio::spawn(async move {
                 if let Ok(tls) = acceptor.accept(server_half).await {
+                    // R42 (review 8120358284): test-fixture-only fix for the
+                    // E0061 API mismatch — the product signature gained a
+                    // session CancellationToken as its 6th argument. A fresh
+                    // (never-cancelled) token mirrors exactly what the
+                    // product's own backward-compatible `handle_stream`
+                    // wrapper passes, so the test's execution conditions are
+                    // unchanged.
                     handle_stream_with_gateway(
                         tls,
                         policy,
                         gateway,
                         Duration::from_secs(5),
                         RelayLimits::idle_after(Duration::from_secs(30)),
+                        tokio_util::sync::CancellationToken::new(),
                     )
                     .await;
                 }
