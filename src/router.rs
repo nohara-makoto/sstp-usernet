@@ -1345,6 +1345,132 @@ mod tests {
         assert!(router.entry(1).is_none(), "A deregistered");
     }
 
+    // U1 second unit (review 8124951157): the remaining normal terminal
+    // lifecycle. A registered endpoint terminates normally (RAII release),
+    // then a DIFFERENT normal registration reuses the same freed IP through
+    // the unchanged register/unregister mechanism. The registration-table
+    // state, the current receiver of normal data, the new registration's
+    // metadata, and the normal release are observed separately, each under a
+    // finite deadline. Normal cases only: no spoofed/abnormal input here.
+    #[tokio::test]
+    async fn entry_release_then_same_ip_reuse_normal_lifecycle() {
+        let router = router(true);
+        let x = Ipv4Addr::new(10, 100, 0, 10);
+        let b = Ipv4Addr::new(10, 100, 0, 11);
+        let (txa, mut rxa) = mpsc::channel(8);
+        let (txb, _rxb) = mpsc::channel(8);
+        let (txc, mut rxc) = mpsc::channel(8);
+
+        // Normal registrations (existing trusted-owner metadata).
+        let ga = router
+            .register(
+                1,
+                x,
+                1400,
+                1400,
+                txa,
+                SessionGate::ready_for_test(),
+                meta("alice"),
+            )
+            .unwrap();
+        let gb = router
+            .register(
+                2,
+                b,
+                1400,
+                1400,
+                txb,
+                SessionGate::ready_for_test(),
+                meta("bob"),
+            )
+            .unwrap();
+
+        // Table state while A holds X: the IP is bound to session 1, and the
+        // existing duplicate-IP protection refuses another registration on X
+        // (normal-state observation of the unchanged mechanism, not an
+        // adversarial probe).
+        assert_eq!(router.lookup_sid(x), Some(1));
+        assert!(router
+            .register(
+                3,
+                x,
+                1400,
+                1400,
+                txc.clone(),
+                SessionGate::ready_for_test(),
+                meta("carol")
+            )
+            .is_err());
+
+        // The current receiver of normal data destined to X is A.
+        let pkt_before = ipv4_udp(b, x, 64, b"u1-before");
+        assert!(matches!(
+            router.route(2, &ppp(&pkt_before)),
+            Route::Internal
+        ));
+        let out = tokio::time::timeout(Duration::from_secs(2), rxa.recv())
+            .await
+            .expect("deadline: no frame delivered to A")
+            .expect("frame delivered to A");
+        let ip = Ipv4Packet::new_checked(&out[2..]).unwrap();
+        assert_eq!(ip.dst_addr(), x);
+        let udp = netstack_smoltcp::smoltcp::wire::UdpPacket::new_checked(ip.payload()).unwrap();
+        assert_eq!(udp.payload(), b"u1-before".as_slice(), "data intact to A");
+
+        // Normal release of A: entry metadata and the IP binding vanish, and
+        // A's delivery channel closes (its sender is dropped with the entry).
+        drop(ga);
+        assert!(router.entry(1).is_none(), "A deregistered");
+        assert_eq!(router.lookup_sid(x), None, "X freed");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), rxa.recv())
+                .await
+                .expect("deadline: A channel close")
+                .is_none(),
+            "A's channel closed after release"
+        );
+
+        // A different normal registration reuses the freed IP through the
+        // unchanged register() mechanism; its own metadata is recorded.
+        let gc = router
+            .register(
+                3,
+                x,
+                1400,
+                1400,
+                txc,
+                SessionGate::ready_for_test(),
+                meta("carol"),
+            )
+            .unwrap();
+        let (ip3, m3) = router.entry(3).unwrap();
+        assert_eq!(ip3, x, "freed IP reused by the new registration");
+        assert_eq!(m3.kind(), &EntryKind::Ppp);
+        assert_eq!(m3.owner(), "carol");
+        assert_eq!(router.lookup_sid(x), Some(3));
+
+        // The current receiver of the SAME destination X is now C (the new
+        // owner), not the released A (whose channel is closed above).
+        let pkt_after = ipv4_udp(b, x, 64, b"u1-after");
+        assert!(matches!(router.route(2, &ppp(&pkt_after)), Route::Internal));
+        let out = tokio::time::timeout(Duration::from_secs(2), rxc.recv())
+            .await
+            .expect("deadline: no frame delivered to C")
+            .expect("frame delivered to C");
+        let ip = Ipv4Packet::new_checked(&out[2..]).unwrap();
+        assert_eq!(ip.dst_addr(), x);
+        let udp = netstack_smoltcp::smoltcp::wire::UdpPacket::new_checked(ip.payload()).unwrap();
+        assert_eq!(udp.payload(), b"u1-after".as_slice(), "data intact to C");
+
+        // Normal release of C and B closes the lifecycle; the table is empty.
+        drop(gc);
+        drop(gb);
+        assert!(router.entry(3).is_none(), "C deregistered");
+        assert!(router.entry(2).is_none(), "B deregistered");
+        assert_eq!(router.lookup_sid(x), None);
+        assert_eq!(router.lookup_sid(b), None);
+    }
+
     #[tokio::test]
     async fn per_session_recv_mru_forward() {
         // Alice can receive 1400, Bob only 200. A 150-byte packet fits Bob; a
