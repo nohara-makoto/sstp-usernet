@@ -32,6 +32,20 @@
 //! pump exits on the same shutdown notification as Drop, so the
 //! receive path ends before the server close_notify can arrive;
 //! recorded in the evidence document).
+//!
+//! A third test (`polling_transport_normal_data_then_server_initiated_termination`)
+//! covers the reverse, previously unmeasured direction (the
+//! review 8121269381 work item): after the normal data exchange the
+//! SERVER side terminates with the standard procedure (sends the
+//! server close_notify) while the client keeps its write side open.
+//! It records each contract item separately within finite deadlines:
+//! (1) echo data integrity, (2) the client stream clean EOF (Ok(0)) on
+//! the server-initiated close, (3) the client's standard close of its
+//! still-open write side after the EOF, (4) the server-side
+//! per-connection echo task join Ok with a clean exit, and (5) the
+//! axum server task join Ok via the standard graceful shutdown AFTER
+//! the connection phase (closing the no-connection-only gap flagged
+//! in review 8113046990).
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -80,10 +94,23 @@ struct PollingTestServer {
     client_id: IdentityKey,
 }
 
+/// Echo behavior of the test server's TLS echo handler.
+#[derive(Clone, Copy)]
+enum EchoMode {
+    /// Echo data until the client ends the connection (existing tests).
+    EchoUntilClientEof,
+    /// Echo the first payload, then the server side terminates with
+    /// the standard procedure: send the server close_notify (write-side
+    /// half-close) immediately after the echoed data, without waiting
+    /// for the client to end the connection, then drain the read side
+    /// until the peer ends.
+    EchoOnceThenServerStandardClose,
+}
+
 /// Start the polling test server: identities, TLS acceptor, echo
 /// handler, Engine.IO polling router, and an axum server task that is
 /// managed via axum's standard graceful shutdown mechanism.
-async fn start_polling_test_server() -> PollingTestServer {
+async fn start_polling_test_server_mode(mode: EchoMode) -> PollingTestServer {
     let server_id = generate_identity().unwrap();
     let client_id = generate_identity().unwrap();
     let scfg = server_config(&server_id, &client_id.spki_der).unwrap();
@@ -98,33 +125,70 @@ async fn start_polling_test_server() -> PollingTestServer {
         Arc::new(move |stream| {
             let acceptor = acceptor.clone();
             let handles = handles.clone();
+            let mode = mode;
             let join = tokio::spawn(async move {
                 match acceptor.accept(stream).await {
                     Ok(mut tls) => {
                         let mut buf = [0u8; 8192];
-                        let exit = loop {
-                            match tls.read(&mut buf).await {
-                                Ok(0) => break ServerEchoExit::CleanEof,
-                                Ok(n) => {
-                                    tls.write_all(&buf[..n])
+                        let exit = match mode {
+                            EchoMode::EchoUntilClientEof => {
+                                let exit = loop {
+                                    match tls.read(&mut buf).await {
+                                        Ok(0) => break ServerEchoExit::CleanEof,
+                                        Ok(n) => {
+                                            tls.write_all(&buf[..n])
+                                                .await
+                                                .expect("echo handler write failed");
+                                            tls.flush().await.expect("echo handler flush failed");
+                                        }
+                                        Err(_) => break ServerEchoExit::ConnectionLost,
+                                    }
+                                };
+                                // Standard TLS close on the clean-EOF path: send the
+                                // server-side close_notify before the stream is
+                                // dropped (rustls send_close_notify semantics). Without
+                                // it the peer observes "peer closed connection without
+                                // sending TLS close_notify" (UnexpectedEof), which is a
+                                // connection error, not a clean EOF.
+                                if matches!(exit, ServerEchoExit::CleanEof) {
+                                    tls.shutdown()
                                         .await
-                                        .expect("echo handler write failed");
-                                    tls.flush().await.expect("echo handler flush failed");
+                                        .expect("echo handler close_notify shutdown failed");
                                 }
-                                Err(_) => break ServerEchoExit::ConnectionLost,
+                                exit
+                            }
+                            EchoMode::EchoOnceThenServerStandardClose => {
+                                // Normal data exchange: echo the first payload.
+                                match tls.read(&mut buf).await {
+                                    Ok(0) => ServerEchoExit::CleanEof,
+                                    Ok(n) => {
+                                        tls.write_all(&buf[..n])
+                                            .await
+                                            .expect("echo handler write failed");
+                                        tls.flush().await.expect("echo handler flush failed");
+                                        // Standard server-side termination:
+                                        // send the server close_notify
+                                        // (write-side half-close) immediately
+                                        // after the echoed data, without
+                                        // waiting for the client to end the
+                                        // connection, then drain the read
+                                        // side until the peer ends.
+                                        tls.shutdown()
+                                            .await
+                                            .expect("server close_notify shutdown failed");
+                                        loop {
+                                            match tls.read(&mut buf).await {
+                                                Ok(0) => break ServerEchoExit::CleanEof,
+                                                // Discard any post-close data.
+                                                Ok(_) => continue,
+                                                Err(_) => break ServerEchoExit::ConnectionLost,
+                                            }
+                                        }
+                                    }
+                                    Err(_) => ServerEchoExit::ConnectionLost,
+                                }
                             }
                         };
-                        // Standard TLS close on the clean-EOF path: send the
-                        // server-side close_notify before the stream is
-                        // dropped (rustls send_close_notify semantics). Without
-                        // it the peer observes "peer closed connection without
-                        // sending TLS close_notify" (UnexpectedEof), which is a
-                        // connection error, not a clean EOF.
-                        if matches!(exit, ServerEchoExit::CleanEof) {
-                            tls.shutdown()
-                                .await
-                                .expect("echo handler close_notify shutdown failed");
-                        }
                         exit
                     }
                     Err(e) => panic!("server tls accept failed: {e}"),
@@ -153,6 +217,18 @@ async fn start_polling_test_server() -> PollingTestServer {
         server_id,
         client_id,
     }
+}
+
+/// Start the polling test server with the existing echo-until-EOF
+/// handler behavior (existing tests).
+async fn start_polling_test_server() -> PollingTestServer {
+    start_polling_test_server_mode(EchoMode::EchoUntilClientEof).await
+}
+
+/// Start the polling test server whose handler echoes the first
+/// payload and then terminates with the standard server-side close.
+async fn start_polling_server_initiated_test_server() -> PollingTestServer {
+    start_polling_test_server_mode(EchoMode::EchoOnceThenServerStandardClose).await
 }
 
 async fn run_polling_normal_termination() {
@@ -243,11 +319,122 @@ async fn run_polling_server_task_collection() {
     }
 }
 
+/// Normal data exchange, then the SERVER side terminates with the
+/// standard procedure (close_notify) while the client keeps its write
+/// side open. Each contract item is recorded separately within a
+/// finite deadline: (1) echo data integrity, (2) the client stream
+/// clean EOF (Ok(0)) on the server-initiated close — the previously
+/// unmeasured reverse direction, (3) the client's standard close of
+/// its still-open write side after the EOF, (4) the server-side
+/// per-connection echo task join Ok with a clean exit, and (5) the
+/// axum server task join Ok via the standard graceful shutdown AFTER
+/// the connection phase (the no-connection-only gap flagged in
+/// review 8113046990).
+async fn run_polling_server_initiated_termination() {
+    let server = start_polling_server_initiated_test_server().await;
+    let ccfg = client_config(&server.client_id, &server.server_id.spki_der).unwrap();
+
+    let url = format!("http://{}", server.addr);
+    let (client, client_stream) = connect_default(&url, ClientTransport::Polling)
+        .await
+        .unwrap();
+    let connector = TlsConnector::from(ccfg);
+    let mut tls = tokio::time::timeout(
+        Duration::from_secs(15),
+        connector.connect(server_name(), client_stream),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("polling transport tls connect timeout"))
+    .unwrap_or_else(|e| panic!("polling transport tls connect failed: {e}"));
+
+    // (1) Normal data exchange + data integrity.
+    tls.write_all(b"ping").await.unwrap();
+    tls.flush().await.unwrap();
+    let mut got = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut got))
+        .await
+        .unwrap_or_else(|_| panic!("echo read timed out"))
+        .unwrap();
+    assert_eq!(&got, b"ping", "echo payload mismatch");
+
+    // (2) The client does NOT shut down its write side. The server-side
+    // standard close (close_notify) must arrive as a clean EOF (Ok(0))
+    // on the client stream within the deadline; a connection error or
+    // further data fails the contract.
+    let mut eof_buf = [0u8; 1];
+    let read_out = tokio::time::timeout(Duration::from_secs(5), tls.read(&mut eof_buf))
+        .await
+        .unwrap_or_else(|_| panic!("client eof read timed out"));
+    let client_exit = match read_out {
+        Ok(0) => ClientExit::CleanEof,
+        Ok(_) => panic!("client stream must not return further data"),
+        Err(e) => {
+            eprintln!("client stream read error: {e}");
+            ClientExit::ConnectionLost
+        }
+    };
+    assert!(
+        matches!(client_exit, ClientExit::CleanEof),
+        "server-initiated close: the client stream must observe a clean EOF (Ok(0)); client={client_exit:?}"
+    );
+
+    // (3) Standard close of the client's still-open write side after
+    // the EOF (the client close_notify, so the server drain can end
+    // cleanly).
+    tokio::time::timeout(Duration::from_secs(5), tls.shutdown())
+        .await
+        .unwrap_or_else(|_| panic!("client close_notify shutdown timed out"))
+        .unwrap();
+
+    // Release the transport so the server drain can observe the end.
+    drop(tls);
+    drop(client);
+
+    // (4) The server-side per-connection task joins Ok within a
+    // bounded deadline with a clean exit.
+    let handle = server
+        .task_handles
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("no server connection task captured");
+    let server_exit = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap_or_else(|_| panic!("server task join timed out"))
+        .expect("server task join failed");
+    eprintln!("server echo task exit: {server_exit:?}");
+    assert!(
+        matches!(server_exit, ServerEchoExit::CleanEof),
+        "server echo task must exit with a clean EOF after the client standard close; server={server_exit:?}"
+    );
+
+    // (5) The axum server task (standard graceful shutdown mechanism)
+    // joins Ok within a bounded deadline AFTER the connection phase.
+    let _ = server.shutdown_tx.send(());
+    let join = tokio::time::timeout(Duration::from_secs(5), server.server_task)
+        .await
+        .unwrap_or_else(|_| panic!("axum server task join timed out"));
+    match join {
+        Ok(()) => {}
+        Err(e) => panic!("axum server task join failed: {e}"),
+    }
+}
+
 #[tokio::test]
 async fn polling_transport_normal_data_then_termination() {
     tokio::time::timeout(Duration::from_secs(15), run_polling_normal_termination())
         .await
         .unwrap_or_else(|_| panic!("polling termination test timed out"));
+}
+
+#[tokio::test]
+async fn polling_transport_normal_data_then_server_initiated_termination() {
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        run_polling_server_initiated_termination(),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("polling server-initiated termination test timed out"));
 }
 
 #[tokio::test]
