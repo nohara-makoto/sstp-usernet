@@ -66,6 +66,13 @@ U0 survey (docs/V0_2_0_U0_SURVEY.md) の checksum ok 記載は
 プレフィックス付き通常形式が `split()` と同一に unwrap され、元データとバイト一致。
 いずれも異常入力・詐称入力を含まない。
 
+**固定ベクタの位置づけ (review 8125499151 指示により明記)**: 上記 fixture が使う
+28バイトの固定データは **境界変換用のバイト列** である。IPv4 ヘッダの
+checksum・長さ・その他のフィールドの妥当性や、実通信上の有効性は本 fixture では
+検証しておらず、検証済みとも主張しない (検証するのは wrap/unwrap の長さとバイト
+一致のみ)。実通信として有効な IPv4 の検査は既存の route()/router_integration 回帰
+(new_checked/checksum/MTU 等) が別途担う。
+
 ## 4. 実測（env.sh 適用、toolchain 1.100.1）
 
 | 試験 | 実測 |
