@@ -29,7 +29,7 @@ Purpose: record the outcome of the single item requested by the latest PR #2 dot
   - The whole test has a finite overall deadline (15s).
 - Result (refined fixture; latest run): the test still fails the normal termination contract. Verified boundary holds: normal data exchange (ping echo) is complete; after the client write half-close, no further data follows the consumed echo; the server-side task joined Ok with exit CleanEof. The client clean EOF (Ok(0)) is not observed, so the contract assertion fails (panic message reports both observed values).
 - Verified boundary: via the actual polling transport, normal data exchange (ping echo) is complete; after the client write half-close, no further data follows the consumed echo; the server-side task joins Ok (clean resource release) within 5s; the server-side echo handler task exit was CleanEof.
-- Observed detail: the observed close reasons were client=ConnectionLost (the client stream read returned an error, not Ok(0)) and server=CleanEof (the server side observed a clean TLS EOF, Ok(0)). The client stream read error was: "peer closed connection without sending TLS close_notify: unexpected EOF".
+- Observed detail: the observed close reasons were client=ConnectionLost (the client stream read returned an error, not Ok(0)) and server=CleanEof (the server side observed a clean TLS EOF, Ok(0)). The client stream read error was: "peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof".
 
 ## Small-payload local regression (1MiB) via the no-Yamux polling transport
 
