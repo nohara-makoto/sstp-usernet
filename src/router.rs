@@ -558,6 +558,22 @@ impl Router {
         }
     }
 
+    /// Route one raw IPv4 datagram (the general, non-PPP representation)
+    /// from `from_sid` (U2 data-plane boundary, second unit).
+    ///
+    /// This is the minimal raw-IPv4 entry for non-PPP data-plane callers: it
+    /// wraps the datagram in the canonical PPP frame form with
+    /// [`crate::ppp::build_frame`] and delegates to [`Self::route`], so both
+    /// representations converge on the single IPv4 validation path — same
+    /// checks (length, checksum, fragment, TTL, source anti-spoof, gates),
+    /// same [`Route`] outcomes, and the same delivery channels. No new
+    /// validation, bypass, or classification is introduced here, and no
+    /// production caller exists yet (the only live entry today is PPP).
+    pub fn route_ipv4(&self, from_sid: u64, ip_packet: &[u8]) -> Route {
+        let frame = crate::ppp::build_frame(crate::ppp::PROTO_IPV4, ip_packet);
+        self.route(from_sid, &frame)
+    }
+
     /// Session ID currently registered for `ip`, if any (VXLAN ingress
     /// reverse-flow validation).
     pub fn lookup_sid(&self, ip: Ipv4Addr) -> Option<u64> {
@@ -619,9 +635,12 @@ impl Router {
                 if ip_packet.len() > recv_mru {
                     return Err("packet exceeds session recv mru".into());
                 }
-                let mut ppp = 0x0021u16.to_be_bytes().to_vec();
-                ppp.extend_from_slice(ip_packet);
-                tx.try_send(ppp).map_err(|_| "queue full".to_string())
+                // The delivery channel's frame form is built by the canonical
+                // boundary builder (`ppp::build_frame`), byte-identical to the
+                // previous inline 0x0021 construction it replaces (U2 unit 2
+                // consolidates both directions of the boundary).
+                let frame = crate::ppp::build_frame(crate::ppp::PROTO_IPV4, ip_packet);
+                tx.try_send(frame).map_err(|_| "queue full".to_string())
             }
             None => Err("no endpoint".into()),
         }
@@ -1465,6 +1484,119 @@ mod tests {
         assert!(router.entry(2).is_none(), "B deregistered");
         assert_eq!(router.lookup_sid(x), None);
         assert_eq!(router.lookup_sid(b), None);
+    }
+
+    // U2 second unit (review 8126954446): the general (raw IPv4)
+    // representation and the PPP frame representation converge on the same
+    // internal data contract — identical validation path, identical Route
+    // outcomes, identical delivery-channel frames. Normal fixed data,
+    // in-memory endpoints, finite deadlines; byte completeness and normal
+    // termination only. No abnormal or spoofed inputs in these fixtures.
+    #[tokio::test]
+    async fn u2_general_ipv4_entry_same_contract_as_ppp_form() {
+        let (router, mut rxa, mut rxb, _ga, _gb) = router_ab();
+        let pkt = ipv4_udp(A, B, 64, b"u2-same-contract");
+
+        // PPP representation (the existing, unchanged production entry).
+        assert!(matches!(router.route(1u64, &ppp(&pkt)), Route::Internal));
+        let via_ppp = tokio::time::timeout(Duration::from_secs(2), rxb.recv())
+            .await
+            .expect("deadline: no frame delivered to B")
+            .expect("frame delivered to B");
+
+        // General (raw IPv4) representation through the new entry.
+        assert!(matches!(router.route_ipv4(1u64, &pkt), Route::Internal));
+        let via_raw = tokio::time::timeout(Duration::from_secs(2), rxb.recv())
+            .await
+            .expect("deadline: no frame delivered to B")
+            .expect("frame delivered to B");
+
+        // Same internal data contract: both representations deliver
+        // byte-identical frames in the same PPP frame form.
+        assert_eq!(
+            via_ppp, via_raw,
+            "both representations deliver byte-identical frames"
+        );
+        assert_eq!(
+            &via_raw[..2],
+            &[0x00, 0x21],
+            "delivery channel is PPP frame form"
+        );
+        let inner = crate::ppp::split_ipv4(&via_raw).unwrap();
+        let ip = Ipv4Packet::new_checked(inner).unwrap();
+        assert_eq!(ip.src_addr(), A);
+        assert_eq!(ip.dst_addr(), B);
+        assert_eq!(ip.hop_limit(), 63, "forwarding TTL decrement");
+        assert!(ip.verify_checksum(), "checksum valid after decrement");
+        let udp = netstack_smoltcp::smoltcp::wire::UdpPacket::new_checked(ip.payload()).unwrap();
+        assert_eq!(
+            udp.payload(),
+            b"u2-same-contract".as_slice(),
+            "payload intact"
+        );
+
+        // Reverse direction via the general representation (bidirectional
+        // normal data exchange).
+        let pkt_ba = ipv4_udp(B, A, 64, b"u2-reply");
+        assert!(matches!(router.route_ipv4(2u64, &pkt_ba), Route::Internal));
+        let out = tokio::time::timeout(Duration::from_secs(2), rxa.recv())
+            .await
+            .expect("deadline: no frame delivered to A")
+            .expect("frame delivered to A");
+        let ip = Ipv4Packet::new_checked(crate::ppp::split_ipv4(&out).unwrap()).unwrap();
+        assert_eq!(ip.dst_addr(), A);
+        let udp = netstack_smoltcp::smoltcp::wire::UdpPacket::new_checked(ip.payload()).unwrap();
+        assert_eq!(udp.payload(), b"u2-reply".as_slice(), "payload intact");
+
+        // No duplicates: both channels are drained.
+        assert!(rxa.try_recv().is_err());
+        assert!(rxb.try_recv().is_err());
+
+        // The same classification contract holds for a validated external
+        // destination: route() only classifies (no socket is created), and
+        // both representations carry the identical raw IPv4 bytes.
+        let ext = ipv4_udp(A, Ipv4Addr::new(8, 8, 8, 8), 64, b"u2-ext");
+        let (dst1, ip1) = match router.route(1u64, &ppp(&ext)) {
+            Route::External { dst, ipv4 } => (dst, ipv4),
+            other => panic!("expected External, got {other:?}"),
+        };
+        let (dst2, ip2) = match router.route_ipv4(1u64, &ext) {
+            Route::External { dst, ipv4 } => (dst, ipv4),
+            other => panic!("expected External, got {other:?}"),
+        };
+        assert_eq!(dst1, dst2);
+        assert_eq!(dst1, Ipv4Addr::new(8, 8, 8, 8));
+        assert_eq!(ip1, ext, "PPP form carries the raw IPv4 bytes verbatim");
+        assert_eq!(ip1, ip2, "both representations carry identical bytes");
+    }
+
+    // U2 second unit, normal termination: after both endpoints release
+    // normally (RAII), neither representation routes — both entries converge
+    // on the same drop contract (unknown session), with no leftover frames.
+    #[tokio::test]
+    async fn u2_general_ipv4_entry_normal_termination() {
+        let (router, mut rxa, mut rxb, ga, gb) = router_ab();
+        // Normal exchange through BOTH representations in the same session.
+        let pkt = ipv4_udp(A, B, 64, b"u2-term");
+        assert!(matches!(router.route(1u64, &ppp(&pkt)), Route::Internal));
+        assert!(matches!(router.route_ipv4(1u64, &pkt), Route::Internal));
+        assert!(rxb.recv().await.is_some(), "first frame delivered");
+        assert!(rxb.recv().await.is_some(), "second frame delivered");
+        assert!(rxb.try_recv().is_err(), "no third frame");
+
+        // Normal termination: both endpoints release; bindings vanish.
+        drop(ga);
+        drop(gb);
+        assert!(router.entry(1).is_none(), "A deregistered");
+        assert!(router.entry(2).is_none(), "B deregistered");
+        assert_eq!(router.lookup_sid(A), None);
+        assert_eq!(router.lookup_sid(B), None);
+
+        // Neither representation routes after normal termination.
+        assert!(matches!(router.route_ipv4(1u64, &pkt), Route::Dropped));
+        assert!(matches!(router.route(1u64, &ppp(&pkt)), Route::Dropped));
+        assert!(rxa.try_recv().is_err(), "no leftover frame on A");
+        assert!(rxb.try_recv().is_err(), "no leftover frame on B");
     }
 
     #[tokio::test]

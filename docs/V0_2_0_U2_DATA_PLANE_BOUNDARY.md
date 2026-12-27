@@ -127,3 +127,82 @@ MS-CHAPv2 認証・IPCPによる実IP割当・内部 IPv4 転送）を通した�
 1. U2 第2単位: 将来入口が生 IPv4 を `route()` 系境界へ渡すための受信側の形状確定
    （または `Router` への生 IPv4 受入口の最小追加）— 設計判断は review 待ち。
 2. U1 残要件の通常系 fixture（禁止宛先・旧応答破棄の通常手順観測）。
+
+---
+
+# U2 第2単位 — 一般IPv4表現とPPP表現の同一内部データ契約 (review 8126954446)
+
+- 対象: dot-review report=8126936464 への CONTINUE 8126954446。第1単位（§1〜§6）を引き継ぐ。
+- 実コネクター統合（WSTP/SOCKS5 入口の実装・接続受入）は本単位に含まない。
+  外部に接続できる入口は作っていない。認証・所有権・アドレス割当・ACL・検証・
+  既定動作は一切変更していない。
+
+## 8. 実装（既存部品の再利用のみ、新規検証なし）
+
+1. **`Router::route_ipv4(from_sid, ip_packet)`** (`src/router.rs`): 一般
+   （非PPP）表現の生 IPv4 データグラムを正規ビルダ `ppp::build_frame(
+   PROTO_IPV4, …)` でフレーム化し、既存の単一検証経路 `route()` へ完全委譲
+   する最小の受入口（約3行）。検証・分類・配送チャネルはすべて `route()`
+   既存のものをそのまま使い、新規チェックも迂回もない。**実使用経路はまだ
+   存在しない**（現存する実入口は PPP のみ。U2実コネクター統合は未測定のまま）。
+2. **`Router::deliver()` の組立の集約**: 旧来のインライン `0x0021 || packet`
+   構築を `ppp::build_frame(PROTO_IPV4, …)` へ置換（バイト完全同一。
+   §2.1「両方向の変換を2関数に集約」の残っていた配送方向の未集約を解消）。
+   挙動変更なし（同一バイト列の生成方法の変更のみ）。
+
+## 9. fixture（メモリ内・固定データ・通常系のみ・2件、`src/router.rs` tests）
+
+1. `u2_general_ipv4_entry_same_contract_as_ppp_form` — 同一の通常 IPv4/UDP
+   パケットを (a) PPP表現 (`route()`) と (b) 一般表現 (`route_ipv4()`) の
+   両方で送信: 両者とも `Route::Internal`、Bが受領するフレームは**互いにバイト
+   完全一致**。配送フレームは PPP 形式 (`0x00 0x21` prefix)、内側 IPv4 は
+   checksum有効・TTL 63 (転送減算)・payload バイト一致。逆方向 (B→A) も一般表現で
+   通常交換し、重複なし (両チャネル排空)。外部宛て (8.8.8.8) の通常分類でも
+   `Route::External { ipv4 }` が**両表現で同一の生 IPv4 バイト列**を運ぶことを
+   確認（`route()` は分類のみでソケットを作らない）。
+2. `u2_general_ipv4_entry_normal_termination` — 両表現で同一セッションから
+   通常交換2件 → 両端末の通常解放 (RAII) → 登録表・IP束縛消滅 → 解放後は
+   両表現とも `Route::Dropped` (unknown session)、残留フレームなし。
+
+## 10. 実測（env.sh 適用、toolchain 1.100.1、host debug ビルド）
+
+| 試験 | 実測 |
+| --- | --- |
+| 新規2 fixture 3回連続 (`cargo test --locked -p sstp-usernet --lib -- router::tests::u2_`) | **各回 2/2 PASS**（2 passed; 0 failed; 0 ignored; 223 filtered out、0.00s、exit 0。3回とも同一結果） |
+| `cargo test --locked -p sstp-usernet --test router_integration`（実TLS/SSTP/PPP回帰・`deliver()` 再利用後の実PPP経路・1回） | **1/1 PASS**（0.72s、exit 0） |
+| `cargo clippy --locked -p sstp-usernet --lib --no-deps -- -D warnings` | exit 0 |
+| `rustfmt --edition 2021 --check src/router.rs` | clean（本コミットで適用整形済み） |
+
+`router_integration` は `deliver()` のバイト等価な組立再利用が実PPP経路の
+通常動作を変えていないことの確認（変更された共有経路に対する選択実行であり、
+包括的な再試験ではない）。review指示により、全lib・fault-injection・fuzz・
+異常入力は本ラウンド対象外。全libは現225テスト（223 filtered out + 2 selected）。
+
+## 11. U0〜U4 部分成果の通常リリースビルド確認 (review追加指示)
+
+- コマンド: `cargo build --locked --release -p sstp-usernet`（env.sh 適用、
+  host target）→ **exit 0**（2m31s）。
+- 成果物: `/home/makoto/wstp-work/builds/target/release/sstp-usernet`、
+  12,919,192 バイト、ELF 64-bit x86-64 (host PIE、動的リンク)。
+- SHA-256: `1a88cd899e0f859adaaee3c741278208b9e7c57a6b8240965c9bb4a437dd7107`
+- 保全: `/home/makoto/wstp-work/builds/artifacts/u0-u4-snapshot-20261228/sstp-usernet`
+  にコピーし SHA-256 一致を確認（コピー先ハッシュ同一）。本スナップショットは
+  U0〜U4部分成果（内部L2モデル・境界部品・route_ipv4 受入口を含む）を含む最初の
+  リリースビルドであり、過去の wstp-r40-9 等の成果物とは名前・SHA-256・対象
+  コミットで区別される。musl完全静的リンク (PT_INTERP/DT_NEEDED 検査) は
+  正式検証条件のまま本ラウンドは未実施（通常リリースビルドのコンパイル確認のみ）。
+- 版番号・既定設定は不変 (v0.1.0、Cargo.toml 無変更)。
+
+## 12. 未達・未測定（完了扱いにしない）
+
+- `route_ipv4` を呼ぶ実使用経路は存在しない。U2実コネクター統合（WSTP/SOCKS5
+  入口の実装・接続受入・外部公開）は未着手・未測定のまま。
+- 本ラウンドは host 通常リリースビルドのコンパイル確認のみ。musl静的リンク検査
+  (10.2)、OCI、Windows実機は未実施。
+- U1残要件（禁止宛先2端末fixture・旧応答破棄）、U3/U5 NOT RUN、U4実統合
+  （実VXLAN対向・VNI境界・ARP実機相互運用）は不変。
+- 依存込みclippyの依存側既存失敗 (wstp-experimental type_complexity)、R42
+  standing NOT PASS（クライアント起点正常EOF両transport、no-Yamux 64MiB終端
+  SHA不一致、Yamux分離、fuzz_smoke E0433）は不変。
+- 実測は所有者管理のローカル隔離環境のみ。正式GO・master merge・tag・release
+  は別承認待ち。
