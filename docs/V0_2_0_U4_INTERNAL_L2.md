@@ -1,4 +1,4 @@
-# U4 内部L2 — メモリ内Ethernetポートモデル（第1〜第4単位）
+# U4 内部L2 — メモリ内Ethernetポートモデル（第1〜第5単位）
 
 - 第1単位 review: 8125499151 (dot-review report=8125484343 への CONTINUE)
 - 第2単位 review: 8125870667 (dot-review report=8125853298 への CONTINUE。§8参照)
@@ -6,6 +6,7 @@
   **ただし§10のBC既定動作は第4単位で訂正** — review 8126411735 が指摘した
   「既定動作変更」を明示選択へ限定・既定非配送を復元。§11参照)
 - 第4単位 review: 8126411735 (dot-review report=8126398362 への CONTINUE。§11参照)
+- 第5単位 review: 8126678292 (dot-review report=8126664590 への CONTINUE。§12参照)
 - 対象: branch `fix/r41-abnormal-close-reconnect`、HEAD は本ファイルと同一コミット
 - 前提: docs/V0_2_0_USERNET_INTEGRATION.md §2（Linux bridge 参照の内部L2要件）、
   docs/V0_2_0_RELEASE_TRACKER.md「内部L2 未実装・必須」行
@@ -413,6 +414,106 @@ ae4bfb5 時点 212/0/2 のままであり、それ以降の全体libは未再実
 - 本ファイル §10.7（訂正記録）+ §11（新規）
 - src/l2.rs（`broadcast` flag + `with_broadcast()`/`broadcast_enabled()`・
   gate修正・`queued_frames`/`queued_bytes`・fixture 3件新規 + 1件復元改名）
+- docs/V0_2_0_RELEASE_TRACKER.md（U4行・内部L2行の更新）
+
+秘密情報・認証情報・生ログ全文は含めていない。
+
+## 12. 第5単位 (review 8126678292) — モデル上のARP相当通常利用 + ネットワーク全体キュー計数
+
+review 8126678292 のCONTINUE指示に対応: 内蔵モデル上のARP相当の通常利用の確認。
+既存 `src/vxlan.rs` の通常ARP/Ethernet表現（`ArpPacket`/`parse_arp`/
+`build_arp_reply`、RFC 826 Ethernet/IPv4 6/4形式）を再利用し、
+**モデルはARPを解釈しない**（review指示: 解釈不要なら新規ARPスタックを作らない。
+ARP要求・応答の意味判断はfixture側の端末相当だけが行う）。外部ネットワークは
+一切使用せず、実VTEP・実NIC/TUN・製品受入/検証処理への配線なし。本単位は
+一般的な通常データ交換の確認であり **ARP実環境相互運用のPASSではない**。
+
+### 12.1 実装（src/l2.rs）
+
+1. ARP相当の通常利用にはモデル本体の変更が不要だった: 必要な素
+   （明示BC選択 `with_broadcast`・既知ユニキャストのバイト一致配送・
+   資源計数）は第1〜4単位で実装済みであり、**ARPスタック・ARP解釈は
+   追加していない**（重複実装の排除）。
+2. `L2Network::queued_frames()` / `queued_bytes()` — ネットワーク全体の
+   キュー計数を review指示どおり **既存per-segment計算和の再利用** として追加
+   （キャッシュ状態を持たないためdriftなし。計算量は
+   O(SEGMENT_CAP × PORT_CAP × INBOX_CAP) で有界。モデル上の値であり
+   実測RSSとは別物 — §11.2の区別を維持）。
+
+### 12.2 fixture（メモリ内・固定フレーム・通常系のみ・2件）
+
+1. `l2_arp_resolution_normal_exchange` — 3ポート（A/B/C、各固定IP
+   10.20.0.10/20/30）を `with_broadcast()` セグメントへ静的登録。
+   Aが「who-has B tell A」の固定ARP要求1件（RFC 826形式・28バイトペイロード、
+   `vxlan::tests::arp_reply_roundtrip` と同一レイアウト）をETHERTYPE_ARP・
+   broadcast宛てで送信 → `Broadcasted{recipients:2}`。B・Cとも要求フレームの
+   バイト完全一致を受領、送信元Aは無受信（折返しなし）。fixture端末側で
+   `parse_arp` により要求を確認（opcode 1・sender MAC/IP・target IP一致。
+   ペイロードはEthernetヘッダ14バイトの後ろ）。B（要求IPの所有者）だけが
+   既存 `build_arp_reply` で応答を構築し、AのMAC宛てユニキャストで送信 →
+   `Delivered{to:1}`・他ポート無受信。A側で `parse_arp` により応答を確認
+   （opcode 2・sender/targetのMAC/IP 4組完全一致）。その後、解決済みMACへの
+   通常データ交換（固定IPv4 ethertypeフレームの双方向・バイト一致）を実施。
+   転送バイト・受信先・通常解放（受領後の計数ゼロ）・資源計数（BC両コピー
+   未受領時 2フレーム / 2×42バイト — ARP要求フレームは14+28バイト）を個別assert。
+2. `l2_network_queue_counts_computed_sums` — 2つの独立セグメントに
+   未受領フレーム1件ずつを通常配送で保留し、`L2Network` 全体計数が
+   per-segment占有率の正確な和であること、通常受領解放で当該フレーム分だけ
+   減ること、セグメント通常除去 (`remove_segment`) で当該セグメントの保留分が
+   全体計数から解放されることを確認（60バイト固定フレーム2件のみ
+   （Ethernet 14 + ペイロード 46）、負荷試験なし）。
+
+### 12.3 実測（env.sh 適用、toolchain 1.100.1、host debug ビルド）
+
+| 試験 | 実測 |
+| --- | --- |
+| 新規2 fixture 3回連続 (`cargo test --locked -p sstp-usernet --lib -- --exact l2::tests::l2_arp_resolution_normal_exchange l2::tests::l2_network_queue_counts_computed_sums`) | **各回 2/2 PASS**（2 passed; 0 failed; 0 ignored; 221 filtered out、0.00s、exit 0。3回とも同一結果） |
+| `cargo clippy --locked -p sstp-usernet --lib --no-deps -- -D warnings` | exit 0 |
+| `rustfmt --edition 2021 --check src/l2.rs` | clean |
+
+review指示により、l2モジュール全体（`l2_standing_drop_policies` 等の異常系含有
+試験を含む）・全lib・router_integration・fault-injection・fuzz・ARP異常入力
+（偽造・過大・短絡・アクセス境界回避）・外部ホストへの試験は本ラウンド実施
+対象外。U2 PPP回帰はppp/router経路に変更がないため再実行していない
+（最終実測は 825495e 時点 router_integration 1/1 のまま）。
+
+### 12.4 U4将来実統合に必要な機能と未測定の整理（review指示）
+
+将来のVXLAN/WSTP実統合（統合単位）で必要と判明している機能・未測定:
+
+- 実VTEP/VNI境界: セグメントID↔VNI対応づけ、VNI別MAC学習/FDB期限、受信側の
+  対向VTEP固定・VNI一致検査の配線（現状はモデル内のみ）。
+- ARP実運用: `vxlan.rs` の固定ゲートウェイARP応答（`build_arp_reply` 使用経路）
+  と本モデルの接続方法。対向ゲートウェイからの自アドレス問い合わせ応答など
+  必要最小限の範囲（AGENTS §15.3）。Proxy ARP・任意LAN端末の隣接学習は追加承認
+  まで対象外。**ARP実機相互運用は未測定**（本単位はメモリ内fixtureのみ）。
+- MTU境界・戻り経路（underlay_mtu − 50 による内側上限）、PPP/TUN側への
+  Ethernet BC流入禁止（仕様§2）の検証。
+- 実用総量予算の実設定からの導出（§11.2の方針を継続）。
+
+未測定のものを達成扱いにしない。U2実コネクター統合・U3/U5 NOT RUN・U1残要件は
+別行のまま不変。
+
+### 12.5 第5単位の未達・未測定（完了扱いにしない）
+
+- モデルは依然どの製品経路からも実使用されていない。明示BC選択
+  (`with_broadcast`) を呼ぶ実経路はまだ存在しない。
+- ARPプロトコルとしての実環境相互運用（実NIC・実VTEP・対向ゲートウェイ）は
+  未測定。本単位はメモリ内fixtureのみでARP相互運用PASSとはしない。
+- マルチキャスト配送・未知ユニキャストflooding・動的MAC学習・FDB期限は
+  引き続き未実装（§8.2の設計整理どおり、挙動変更なし）。
+- `DroppedInboxFull`（BC all-or-nothing経路含む）・`DroppedOversize`・
+  `Broadcasted{recipients:0}` は引き続き到達未実測（過負荷・過大入力は
+  review指示対象外）。
+- U2実コネクター統合・U3/U5 NOT RUN・U1残要件は不変。U4全体は引き続き
+  「部分」。依存込みclippyの依存側既存失敗 (wstp-experimental
+  type_complexity)、R42 standing NOT PASS（クライアント起点正常EOF両transport、
+  no-Yamux 64MiB終端SHA不一致、Yamux分離、fuzz_smoke E0433）は不変。
+
+### 12.6 証跡（第5単位分）
+
+- 本ファイル §12（新規）
+- src/l2.rs（`L2Network::queued_frames`/`queued_bytes` + ARP相当通常fixture 2件）
 - docs/V0_2_0_RELEASE_TRACKER.md（U4行・内部L2行の更新）
 
 秘密情報・認証情報・生ログ全文は含めていない。

@@ -45,6 +45,13 @@
 //! and minimal internal queue-resource counting
 //! (`queued_frames`/`queued_bytes`).
 //!
+//! Unit 5 (review 8126678292) confirms normal ARP-equivalent usage on
+//! top of the model: the model itself stays MAC-based and does NOT
+//! interpret ARP (no new ARP stack — the fixtures reuse the existing
+//! `vxlan.rs` ARP codec `parse_arp`/`build_arp_reply` from the
+//! endpoint side only), and `L2Network` gains whole-model queue
+//! counts as computed sums reusing the per-segment sums.
+//!
 //! Multicast (any other group-bit MAC), unknown-unicast flooding and
 //! dynamic MAC learning remain out of scope and keep their standing
 //! drop outcomes — only the broadcast form of group delivery is
@@ -410,12 +417,33 @@ impl L2Network {
     pub fn segment_count(&self) -> usize {
         self.segments.len()
     }
+
+    // ---- whole-model queue counting (unit 5, review 8126678292) ----
+    //
+    // Computed sums over the bounded segment table, REUSING the
+    // per-segment computed sums (no new cached state, so they cannot
+    // drift). Cost is O(SEGMENT_CAP × PORT_CAP × INBOX_CAP) and thus
+    // bounded. Same model-level (not measured-RSS) meaning as the
+    // per-segment counters of unit 4.
+
+    /// Total frames currently held in all port inboxes of all segments
+    /// of this network.
+    pub fn queued_frames(&self) -> usize {
+        self.segments.values().map(|s| s.queued_frames()).sum()
+    }
+
+    /// Total queued frame bytes currently held in all port inboxes of
+    /// all segments of this network (sum of stored frame lengths;
+    /// per-frame bookkeeping memory is not counted).
+    pub fn queued_bytes(&self) -> usize {
+        self.segments.values().map(|s| s.queued_bytes()).sum()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vxlan::{ETHERTYPE_ARP, ETHERTYPE_IPV4};
+    use crate::vxlan::{build_arp_reply, parse_arp, ETHERTYPE_ARP, ETHERTYPE_IPV4};
 
     const MAC_A: Mac = [0x02, 0, 0, 0, 0, 0x01];
     const MAC_B: Mac = [0x02, 0, 0, 0, 0, 0x02];
@@ -838,5 +866,182 @@ mod tests {
         assert!(sw.unregister(3));
         assert_eq!(sw.queued_frames(), 0);
         assert_eq!(sw.queued_bytes(), 0);
+    }
+
+    // ---- U4 unit 5 (review 8126678292): ARP-equivalent normal usage
+    // on the in-memory model ----
+    //
+    // The model stays MAC-based and does NOT interpret ARP (review:
+    // no new ARP stack when the model does not need to interpret it).
+    // These fixtures reuse the existing `vxlan.rs` ARP codec
+    // (`parse_arp` / `build_arp_reply`, RFC 826 Ethernet/IPv4 6/4
+    // layout) from the endpoint side only: the request bytes are fixed
+    // fixture bytes in the same layout as the existing
+    // `vxlan::tests::arp_reply_roundtrip`, and the reply is built by
+    // the existing `build_arp_reply`. Nothing here is wired into any
+    // product acceptance/verification path or any real VTEP — this is
+    // a normal in-memory data exchange, NOT an ARP real-environment
+    // interop PASS.
+
+    /// Fixed normal ARP request payload (RFC 826 Ethernet/IPv4, opcode
+    /// 1), same layout as the existing `vxlan::tests::arp_reply_roundtrip`
+    /// request fixture. `target_mac` is the conventional all-zero field
+    /// of a request (owner unknown).
+    fn arp_request_payload(sender_mac: Mac, sender_ip: [u8; 4], target_ip: [u8; 4]) -> Vec<u8> {
+        let mut pkt = Vec::with_capacity(28);
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // htype Ethernet
+        pkt.extend_from_slice(&ETHERTYPE_IPV4.to_be_bytes()); // ptype IPv4
+        pkt.push(6); // hlen
+        pkt.push(4); // plen
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // opcode: request
+        pkt.extend_from_slice(&sender_mac);
+        pkt.extend_from_slice(&sender_ip);
+        pkt.extend_from_slice(&[0u8; 6]); // target_mac unknown in a request
+        pkt.extend_from_slice(&target_ip);
+        pkt
+    }
+
+    /// Normal ARP-equivalent address resolution over the in-memory model
+    /// (review 8126678292): three statically registered ports on one
+    /// explicit-broadcast segment. Port 1 (A) broadcasts a normal ARP
+    /// request; both other ports receive the exact bytes; the fixture
+    /// endpoint owning the requested IP answers with a directed unicast
+    /// ARP reply built by the existing `vxlan::build_arp_reply`; the
+    /// requester then performs a normal directed data exchange with the
+    /// resolved MAC. Transfer bytes, recipients, normal release, and
+    /// resource counts are asserted separately.
+    #[test]
+    fn l2_arp_resolution_normal_exchange() {
+        let mut sw = EthernetSwitch::with_broadcast();
+        assert!(sw.broadcast_enabled());
+        sw.register(1, MAC_A).unwrap();
+        sw.register(2, MAC_B).unwrap();
+        sw.register(3, MAC_C).unwrap();
+        let ip_a: [u8; 4] = [10, 20, 0, 10];
+        let ip_b: [u8; 4] = [10, 20, 0, 20];
+        let ip_c: [u8; 4] = [10, 20, 0, 30];
+
+        // 1) Normal address-resolution request: A broadcasts one fixed
+        //    "who-has ip_b, tell ip_a" ARP frame.
+        let req_payload = arp_request_payload(MAC_A, ip_a, ip_b);
+        let req_frame = eth_frame(BROADCAST_MAC, MAC_A, ETHERTYPE_ARP, &req_payload);
+        assert_eq!(
+            sw.forward(1, &req_frame),
+            Ok(ForwardOutcome::Broadcasted { recipients: 2 })
+        );
+        // Resource counts: both unreceived copies are held in inboxes.
+        assert_eq!(sw.queued_frames(), 2);
+        assert_eq!(sw.queued_bytes(), 2 * req_frame.len());
+
+        // 2) Recipients: both other ports receive the exact request
+        //    bytes; the sender receives nothing (no foldback).
+        let req_at_b = sw.recv(2).expect("request broadcast reaches port 2");
+        let req_at_c = sw.recv(3).expect("request broadcast reaches port 3");
+        assert_eq!(req_at_b, req_frame, "byte-exact copy at port 2");
+        assert_eq!(req_at_c, req_frame, "byte-exact copy at port 3");
+        assert_eq!(sw.recv(1), None, "no foldback of the request");
+        // Normal receive release: drained inboxes return counts to zero.
+        assert_eq!(sw.queued_frames(), 0);
+        assert_eq!(sw.queued_bytes(), 0);
+
+        // 3) Endpoint decision at the fixture level (the model does not
+        //    interpret ARP): port 2 owns the requested IP and answers;
+        //    port 3 does not own it and stays silent. Both requests are
+        //    verified with the existing codec, payload behind the
+        //    Ethernet header.
+        let req_b = parse_arp(&req_at_b[ETH_LEN..]).expect("existing codec parses request");
+        assert_eq!(req_b.opcode, 1);
+        assert_eq!(req_b.sender_mac, MAC_A);
+        assert_eq!(req_b.sender_ip, ip_a);
+        assert_eq!(req_b.target_ip, ip_b);
+        let req_c = parse_arp(&req_at_c[ETH_LEN..]).expect("existing codec parses request");
+        assert_eq!(req_c.target_ip, ip_b);
+        assert_ne!(req_c.target_ip, ip_c, "port 3 is not the owner");
+
+        // 4) Directed normal reply: B answers A by unicast using the
+        //    existing `build_arp_reply` (the fixed-gateway reply
+        //    builder reused unchanged).
+        let reply_payload = build_arp_reply(&req_b, MAC_B, ip_b);
+        let reply_frame = eth_frame(MAC_A, MAC_B, ETHERTYPE_ARP, &reply_payload);
+        assert_eq!(
+            sw.forward(2, &reply_frame),
+            Ok(ForwardOutcome::Delivered { to: 1 })
+        );
+        let reply_at_a = sw.recv(1).expect("directed reply reaches the requester");
+        assert_eq!(reply_at_a, reply_frame, "byte-exact reply at port 1");
+        assert_eq!(sw.recv(2), None, "sender port receives nothing back");
+        assert_eq!(sw.recv(3), None, "directed reply reaches no other port");
+        let reply = parse_arp(&reply_at_a[ETH_LEN..]).expect("existing codec parses reply");
+        assert_eq!(reply.opcode, 2);
+        assert_eq!(reply.sender_mac, MAC_B);
+        assert_eq!(reply.sender_ip, ip_b);
+        assert_eq!(reply.target_mac, MAC_A);
+        assert_eq!(reply.target_ip, ip_a);
+
+        // 5) Normal directed data exchange after resolution: A sends one
+        //    fixed data frame to the resolved MAC_B, and B answers in
+        //    the reverse direction; byte-exact both ways, and
+        //    everything ends released (no queued resource left).
+        let data_a_to_b = eth_frame(MAC_B, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        assert_eq!(
+            sw.forward(1, &data_a_to_b),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        assert_eq!(sw.recv(2).as_deref(), Some(&data_a_to_b[..]));
+        let data_b_to_a = eth_frame(MAC_A, MAC_B, ETHERTYPE_IPV4, &[0xA5; 46]);
+        assert_eq!(
+            sw.forward(2, &data_b_to_a),
+            Ok(ForwardOutcome::Delivered { to: 1 })
+        );
+        assert_eq!(sw.recv(1).as_deref(), Some(&data_b_to_a[..]));
+        assert_eq!(sw.queued_frames(), 0, "normal release leaves nothing");
+        assert_eq!(sw.queued_bytes(), 0);
+    }
+
+    /// Whole-model queue counting as computed sums over the bounded
+    /// segment table (review 8126678292: reuse the existing
+    /// per-segment computation sums): the `L2Network` totals are exact
+    /// across independent segments, drop by exactly the received frame
+    /// on normal receive release, and drop with a segment's own
+    /// pending frames on the segment-level normal leave. Small fixed
+    /// frames only; no load test.
+    #[test]
+    fn l2_network_queue_counts_computed_sums() {
+        let mut net = L2Network::new();
+        assert_eq!(net.queued_frames(), 0);
+        assert_eq!(net.queued_bytes(), 0);
+        net.add_segment(1).unwrap();
+        net.add_segment(2).unwrap();
+        net.segment(1).unwrap().register(1, MAC_A).unwrap();
+        net.segment(1).unwrap().register(2, MAC_B).unwrap();
+        net.segment(2).unwrap().register(1, MAC_A).unwrap();
+        net.segment(2).unwrap().register(2, MAC_B).unwrap();
+        // One normal fixed frame left pending in each independent
+        // segment (delivered, unreceived).
+        let f1 = eth_frame(MAC_B, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        let f2 = eth_frame(MAC_A, MAC_B, ETHERTYPE_ARP, &[0xC3; 46]);
+        assert_eq!(
+            net.segment(1).unwrap().forward(1, &f1),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        assert_eq!(
+            net.segment(2).unwrap().forward(2, &f2),
+            Ok(ForwardOutcome::Delivered { to: 1 })
+        );
+        // The network totals are the exact sum of the per-segment
+        // occupancy across independent namespaces.
+        assert_eq!(net.queued_frames(), 2);
+        assert_eq!(net.queued_bytes(), f1.len() + f2.len());
+        // Normal receive release in segment 1 drops exactly f1 from
+        // the network totals; segment 2's pending frame is untouched.
+        assert_eq!(net.segment(1).unwrap().recv(2).as_deref(), Some(&f1[..]));
+        assert_eq!(net.queued_frames(), 1);
+        assert_eq!(net.queued_bytes(), f2.len());
+        // Segment-level normal leave releases that segment's pending
+        // frames from the whole-model totals.
+        assert!(net.remove_segment(2));
+        assert_eq!(net.queued_frames(), 0);
+        assert_eq!(net.queued_bytes(), 0);
+        assert_eq!(net.segment_count(), 1, "segment 1 unaffected");
     }
 }
