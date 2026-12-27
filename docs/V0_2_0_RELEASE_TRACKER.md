@@ -2,7 +2,33 @@
 
 ## 現在のフェーズ
 
-R40.10 完了 → R41へ移行
+R42 (relay/transport termination + release prep) 完了 → v0.2.0 共通ユーザーモードネットワーク統合 (U0〜U5) へ移行。
+
+旧記載「R40.10 完了 → R41へ移行」は陳腐化していた誤認: R41 (異常終了・再接続) と R42 は下方の節のとおり完了しており、現在の作業対象は
+[V0_2_0_USERNET_INTEGRATION.md](V0_2_0_USERNET_INTEGRATION.md)（291f51cb の全文を収載）の U0〜U5 である。
+現行機能（PPP入口の内部L3転送・仮想GW・外部NAT・単一VTEP VXLAN L3往復）だけで v0.2.0 をリリース完結とはしない。
+
+## v0.2.0 U0〜U5 受入状態 (2026-12-28 追加)
+
+受入条件の全文は V0_2_0_USERNET_INTEGRATION.md §4/§5。実測と模擬は別々に扱う。内部L2は必須要件。
+
+| ID | 作業 | 受入条件 (出口) | 状態 |
+|---|---|---|---|
+| U0 | 対象SHA・経路表・既存内部転送fixture実測 | 経路表 + 内部転送試験の再現結果 | 完了 (review 8124263825 対応分。fixture 3/3 PASS、経路表 docs/V0_2_0_U0_SURVEY.md)。U1提案は未採決 |
+| U1 | 共通宛先判定と所有者管理を既存ルーターへ接続 | メモリ内2端末で転送・禁止・切断後IP再利用・旧応答破棄の自動試験 | NOT RUN (未着手) |
+| U2 | SSTPとWSTPのIP経路を接続 (Alice↔Bob 双方向 TCP/UDP/Echo、WS/Polling個別記録) |  | NOT RUN (WSTP↔仮想IPは未実装) |
+| U3 | SOCKS5・仮想GW・外部NAT接続 (Charlie 発信/応答、複数CONNECT、GW許可/拒否、external_access無効時分離) |  | NOT RUN (サーバー側SOCKS5入口は未実装) |
+| U4 | 固定VXLAN対向接続 (Dave往復、ARP、MTU境界、戻り経路、別VNI非配送) |  | 部分: L3往復+mock VTEP試験あり (tests/vxlan_integration.rs, vxlan_external.rs)。実対向VTEP相互運用・MTU境界の全測定は未実施 |
+| U5 | 全構成の統合・回帰・利用手順 (方向マトリクス、既存未達判定、設定例、制約) |  | NOT RUN |
+
+内部L2 (Ethernet複数ポート、VNI別MAC学習/FDB上限・期限、折返し防止、未知宛先/BC転送範囲): **未実装・必須**。単一VTEPのL3往復や直通TCPのみでL2統合合格としない。
+
+## R41〜R44 残課題 (2026-12-28 集約)
+
+- R41 未達: R41.2 INVALID_TRIAL 再試験の残、R41.3-B 部分データのバイト完全性 (tracker旧記載のOPEN維持)。
+- R42 未達: クライアント起点の正常EOF (Polling/WS両transportで実測NOT PASS; 所有者の終了設計採用判断待ち)、Yamux接続間干渉 (killで他接続がstall/reset、FAIL/BLOCKED、層未特定)、no-Yamux 64MiB WS relayのConnectionReset、EOF/graceful close伝播、GC残課題 (GC成功率70%、SendAfterClosing、CLOSE_INCOMPLETE_OR_ERROR、GC_TAIL_START、GC_UNRESOLVED 2件)。
+- R43 (反復), R44 (SOCKS5受入): 仕様§5から参照されるが本branchの記録上まだ定義されていない。U相の進行に合わせて個別に定義・追跡する。
+- 依存・ライセンス/SBOM: 326f6bf時点の機械的確認は保全済み (PR #2 report 8124242595)。最新DBでの全面監査PASS・正式GOとは別扱い。
 
 ## 完了済みフェーズ
 
