@@ -540,8 +540,8 @@ review 8127613103 のCONTINUE指示（仕様§2の内部L2の未実装のうち�
 
 ### 13.3 新規単体fixture（5件・メモリ内・固定フレーム・通常系のみ）
 
-1. `l2_fdb_records_updates_and_delivery_is_unchanged` — 3端末・4フレーム。学習ON/OFF（同一登録・同一フレーム）で outcome 列と受信（port, bytes）列が完全一致（学習は配送を変えない）。エントリ3件、A=(1,0,2)/B=(2,0,1)/C=(3,0,1)。t=10 でAを再観測 → (1,10,3) のまま1件（重複なし）。未登録MAC宛ては `DroppedUnknown` のまま、そのMACのエントリは作られず件数3のまま。受信はバイト一致・重複なし。
-2. `l2_fdb_expiry_boundary_and_delivery_unchanged` — t=59 で生存（期限切れ0）、t=60 で1件期限切れ（境界は経過<60で生存）。期限後も同じフレームは静的登録でバイト一致配送（配送不変）。再観測で (1,60,1) の新規エントリ（古い窓は復活しない）。t=119 生存、t=120 期限切れ。
+1. `l2_fdb_records_updates_and_delivery_is_unchanged` — 3端末・4フレーム。学習は配送判断に使わないため、ON/OFF対照（両構成とも学習するので対照にならない）ではなく、通常ユニキャスト契約の明示的な期待値（フレーム順の outcome = 2,3,3,2）と、ポート別の受信順・バイト一致（port2=フレーム1,4／port3=フレーム2,3／port1=なし）で確認する。エントリ3件、A=(1,0,2)/B=(2,0,1)/C=(3,0,1)。t=10 でAを再観測 → (1,10,3) のまま1件（重複なし）。未登録MAC宛ては `DroppedUnknown` のまま、そのMACのエントリは作られず件数3のまま。受信はバイト一致・重複なし。
+2. `l2_fdb_expiry_boundary_and_delivery_unchanged` — 最初の送受信は必ず受信し、inboxが空であることを確認してから時刻を進める（未消費フレームを再送と取り違えない）。t=59 で生存（期限切れ0）、t=60 で1件期限切れ（境界は経過<60で生存）。期限後は別の通常payloadの新しいフレームを送り、それ自身の受信と inbox 解放（残り・重複なし）を確認。再観測で (1,60,1) の新規エントリ（`hits` は登録ポートの観測数で配送成功数ではない。観測は配送判定に先行するため drop でも増える。古い窓は復活しない）。t=119 生存、t=120 期限切れ、期限後も inbox は空のまま。
 3. `l2_fdb_released_on_normal_leave_and_segment_removal` — port2離脱でBのエントリのみ削除（3→2）、A/Cは残る。B宛ては `DroppedUnknown` のまま・エントリ増なし（学習は所有者を作らない）。再登録はエントリなしから開始し、Bの再観測で (port2) が復活して3件。`L2Network` で同一MACを2セグメントに登録 → `fdb_entries_total=2`、セグメント1のみ t=60 で期限切れ（1/0/1）と独立、`remove_segment(2)` で全体0。
 4. `l2_fdb_capacity_bounded_by_port_table` — 64ポート登録・64フレームで `FDB_CAP=64` 件、先頭/末尾エントリが正しい。65番目の登録は `PortTableFull` で拒否され件数不変、未登録ポートからのフレームは `PortNotRegistered`（学習前に拒否）。退避・キューなし。
 5. `l2_fdb_learning_source_selection` — 明示BCスイッチでブロードキャスト配送（recipients 1・バイト一致）はそのままだがエントリ0。デフォルトスイッチでマルチキャストは `DroppedGroup` のままエントリ0。同じ送信元の次のユニキャストで1件1ヒット（グループフレームが寄与していないこと）。
@@ -560,6 +560,7 @@ review 8127613103 のCONTINUE指示（仕様§2の内部L2の未実装のうち�
 - `cargo build --locked --release --target x86_64-unknown-linux-musl`: exit 0（1m57s、増分）。成果物 13,049,232 B、SHA-256 `caf00d069c9afea6f5a8888172aecc5545c9519b5eb1c1ecb186d9041c5d22bc`、`file` static-pie/stripped、PT_INTERP 0 / DT_NEEDED 0、`--version` → `sstp-usernet 0.1.0`。
   - 注意: `l2` は製品経路から呼び出されないため（13.2）、LTO/死コード除去で最終バイナリに含まれず、サイズは 94c3536 のビルド（13,049,232 B）と同一。これは新コードが製品バイナリで動くことを意味しない（テストとモデル実装の確認に留まる）。
 - 事前容量: /home 空き 71 G（AGENTS §17 の警告/停止しきい値内）。削除は一切なし。`builds/target` は既存共有targetへの増分更新のみ。
+- review 8133215694 の証跡訂正後の再確認（対象fixtureのみ。lib全量・全ビルドの反復はしない）: `cargo test --locked -p sstp-usernet --lib l2_fdb` 5/5 PASS、`cargo clippy --locked -p sstp-usernet --lib --no-deps --tests` exit 0。
 
 ### 13.5 未達・未測定（完了扱いにしない）
 
@@ -572,6 +573,8 @@ review 8127613103 のCONTINUE指示（仕様§2の内部L2の未実装のうち�
 ### 13.6 訂正（過去記述の扱い）
 
 §8.2（第2単位）、§11.5（第4単位）、§12.5（第5単位）、およびファイル冒頭の「Deliberately NOT」にあった「動的MAC学習・FDB caps/expiry」は、第6単位で**観測専用の有限FDB＋通常の更新＋期限＋離脱/セグメント除去時の解放**として実装済み。以下は引き続き未実装: 配送判断への利用、flooding、マルチキャスト、VNIスコープ。過去節は歴史として書き換えず、本節で訂正する（`DroppedUnknown`/`DroppedGroup` の既定動作は不変）。
+
+- review 8133215694 の証跡訂正（fixture 1/2 の記述と `hits` の意味）: fixture 1 は ON/OFF 対照ではなく明示的な通常ユニキャスト期待値（outcome 2,3,3,2）とポート別の受信順・バイト一致で確認する形に、fixture 2 は未消費フレームの再送ではなく毎回の受信確認＋期限後の別payload・inbox 解放確認に修正。`hits` は登録ポートの観測数（配送成功数ではなく、観測が配送判定に先行するため drop でも増える）と明記。コード（FdbTable/observe/expire/unregister/forward）のロジック変更なし。
 
 ### 13.7 証跡
 

@@ -1599,6 +1599,157 @@ mod tests {
         assert!(rxb.try_recv().is_err(), "no leftover frame on B");
     }
 
+    // U2 third unit (review 8133215694): the common IPv4 data
+    // representation is evidenced with ordinary valid IPv4/UDP packets
+    // built through the existing packet construction/parsing APIs (not
+    // fixed byte strings). The PPP <-> general IPv4 boundary round-trips
+    // the same bytes; both representations deliver the same header and
+    // payload to two registered in-memory endpoints in both directions
+    // (only TTL and the IPv4 header checksum change), every delivery is
+    // consumed and checked, and normal release closes both entries with
+    // no leftover frames. No abnormal/spoofed input, no new acceptance
+    // path, no verification change, no network.
+    #[tokio::test]
+    async fn u2_common_ipv4_representation_valid_packet_round_trip() {
+        let (router, mut rxa, mut rxb, ga, gb) = router_ab();
+        let payload = b"u2-common-ipv4-valid-packet-payload";
+        let reply = b"u2-common-ipv4-reply";
+        let pkt_ab = valid_udp_packet(A, B, 64, payload);
+        let pkt_ba = valid_udp_packet(B, A, 64, reply);
+
+        // PPP <-> general IPv4 boundary on the same constructed bytes.
+        let framed = ppp(&pkt_ab);
+        assert_eq!(&framed[..2], &[0x00, 0x21], "PPP IPv4 protocol field");
+        assert_eq!(
+            crate::ppp::split_ipv4(&framed).unwrap(),
+            pkt_ab.as_slice(),
+            "boundary is byte-identical"
+        );
+
+        // A -> B through the PPP form and the general IPv4 entry.
+        assert!(matches!(router.route(1, &ppp(&pkt_ab)), Route::Internal));
+        let via_ppp = recv_frame(&mut rxb, "PPP form A->B").await;
+        assert_forwarded_udp(&via_ppp, &pkt_ab, A, B, 63, payload);
+
+        assert!(matches!(router.route_ipv4(1, &pkt_ab), Route::Internal));
+        let via_raw = recv_frame(&mut rxb, "raw IPv4 A->B").await;
+        assert_eq!(via_raw, via_ppp, "both representations byte-identical");
+
+        // B -> A through both representations.
+        assert!(matches!(router.route(2, &ppp(&pkt_ba)), Route::Internal));
+        let back_ppp = recv_frame(&mut rxa, "PPP form B->A").await;
+        assert_forwarded_udp(&back_ppp, &pkt_ba, B, A, 63, reply);
+
+        assert!(matches!(router.route_ipv4(2, &pkt_ba), Route::Internal));
+        let back_raw = recv_frame(&mut rxa, "raw IPv4 B->A").await;
+        assert_eq!(back_raw, back_ppp, "both representations byte-identical");
+
+        // Every delivery was consumed: no leftover or duplicate frames.
+        assert!(rxa.try_recv().is_err(), "no leftover frame on A");
+        assert!(rxb.try_recv().is_err(), "no leftover frame on B");
+
+        // Normal release: both registrations drop, both entries vanish,
+        // neither representation routes, and no frames appear.
+        drop(ga);
+        drop(gb);
+        assert!(router.entry(1).is_none(), "A deregistered");
+        assert!(router.entry(2).is_none(), "B deregistered");
+        assert!(matches!(router.route(1, &ppp(&pkt_ab)), Route::Dropped));
+        assert!(matches!(router.route_ipv4(1, &pkt_ab), Route::Dropped));
+        assert!(rxa.try_recv().is_err(), "no frame on A after release");
+        assert!(rxb.try_recv().is_err(), "no frame on B after release");
+    }
+
+    /// Build an ordinary valid IPv4/UDP datagram with explicit fields and
+    /// computed IPv4/UDP checksums, and assert it parses and verifies
+    /// before it is used as evidence (no fixed byte strings).
+    fn valid_udp_packet(src: Ipv4Addr, dst: Ipv4Addr, ttl: u8, payload: &[u8]) -> Vec<u8> {
+        let pkt = ipv4_udp(src, dst, ttl, payload);
+        assert_valid_ipv4_udp(&pkt, src, dst, ttl, payload);
+        pkt
+    }
+
+    /// Verify an IPv4/UDP datagram field by field: version/IHL/total
+    /// length, addresses, TTL, protocol, IPv4 checksum, UDP length,
+    /// UDP checksum and payload identity.
+    fn assert_valid_ipv4_udp(pkt: &[u8], src: Ipv4Addr, dst: Ipv4Addr, ttl: u8, payload: &[u8]) {
+        let ip = Ipv4Packet::new_checked(pkt).expect("valid IPv4 header");
+        assert_eq!(ip.version(), 4);
+        assert_eq!(ip.header_len(), 20);
+        assert_eq!(ip.total_len() as usize, pkt.len());
+        assert_eq!(ip.src_addr(), src);
+        assert_eq!(ip.dst_addr(), dst);
+        assert_eq!(ip.hop_limit(), ttl);
+        assert_eq!(
+            ip.next_header(),
+            netstack_smoltcp::smoltcp::wire::IpProtocol::Udp
+        );
+        assert!(ip.verify_checksum(), "IPv4 header checksum valid");
+
+        let src_ip: IpAddress = src.into();
+        let dst_ip: IpAddress = dst.into();
+        let udp = netstack_smoltcp::smoltcp::wire::UdpPacket::new_checked(ip.payload())
+            .expect("valid UDP header");
+        assert_eq!(udp.len() as usize, 8 + payload.len());
+        assert_eq!(udp.payload(), payload);
+        assert!(udp.verify_checksum(&src_ip, &dst_ip), "UDP checksum valid");
+    }
+
+    /// Consume one delivered frame with a finite deadline.
+    async fn recv_frame(rx: &mut mpsc::Receiver<Vec<u8>>, what: &str) -> Vec<u8> {
+        match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => panic!("{what}: channel closed"),
+            Err(_) => panic!("{what}: deadline"),
+        }
+    }
+
+    /// Assert a delivered PPP/IPv4 frame is the original datagram with
+    /// only TTL decremented and the IPv4 header checksum recomputed:
+    /// header identity (all bytes except TTL and header checksum), length,
+    /// addresses, payload identity, and valid checksums after forwarding.
+    fn assert_forwarded_udp(
+        frame: &[u8],
+        original: &[u8],
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        expected_ttl: u8,
+        payload: &[u8],
+    ) {
+        assert_eq!(&frame[..2], &[0x00, 0x21], "PPP IPv4 protocol field");
+        let inner = crate::ppp::split_ipv4(frame).expect("split IPv4");
+        assert_eq!(
+            inner.len(),
+            original.len(),
+            "forwarding does not change the length"
+        );
+
+        // Header identity: everything except TTL (byte 8) and the IPv4
+        // header checksum (bytes 10..12) is byte-identical.
+        let mut a = original.to_vec();
+        let mut b = inner.to_vec();
+        for bytes in [&mut a, &mut b] {
+            bytes[8] = 0;
+            bytes[10..12].fill(0);
+        }
+        assert_eq!(a, b, "IPv4 header identical except TTL and header checksum");
+
+        let ip = Ipv4Packet::new_checked(inner).expect("parsed forwarded IPv4");
+        assert_eq!(ip.src_addr(), src);
+        assert_eq!(ip.dst_addr(), dst);
+        assert_eq!(ip.hop_limit(), expected_ttl);
+        assert!(ip.verify_checksum(), "forwarded IPv4 checksum valid");
+        let udp = netstack_smoltcp::smoltcp::wire::UdpPacket::new_checked(ip.payload())
+            .expect("parsed forwarded UDP");
+        assert_eq!(udp.payload(), payload, "payload byte-identical");
+        let src_ip: IpAddress = src.into();
+        let dst_ip: IpAddress = dst.into();
+        assert!(
+            udp.verify_checksum(&src_ip, &dst_ip),
+            "forwarded UDP checksum valid"
+        );
+    }
+
     #[tokio::test]
     async fn per_session_recv_mru_forward() {
         // Alice can receive 1400, Bob only 200. A 150-byte packet fits Bob; a

@@ -1237,19 +1237,6 @@ mod tests {
     // No abnormal input, spoofing, flooding or real network input is
     // involved, and no delivery outcome is expected to change.
 
-    /// Drain the listed ports' inboxes and return (port, frame) pairs
-    /// in port order. Used to compare two switches' full delivery
-    /// sequences byte-exact.
-    fn drain_ports(sw: &mut EthernetSwitch, ports: &[u32]) -> Vec<(u32, Vec<u8>)> {
-        let mut out = Vec::new();
-        for &port in ports {
-            while let Some(frame) = sw.recv(port) {
-                out.push((port, frame));
-            }
-        }
-        out
-    }
-
     /// Fixed MAC of the i-th model terminal (i in 1..=64, so the
     /// u8 last octet is in range).
     fn mac_of_port(port: u32) -> Mac {
@@ -1269,12 +1256,15 @@ mod tests {
     /// Ordinary unicast frames from three registered terminals record
     /// one finite learning entry each (mac, last-observed port,
     /// virtual time, observation count) and update the existing entry
-    /// on re-observation without duplicating it. The FDB never feeds
-    /// delivery: a control switch with the same registrations and the
-    /// same frames produces an identical outcome sequence and an
-    /// identical byte-exact receive sequence, an unknown destination
-    /// is still dropped even though its sender is learned, and a
-    /// dropped frame creates no entry for the unknown destination.
+    /// on re-observation without duplicating it. Delivery is decided by
+    /// the static registration table alone, so the fixture compares the
+    /// learned switch against the expected outcomes of the ordinary
+    /// unicast contract (destination port, per-port delivery order and
+    /// byte-exact frames) — not against a second switch: both
+    /// configurations learn, so an ON/OFF comparison would not be a
+    /// control. An unknown destination is still dropped even though its
+    /// sender is learned, and a dropped frame creates no entry for the
+    /// unknown destination.
     #[test]
     fn l2_fdb_records_updates_and_delivery_is_unchanged() {
         // (ingress port, frame); the sender is the ingress port's
@@ -1286,30 +1276,51 @@ mod tests {
             (3, eth_frame(MAC_B, MAC_C, ETHERTYPE_IPV4, &[0x33; 46])),
         ];
 
-        // Control: static registration only, no learning table use.
-        let mut control = EthernetSwitch::new();
-        control.register(1, MAC_A).unwrap();
-        control.register(2, MAC_B).unwrap();
-        control.register(3, MAC_C).unwrap();
-        let control_out = run_frames(&mut control, &frames);
-        let control_seen = drain_ports(&mut control, &[1, 2, 3]);
-
-        // Learning active: the same registrations and the same frames.
         let mut learned = EthernetSwitch::new();
         learned.register(1, MAC_A).unwrap();
         learned.register(2, MAC_B).unwrap();
         learned.register(3, MAC_C).unwrap();
-        let learned_out = run_frames(&mut learned, &frames);
-        let learned_seen = drain_ports(&mut learned, &[1, 2, 3]);
 
+        // The expected outcomes of the ordinary unicast contract, in
+        // frame order (destination port, in the model's ingress-port
+        // sender identity):
+        //   1. ingress 1 (MAC_A) -> MAC_B (port 2): Delivered { to: 2 }
+        //   2. ingress 2 (MAC_B) -> MAC_C (port 3): Delivered { to: 3 }
+        //   3. ingress 1 (MAC_A) -> MAC_C (port 3): Delivered { to: 3 }
+        //   4. ingress 3 (MAC_C) -> MAC_B (port 2): Delivered { to: 2 }
+        // The per-port sequences below are the explicit order/bytes
+        // evidence: port 2 gets frame 1 then frame 4, port 3 gets
+        // frame 2 then frame 3, port 1 receives nothing.
+        let expected: Vec<ForwardOutcome> = vec![
+            ForwardOutcome::Delivered { to: 2 },
+            ForwardOutcome::Delivered { to: 3 },
+            ForwardOutcome::Delivered { to: 3 },
+            ForwardOutcome::Delivered { to: 2 },
+        ];
+        let observed = run_frames(&mut learned, &frames);
         assert_eq!(
-            learned_out, control_out,
-            "learning never changes a delivery outcome"
+            observed, expected,
+            "explicit ordinary-unicast expectations (destination and order)"
         );
-        assert_eq!(
-            learned_seen, control_seen,
-            "learning never changes a delivery (byte-exact)"
-        );
+
+        // Per-port receive order, drained per port: port 2 gets frame 1
+        // then frame 4, port 3 gets frame 2 then frame 3, port 1
+        // receives nothing.
+        let expected_by_port: [(u32, Vec<Vec<u8>>); 3] = [
+            (1, Vec::new()),
+            (2, vec![frames[0].1.clone(), frames[3].1.clone()]),
+            (3, vec![frames[1].1.clone(), frames[2].1.clone()]),
+        ];
+        for (port, expected) in expected_by_port {
+            let mut got: Vec<Vec<u8>> = Vec::new();
+            while let Some(frame) = learned.recv(port) {
+                got.push(frame);
+            }
+            assert_eq!(
+                got, expected,
+                "port {port}: delivery order and byte-exact frames"
+            );
+        }
         assert_eq!(
             learned.fdb_entries(),
             3,
@@ -1361,9 +1372,12 @@ mod tests {
         assert!(learned.fdb_entry(&[0x02, 0, 0, 0, 0, 0xEE]).is_none());
 
         // Byte-exact delivery still works after the update and the
-        // declined frame: drain the earlier copy, re-forward, and
-        // receive exactly one byte-exact copy.
+        // declined frame: the per-port drain above ran before this
+        // forward, so the refreshed frame is the only copy on port 2.
+        // Consume it, re-forward, and confirm exactly one byte-exact
+        // copy with no duplicate.
         assert_eq!(learned.recv(2).as_deref(), Some(&refresh[..]));
+        assert_eq!(learned.recv(2), None, "no duplicate after the first copy");
         assert_eq!(
             learned.forward(1, &refresh),
             Ok(ForwardOutcome::Delivered { to: 2 })
@@ -1373,11 +1387,16 @@ mod tests {
     }
 
     /// Normal expiry with controlled virtual time: the window boundary
-    /// is exact (59s keeps the entry, 60s expires it), expiry never
-    /// changes delivery (static registration still forwards the same
+    /// is exact (59s keeps the entry, 60s expires it), every normal
+    /// send/receive pair is consumed and checked (no unconsumed frame is
+    /// reused as if it were the new delivery), expiry never changes
+    /// delivery (static registration still forwards a fresh, ordinary
     /// frame byte-exact), and re-observation after expiry re-creates
-    /// the entry at the current time with a fresh hit count instead of
-    /// reviving a stale window.
+    /// the entry at the current time with a fresh observation count
+    /// instead of reviving a stale window. `hits` counts observations
+    /// on the registered port, not delivery successes: the observation
+    /// is recorded before the delivery decision, so a drop also
+    /// increments it.
     #[test]
     fn l2_fdb_expiry_boundary_and_delivery_unchanged() {
         let mut sw = EthernetSwitch::new();
@@ -1389,6 +1408,10 @@ mod tests {
             sw.forward(1, &frame),
             Ok(ForwardOutcome::Delivered { to: 2 })
         );
+        // Consume the first normal exchange and confirm the inbox is
+        // empty, so a later frame cannot be mistaken for it.
+        assert_eq!(sw.recv(2).as_deref(), Some(&frame[..]));
+        assert_eq!(sw.recv(2), None, "no duplicate delivery");
         assert_eq!(sw.fdb_entry(&MAC_A).map(|e| e.last_seen), Some(0));
 
         // Inside the window: still live at t=59.
@@ -1404,13 +1427,21 @@ mod tests {
         assert_eq!(sw.fdb_entries(), 0, "entry expired at the boundary");
         assert!(sw.fdb_entry(&MAC_A).is_none());
 
-        // Expiry is not a delivery change: the same frame still
-        // reaches B byte-exact through static registration.
+        // Expiry is not a delivery change: a new ordinary frame with a
+        // different payload still reaches B byte-exact through static
+        // registration, and its own receipt is checked.
+        let after = eth_frame(MAC_B, MAC_A, ETHERTYPE_IPV4, &[0x77; 46]);
+        assert_ne!(after, frame, "the post-expiry frame is a different payload");
         assert_eq!(
-            sw.forward(1, &frame),
+            sw.forward(1, &after),
             Ok(ForwardOutcome::Delivered { to: 2 })
         );
-        assert_eq!(sw.recv(2).as_deref(), Some(&frame[..]));
+        assert_eq!(
+            sw.recv(2).as_deref(),
+            Some(&after[..]),
+            "fresh frame received"
+        );
+        assert_eq!(sw.recv(2), None, "no leftover or duplicate frame");
         assert_eq!(
             sw.fdb_entries(),
             1,
@@ -1418,7 +1449,8 @@ mod tests {
         );
 
         // The fresh entry carries the current virtual time and a fresh
-        // hit count; the old window is not revived.
+        // observation count (hits = observations on the port, not
+        // deliveries); the old window is not revived.
         let entry = sw.fdb_entry(&MAC_A).expect("fresh entry");
         assert_eq!((entry.port, entry.last_seen, entry.hits), (1, 60, 1));
 
@@ -1427,6 +1459,7 @@ mod tests {
         assert!(sw.fdb_entry(&MAC_A).is_some());
         assert_eq!(sw.advance_time(1), 1, "expired at t=120");
         assert_eq!(sw.fdb_entries(), 0);
+        assert_eq!(sw.recv(2), None, "no leftover frame after expiry");
     }
 
     /// Normal release: unregistering a port drops that terminal's FDB

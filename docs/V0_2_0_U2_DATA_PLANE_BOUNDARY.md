@@ -206,3 +206,56 @@ MS-CHAPv2 認証・IPCPによる実IP割当・内部 IPv4 転送）を通した�
   SHA不一致、Yamux分離、fuzz_smoke E0433）は不変。
 - 実測は所有者管理のローカル隔離環境のみ。正式GO・master merge・tag・release
   は別承認待ち。
+
+---
+
+# U2 第3単位 — 共通IPv4データ表現の通常有効パケットによる往復fixture (review 8133215694)
+
+- 対象: dot-review `STATUS: CONTINUE` 8133215694（report=8133195697、U4第6単位の報告）を消費。最新commentかつ以降のhermes-reportなし・HOLDなしを確認済み。branch `fix/r41-abnormal-close-reconnect`。
+- 指示の要点: U2の共通IPv4データ表現の証拠を固定バイト列から**普通の有効なIPv4パケット**の通常利用fixtureへ進める。既存のパケット生成/解析ライブラリ、PPP形式変換、既存メモリ内Router契約を再利用し、登録済み試験端末2個のメモリ内正常な往復でIPv4ヘッダとペイロードの同一性・チェックサム・受信・通常解放を明示して確認する。既存U2 fixture/部品を活用し、必要な最小限の通常fixtureを追加/修正。新たな受付経路・認証/所有者判断・パケット検証の実装変更・実ネットワーク送出・新規外部転送は不要。IPv4パケットとして実測した範囲とTCP/UDP/Echo実コネクター未測定を別記。U4/U2の残課題をrelease trackerへ正確に記録し、同じ調査/全ビルドの反復はしない。
+- 使用モデル: 無料モデルのみ。外部対象/実NIC/TUN/VTEP/実NAT/実対向VTEPはなし。認証/暗号/検証/ACL/ホスト設定/権限の変更なし。PR #1・merge・tag・release・権限変更に非接触。
+
+## 13.1 修正（U4第6単位の証跡2点、review 8133215694 指示）
+
+- `src/l2.rs` fixture 1: 「学習ON/OFF対照」は両方とも `EthernetSwitch::new()` で自動observeするため対照にならない。ON/OFF検証の表現を撤回し、通常ユニキャスト契約の**明示的な期待値**（フレーム順 outcome = 2,3,3,2）と**ポート別の受信順・バイト一致**（port2=フレーム1,4／port3=フレーム2,3／port1=なし）で確認する形に修正。製品に学習OFF用の仕組みは追加しない。
+- `src/l2.rs` fixture 2: 最初の受信を消費しないまま同じフレームを再送していた点を修正。各送受信で受信とinbox空を確認し、期限後は**別の通常payload**の新しいフレームを送り、その自身の受信と残り/重複なし（inbox解放）を確認。`hits` は登録ポートの**観測数**（配送成功数ではなく、観測が配送判定に先行するためdropでも増える）と文書訂正。
+- コード（FdbTable/observe/expire/unregister/forward）のロジック変更なし（テスト/docのみ）。
+
+## 13.2 実装（U2第3単位、テストのみ・製品コード変更なし）
+
+`src/router.rs` のテストモジュールに追加（`#[cfg(test)]`、製品バイナリ/製品経路に含められない）:
+
+1. `u2_common_ipv4_representation_valid_packet_round_trip` — 2個の登録済み試験端末（A=10.100.0.10, B=10.100.0.11、`router_ab()`、MRU 1400/1400、`SessionGate::ready_for_test`）のメモリ内往復。
+   - 通常有効な IPv4/UDP データグラムを `ipv4_udp()`（既存の smoltcp wire ビルダ＋チェックサム計算）で構築し、`assert_valid_ipv4_udp()` で version/IHL/total length/addresses/TTL/protocol/IPv4 checksum/UDP length/UDP checksum/payload を**使用前に検証**（固定バイト列ではない）。
+   - PPP境界: `ppp(&pkt)` の先頭2バイトが `0x0021`、`split_ipv4()` が同一バイト列を返す（往復バイト一致）。
+   - A→B を PPP表現 (`route`) と一般表現 (`route_ipv4`) の両方で送信し、受信フレームを毎回 `recv_frame`（2秒期限）で消費して `assert_forwarded_udp` で確認: PPP形式、内側IPv4長=元の長さ、TTL 64→63、IPv4ヘッダはTTLとヘッダチェックサム以外の全バイトが元と一致、IPv4/UDPチェックサム有効、UDPペイロードバイト一致。両表現の配送フレームはバイト完全一致。
+   - B→A も両表現で同様に確認（reply payload）。
+   - 両チャネル排空（残留/重複なし）。
+   - 通常解放: 両RAIIガードをdrop → `entry(1)/entry(2)` 消滅、両表現 `Route::Dropped`、解放後にフレームが現れない。
+2. ヘルパ: `valid_udp_packet`（構築＋事前検証）、`assert_valid_ipv4_udp`（フィールド単位の事前検証）、`recv_frame`（有限期限の受信）、`assert_forwarded_udp`（TTL/チェックサム以外のヘッダ同一性＋ペイロード同一性＋転送後チェックサム）。
+
+## 13.3 実測（実コマンド、env.sh 適用、host debug ビルド）
+
+- `cargo test --locked -p sstp-usernet --lib u2_`: **3/3 PASS**（新規1 + 既存2、0 failed、228 filtered out、exit 0）
+- `cargo test --locked -p sstp-usernet --lib l2_fdb`: **5/5 PASS**（訂正後のU4 fixture 1/2 を含む）
+- `cargo clippy --locked -p sstp-usernet --lib --no-deps --tests`: exit 0
+- `rustfmt --edition 2021 --check src/l2.rs src/router.rs`: clean（適用後）
+- 新規 fixture は1回実行（同じ調査/全ビルドの反復は指示どおり行わない）。lib全量（231テスト）・fault-injection・fuzz・muslリリースビルドの再実行は本ラウンド対象外。
+- 事前/事後容量: /home 空き 72 G 級（AGENTS §17 のしきい値内）。削除なし。
+
+## 13.4 実測範囲と未測定（完了扱いにしない）
+
+- 実測した範囲: **IPv4パケット（UDP）のメモリ内往復**と PPP<->一般IPv4 境界のバイト同一性、TTL/チェックサム更新、受信/通常解放。
+- 未測定: TCP/UDP/Echo の**実コネクター**（netstack-smoltcp 上のTCP終端・UDPデータグラム・非特権Ping Socket）を経由した実通信、SSTP/PPP の実リンク、WSTP/SOCKS5 入口、VXLAN 実対向、負荷/スループット/メモリ。IPv4パケットレベルの正常性が実コネクターの正常性を意味しない。
+- `route_ipv4` の実使用経路は依然として存在しない（テストのみ）。U2実コネクター統合は未着手・未測定。
+- U1残要件（禁止宛先2端末fixture・旧応答破棄）、U3/U5 NOT RUN、U4実統合（実VXLAN対向/VNI境界/ARP実機）は不変。
+- R42 standing NOT PASS（クライアント起点正常EOF両transport、no-Yamux 64MiB終端SHA不一致、Yamux分離、fuzz_smoke E0433）とSoak INTERRUPTED は不変。依存込みclippyの依存側既存失敗も不変（`--no-deps` でクリーン）。
+- 実測は所有者管理のローカル隔離環境のみ。正式GO・master merge・tag・release・本番配備は別承認。
+
+## 13.5 証跡
+
+- `src/router.rs`（テストのみ: 新規 fixture 1件 + ヘルパ4つ）
+- `src/l2.rs`（U4第6単位 fixture 1/2 の証跡修正＋docコメント）
+- `docs/V0_2_0_U4_INTERNAL_L2.md` §13.3/§13.4/§13.6（証跡訂正の記録）
+- `docs/V0_2_0_RELEASE_TRACKER.md`（U2/U4行の更新）
+- 秘密情報・認証情報・生ログ全文は含めていない。
