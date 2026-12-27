@@ -1,7 +1,8 @@
-# U4 内部L2 — メモリ内Ethernetポートモデル（第1・第2単位）
+# U4 内部L2 — メモリ内Ethernetポートモデル（第1〜第3単位）
 
 - 第1単位 review: 8125499151 (dot-review report=8125484343 への CONTINUE)
 - 第2単位 review: 8125870667 (dot-review report=8125853298 への CONTINUE。§8参照)
+- 第3単位 review: 8126137613 (dot-review report=8126123860 への CONTINUE。§10参照)
 - 対象: branch `fix/r41-abnormal-close-reconnect`、HEAD は本ファイルと同一コミット
 - 前提: docs/V0_2_0_USERNET_INTEGRATION.md §2（Linux bridge 参照の内部L2要件）、
   docs/V0_2_0_RELEASE_TRACKER.md「内部L2 未実装・必須」行
@@ -204,6 +205,86 @@ lib 212/0/2、router_integration 1/1）。共有パスへの変更は「上限�
 
 - 本ファイル §8（新規）
 - src/l2.rs（有限契約 + `L2Network` + 正常fixture 3件）
+- docs/V0_2_0_RELEASE_TRACKER.md（U4行・内部L2行の更新）
+
+秘密情報・認証情報・生ログ全文は含めていない。
+
+## 10. 第3単位 (review 8126137613) — 通常ブロードキャスト配送
+
+review 8126137613 のCONTINUE指示に対応: メモリ内静的ポートモデルにおける
+**通常のブロードキャスト配送**（仕様§2「内部L2」で必要）の小規模な実装・fixture。
+既定のgroup/unknown非配送（マルチキャスト・未知ユニキャストflooding）は変更なし。
+外部接続・実VNI配線なし。L3 (`router.rs`)・認証・ACL・世代管理は無変更。
+
+### 10.1 実装（src/l2.rs、製品コード約30行の追加）
+
+- `BROADCAST_MAC` (`ff:ff:ff:ff:ff:ff`) 宛てフレームを、同一セグメントの
+  登録済み全ポートのうち**入力ポートを除く全員**へバイト完全一致で配送。
+  新規 `ForwardOutcome::Broadcasted { recipients }` が配送先数を返す
+  （送信ポートのみのセグメントでは `recipients: 0`。黙破棄と区別可能）。
+- 折返し防止: 送信ポート自身はブロードキャストの受信者にならない。
+  登録MACは常にユニキャスト（registerがグループビットMACを拒否）のため、
+  ブロードキャストはfoldback規則と衝突しない。
+- all-or-nothing: 受信者のいずれかのinboxが上限 (64) に達している場合は
+  部分配送をせず全体を `DroppedInboxFull` で破棄（有限資源契約 AGENTS §8.1）。
+- マルチキャスト（グループビット設定・非broadcast）は `DroppedGroup` を維持。
+  動学習・flooding・VNI対応づけは §8.2 の設計整理のまま本単位の対象外。
+
+### 10.2 通常の登録解放時のモデル資源・キュー保有（仕様・記録の整合）
+
+- 通常登録1件が保有するのは port entry（MAC束縛 + 空の有限inbox）のみ。
+- 登録中のinboxは最大64フレーム、各フレーム最大16,384バイト（`FRAME_CAP`）。
+  通常の小さいデータのみを想定し、本ラウンドのfixtureは60バイト固定フレーム。
+- 通常離脱 (`unregister`)・セグメント除去 (`remove_segment`) で保有資源は直ちに
+  全解放。再登録・再追加は空のinbox/名前空間から再開（第1・2単位と同じ）。
+- モデル上の全体キューpayload理論上限は SEGMENT_CAP(16) × PORT_CAP(64) ×
+  INBOX_CAP(64) × FRAME_CAP(16,384B) = 1,073,741,824B（約1 GiB、管理構造体別）。
+  **有限だが実用上大きく、実測RSSとは別物**。試験での大量メモリ確保は不要・未実施。
+  実効バイト予算は統合単位で設定値（underlay_mtu・ポート数等）から導出する方針
+  （§8.1の記載を継承・明文化）。
+
+### 10.3 新規・更新fixture（メモリ内・固定フレーム・通常系のみ）
+
+1. 新規 `l2_broadcast_normal_delivery_three_ports` — 3ポート・正常固定
+   フレーム1件: `Broadcasted { recipients: 2 }`、両受信ポートが同一バイト列を
+   受領、重複なし、送信ポートは無受信（折返しなし）。
+2. 更新 `l2_standing_drop_policies` — 第1単位の「broadcast → `DroppedGroup`」
+   assertを本単位の挙動変更に合わせ、マルチキャストMAC (`01:00:5E:00:00:01`)
+   に置換。マルチキャスト非配送・未知ユニキャスト非配送・折返し・未登録送信元・
+   短フレームの定常ポリシassertは不変。
+3. 他の第1・2単位fixtureはユニキャスト専用で本変更の影響外（新規分岐は
+   dst == `ff:ff:ff:ff:ff:ff` のみ）。
+
+### 10.4 実測（env.sh 適用、toolchain 1.100.1、host debug ビルド）
+
+| 試験 | 実測 |
+| --- | --- |
+| l2モジュール全体 (`cargo test --locked -p sstp-usernet --lib -- l2::tests`) 3回連続 | **各回 8/8 PASS**（8 passed; 0 failed; 0 ignored、0.00s、exit 0。第1単位4 + 第2単位3 + 第3単位1） |
+| `cargo clippy --locked -p sstp-usernet --lib --no-deps -- -D warnings` | exit 0 |
+| `rustfmt --edition 2021 --check src/l2.rs` | clean |
+
+review指示により、全lib・router_integration・fault-injection・fuzz・過負荷
+（inbox満杯状態のブロードキャスト）は本ラウンド実施対象外。`DroppedInboxFull`
+のブロードキャスト経路と `Broadcasted { recipients: 0 }` は実装・定義のみで
+本ラウンド到達未実測。
+
+### 10.5 第3単位の未達・未測定（完了扱いにしない）
+
+- ブロードキャストはあくまでモデル内。実VXLAN/VTEP・WSTP/SSTP実配線なし。
+  VNI別BC範囲、PPP/TUN側へのEthernet BC流入禁止（仕様§2）の検証は統合単位待ち。
+- マルチキャスト配送・未知ユニキャストflooding・動的MAC学習・FDB期限は
+  引き続き未実装（§8.2の設計整理どおり、挙動変更なし）。
+- ARP等のプロトコル相互運用は未測定（別の未測定項目として保全）。
+- U2実コネクター統合・U3/U5 NOT RUN・U1残要件は不変。U4全体は引き続き「部分」。
+- 依存込みclippyの依存側既存失敗 (wstp-experimental type_complexity)、
+  R42 standing NOT PASS（クライアント起点正常EOF両transport、no-Yamux 64MiB
+  終端SHA不一致、Yamux分離、fuzz_smoke E0433）は不変。
+
+### 10.6 証跡（第3単位分）
+
+- 本ファイル §10（新規）
+- src/l2.rs（`BROADCAST_MAC` / `Broadcasted` outcome・fixture 1件新規・
+  既存1件のbroadcast→マルチキャスト置換）
 - docs/V0_2_0_RELEASE_TRACKER.md（U4行・内部L2行の更新）
 
 秘密情報・認証情報・生ログ全文は含めていない。

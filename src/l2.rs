@@ -28,12 +28,21 @@
 //! with per-segment port/MAC namespaces. Segments share nothing, so a
 //! frame inside one segment cannot reach another.
 //!
+//! Unit 3 (review 8126137613) adds normal broadcast delivery: a frame
+//! addressed to `ff:ff:ff:ff:ff:ff` is delivered byte-exact to every
+//! registered port of the same segment except the ingress port
+//! (foldback prevention), all-or-nothing against the finite per-port
+//! inbox bounds. Multicast (any other group-bit MAC), unknown-unicast
+//! flooding and dynamic MAC learning remain out of scope and keep
+//! their standing drop outcomes — only the broadcast form of group
+//! delivery is implemented in the model.
+//!
 //! Deliberately NOT in this unit (mapping tracked in
 //! docs/V0_2_0_U4_INTERNAL_L2.md): dynamic MAC learning, FDB caps and
 //! expiry, VNI-scoped forwarding (VXLAN integration), unknown-unicast
-//! flooding, and broadcast/multicast delivery scope. Group-addressed
-//! and unknown frames are dropped with a distinct outcome so a later
-//! unit changes observable behavior, not a silent default.
+//! flooding, and multicast delivery scope. Frames in those classes are
+//! dropped with a distinct outcome so a later unit changes observable
+//! behavior, not a silent default.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -57,6 +66,11 @@ const SEGMENT_CAP: usize = 16;
 /// sizes; the VXLAN integration unit derives the real bound from the
 /// configured underlay MTU (AGENTS.md §15.3: underlay_mtu - 50).
 const FRAME_CAP: usize = 16 * 1024;
+
+/// Ethernet broadcast destination address. Delivery to it is the one
+/// group-addressed form this model implements (unit 3): every
+/// registered port of the same segment except the ingress port.
+const BROADCAST_MAC: Mac = [0xFF; 6];
 
 /// Ethernet MAC address of a registered port endpoint.
 pub type Mac = [u8; 6];
@@ -85,13 +99,17 @@ pub enum L2Error {
 pub enum ForwardOutcome {
     /// Delivered byte-exact to the single registered owner port.
     Delivered { to: u32 },
+    /// Broadcast (`ff:ff:ff:ff:ff:ff`) delivery: the frame was copied
+    /// byte-exact to every registered port of the segment except the
+    /// ingress port (unit 3). `recipients` counts the delivered ports.
+    Broadcasted { recipients: usize },
     /// Destination MAC has no registered owner. Unknown-unicast
     /// flooding is NOT implemented in this unit.
     DroppedUnknown,
     /// Destination is the sending port itself: foldback prevention.
     DroppedFoldback,
-    /// Broadcast/multicast destination: group delivery scope is NOT
-    /// implemented in this unit.
+    /// Multicast destination (group bit set, not the broadcast
+    /// address): multicast delivery scope is NOT implemented.
     DroppedGroup,
     /// Destination inbox full (finite per-port bound).
     DroppedInboxFull,
@@ -190,8 +208,41 @@ impl EthernetSwitch {
         // [12..14] — byte-level, as in the existing `vxlan.rs` codec.
         let mut dst = [0u8; 6];
         dst.copy_from_slice(&frame[0..6]);
+        if dst == BROADCAST_MAC {
+            // Normal broadcast delivery (unit 3, review 8126137613):
+            // the one group-addressed form this model delivers. The
+            // scope is exactly the registered ports of this segment
+            // minus the ingress port (foldback prevention), the copy
+            // is byte-exact, and delivery is all-or-nothing against
+            // the finite per-port inbox bounds: if any recipient
+            // inbox is full the frame is dropped for everyone rather
+            // than partially delivered. A registered sender MAC is
+            // always unicast (register rejects group MACs), so
+            // broadcast never collides with the foldback rule below.
+            let recipients: Vec<u32> = self
+                .ports
+                .keys()
+                .copied()
+                .filter(|&port| port != from)
+                .collect();
+            for &port in &recipients {
+                if let Some(entry) = self.ports.get(&port) {
+                    if entry.inbox.len() >= INBOX_CAP {
+                        return Ok(ForwardOutcome::DroppedInboxFull);
+                    }
+                }
+            }
+            let count = recipients.len();
+            for &port in &recipients {
+                if let Some(entry) = self.ports.get_mut(&port) {
+                    entry.inbox.push_back(frame.to_vec());
+                }
+            }
+            return Ok(ForwardOutcome::Broadcasted { recipients: count });
+        }
         if dst[0] & 0x01 != 0 {
-            // Includes broadcast: group delivery scope is a later unit.
+            // Multicast (broadcast was handled above): delivery scope
+            // other than broadcast stays out of the model's scope.
             return Ok(ForwardOutcome::DroppedGroup);
         }
         if dst == sender_mac {
@@ -376,14 +427,21 @@ mod tests {
         // Foldback: destination is the sending port itself.
         let own = eth_frame(MAC_A, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
         assert_eq!(sw.forward(1, &own), Ok(ForwardOutcome::DroppedFoldback));
-        // Broadcast destination: group scope is a later unit.
-        let bc = eth_frame([0xFF; 6], MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
-        assert_eq!(sw.forward(1, &bc), Ok(ForwardOutcome::DroppedGroup));
+        // Multicast destination (group bit, not the broadcast address):
+        // multicast delivery scope stays out of the model's scope
+        // (unit 3 delivers broadcast only).
+        let mc = eth_frame(
+            [0x01, 0x00, 0x5E, 0, 0, 0x01],
+            MAC_A,
+            ETHERTYPE_IPV4,
+            &PAYLOAD,
+        );
+        assert_eq!(sw.forward(1, &mc), Ok(ForwardOutcome::DroppedGroup));
         // Unknown unicast (no registered owner).
         let unknown = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
         assert_eq!(sw.forward(1, &unknown), Ok(ForwardOutcome::DroppedUnknown));
         // Sender must be a registered port.
-        assert_eq!(sw.forward(9, &bc), Err(L2Error::PortNotRegistered));
+        assert_eq!(sw.forward(9, &mc), Err(L2Error::PortNotRegistered));
         // Frame shorter than the Ethernet II header.
         assert_eq!(
             sw.forward(1, &[0u8; 10]),
@@ -541,5 +599,31 @@ mod tests {
             Ok(ForwardOutcome::Delivered { to: 1 })
         );
         assert_eq!(net.segment(0).unwrap().recv(1).as_deref(), Some(&frame[..]));
+    }
+
+    // ---- U4 unit 3 (review 8126137613): normal broadcast delivery ----
+
+    #[test]
+    fn l2_broadcast_normal_delivery_three_ports() {
+        let mut sw = EthernetSwitch::new();
+        sw.register(1, MAC_A).unwrap();
+        sw.register(2, MAC_B).unwrap();
+        sw.register(3, MAC_C).unwrap();
+        // One normal fixed frame addressed to the Ethernet broadcast.
+        let bc = eth_frame(BROADCAST_MAC, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        assert_eq!(
+            sw.forward(1, &bc),
+            Ok(ForwardOutcome::Broadcasted { recipients: 2 })
+        );
+        // Both other ports of the same segment receive the exact same
+        // bytes (byte-exact copy per recipient, in send order).
+        assert_eq!(sw.recv(2).as_deref(), Some(&bc[..]));
+        assert_eq!(sw.recv(3).as_deref(), Some(&bc[..]));
+        // No duplicates at either recipient.
+        assert_eq!(sw.recv(2), None, "recipient 2 gets exactly one copy");
+        assert_eq!(sw.recv(3), None, "recipient 3 gets exactly one copy");
+        // Foldback prevention: the sender never receives its own
+        // broadcast.
+        assert_eq!(sw.recv(1), None, "no foldback to the broadcast sender");
     }
 }
