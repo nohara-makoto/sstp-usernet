@@ -569,4 +569,138 @@ mod tests {
         assert_eq!(outcome, DrainOutcome::Drained);
         assert_eq!(emitted, 3);
     }
+
+    /// R42 (review 8120654597): unit-level model of the default client-side
+    /// normal-termination lifecycle, built only from existing mechanisms
+    /// (`PipeStream` write shutdown, the drop watch, the bounded `drained`
+    /// handshake, and the inbound/outbound pump shapes of
+    /// `connect_with_outer_ca`). The modeled inbound pump selects the drop
+    /// watch — the candidate default selection (ADAPTER_TERMINATION_CONTRACT
+    /// §4), the same mechanism the R40.6/R40.8 fork experiment arms — so the
+    /// receive path survives our own write completion.
+    ///
+    /// Two SEPARATE observations, each under a finite deadline:
+    /// (1) received-data consumption: after our write shutdown, the peer's
+    ///     reverse data is fully consumed through the still-alive pump;
+    /// (2) final release: after the application drops the stream (normal
+    ///     termination), the pump exits within a bounded time — the resource
+    ///     retention extension of the candidate selection ends at Drop and is
+    ///     finite, not a leak.
+    #[tokio::test]
+    async fn client_pump_lifecycle_normal_release_after_write_shutdown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const REVERSE_A: &[u8] = b"reverse-a-payload";
+        const REVERSE_B: &[u8] = b"reverse-b-payload";
+        let release_deadline = Duration::from_secs(2);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            // Transport stand-ins at the same points the real pumps attach:
+            // peer -> inbound pump, outbound pump -> peer.
+            let (transport_tx, transport_rx) = mpsc::channel::<Bytes>(4);
+            let (peer_tx, mut peer_rx) = mpsc::channel::<Bytes>(4);
+            let (in_tx, in_rx) = mpsc::channel::<Bytes>(4);
+            let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(4);
+            let (drained_tx, drained_rx) = oneshot::channel::<Result<(), String>>();
+            let mut stream = PipeStream::new_with_drained(
+                in_rx,
+                out_tx,
+                DEFAULT_MAX_MESSAGE,
+                Some(Box::pin(drained_rx)),
+            );
+
+            // Existing adapter mechanism: the only signal that separates a
+            // write shutdown from a full close (R40.6/R40.8 design note).
+            // The watch close is latched, so a Drop landing between loop
+            // iterations cannot be lost.
+            let dropped = stream.subscribe_drop();
+
+            // Inbound pump model (shape of `connect_with_outer_ca`'s inbound
+            // task): forward transport frames into the stream's inbound
+            // channel until the FULL close (drop watch) or transport end.
+            let mut pump_transport = transport_rx;
+            let mut pump_drop = dropped;
+            let mut pump_in = in_tx;
+            let pump = tokio::spawn(async move {
+                loop {
+                    let data = tokio::select! {
+                        biased;
+                        _ = pump_drop.changed() => return,
+                        d = pump_transport.recv() => match d {
+                            Some(d) => d,
+                            None => return, // transport end
+                        },
+                    };
+                    // Consumer gone (stream dropped): full release, not a hang.
+                    if pump_in.send(data).await.is_err() {
+                        return;
+                    }
+                }
+            });
+
+            // Outbound pump model: emit each frame to the modeled peer, then
+            // report drain completion through the drained handshake.
+            let out_pump = tokio::spawn(async move {
+                while let Some(m) = out_rx.recv().await {
+                    if peer_tx.send(m).await.is_err() {
+                        let _ = drained_tx.send(Err("peer gone".to_string()));
+                        return;
+                    }
+                }
+                let _ = drained_tx.send(Ok(()));
+            });
+
+            // (1) Write completion: flush + bounded drain handshake Ok, and
+            // the frame is fully delivered to the peer.
+            stream.write_all(b"request").await.unwrap();
+            stream.shutdown().await.unwrap();
+            assert_eq!(peer_rx.recv().await, Some(Bytes::from_static(b"request")));
+
+            // (2) Received-data consumption: the peer's reverse data still
+            // flows through the pump after OUR write shutdown (the conflated
+            // shutdown_notify selection would have cut this path) and is
+            // fully consumed by the application.
+            transport_tx
+                .send(Bytes::from_static(REVERSE_A))
+                .await
+                .unwrap();
+            transport_tx
+                .send(Bytes::from_static(REVERSE_B))
+                .await
+                .unwrap();
+            let mut got = vec![0u8; REVERSE_A.len()];
+            stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, REVERSE_A);
+            let mut got = vec![0u8; REVERSE_B.len()];
+            stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, REVERSE_B);
+            assert!(
+                !pump.is_finished(),
+                "inbound pump must still be alive after our write shutdown"
+            );
+
+            // (3) Final release, recorded separately: dropping the stream
+            // (the normal application end) releases the pump within a
+            // bounded time.
+            let t0 = Instant::now();
+            drop(stream);
+            tokio::time::timeout(release_deadline, pump)
+                .await
+                .expect("inbound pump must exit within the finite deadline after Drop")
+                .unwrap();
+            let release_elapsed = t0.elapsed();
+            assert!(release_elapsed < release_deadline);
+            tokio::time::timeout(release_deadline, out_pump)
+                .await
+                .expect("outbound pump must finish within the finite deadline")
+                .unwrap();
+            eprintln!(
+                "R42_LIFECYCLE reverse_bytes={} pump_release_after_drop_ms={}",
+                REVERSE_A.len() + REVERSE_B.len(),
+                release_elapsed.as_millis()
+            );
+        })
+        .await
+        .expect("lifecycle model stalled");
+    }
 }

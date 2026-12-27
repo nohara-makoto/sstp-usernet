@@ -46,3 +46,10 @@ Purpose: concise current-status table for the R42 normal data-exchange contrast 
 1. クライアント側 clean EOF (Ok(0)) の残る未達は製品クライアントアダプタの write-shutdown 時の受信パス終了という設計的事項に局所化された（review 8119555882 section参照）。製品コード変更は本試験側反復の範囲外のため、所有者の判断事項。実測を変えずに追加の独立対照とするなら server-initiated close（クライアント書込み shutdown なしでサーバ側からの close_notify を受ける）という別契約の小規模対照が候補だが、今回は未実施。
 2. `fuzz_smoke` テストターゲットの既存E0433コンパイルエラーの修復（test-only）は次項目候補として残置（review 8120358284 では対象外）。
 
+## Default client lifecycle at normal termination — organization + finite-release unit observation (review 8120654597)
+
+- 既定client側の通常終了ライフサイクル契約（書込み完了／受信データ消費／最終解放）と既存終了経路6種の整合を整理し、最小の製品修正候補（inbound pump の選択を既存drop watchへ無条件化、`connect_with_outer_ca` 内のみ・約3行）を提示した。**製品コード変更・終了条件変更は今回なし**（所有者判断事項、ADAPTER_TERMINATION_CONTRACT.md §4 と docs/results/R42/CLIENT_LIFECYCLE_NORMAL_TERMINATION.md §4 参照）。
+- 新規test-only単体fixture 1件（review指示の優先1件）: `engine_client::tests::client_pump_lifecycle_normal_release_after_write_shutdown`（feature `engineio-client`。既存機構のみ使用: PipeStream の write shutdown、drop watch、bounded drained handshake、実際のpump形状のモデル。全体期限10s・解放期限2s）。データ消費と最終解放を別々に記録: (1) 自側書込みshutdown後も逆方向34バイトを完全受信しpump生存を直接確認、(2) `drop(stream)` 後の pump 解放を実測 `pump_release_after_drop_ms=0`（期限2s）で観測 — 候補選択のリソース保持延長は Drop で有限時間内に終わり、無限保持ではないことを単体で実測。3/3 PASS / 実測。
+- ローカル回帰: default `--lib` 32 passed / 0 failed、`--features engineio-client --lib` 36 passed / 0 failed（32+3既存drain+1新規）、`--test gateway_relay` 7 passed / 0 failed (33.27s)。clippy（default/engineio-client 両lib）exit 0・新規指摘なし。`engine_client.rs` は baseline 6cd284e 時点で6件の既存fmt driftブロックがあり、今回0件増（baseline比較で確認、無関係ブロックは再フォーマットせず）。
+- Standing NOT PASS 項目（実輸送のクライアント側 clean EOF 両transport、no-Yamux 64MiB、Yamux分離）は今回も不変。`fuzz_smoke` E0433 は未触・次項目候補継続。
+
