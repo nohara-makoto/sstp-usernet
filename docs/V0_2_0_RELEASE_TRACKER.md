@@ -16,7 +16,7 @@ R42 (relay/transport termination + release prep) 完了 → v0.2.0 共通ユー�
 |---|---|---|---|
 | U0 | 対象SHA・経路表・既存内部転送fixture実測 | 経路表 + 内部転送試験の再現結果 | 完了 (review 8124263825 対応分。fixture 3/3 PASS、経路表 docs/V0_2_0_U0_SURVEY.md)。U1提案は未採決 |
 | U1 | 共通宛先判定と所有者管理を既存ルーターへ接続 | メモリ内2端末で転送・禁止・切断後IP再利用・旧応答破棄の自動試験 | 部分: 第1+第2単位完了 (第1: review 8124526253 対応分。入口種別+所有者メタデータ最小実装、通常2端末fixture 3/3。証跡 docs/V0_2_0_U1_ENTRY_META.md。第2: review 8124951157 対応分。通常解放→解放済みIPの別端末再利用fixture 3/3、register呼び出し元/公開API約束の記録、無効化設定の文書・実装対応確認、U2データ面境界整理。lib 206/206、router_integration 1/1。証跡 docs/V0_2_0_U1_IP_REUSE_LIFECYCLE.md)。禁止宛先・旧応答破棄の自動試験は未実施 (通常系のみの指示継続) |
-| U2 | SSTPとWSTPのIP経路を接続 (Alice↔Bob 双方向 TCP/UDP/Echo、WS/Polling個別記録) |  | NOT RUN (WSTP↔仮想IPは未実装) |
+| U2 | SSTPとWSTPのIP経路を接続 (Alice↔Bob 双方向 TCP/UDP/Echo、WS/Polling個別記録) |  | 部分: 第1単位完了 (review 8125230185 対応分。PPP形式⇔一般IPv4表現の境界変換部品 `ppp::build_frame`/`ppp::split_ipv4`、既存3箇所の重複ビルダを集約・route() を等価再配線、固定データの双方向変換fixture 3/3、実PPP回帰 router_integration 1/1。証跡 docs/V0_2_0_U2_DATA_PLANE_BOUNDARY.md)。実コネクター統合・WSTP↔仮想IPは未実装 |
 | U3 | SOCKS5・仮想GW・外部NAT接続 (Charlie 発信/応答、複数CONNECT、GW許可/拒否、external_access無効時分離) |  | NOT RUN (サーバー側SOCKS5入口は未実装) |
 | U4 | 固定VXLAN対向接続 (Dave往復、ARP、MTU境界、戻り経路、別VNI非配送) |  | 部分: L3往復+mock VTEP試験あり (tests/vxlan_integration.rs, vxlan_external.rs)。実対向VTEP相互運用・MTU境界の全測定は未実施 |
 | U5 | 全構成の統合・回帰・利用手順 (方向マトリクス、既存未達判定、設定例、制約) |  | NOT RUN |

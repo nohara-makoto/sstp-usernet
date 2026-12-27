@@ -26,6 +26,33 @@ pub const LCP_OPT_MRU: u8 = 1;
 pub const LCP_OPT_AUTH_PROTOCOL: u8 = 3;
 pub const LCP_OPT_MAGIC_NUMBER: u8 = 5;
 
+/// Build a PPP frame (Protocol field + payload). This is the canonical
+/// builder for the boundary between a protocol payload and the PPP frame
+/// form used by the session delivery channels; it adds no Address/Control
+/// prefix (IPv4 data always runs with ACFC negotiated in this server).
+pub fn build_frame(proto: u16, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + payload.len());
+    out.extend_from_slice(&proto.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Extract the raw IPv4 datagram from a PPP IPv4 frame (protocol `0x0021`),
+/// accepting the optional Address/Control (`0xFF 0x03`) prefix exactly like
+/// [`split`]. This is the IPv4-narrowing half of the boundary component:
+/// general (non-PPP) entries hand raw IPv4 bytes to the router, and the
+/// router's delivery channels expect the PPP frame form built by
+/// [`build_frame`] with [`PROTO_IPV4`].
+pub fn split_ipv4(frame: &[u8]) -> Result<&[u8], String> {
+    let (proto, payload) = split(frame)?;
+    if proto != PROTO_IPV4 {
+        return Err(format!(
+            "expected PPP protocol 0x0021 for IPv4, got 0x{proto:04x}"
+        ));
+    }
+    Ok(payload)
+}
+
 /// Split a PPP frame into (protocol, payload).
 pub fn split(buf: &[u8]) -> Result<(u16, &[u8]), String> {
     // When ACFC (Address-and-Control-Field Compression) has not been
@@ -515,6 +542,45 @@ mod tests {
         let mut pkt = build_lcp(1, 1, &[]).unwrap();
         pkt[2..4].copy_from_slice(&100u16.to_be_bytes());
         assert!(parse_lcp(&pkt).is_err());
+    }
+
+    #[test]
+    fn ipv4_boundary_roundtrip_fixed_vector() {
+        // Fixed, ordinary in-memory IPv4 datagram (20-byte header + 8 bytes):
+        // the "general IPv4 data representation" side of the boundary.
+        let ip: Vec<u8> = vec![
+            0x45, 0x00, 0x00, 0x1c, 0x12, 0x34, 0x40, 0x00, 0x40, 0x11, 0x00, 0x00, 10, 100, 0, 10,
+            10, 100, 0, 1, 0x30, 0x39, 0x16, 0x2e, 0x00, 0x08, 0x00, 0x00,
+        ];
+        // Wrap: length and byte-exact Protocol field.
+        let frame = build_frame(PROTO_IPV4, &ip);
+        assert_eq!(frame.len(), ip.len() + 2);
+        assert_eq!(&frame[..2], &[0x00, 0x21]);
+        assert_eq!(&frame[2..], &ip[..], "payload byte-identical after wrap");
+        // Unwrap: byte-identical IPv4 datagram, finite and in-memory.
+        let out = split_ipv4(&frame).unwrap();
+        assert_eq!(out.len(), ip.len());
+        assert_eq!(out, &ip[..], "unwrap is byte-identical");
+        // Bidirectional round-trip on the same fixed data.
+        let again = build_frame(PROTO_IPV4, out);
+        assert_eq!(again, frame, "round-trip is byte-identical");
+    }
+
+    #[test]
+    fn ipv4_boundary_accepts_address_control_prefix_form() {
+        // Real peers may send Address(0xFF)+Control(0x03) before the Protocol
+        // field when ACFC is not negotiated; the boundary must unwrap that
+        // form exactly like `split` does (normal input, not a malformed case).
+        let ip: Vec<u8> = vec![
+            0x45, 0x00, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x40, 0x01, 0x00, 0x00, 10, 100, 0, 10,
+            10, 100, 0, 2,
+        ];
+        let frame = build_frame(PROTO_IPV4, &ip);
+        let mut prefixed = Vec::with_capacity(2 + frame.len());
+        prefixed.extend_from_slice(&[0xFF, 0x03]);
+        prefixed.extend_from_slice(&frame);
+        let out = split_ipv4(&prefixed).unwrap();
+        assert_eq!(out, &ip[..], "prefix form unwraps byte-identically");
     }
 
     #[test]

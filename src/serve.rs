@@ -1841,9 +1841,9 @@ async fn write_all_timeout(
 }
 
 fn ppp(proto: u16, payload: &[u8]) -> Vec<u8> {
-    let mut f = proto.to_be_bytes().to_vec();
-    f.extend_from_slice(payload);
-    f
+    // Delegate to the canonical PPP frame builder (ppp::build_frame) so the
+    // boundary between payload and PPP frame form has a single definition.
+    crate::ppp::build_frame(proto, payload)
 }
 
 /// The per-session LCP values negotiated during LCP (AGENTS.md §5.3/§6.2).

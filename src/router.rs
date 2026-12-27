@@ -322,17 +322,15 @@ impl Router {
     /// [`Route::External`]. Invalid packets are [`Route::Dropped`] and are never
     /// offered to the external NAT.
     pub fn route(&self, from_sid: u64, frame: &[u8]) -> Route {
-        // PPP protocol must be IPv4 (0x0021). split() also skips the optional
-        // Address/Control (0xFF 0x03) prefix that real peers send when ACFC has
-        // not been negotiated; reading the first two bytes directly dropped all
-        // such IPv4 packets (found by Phase 5 sstpc+pppd integration).
-        let (proto, ipbuf) = match crate::ppp::split(frame) {
+        // PPP protocol must be IPv4 (0x0021). split_ipv4() delegates to
+        // split(), which also skips the optional Address/Control (0xFF 0x03)
+        // prefix that real peers send when ACFC has not been negotiated;
+        // reading the first two bytes directly dropped all such IPv4 packets
+        // (found by Phase 5 sstpc+pppd integration).
+        let ipbuf = match crate::ppp::split_ipv4(frame) {
             Ok(v) => v,
             Err(_) => return Route::Dropped,
         };
-        if proto != 0x0021 {
-            return Route::Dropped;
-        }
         let ip = match Ipv4Packet::new_checked(ipbuf) {
             Ok(p) => p,
             Err(_) => return Route::Dropped,
@@ -878,9 +876,7 @@ mod tests {
     }
 
     fn ppp(ip: &[u8]) -> Vec<u8> {
-        let mut f = 0x0021u16.to_be_bytes().to_vec();
-        f.extend_from_slice(ip);
-        f
+        crate::ppp::build_frame(crate::ppp::PROTO_IPV4, ip)
     }
 
     #[tokio::test]

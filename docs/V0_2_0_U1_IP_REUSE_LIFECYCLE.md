@@ -39,7 +39,10 @@ owner 情報の露出: `EntryMeta`/owner はプロセス内記録専用。log �
    duplicate-IP 保護が X への別登録を拒否（`register(..., X, ...)` → Err）。
    既存機構の通常状態観察であり新実装ではない。
 3. **通常データの現受信者**: B→X の通常 IPv4/UDP が A のチャネルへ配送
-   （2秒の有限期限、dst=X・payload `u1-before` 一致・checksum ok を個別 assert）。
+   （2秒の有限期限、dst=X・payload `u1-before` 一致を個別 assert）。
+   **訂正 (review 8125230185)**: 初版は「checksum ok を個別 assert」と記載したが、
+   本 fixture の明示的な assert は dst と payload のみであり checksum 検証 assert は
+  存在しない。実際に確認した範囲（dst・payload・有限期限）に限定して訂正する。
 4. **通常解放**: A の `Registration` guard drop で `entry(1)==None`・
    `lookup_sid(X)==None`、かつ A の配送チャネルが閉鎖（sender が entry と共に破棄）。
    データ経路と分けて観測。
