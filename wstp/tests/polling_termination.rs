@@ -1,5 +1,6 @@
 #![cfg(feature = "engineio-client")]
-//! Polling transport: one small normal termination test.
+//! Polling transport: normal termination contract test and server task
+//! collection test.
 //!
 //! Contract (mirrors the relay path unit test contract, at the actual
 //! Engine.IO polling transport level): normal data exchange (client sends
@@ -12,6 +13,12 @@
 //! and the server-side echo handler task join Ok with a clean EOF
 //! (Ok(0)). The normal termination contract passes only if both clean
 //! EOFs are observed; a connection-error observation fails the test.
+//!
+//! The axum test server task is spawned with axum's standard graceful
+//! shutdown mechanism (`with_graceful_shutdown`). Its task collection
+//! (join Ok within a finite deadline after the shutdown trigger) is
+//! verified by a separate test (`polling_transport_server_task_collection`)
+//! that does not involve the normal data exchange.
 //!
 //! Test-only harness; no product runtime change.
 //!
@@ -26,7 +33,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use wstp_experimental::engine_client::{connect_default, ClientTransport};
 use wstp_experimental::engine_server::{router, WstpHandler};
-use wstp_experimental::keys::generate_identity;
+use wstp_experimental::keys::{generate_identity, IdentityKey};
 use wstp_experimental::rpk::{client_config, server_config, server_name};
 
 /// Exit reason of the server-side echo handler task.
@@ -47,11 +54,33 @@ enum ClientExit {
     ConnectionLost,
 }
 
-async fn run_polling_normal_termination() {
+/// A started polling test server (Engine.IO polling over loopback TCP).
+///
+/// The axum server task is spawned with axum's standard graceful
+/// shutdown mechanism (`with_graceful_shutdown`); `shutdown_tx`
+/// triggers the shutdown.
+struct PollingTestServer {
+    /// Address the test client connects to.
+    addr: std::net::SocketAddr,
+    /// Join handles of the server-side echo handler tasks.
+    task_handles: Arc<Mutex<Vec<tokio::task::JoinHandle<ServerEchoExit>>>>,
+    /// Join handle of the axum server task.
+    server_task: tokio::task::JoinHandle<()>,
+    /// Sender to trigger the axum server graceful shutdown.
+    shutdown_tx: tokio::sync::oneshot::Sender<()>,
+    /// Server identity (for client TLS config construction in tests).
+    server_id: IdentityKey,
+    /// Client identity (pinned in the server config).
+    client_id: IdentityKey,
+}
+
+/// Start the polling test server: identities, TLS acceptor, echo
+/// handler, Engine.IO polling router, and an axum server task that is
+/// managed via axum's standard graceful shutdown mechanism.
+async fn start_polling_test_server() -> PollingTestServer {
     let server_id = generate_identity().unwrap();
     let client_id = generate_identity().unwrap();
     let scfg = server_config(&server_id, &client_id.spki_der).unwrap();
-    let ccfg = client_config(&client_id, &server_id.spki_der).unwrap();
 
     let acceptor = TlsAcceptor::from(scfg);
     let task_handles: Arc<Mutex<Vec<tokio::task::JoinHandle<ServerEchoExit>>>> =
@@ -91,11 +120,29 @@ async fn run_polling_normal_termination() {
     let app = router(handler, vec![engineioxide::TransportType::Polling], 128);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
     });
+    PollingTestServer {
+        addr,
+        task_handles,
+        server_task,
+        shutdown_tx,
+        server_id,
+        client_id,
+    }
+}
 
-    let url = format!("http://{addr}");
+async fn run_polling_normal_termination() {
+    let server = start_polling_test_server().await;
+    let ccfg = client_config(&server.client_id, &server.server_id.spki_der).unwrap();
+
+    let url = format!("http://{}", server.addr);
     let (_client, client_stream) = connect_default(&url, ClientTransport::Polling)
         .await
         .unwrap();
@@ -141,7 +188,8 @@ async fn run_polling_normal_termination() {
 
     // Observation: the server-side per-connection task joins Ok
     // within a bounded deadline.
-    let handle = task_handles
+    let handle = server
+        .task_handles
         .lock()
         .unwrap()
         .pop()
@@ -161,9 +209,36 @@ async fn run_polling_normal_termination() {
     );
 }
 
+/// The axum server task (spawned with the standard graceful shutdown
+/// mechanism) must join Ok within a finite deadline after the
+/// shutdown trigger, without any client connection or data exchange.
+async fn run_polling_server_task_collection() {
+    let server = start_polling_test_server().await;
+    // Trigger the standard graceful shutdown of the axum server.
+    let _ = server.shutdown_tx.send(());
+    // The axum server task must join Ok within a bounded deadline.
+    let join = tokio::time::timeout(Duration::from_secs(5), server.server_task)
+        .await
+        .unwrap_or_else(|_| panic!("server task join timed out"));
+    match join {
+        Ok(()) => {}
+        Err(e) => panic!("server task join failed: {e}"),
+    }
+}
+
 #[tokio::test]
 async fn polling_transport_normal_data_then_termination() {
     tokio::time::timeout(Duration::from_secs(15), run_polling_normal_termination())
         .await
         .unwrap_or_else(|_| panic!("polling termination test timed out"));
+}
+
+#[tokio::test]
+async fn polling_transport_server_task_collection() {
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        run_polling_server_task_collection(),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("polling server task collection test timed out"));
 }

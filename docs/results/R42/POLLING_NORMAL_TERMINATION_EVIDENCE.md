@@ -1,6 +1,6 @@
 # R42 polling transport normal termination evidence
 
-Purpose: record the outcome of the single item requested by the latest PR #2 dot review: the normal termination contract of the actual polling transport (Engine.IO polling transport over loopback TCP), the relay-path unit record (kept from the previous iteration), and the recorded results of the small-payload (1MiB) local regression (existing evidence).
+Purpose: record the outcome of the latest PR #2 dot review items: the normal termination contract of the actual polling transport (Engine.IO polling transport over loopback TCP), the independent server task collection test (axum server task join via the standard graceful shutdown mechanism), the relay-path unit record (kept from the previous iteration), and the recorded results of the small-payload (1MiB) local regression (existing evidence).
 
 ## Correction of the previous record
 
@@ -31,6 +31,16 @@ Purpose: record the outcome of the single item requested by the latest PR #2 dot
 - Verified boundary: via the actual polling transport, normal data exchange (ping echo) is complete; after the client write half-close, no further data follows the consumed echo; the server-side task joins Ok (clean resource release) within 5s; the server-side echo handler task exit was CleanEof.
 - Observed detail: the observed close reasons were client=ConnectionLost (the client stream read returned an error, not Ok(0)) and server=CleanEof (the server side observed a clean TLS EOF, Ok(0)). The client stream read error was: "peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof".
 
+## Server task collection test (independent local test)
+
+- Test: `polling_transport_server_task_collection` (`wstp/tests/polling_termination.rs`)
+- Command: `cargo test -p wstp-experimental --features engineio-client --test polling_termination polling_transport_server_task_collection`
+- Fixture change (test-side only): the Engine.IO polling test server is now started by a shared helper `start_polling_test_server()` (`wstp/tests/polling_termination.rs`). The axum server task is spawned with axum's standard graceful shutdown mechanism: `axum::serve(listener, app).with_graceful_shutdown(...)`, with the trigger provided by a `tokio::sync::oneshot` sender stored in the returned server handle.
+- Contract (independent local test; no client connection, no data exchange):
+  - Without any client connection, trigger the axum server graceful shutdown via the stored sender.
+  - The axum server task must join Ok within a bounded deadline (5s).
+- Result (latest run): PASS (1 passed; 0 failed; 0 ignored). Stable across repeated runs (3 consecutive runs; each finished in ~0.00s). The server task joined Ok immediately after the shutdown trigger, without any client connection or data exchange.
+
 ## Small-payload local regression (1MiB) via the no-Yamux polling transport
 
 - Source: `docs/results/R42/EVIDENCE_1MIB_CONTROLLED.md`, section "no-Yamux polling relay (managed echo target, /tmp small payload)" (manual server/front on 127.0.0.1:18781/18782, payload dir /tmp/scratchpad/r42_lp/small).
@@ -40,5 +50,5 @@ Purpose: record the outcome of the single item requested by the latest PR #2 dot
 ## Interpretation
 
 - Confirmed boundaries (actual polling transport, Engine.IO Polling over loopback TCP): normal data exchange (ping echo) is complete; after the client write half-close, no further data follows the consumed echo; the server-side task joins Ok (clean resource release) within the 5s deadline; the server-side echo handler task exit was CleanEof; the client stream observed a connection error (ConnectionLost).
-- Unachieved (not achieved): the normal termination contract requires a clean EOF (Ok(0)) on both the client stream and the server-side echo handler task. The client did not observe a clean EOF (Ok(0)) in this run (connection error instead), so the contract assertion does not hold; the clean client-facing EOF remains unachieved. The server-wide (axum serve task) cleanup is not observed in this test.
+- Unachieved (not achieved): the normal termination contract requires a clean EOF (Ok(0)) on both the client stream and the server-side echo handler task. The client did not observe a clean EOF (Ok(0)) in this run (connection error instead), so the contract assertion does not hold; the clean client-facing EOF remains unachieved. The server-wide (axum serve task) cleanup is observed by the separate server task collection test (axum task joined Ok within the deadline), not by the normal termination contract test.
 - The 64MiB no-Yamux mismatch remains unresolved (not treated as proven product corruption).
