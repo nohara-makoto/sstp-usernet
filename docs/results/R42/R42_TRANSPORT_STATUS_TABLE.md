@@ -19,6 +19,8 @@ Purpose: concise current-status table for the R42 normal data-exchange contrast 
 | 後処理 | relay unit path (relay_bidirectional unit tests) | PASS | relay task join Ok within 5s (PipeStream unit path only; see docs/results/R42/UNIT_TEST_RELAY_TERMINATION.md) |
 | 通常EOF (server-initiated) | actual polling transport, server standard close | PASS / 実測 | `polling_transport_normal_data_then_server_initiated_termination`: after the echo exchange the server sends close_notify (client write side kept open); client stream clean EOF (Ok(0)), client standard close, server echo task exit CleanEof + join Ok ≤5s, post-connection axum server task join Ok ≤5s — 3/3 PASS (docs/results/R42/POLLING_SERVER_INITIATED_CLOSE_EVIDENCE.md) |
 | 後処理 (post-connection) | axum server task after the connection phase (Polling) | PASS / 実測 | standard graceful shutdown trigger after the data exchange + termination; axum server task join Ok within 5s (same test, review 8121269381 round; closes the no-connection-only gap flagged in review 8113046990) |
+| 通常EOF (server-initiated) | actual WebSocket transport, server standard close | PASS / 実測 | `websocket_transport_normal_data_then_server_initiated_termination`: after the echo exchange the server sends close_notify (client write side kept open); client stream clean EOF (Ok(0)), client standard close, server echo task exit CleanEof + join Ok ≤5s, post-connection axum server task join Ok ≤5s — 3/3 PASS, same contract outcome as Polling (docs/results/R42/WEBSOCKET_SERVER_INITIATED_CLOSE_EVIDENCE.md) |
+| 後処理 (post-connection) | axum server task after the connection phase (WebSocket) | PASS / 実測 | standard graceful shutdown trigger after the data exchange + termination; axum server task join Ok within 5s (same WebSocket test, review 8121574591 round) |
 
 ## Known unachieved items (not PASS)
 
@@ -45,7 +47,7 @@ Purpose: concise current-status table for the R42 normal data-exchange contrast 
 
 ## Next candidate (one independent unverified item)
 
-1. ~~server-initiated close（クライアント書込み shutdown なしでサーバ側からの close_notify を受ける）小規模対照~~ — **review 8121269381 round で実施済み・PASS 3/3**（Polling、実測。表の「通常EOF (server-initiated)」行と docs/results/R42/POLLING_SERVER_INITIATED_CLOSE_EVIDENCE.md 参照）。残る未達は client-initiated 方向のみ（下記 Known unachieved items）。WebSocket 側の同方向は今回未測定（未測定として記録、PASS とはしない）。
+1. ~~server-initiated close（クライアント書込み shutdown なしでサーバ側からの close_notify を受ける）小規模対照~~ — **review 8121269381 round で Polling 実施済み・PASS 3/3**、**review 8121574591 round で WebSocket 側も実施済み・PASS 3/3**（両transportとも実測。表の「通常EOF (server-initiated)」行と docs/results/R42/POLLING_SERVER_INITIATED_CLOSE_EVIDENCE.md / WEBSOCKET_SERVER_INITIATED_CLOSE_EVIDENCE.md 参照）。残る未達は client-initiated 方向のみ（下記 Known unachieved items）。
 2. クライアント側 clean EOF (Ok(0)) の残る未達（client-initiated 方向）は製品クライアントアダプタの write-shutdown 時の受信パス終了という設計的事項に局所化された（review 8119555882 section参照）。製品コード変更は本試験側反復の範囲外のため、所有者の判断事項。pump選択の最小修正候補は未適用のまま保持（review 8121269381 指示どおり、単位モデルの追加反復も不要）。
 3. `fuzz_smoke` テストターゲットの既存E0433コンパイルエラーの修復（test-only）は次項目候補として残置（review 8120358284 では対象外）。
 
@@ -63,3 +65,10 @@ Purpose: concise current-status table for the R42 normal data-exchange contrast 
 - これにより「server側からの close をクライアントがclean EOFで受ける」という方向は実測PASS。standing NOT PASS である client-initiated 方向（クライアントwrite-shutdown時に受信パスが先に終了するpump選択）は別問題のままで、修正候補は未適用・所有者判断事項。
 - ローカル回帰: default `--lib` 32 passed / 0 failed、`--features engineio-client --lib` 36 passed / 0 failed、`--test gateway_relay` 7 passed / 0 failed (33.27s)。clippy（test 対象・両lib）新規指摘なし。rustfmt（変更ファイルのみ）clean。WebSocket 同方向は今回未測定（1件指示のため、未測定として記録）。
 
+
+## Server-initiated standard close (WebSocket) — review 8121574591 round
+
+- review指示の一件（WebSocket 側の同じ通常利用契約・サービス起点の標準終了、既存fixture限定の最小補完のみ）を実施: `wstp/tests/websocket_termination.rs` に polling 側と同じ `EchoMode::EchoOnceThenServerStandardClose` ハンドラ変種と新規テスト `websocket_transport_normal_data_then_server_initiated_termination` を追加（test-only、製品コード変更なし）。
+- 実測: (1) echo 完全一致、(2) クライアント書込みshutdownなしでサーバclose_notifyによる clean EOF (Ok(0)) 成立、(3) EOF後のクライアント標準close、(4) サーバecho task exit CleanEof・join Ok ≤5s、(5) 接続フェーズ後のaxum server task graceful shutdown join Ok ≤5s — **3/3 PASS**（各0.06s、docs/results/R42/WEBSOCKET_SERVER_INITIATED_CLOSE_EVIDENCE.md）。Polling との差: 契約結果の差なし（同一5項目とも成立）。外側15sは試験全体期限、個別5sは期限値であって実測値ではない。
+- whole-target: 2 passed / 1 failed — standing NOT PASS の client-initiated 方向（client=ConnectionLost, server=CleanEof）は不変・新規作業として反復せず。
+- ローカル回帰: default `--lib` 32 passed / 0 failed、`--features engineio-client --lib` 36 passed / 0 failed、`--test gateway_relay` 7 passed / 0 failed (33.27s)。clippy（test 対象・両lib）新規指摘なし。rustfmt（変更ファイルのみ）clean。Standing NOT PASS 項目（client-initiated 方向、no-Yamux 64MiB、Yamux分離）は不変。
