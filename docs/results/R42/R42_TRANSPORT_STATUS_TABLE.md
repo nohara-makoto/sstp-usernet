@@ -26,6 +26,13 @@ Purpose: concise current-status table for the R42 normal data-exchange contrast 
 - Yamux connection isolation defect (iso7/9/10) — FAIL/BLOCKED, recorded in docs/results/R42/yamux/ISOLATION_DEFECT.md (separate from this table).
 - R43 large-scale repetition — not run (deferred).
 
+## Unit-level observation of the localized cause (review 8119989752)
+
+- Shared adapter termination contract organized (write completion / read completion / full task release separable at the adapter data plane; the drop watch already separates write shutdown from full release; the conflation is only in the default receive pump's selection of `shutdown_notify`) — docs/results/R42/ADAPTER_TERMINATION_CONTRACT.md.
+- `adapter::tests::pipe_shutdown_flushes_pending_write_before_eof` (existing, previously unmeasured individually): 1 passed (0.00s, 120s deadline) — adapter data plane delivers queued data before clean EOF across a write shutdown — PASS / 実測.
+- New test-only observation `adapter::tests::write_shutdown_wakes_shutdown_notify_while_read_side_alive`: a registered `shutdown_notify` waiter is woken by the write-side shutdown within 1s while the peer read path is still alive (data then clean EOF) — 3/3 PASS / 実測. This is the unit-level independent observation of the conflation; the client clean EOF item above remains NOT PASS (no product change this round).
+- Local regression: `cargo test -p wstp-experimental --lib` 31 passed / 0 failed; rustfmt clean. Pre-existing compile errors in test targets `gateway_relay` (E0061) and `fuzz_smoke` (E0433) verified identical at baseline 43654e8 — not caused by this change, repair deferred as a next-item candidate.
+
 ## Next candidate (one independent unverified item)
 
 1. クライアント側 clean EOF (Ok(0)) の残る未達は製品クライアントアダプタの write-shutdown 時の受信パス終了という設計的事項に局所化された（review 8119555882 section参照）。製品コード変更は本試験側反復の範囲外のため、所有者の判断事項。実測を変えずに追加の独立対照とするなら server-initiated close（クライアント書込み shutdown なしでサーバ側からの close_notify を受ける）という別契約の小規模対照が候補だが、今回は未実施。

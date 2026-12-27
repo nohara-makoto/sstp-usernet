@@ -679,4 +679,59 @@ mod tests {
             .expect("drop must notify shutdown")
             .expect("notified task");
     }
+
+    /// R42 (review 8119989752): unit-level observation of the conflation
+    /// point localized in the transport termination fixtures.  A write-side
+    /// half-close (`poll_shutdown`) fires the SAME `shutdown_notify` that
+    /// `Drop` uses, so a receive pump selecting on that Notify (the default
+    /// client build, engine_client.rs) terminates on a local write shutdown
+    /// even though the read path is still open: queued peer data and the
+    /// peer's close_notify must remain readable after our write EOF.  The
+    /// drop watch (`subscribe_drop`) is the only adapter signal separating
+    /// write shutdown from full release (see
+    /// `full_drop_signal_survives_write_shutdown`).  This records current
+    /// default-build behavior only; no product change in this round.
+    #[tokio::test]
+    async fn write_shutdown_wakes_shutdown_notify_while_read_side_alive() {
+        let (mut a, mut b) = PipeStream::pair(4, 1024);
+        // Register the waiter before the shutdown, mirroring the pump's W9
+        // pattern: notify_waiters stores no permit for late waiters.
+        let notify = a.shutdown_notify();
+        let waiter = tokio::spawn(async move {
+            notify.notified().await;
+            true
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        tokio::io::AsyncWriteExt::write_all(&mut a, b"one")
+            .await
+            .unwrap();
+        tokio::io::AsyncWriteExt::shutdown(&mut a).await.unwrap();
+
+        // Observation 1: the write-side shutdown wakes a shutdown_notify
+        // waiter (the same Notify Drop fires) within the deadline.
+        let woken = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("write shutdown must wake the shutdown_notify waiter")
+            .expect("waiter task must join");
+        assert!(woken, "waiter should observe the notify");
+
+        // Observation 2: at that moment the peer read path is still alive:
+        // queued data is delivered first and only then a clean EOF appears.
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            use tokio::io::AsyncReadExt;
+            let mut buf = [0u8; 16];
+            loop {
+                let n = b.read(&mut buf).await.expect("peer read must not error");
+                if n == 0 {
+                    break; // clean EOF after all queued data
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+        })
+        .await
+        .expect("peer read path must finish within the deadline");
+        assert_eq!(got, b"one");
+    }
 }
