@@ -31,10 +31,13 @@ const ICMP_ERR_RATE: u32 = 10;
 
 /// Per-session endpoint: the session id, its assigned IP, the MRU it advertised
 /// (the largest IPv4 packet it can receive, already capped to
-/// [`SSTP_MAX_IPV4`]), and a channel to deliver outbound PPP frames to that
-/// session's SSTP stream.
+/// [`SSTP_MAX_IPV4`]), a channel to deliver outbound PPP frames to that
+/// session's SSTP stream, and the entry metadata recorded at registration.
 struct Endpoint {
     ip: Ipv4Addr,
+    /// Descriptive registration metadata (entry kind + owning account).
+    /// Not consulted by any forwarding/ownership/access decision.
+    meta: EntryMeta,
     tx: mpsc::Sender<Vec<u8>>,
     /// Largest IPv4 packet this session can RECEIVE from the server (the
     /// server's confirmed per-session receive MRU). Inbound frames are
@@ -124,6 +127,48 @@ pub enum Route {
     Dropped,
 }
 
+/// How a registered endpoint entered the virtual network (AGENTS.md §3.1).
+///
+/// `Ppp` is the only production entry today; the enum exists so the
+/// registration interface can name its entry type without further signature
+/// changes when future entries (WSTP / SOCKS5 server ingress) are added.
+/// This is descriptive metadata only: no routing, ownership, or access
+/// decision consults it (review 8124526253 keeps all checks unchanged).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    /// A PPP session over SSTP (the existing, unchanged production entry).
+    Ppp,
+}
+
+/// Registration metadata naming the entry type and the owning account.
+///
+/// The owner is the already-authenticated account of the session (the
+/// `users.toml` identity that reserved the IP) — the only trusted source
+/// today. It is recorded for future per-entry policy and introspection; it
+/// does not replace or weaken any existing gate, anti-spoof, or ACL check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryMeta {
+    kind: EntryKind,
+    owner: String,
+}
+
+impl EntryMeta {
+    pub fn new(kind: EntryKind, owner: impl Into<String>) -> Self {
+        Self {
+            kind,
+            owner: owner.into(),
+        }
+    }
+
+    pub fn kind(&self) -> &EntryKind {
+        &self.kind
+    }
+
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+}
+
 /// RAII guard that unregisters the session on drop.
 pub struct Registration {
     router: Arc<Router>,
@@ -202,7 +247,10 @@ impl Router {
     ///
     /// `recv_mru` is the largest IPv4 packet this session can receive (the MRU
     /// it advertised during LCP), capped to [`SSTP_MAX_IPV4`]. Errors on
-    /// duplicate IP.
+    /// duplicate IP. `meta` records which entry type owns the endpoint and
+    /// which already-authenticated account it belongs to; it is metadata
+    /// only and changes no existing behavior or check.
+    #[allow(clippy::too_many_arguments)]
     pub fn register(
         self: &Arc<Self>,
         sid: u64,
@@ -211,6 +259,7 @@ impl Router {
         inbound_mru: usize,
         tx: mpsc::Sender<Vec<u8>>,
         gate: SessionGate,
+        meta: EntryMeta,
     ) -> Result<Registration, String> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.by_ip.contains_key(&ip) {
@@ -224,6 +273,7 @@ impl Router {
             sid,
             Endpoint {
                 ip,
+                meta,
                 tx,
                 recv_mru: recv_mru.min(SSTP_MAX_IPV4),
                 inbound_mru: inbound_mru.min(SSTP_MAX_IPV4),
@@ -241,6 +291,13 @@ impl Router {
         if let Some(e) = g.eps.remove(&sid) {
             g.by_ip.remove(&e.ip);
         }
+    }
+
+    /// IP and registration metadata currently bound to `sid`, for
+    /// introspection/testing. `None` once the session is unregistered.
+    pub fn entry(&self, sid: u64) -> Option<(Ipv4Addr, EntryMeta)> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.eps.get(&sid).map(|e| (e.ip, e.meta.clone()))
     }
 
     fn in_subnet(&self, ip: Ipv4Addr) -> bool {
@@ -755,6 +812,11 @@ mod tests {
         Router::new(SERVER, SUBNET, 24, client_to_client, 1400)
     }
 
+    /// Test registration metadata (existing PPP entry kind).
+    fn meta(owner: &str) -> EntryMeta {
+        EntryMeta::new(EntryKind::Ppp, owner)
+    }
+
     fn ipv4_udp(src: Ipv4Addr, dst: Ipv4Addr, ttl: u8, payload: &[u8]) -> Vec<u8> {
         let total = 20 + 8 + payload.len();
         let mut buf = vec![0u8; total];
@@ -835,6 +897,7 @@ mod tests {
                 1400,
                 txa,
                 SessionGate::ready_for_test(),
+                meta("t"),
             )
             .unwrap();
         let (txb, _rxb) = mpsc::channel(8);
@@ -846,6 +909,7 @@ mod tests {
                 1400,
                 txb,
                 SessionGate::ready_for_test(),
+                meta("t"),
             )
             .unwrap();
         let pkt = ipv4_udp(
@@ -873,6 +937,7 @@ mod tests {
                 1400,
                 txa,
                 SessionGate::ready_for_test(),
+                meta("t"),
             )
             .unwrap();
         let _gb = router
@@ -883,6 +948,7 @@ mod tests {
                 1400,
                 txb,
                 SessionGate::ready_for_test(),
+                meta("t"),
             )
             .unwrap();
         let sid_a = 1u64;
@@ -915,6 +981,7 @@ mod tests {
                 1400,
                 txa,
                 SessionGate::ready_for_test(),
+                meta("t"),
             )
             .unwrap();
         let req = ipv4_icmp_echo(Ipv4Addr::new(10, 100, 0, 10), SERVER, 64);
@@ -939,6 +1006,7 @@ mod tests {
                 1400,
                 txa,
                 SessionGate::ready_for_test(),
+                meta("t"),
             )
             .unwrap();
         let mut req = ipv4_icmp_echo(Ipv4Addr::new(10, 100, 0, 10), SERVER, 64);
@@ -970,6 +1038,7 @@ mod tests {
                 1400,
                 txa,
                 SessionGate::ready_for_test(),
+                meta("t"),
             )
             .unwrap();
         let _gb = router
@@ -980,6 +1049,7 @@ mod tests {
                 1400,
                 txb,
                 SessionGate::ready_for_test(),
+                meta("t"),
             )
             .unwrap();
         // Alice sends with a spoofed source 10.100.0.99.
@@ -1006,6 +1076,7 @@ mod tests {
                 1400,
                 txa,
                 SessionGate::ready_for_test(),
+                meta("t"),
             )
             .unwrap();
         let _gb = router
@@ -1016,6 +1087,7 @@ mod tests {
                 1400,
                 txb,
                 SessionGate::ready_for_test(),
+                meta("t"),
             )
             .unwrap();
         let pkt = ipv4_udp(
@@ -1042,6 +1114,7 @@ mod tests {
                 1400,
                 txa,
                 SessionGate::ready_for_test(),
+                meta("t"),
             )
             .unwrap();
         // 10.100.0.200 is inside the virtual subnet but unassigned.
@@ -1066,6 +1139,7 @@ mod tests {
                 1400,
                 txa,
                 SessionGate::ready_for_test(),
+                meta("t"),
             )
             .unwrap();
         let pkt = ipv4_udp(
@@ -1098,6 +1172,7 @@ mod tests {
                 1400,
                 txa,
                 SessionGate::ready_for_test(),
+                meta("t"),
             )
             .unwrap();
         let ext = Ipv4Addr::new(8, 8, 8, 8);
@@ -1156,6 +1231,7 @@ mod tests {
                 1400,
                 txa,
                 SessionGate::ready_for_test(),
+                meta("t"),
             )
             .unwrap();
         let sid = 1u64;
@@ -1177,9 +1253,96 @@ mod tests {
                 1400,
                 1400,
                 txb,
-                SessionGate::ready_for_test()
+                SessionGate::ready_for_test(),
+                meta("t")
             )
             .is_ok());
+    }
+
+    // U1 first unit (review 8124526253): two in-memory endpoints exchange one
+    // normal IPv4 packet each way under finite deadlines; registration
+    // (metadata / IP binding), the data AND destination of each delivered
+    // frame, and normal release are observed separately. No abnormal or
+    // spoofed inputs in this fixture.
+    #[tokio::test]
+    async fn entry_meta_normal_lifecycle_two_endpoints() {
+        let router = router(true);
+        let (txa, mut rxa) = mpsc::channel(8);
+        let (txb, mut rxb) = mpsc::channel(8);
+        let a = Ipv4Addr::new(10, 100, 0, 10);
+        let b = Ipv4Addr::new(10, 100, 0, 11);
+
+        // Normal registration: each endpoint records its own entry metadata
+        // (entry kind + already-authenticated owner account).
+        let ga = router
+            .register(
+                1,
+                a,
+                1400,
+                1400,
+                txa,
+                SessionGate::ready_for_test(),
+                meta("alice"),
+            )
+            .unwrap();
+        let gb = router
+            .register(
+                2,
+                b,
+                1400,
+                1400,
+                txb,
+                SessionGate::ready_for_test(),
+                meta("bob"),
+            )
+            .unwrap();
+        let (ip1, m1) = router.entry(1).unwrap();
+        assert_eq!(ip1, a);
+        assert_eq!(m1, EntryMeta::new(EntryKind::Ppp, "alice"));
+        assert_eq!(m1.kind(), &EntryKind::Ppp);
+        assert_eq!(m1.owner(), "alice");
+        let (ip2, m2) = router.entry(2).unwrap();
+        assert_eq!(ip2, b);
+        assert_eq!(m2.kind(), &EntryKind::Ppp);
+        assert_eq!(m2.owner(), "bob");
+
+        // Normal data exchange A -> B: data and destination of the delivered
+        // PPP frame are observed separately, under a finite deadline.
+        let pkt_ab = ipv4_udp(a, b, 64, b"u1-hello");
+        assert!(matches!(router.route(1, &ppp(&pkt_ab)), Route::Internal));
+        let out_b = tokio::time::timeout(Duration::from_secs(2), rxb.recv())
+            .await
+            .expect("deadline: no frame delivered to B")
+            .expect("frame delivered to B");
+        assert_eq!(&out_b[..2], &[0x00, 0x21], "PPP protocol field 0x0021");
+        let ip = Ipv4Packet::new_checked(&out_b[2..]).unwrap();
+        assert_eq!(ip.dst_addr(), b, "destination is B");
+        assert_eq!(ip.src_addr(), a);
+        assert!(ip.verify_checksum(), "checksum updated after TTL decrement");
+        let udp = netstack_smoltcp::smoltcp::wire::UdpPacket::new_checked(ip.payload()).unwrap();
+        assert_eq!(udp.payload(), b"u1-hello".as_slice(), "data intact");
+
+        // Normal data exchange B -> A.
+        let pkt_ba = ipv4_udp(b, a, 64, b"u1-reply");
+        assert!(matches!(router.route(2, &ppp(&pkt_ba)), Route::Internal));
+        let out_a = tokio::time::timeout(Duration::from_secs(2), rxa.recv())
+            .await
+            .expect("deadline: no frame delivered to A")
+            .expect("frame delivered to A");
+        let ip = Ipv4Packet::new_checked(&out_a[2..]).unwrap();
+        assert_eq!(ip.dst_addr(), a, "destination is A");
+        let udp = netstack_smoltcp::smoltcp::wire::UdpPacket::new_checked(ip.payload()).unwrap();
+        assert_eq!(udp.payload(), b"u1-reply".as_slice(), "data intact");
+
+        // Normal release of B (RAII guard drop): deregistration is observed
+        // separately from the data path -- metadata and IP binding vanish.
+        drop(gb);
+        assert!(router.entry(2).is_none(), "B deregistered");
+        assert_eq!(router.lookup_sid(b), None, "B's IP no longer bound");
+        // B's address is no longer a registered destination for A.
+        assert!(matches!(router.route(1, &ppp(&pkt_ab)), Route::Dropped));
+        drop(ga);
+        assert!(router.entry(1).is_none(), "A deregistered");
     }
 
     #[tokio::test]
@@ -1197,6 +1360,7 @@ mod tests {
                 1400,
                 txa,
                 SessionGate::ready_for_test(),
+                meta("t"),
             )
             .unwrap();
         let _gb = router
@@ -1207,6 +1371,7 @@ mod tests {
                 1400,
                 txb,
                 SessionGate::ready_for_test(),
+                meta("t"),
             )
             .unwrap();
         let a = Ipv4Addr::new(10, 100, 0, 10);
@@ -1244,6 +1409,7 @@ mod tests {
                 1400,
                 txa,
                 SessionGate::ready_for_test(),
+                meta("t"),
             )
             .unwrap();
         let ext = Ipv4Addr::new(8, 8, 8, 8);
@@ -1275,6 +1441,7 @@ mod tests {
                 4089,
                 txa,
                 SessionGate::ready_for_test(),
+                meta("t"),
             )
             .unwrap();
         let ext = Ipv4Addr::new(8, 8, 8, 8);
@@ -1374,10 +1541,26 @@ mod tests {
         let (txa, mut rxa) = mpsc::channel(8);
         let (txb, mut rxb) = mpsc::channel(8);
         let _ga = router
-            .register(1, A, 1400, 1400, txa, SessionGate::ready_for_test())
+            .register(
+                1,
+                A,
+                1400,
+                1400,
+                txa,
+                SessionGate::ready_for_test(),
+                meta("t"),
+            )
             .unwrap();
         let _gb = router
-            .register(2, B, 1400, 1400, txb, SessionGate::ready_for_test())
+            .register(
+                2,
+                B,
+                1400,
+                1400,
+                txb,
+                SessionGate::ready_for_test(),
+                meta("t"),
+            )
             .unwrap();
         let pkt = ipv4_udp(A, B, 1, b"hi");
         assert!(matches!(router.route(1u64, &ppp(&pkt)), Route::Internal));
@@ -1408,10 +1591,26 @@ mod tests {
         let (txa, mut rxa) = mpsc::channel(8);
         let (txb, mut rxb) = mpsc::channel(8);
         let _ga = router
-            .register(1, A, 1400, 1400, txa, SessionGate::ready_for_test())
+            .register(
+                1,
+                A,
+                1400,
+                1400,
+                txa,
+                SessionGate::ready_for_test(),
+                meta("t"),
+            )
             .unwrap();
         let _gb = router
-            .register(2, B, 1400, 1400, txb, SessionGate::ready_for_test())
+            .register(
+                2,
+                B,
+                1400,
+                1400,
+                txb,
+                SessionGate::ready_for_test(),
+                meta("t"),
+            )
             .unwrap();
         let pkt = ipv4_udp(A, B, 2, b"hi");
         assert!(matches!(router.route(1u64, &ppp(&pkt)), Route::Internal));
@@ -1432,10 +1631,26 @@ mod tests {
         let (txa, mut rxa) = mpsc::channel(8);
         let (txb, mut rxb) = mpsc::channel(8);
         let _ga = router
-            .register(1, A, 1400, 1400, txa, SessionGate::ready_for_test())
+            .register(
+                1,
+                A,
+                1400,
+                1400,
+                txa,
+                SessionGate::ready_for_test(),
+                meta("t"),
+            )
             .unwrap();
         let _gb = router
-            .register(2, B, 200, 1400, txb, SessionGate::ready_for_test())
+            .register(
+                2,
+                B,
+                200,
+                1400,
+                txb,
+                SessionGate::ready_for_test(),
+                meta("t"),
+            )
             .unwrap();
         // 250-byte packet, DF set, next-hop MRU 200.
         let pkt = ipv4_udp(A, B, 64, &[0u8; 222]);
@@ -1463,10 +1678,26 @@ mod tests {
         let (txa, mut rxa) = mpsc::channel(8);
         let (txb, mut rxb) = mpsc::channel(8);
         let _ga = router
-            .register(1, A, 1400, 1400, txa, SessionGate::ready_for_test())
+            .register(
+                1,
+                A,
+                1400,
+                1400,
+                txa,
+                SessionGate::ready_for_test(),
+                meta("t"),
+            )
             .unwrap();
         let _gb = router
-            .register(2, B, 200, 1400, txb, SessionGate::ready_for_test())
+            .register(
+                2,
+                B,
+                200,
+                1400,
+                txb,
+                SessionGate::ready_for_test(),
+                meta("t"),
+            )
             .unwrap();
         // 200-byte packet (payload 172), DF set, next-hop MRU 200.
         let pkt = ipv4_udp(A, B, 64, &[0u8; 172]);
@@ -1484,10 +1715,26 @@ mod tests {
         let (txa, mut rxa) = mpsc::channel(8);
         let (txb, mut rxb) = mpsc::channel(8);
         let _ga = router
-            .register(1, A, 1400, 1400, txa, SessionGate::ready_for_test())
+            .register(
+                1,
+                A,
+                1400,
+                1400,
+                txa,
+                SessionGate::ready_for_test(),
+                meta("t"),
+            )
             .unwrap();
         let _gb = router
-            .register(2, B, 200, 1400, txb, SessionGate::ready_for_test())
+            .register(
+                2,
+                B,
+                200,
+                1400,
+                txb,
+                SessionGate::ready_for_test(),
+                meta("t"),
+            )
             .unwrap();
         let pkt = ipv4_udp_df(A, B, 64, false, &[0u8; 222]);
         assert!(matches!(router.route(1u64, &ppp(&pkt)), Route::Dropped));
@@ -1502,10 +1749,26 @@ mod tests {
         let (txa, mut rxa) = mpsc::channel(8);
         let (txb, mut rxb) = mpsc::channel(8);
         let _ga = router
-            .register(1, A, 1400, 1400, txa, SessionGate::ready_for_test())
+            .register(
+                1,
+                A,
+                1400,
+                1400,
+                txa,
+                SessionGate::ready_for_test(),
+                meta("t"),
+            )
             .unwrap();
         let _gb = router
-            .register(2, B, 1400, 1400, txb, SessionGate::ready_for_test())
+            .register(
+                2,
+                B,
+                1400,
+                1400,
+                txb,
+                SessionGate::ready_for_test(),
+                meta("t"),
+            )
             .unwrap();
         // A sends an ICMP Time Exceeded (an error) to B with TTL=1.
         let pkt = ipv4_icmp_type(A, B, 1, Icmpv4Message::TimeExceeded, 0, b"err");
@@ -1521,9 +1784,19 @@ mod tests {
         let (txa, _rxa) = mpsc::channel(8);
         let (txb, mut rxb) = mpsc::channel(8);
         let ga = SessionGate::ready_for_test();
-        let _ga = router.register(1, A, 1400, 1400, txa, ga.clone()).unwrap();
+        let _ga = router
+            .register(1, A, 1400, 1400, txa, ga.clone(), meta("t"))
+            .unwrap();
         let _gb = router
-            .register(2, B, 1400, 1400, txb, SessionGate::ready_for_test())
+            .register(
+                2,
+                B,
+                1400,
+                1400,
+                txb,
+                SessionGate::ready_for_test(),
+                meta("t"),
+            )
             .unwrap();
         let mut g = ga;
         g.close();
@@ -1545,10 +1818,26 @@ mod tests {
         let (txa, rxa) = mpsc::channel(64);
         let (txb, rxb) = mpsc::channel(64);
         let ga = router
-            .register(1, A, 1400, 1400, txa, SessionGate::ready_for_test())
+            .register(
+                1,
+                A,
+                1400,
+                1400,
+                txa,
+                SessionGate::ready_for_test(),
+                meta("t"),
+            )
             .unwrap();
         let gb = router
-            .register(2, B, 1400, 1400, txb, SessionGate::ready_for_test())
+            .register(
+                2,
+                B,
+                1400,
+                1400,
+                txb,
+                SessionGate::ready_for_test(),
+                meta("t"),
+            )
             .unwrap();
         // Registrations are returned and bound by the caller (RAII): dropping
         // them unregisters the sessions.
@@ -1601,10 +1890,26 @@ mod tests {
         let (txa, mut rxa) = mpsc::channel(64);
         let (txb, _rxb) = mpsc::channel(64);
         let _ga = router
-            .register(1, A, 1400, 1400, txa, SessionGate::ready_for_test())
+            .register(
+                1,
+                A,
+                1400,
+                1400,
+                txa,
+                SessionGate::ready_for_test(),
+                meta("t"),
+            )
             .unwrap();
         let gb = router
-            .register(2, B, 1400, 1400, txb, SessionGate::ready_for_test())
+            .register(
+                2,
+                B,
+                1400,
+                1400,
+                txb,
+                SessionGate::ready_for_test(),
+                meta("t"),
+            )
             .unwrap();
         drop(gb); // destination registration gone
                   // A -> B, TTL 1: destination no longer exists -> dropped, no error.
@@ -1639,7 +1944,15 @@ mod tests {
         let router = router(true);
         let (tx, _rx) = mpsc::channel(64);
         let reg = router
-            .register(1, A, 1400, 1400, tx, SessionGate::ready_for_test())
+            .register(
+                1,
+                A,
+                1400,
+                1400,
+                tx,
+                SessionGate::ready_for_test(),
+                meta("t"),
+            )
             .unwrap();
         let mut rng = 0x0505_0505_0505_0505u64;
         let mut next = || {
@@ -1680,7 +1993,15 @@ mod tests {
         let router = router(true);
         let (tx, _rx) = mpsc::channel(64);
         let _reg = router
-            .register(1, A, 1400, 1400, tx, SessionGate::ready_for_test())
+            .register(
+                1,
+                A,
+                1400,
+                1400,
+                tx,
+                SessionGate::ready_for_test(),
+                meta("t"),
+            )
             .unwrap();
         let mut valid = [0u8; 20 + 8 + 4];
         valid[0] = 0x45;

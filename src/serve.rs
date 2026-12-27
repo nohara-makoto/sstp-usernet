@@ -1173,7 +1173,9 @@ async fn run_session(
     // receiver so the select below can await it without borrowing `nat`.
     let mut nat_fatal = nat.as_ref().map(|n| n.fatal_receiver());
     // The router enforces this session's advertised receive MRU (peer_recv_mru)
-    // on every packet delivered to it.
+    // on every packet delivered to it. Entry metadata names the PPP entry and
+    // the already-authenticated account that reserved this IP; the router
+    // records it but no forwarding/ownership check consults it.
     let reg = router.register(
         sid,
         ip,
@@ -1181,6 +1183,7 @@ async fn run_session(
         mru.local_recv_mru,
         ppp_tx,
         gate.clone(),
+        crate::router::EntryMeta::new(crate::router::EntryKind::Ppp, user.clone()),
     )?;
     // run_session -> writer: normal data and termination control frames use
     // SEPARATE queues, so a full normal-data queue can never block a termination
