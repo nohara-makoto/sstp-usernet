@@ -1,0 +1,98 @@
+# リリース準備チェックリスト（2026-12-28、review 8123772780）
+
+所有者指示「リリースに向けて、できることを進めて」に対する整理。対象は承認済みbranch
+`fix/r41-abnormal-close-reconnect` HEAD `f710366`（製品コード `src/` は R40.10 base `7fbc7ad`
+から不変、差分は `Cargo.lock` 1行と wstp/test/docs のみ）。本書は準備の整理と実測記録であり、
+master merge・tag・正式release・publish・権限変更を含まない。バージョン値は変更していない。
+
+## 1. リリース成果物の区分
+
+| 成果物 | 実態 | 正式リリースの扱い |
+| --- | --- | --- |
+| `sstp-usernet`（SSTPサーバー単一バイナリ、musl静的） | version `0.1.0`。既定featureにWSTP sidecar統合（`wstp`）を含むが、runtimeは `[wstp] enabled = true` の明示設定なしでは無効・旧configと完全互換。READMEは「experimental pre-release (v0.1.0-alpha.1)」と明記 | 唯一の通常製品成果物。配布形式は既存Dockerfile（scratch・非root・cap-drop）と静的バイナリ直 |
+| WSTP実験機能（`wstp-experimental` crate） | version `0.1.0`・`publish = false`・experimental。`wstp-client`（client-bin+engineio-client要）/ `wstp-e0` はPoCバイナリ。yamux-pocは既定無効（`--yamux` 明示必須） | 実験区分。本リリースサイクルでは配布対象外。READMEの「WSTP sidecar (integration branch, experimental)」の記述どおり |
+| `client/`（`sstp-client` crate） | version `0.1.0`・「C1 isolated research PoC」。Windows x64 native CLIはAGENTS §0.1の承認例外だが正式配布は別承認 | 研究PoC区分。正式クライアント成果物ではない |
+
+## 2. バージョンの実際（誤認防止）
+
+- 両manifestとも `0.1.0`（`sstp-usernet`・`wstp-experimental`）。`0.2.0` はどこにも存在しない。
+  READMEの記述は v0.1/v0.1.0-alpha.1 ベース。**バージョン番号の改定は今回行わない**
+  （alpha.1 表記と Cargo.toml の 0.1.0 の関係の整合は所有者判断事項）。
+- toolchain 1.100.1固定、`Cargo.lock` 固定ビルドのみ使用。
+
+## 3. featureの区分（現manifestの実測値）
+
+| feature | 区分 | 備考 |
+| --- | --- | --- |
+| `sstp-usernet: default=["wstp"` | 既定（実験統合） | `--no-default-features` でSSTP専用軽量ビルド可。runtime既定は無効・fail-closed |
+| `sstp-usernet: fault-injection` | test-only | releaseビルドでは不使用。CIのfault-injectionジョブ専用 |
+| `sstp-usernet: insecure-debug-pap` | debug限定 | release + pap_debug_plaintext 設定は実バイナリで拒否実証済み（T37、HANDOFF.md） |
+| `wstp-experimental: engineio-client` | 実験（統合経由では有効） | root依存が features=["engineio-client"] で引く。R42回帰はこの構成で実施 |
+| `client-bin` / `raw-echo` / `rust-engineio-repro` / `wstp-diagnostics` / `r39-layer-metrics` / `y2-bounded-receive` / `credits` / `relay-credits` / `adapter-split` / `engineio-fork` / `yamux-poc` | 実験・評価専用・既定off | 正式ビルドでは一切有効にしない（本ラウンドのビルドも無効） |
+
+## 4. 正式公開前に必要な標準ビルド・試験（CI要件との照合）
+
+`.github/workflows/ci.yml`（docs/CI.md）の要件と現状:
+
+| 要件 | 現状 |
+| --- | --- |
+| `cargo build --locked --release --target x86_64-unknown-linux-musl` + 静的検証 | **今回実施・PASS**（§6参照） |
+| tests host(gnu) / musl | 直近roundでhost回帰はPASS記録あり（R42標準回帰）。musl testはCI対象。正式前には現HEADでCI full runが必要 |
+| clippy default + fault-injection | 直近round: default/engineio-client lib exit 0。fault-injection構成は正式前に要再実行 |
+| rustfmt | 注意: workspace全体の `cargo fmt --check` は baseline から既存差分あり（無関係ファイル不変の方針）。CI運用との整合は所有者判断 |
+| release-musl 後の非特権コンテナTLS smoke | CIに含む。正式前には現HEADでCI実行が必要 |
+| `cargo audit` / `cargo deny` / SBOM | audit.yml。両ツールはローカル導入済み（cargo-audit 0.23.0 / cargo-deny 0.22.3）。現HEAD lockでの再実行は次項目候補 |
+| 独立クライアント結合（phase5-probe） | CI対象。正式前必要 |
+| 24h Soak | 前回は INTERRUPTED（2026-12-17 ディスク枯渇、AGENTS §17.3）。**統合開発後の総合耐久試験として正式前の必須条件が未達** |
+
+## 5. ライセンス・依存
+
+- ライセンス: `MIT OR Apache-2.0`（両crate、LICENSE-MIT/LICENSE-APACHEあり）。deny.toml の
+  allowlistは保守的（MIT/Apache-2.0/BSD/ISC/Unicode-3.0等）。sourcesはcrates.io以外deny。
+- 依存監査: `docs/AUDIT_v0.1.0-alpha.1.md`（CI cargo audit PASS・advisoryなし、当時）。
+  統合用 `docs/INTEGRATION_SBOM.json`・`docs/DEPENDENCY_AUDIT_20261217.md` あり。
+  現HEADの `Cargo.lock`（baseから1行差分のみ）での再監査は次項目候補。
+
+## 6. 今回の標準releaseビルド実測（review優先2）
+
+- 実行日時: 2026-12-28 00:30–00:33 JST。
+- 環境: `source /home/makoto/wstp-work/env.sh`（TMPDIR=/home/makoto/wstp-work/tmp、
+  CARGO_TARGET_DIR=/home/makoto/wstp-work/builds/target）。ディスク事前確認:
+  /home 空き74G（警告50G・停止30Gのしきい値内）、/ 空き77G、/tmp 使用率1%（AGENTS §17準拠）。
+- コマンド: `cargo build --locked --release --target x86_64-unknown-linux-musl`
+  （既定featureのみ。実験・test専用featureは一切有効にせず）。完了: **3m18s、exit 0**。
+- 成果物: `x86_64-unknown-linux-musl/release/sstp-usernet`
+  - サイズ: 13,045,136 bytes（約12.4 MiB）
+  - SHA-256: `064597c669a6fc56488bdfc3b98d9830e41b6957f5f3fbbeba0318456280ce11`
+  - `file`: ELF 64-bit LSB **pie executable, x86-64, static-pie linked, stripped**
+  - `readelf -lW` INTERP 行: **0**（PT_INTERPなし）
+  - `readelf -dW` NEEDED 行: **0**（DT_NEEDEDなし）— 静的PIEは許容（AGENTS §10.2）
+  - 起動確認: `--version` → `sstp-usernet 0.1.0`、exit 0（ローカル実行のみ。外部接続・実サービス起動・配布なし）
+- 対象構成: HEAD `f710366`（branch `fix/r41-abnormal-close-reconnect`）。
+  ビルド後 /home 空き74G（増分は既存target内約3–5GB、重複ビルドなし）。
+
+## 7. 文書・既知制限の整備状況
+
+- README英日: v0.1 既知制限（IPv4のみ・ICMP Echo限定・OCI未検証・実機未検証項目の一覧）・
+  experimental pre-release 明記・セキュリティノート・実機検証状況（PASS基線 `4553ca4`、
+  binary SHA `e8096b4e…`）あり。両READMEの内容同期は確認済み（同一構成）。
+- WSTP既知制限: Yamux分離欠陥（FAIL/BLOCKED・層未特定・`--yamux` 明示必須）、
+  client-initiated clean EOF 両transport未達（製品pump設計判断・所有者事項）、
+  no-Yamux 64MiB終端SHA不一致、`fuzz_smoke` E0433（test-only）。→ `docs/results/R42/` 参照。
+- 実機未検証: 2端末相互通信、Windows reconnect、直接443 vs SNI比較、実Ping Socket環境、OCI実行。
+
+## 8. 残る受入判断・未達（不変・本整理では解決しない）
+
+1. client-initiated 方向のクライアント側 clean EOF（両transport）— 製品終了設計の採用判断は所有者。
+2. 旧64MiB / Yamux分離の旧証拠は比較不能のまま。実輸送の大容量・長時間は未測定（R43 Soak延期）。
+3. 24h Soak（前回INTERRUPTEDの再実施）は統合開発後の総合耐久試験として正式前必須。
+4. alpha.1 表記と version 0.1.0 の整合、配布物命名、WSTP/クライアントの正式採用可否は所有者判断。
+5. master merge・tag・GitHub release・publish・権限変更は本branchの範囲外（別承認）。
+
+## 9. 次ラウンドの独立実施候補（review優先3）
+
+- 現HEAD `Cargo.lock` での `cargo audit` / `cargo deny check` 実行と証跡化（ツール導入済み）。
+- `fuzz_smoke` E0433 修復（test-only、次項目候補として継続中）。
+- SBOM（SPDX）の現HEAD再生成と docs 反映。
+- README/設定例と現feature実装の最終照合（`--i-am-a-crazy-fool…` フラグ等の記述整合）。
+- 正式GOのためのCI full run計画（fault-injection clippy・musl test・コンテナsmoke・phase5-probe）の整備。
