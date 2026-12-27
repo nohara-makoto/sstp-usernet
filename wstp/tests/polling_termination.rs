@@ -5,15 +5,15 @@
 //! Engine.IO polling transport level): normal data exchange (client sends
 //! "ping", the echo handler returns "ping"), then half-close of the client
 //! write side. After the echoed data is consumed, the client stream must
-//! not return further data; the observed close is either a clean EOF
-//! (Ok(0)) or a connection error (the server side dropped the connection).
+//! not return further data. After the half-close, the normal termination
+//! contract requires both the client stream and the server-side
+//! echo handler task to observe a clean EOF (Ok(0)).
 //! The server-side per-connection task must join Ok within a bounded
 //! deadline (clean resource release).
 //!
-//! Fixture result (observed, test-only): after the half-close, the client
-//! stream observed a connection error (ConnectionLost) and the server-side
-//! echo handler task exit was CleanEof; a clean client-facing EOF (Ok(0))
-//! was not observed.
+//! Contract assertion (test-only): the test asserts
+//! (ClientExit::CleanEof, ServerEchoExit::CleanEof); the observed close
+//! reasons must match. A connection error observation fails the test.
 //!
 //! Test-only harness; no product runtime change.
 use std::sync::{Arc, Mutex};
@@ -120,8 +120,7 @@ async fn run_polling_normal_termination() {
         .unwrap();
 
     // The client stream must not return further data after the echoed
-    // data was consumed; the observed close is either a clean EOF
-    // (Ok(0)) or a connection error (the server side dropped the connection).
+    // data was consumed.
     let mut eof_buf = [0u8; 1];
     let read_out = tokio::time::timeout(Duration::from_secs(5), tls.read(&mut eof_buf))
         .await
@@ -142,12 +141,12 @@ async fn run_polling_normal_termination() {
         .await
         .unwrap_or_else(|_| panic!("server task join timed out"))
         .expect("server task join failed");
-    // The task must join Ok; the observed close reasons are:
-    // the client stream observed a connection error (ConnectionLost)
-    // and the server-side echo handler task exit was CleanEof.
+    // The task must join Ok; the contract requires the normal termination:
+    // both the client stream and the server-side echo handler task
+    // observed a clean EOF (Ok(0)).
     if !matches!(
         (client_exit, server_exit),
-        (ClientExit::ConnectionLost, ServerEchoExit::CleanEof)
+        (ClientExit::CleanEof, ServerEchoExit::CleanEof)
     ) {
         panic!("unexpected close observation");
     }
@@ -155,5 +154,7 @@ async fn run_polling_normal_termination() {
 
 #[tokio::test]
 async fn polling_transport_normal_data_then_termination() {
-    run_polling_normal_termination().await;
+    tokio::time::timeout(Duration::from_secs(15), run_polling_normal_termination())
+        .await
+        .unwrap_or_else(|_| panic!("polling termination test timed out"));
 }

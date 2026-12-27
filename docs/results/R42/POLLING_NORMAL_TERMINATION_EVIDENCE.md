@@ -22,12 +22,14 @@ Purpose: record the outcome of the single item requested by the latest PR #2 dot
 - Contract (test-only fixture; no product runtime change):
   - Normal data exchange: the client sends b"ping" over the polling transport; the echo handler returns b"ping" (data completeness).
   - After the exchange, the client half-closes its write side (`tls.shutdown()`).
-  - The client stream must not return further data after the echoed data was consumed; the observed close is either a clean EOF (Ok(0)) or a connection error.
+  - The client stream must not return further data after the echoed data was consumed.
   - The server-side echo handler task distinguishes a clean TLS EOF (read Ok(0)) from a connection error (read Err), and checks each echo write_all/flush result (a failure fails the task).
+  - The normal termination contract: both the client stream and the server-side echo handler task must observe a clean EOF (Ok(0)) after the half-close; the test asserts (ClientExit::CleanEof, ServerEchoExit::CleanEof).
   - The server-side per-connection task joins Ok within a bounded deadline (5s).
-- Result: 1 passed; 0 failed (1 run).
+  - The whole test has a finite overall deadline (15s).
+- Result: the test does not pass as a normal-termination pass test. The data exchange, the no-further-data check, and the task join Ok check hold, but the final normal termination contract assertion fails (panic: "unexpected close observation") because the observed close reasons were client=ConnectionLost (connection error) and server=CleanEof (clean EOF).
 - Verified boundary: via the actual polling transport, normal data exchange (ping echo) is complete; after the client write half-close, no further data follows the consumed echo; the server-side task joins Ok (clean resource release) within 5s.
-- Observed detail (explicit determination): after the client write half-close, the client stream read returned a connection error (client side: ConnectionLost; the peer closed the connection without a TLS close_notify), not a clean EOF (Ok(0)); the server-side echo handler task exit was CleanEof (the server side observed a clean TLS EOF, Ok(0)); the observed pair was (client=ConnectionLost, server=CleanEof). The test asserts this observed pair.
+- Observed detail: the observed close reasons were client=ConnectionLost (the client stream read returned an error, not Ok(0)) and server=CleanEof (the server side observed a clean TLS EOF, Ok(0)).
 
 ## Small-payload local regression (1MiB) via the no-Yamux polling transport
 
@@ -37,6 +39,6 @@ Purpose: record the outcome of the single item requested by the latest PR #2 dot
 
 ## Interpretation
 
-- Confirmed boundaries (actual polling transport, Engine.IO Polling over loopback TCP): normal data exchange (ping echo) is complete; after the client write half-close, no further data follows the consumed echo; the server-side task joins Ok (clean resource release) within the 5s deadline; the server-side echo handler task exit was CleanEof (clean TLS EOF) while the client stream observed a connection error (ConnectionLost), so a clean client-facing EOF (Ok(0)) was not observed in this run.
-- Unconfirmed boundaries: graceful client-facing EOF propagation at the TLS layer (the client did not observe a clean EOF (Ok(0))); the cause (server side dropping the connection without a TLS close_notify) remains unconfirmed. Clean EOF on the client side remains unachieved.
+- Confirmed boundaries (actual polling transport, Engine.IO Polling over loopback TCP): normal data exchange (ping echo) is complete; after the client write half-close, no further data follows the consumed echo; the server-side task joins Ok (clean resource release) within the 5s deadline; the server-side echo handler task exit was CleanEof; the client stream observed a connection error (ConnectionLost).
+- Unachieved (not achieved): the normal termination contract requires a clean EOF (Ok(0)) on both the client stream and the server-side echo handler task. The client did not observe a clean EOF (Ok(0)) in this run (connection error instead), so the contract assertion does not hold; the clean client-facing EOF remains unachieved. The server-wide (axum serve task) cleanup is not observed in this test.
 - The 64MiB no-Yamux mismatch remains unresolved (not treated as proven product corruption).
