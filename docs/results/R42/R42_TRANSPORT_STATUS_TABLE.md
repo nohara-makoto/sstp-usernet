@@ -72,3 +72,20 @@ Purpose: concise current-status table for the R42 normal data-exchange contrast 
 - 実測: (1) echo 完全一致、(2) クライアント書込みshutdownなしでサーバclose_notifyによる clean EOF (Ok(0)) 成立、(3) EOF後のクライアント標準close、(4) サーバecho task exit CleanEof・join Ok ≤5s、(5) 接続フェーズ後のaxum server task graceful shutdown join Ok ≤5s — **3/3 PASS**（各0.06s、docs/results/R42/WEBSOCKET_SERVER_INITIATED_CLOSE_EVIDENCE.md）。Polling との差: 契約結果の差なし（同一5項目とも成立）。外側15sは試験全体期限、個別5sは期限値であって実測値ではない。
 - whole-target: 2 passed / 1 failed — standing NOT PASS の client-initiated 方向（client=ConnectionLost, server=CleanEof）は不変・新規作業として反復せず。
 - ローカル回帰: default `--lib` 32 passed / 0 failed、`--features engineio-client --lib` 36 passed / 0 failed、`--test gateway_relay` 7 passed / 0 failed (33.27s)。clippy（test 対象・両lib）新規指摘なし。rustfmt（変更ファイルのみ）clean。Standing NOT PASS 項目（client-initiated 方向、no-Yamux 64MiB、Yamux分離）は不変。
+
+## Normal-path post-processing evidence completion + acceptance/adoption summary (review 8121834982)
+
+**統括（受入表・修正候補採用判断の一か所整理; 詳細は docs/results/R42/AXUM_SERVE_RESULT_PROPAGATION_EVIDENCE.md）**
+
+- 通常データの完了: 両transportのecho完全一致はPASS（4B 今回、5000B バイトパターン既測定、relay直通64MiB SHA-256一致は既測定）。採用判断: 追加修正不要。
+- 最終解放: per-connection echo task join+CleanEof PASS、axum server task join PASS。今回、両termination fixtureの「join成功だけでserve結果を見落とす」テスト補助のみの欠落（spawn内 `let _ = serve...await` による io::Result 破棄）を補完し、serve `Ok(())` をjoin siteで判定するようにした。上記表15〜18行の「axum serve future success not proven」は本ラウンドで解消（製品側は元より `wstp/src/server.rs`/`cli.rs` がserve結果を伝播・判定済み; 見落としはテスト補助のみ）。採用判断: 修正はテスト補助限定で完結、製品修正候補の追加なし。
+- 残存未達（不変）: client-initiated 方向のクライアント側 clean EOF（製品pump選択の設計判断・所有者事項、ADAPTER_TERMINATION_CONTRACT.md §4）、no-Yamux 64MiB 終端SHA不一致、Yamux分離欠陥（別表）、`fuzz_smoke` E0433（test-only次項目候補）。
+- 残る独立した通常利用項目: 承認範囲（loopback・小payload・外部接続/異常入力/fuzz/大規模反復は対象外）内には残存なし。範囲外の価値ある未測定: 実transportでの大payload一括転送（relay直通のみ64MiB既測定; 大規模反復は対象外・R43延期）、実WAN・外部接続（review対象外）、持続負荷下の全資源解放（対象外・R43 Soak延期）。いずれも未測定でありPASSとはしない。
+
+**今回の実測（review 8121834982 の通常系一件 + 修正fixtureの検証）**
+
+- WebSocket server-initiated（今roundのPASS通常系一件）: 3/3 PASS（各0.06s、5項目契約+serve結果assert込み、期限5s/外側15s）。
+- Polling server-initiated（同一補完を適用したため新HEADで再検証）: 3/3 PASS（各0.06–0.07s）。
+- task_collection（no-connection経路のjoin site）: 両fixtureとも 1/1 PASS（0.00s）。
+- 標準回帰: default `--lib` 32/0、`--features engineio-client --lib` 36/0、`--test gateway_relay` 7/0 (33.27s)。clippy（対象test targets）exit 0・新規指摘なし。rustfmt（変更2ファイル）clean。
+- 既知失敗（client-initiated 両transport）のwhole-target反復は review指示どおり未実施。

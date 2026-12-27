@@ -20,6 +20,15 @@
 //! verified by a separate test (`websocket_transport_server_task_collection`)
 //! that does not involve the normal data exchange.
 //!
+//! Since review 8121834982, the awaited `axum::serve` future's
+//! `io::Result<()>` is propagated through the task join handle and
+//! asserted at every join site, so a task join Ok now also proves the
+//! serve future itself succeeded. Previously the `io::Result` was
+//! discarded inside the spawned task (`let _ = ... .await;`), so the
+//! join only proved the task did not panic — the serve result was
+//! unobserved (test-only oversight; the product side already propagates
+//! the serve result, see wstp/src/server.rs and wstp/src/cli.rs).
+//!
 //! Test-only harness; no product runtime change.
 //!
 //! Observed (test-only): the data exchange and the no-further-data
@@ -84,8 +93,11 @@ struct WebSocketTestServer {
     addr: std::net::SocketAddr,
     /// Join handles of the server-side echo handler tasks.
     task_handles: Arc<Mutex<Vec<tokio::task::JoinHandle<ServerEchoExit>>>>,
-    /// Join handle of the axum server task.
-    server_task: tokio::task::JoinHandle<()>,
+    /// Join handle of the axum server task. Its output is the awaited
+    /// `axum::serve(...).with_graceful_shutdown(...)` `io::Result<()>`,
+    /// so the serve result (not just the task join) is observable by
+    /// the tests (review 8121834982).
+    server_task: tokio::task::JoinHandle<std::io::Result<()>>,
     /// Sender to trigger the axum server graceful shutdown.
     shutdown_tx: tokio::sync::oneshot::Sender<()>,
     /// Server identity (for client TLS config construction in tests).
@@ -202,12 +214,15 @@ async fn start_websocket_test_server_mode(mode: EchoMode) -> WebSocketTestServer
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    // Propagate the serve future's io::Result through the join handle
+    // instead of discarding it inside the task, so the tests can assert
+    // that the serve future itself succeeded (review 8121834982).
     let server_task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
+        axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
             })
-            .await;
+            .await
     });
     WebSocketTestServer {
         addr,
@@ -314,7 +329,8 @@ async fn run_websocket_server_task_collection() {
         .await
         .unwrap_or_else(|_| panic!("server task join timed out"));
     match join {
-        Ok(()) => {}
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => panic!("axum serve returned an error: {e}"),
         Err(e) => panic!("server task join failed: {e}"),
     }
 }
@@ -415,7 +431,8 @@ async fn run_websocket_server_initiated_termination() {
         .await
         .unwrap_or_else(|_| panic!("axum server task join timed out"));
     match join {
-        Ok(()) => {}
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => panic!("axum serve returned an error after the connection phase: {e}"),
         Err(e) => panic!("axum server task join failed: {e}"),
     }
 }
