@@ -28,14 +28,27 @@
 //! with per-segment port/MAC namespaces. Segments share nothing, so a
 //! frame inside one segment cannot reach another.
 //!
-//! Unit 3 (review 8126137613) adds normal broadcast delivery: a frame
+//! Unit 3 (review 8126137613) added normal broadcast delivery: a frame
 //! addressed to `ff:ff:ff:ff:ff:ff` is delivered byte-exact to every
 //! registered port of the same segment except the ingress port
 //! (foldback prevention), all-or-nothing against the finite per-port
-//! inbox bounds. Multicast (any other group-bit MAC), unknown-unicast
-//! flooding and dynamic MAC learning remain out of scope and keep
-//! their standing drop outcomes — only the broadcast form of group
-//! delivery is implemented in the model.
+//! inbox bounds.
+//!
+//! Unit 4 (review 8126411735) corrects unit 3's scope: broadcast
+//! delivery is an EXPLICIT model selection (`with_broadcast()`), not
+//! the switch default. `EthernetSwitch::new()` keeps the standing
+//! default of unit 1/2 — a broadcast frame is declined with
+//! `DroppedGroup` just like any other group-addressed destination —
+//! so no existing default behavior changed. Unit 4 also adds the
+//! pending-frame release contract fixture (unregister drops a
+//! departed port's unreceived frames; re-registration starts empty)
+//! and minimal internal queue-resource counting
+//! (`queued_frames`/`queued_bytes`).
+//!
+//! Multicast (any other group-bit MAC), unknown-unicast flooding and
+//! dynamic MAC learning remain out of scope and keep their standing
+//! drop outcomes — only the broadcast form of group delivery is
+//! implemented, and only under explicit selection.
 //!
 //! Deliberately NOT in this unit (mapping tracked in
 //! docs/V0_2_0_U4_INTERNAL_L2.md): dynamic MAC learning, FDB caps and
@@ -68,8 +81,10 @@ const SEGMENT_CAP: usize = 16;
 const FRAME_CAP: usize = 16 * 1024;
 
 /// Ethernet broadcast destination address. Delivery to it is the one
-/// group-addressed form this model implements (unit 3): every
-/// registered port of the same segment except the ingress port.
+/// group-addressed form this model implements, and only when the
+/// switch was built with the explicit `with_broadcast()` selection
+/// (unit 4, review 8126411735); the default switch declines it with
+/// `DroppedGroup` like every other group destination.
 const BROADCAST_MAC: Mac = [0xFF; 6];
 
 /// Ethernet MAC address of a registered port endpoint.
@@ -99,9 +114,11 @@ pub enum L2Error {
 pub enum ForwardOutcome {
     /// Delivered byte-exact to the single registered owner port.
     Delivered { to: u32 },
-    /// Broadcast (`ff:ff:ff:ff:ff:ff`) delivery: the frame was copied
-    /// byte-exact to every registered port of the segment except the
-    /// ingress port (unit 3). `recipients` counts the delivered ports.
+    /// Broadcast (`ff:ff:ff:ff:ff:ff`) delivery on a switch explicitly
+    /// built with `with_broadcast()`: the frame was copied byte-exact
+    /// to every registered port of the segment except the ingress port
+    /// (unit 3, gated to explicit selection in unit 4). `recipients`
+    /// counts the delivered ports.
     Broadcasted { recipients: usize },
     /// Destination MAC has no registered owner. Unknown-unicast
     /// flooding is NOT implemented in this unit.
@@ -125,15 +142,48 @@ struct PortEntry {
 }
 
 /// In-memory single-segment Ethernet port model.
+///
+/// Broadcast delivery is an explicit selection (`with_broadcast()`),
+/// never the default: `new()`/`Default` keep the standing non-delivery
+/// policy of units 1/2 for every group-addressed destination, including
+/// `ff:ff:ff:ff:ff:ff` (unit 4 correction, review 8126411735 — unit 3
+/// had made the new broadcast path the switch default, which was a
+/// default-behavior change, not an explicit model selection).
 #[derive(Default)]
 pub struct EthernetSwitch {
     ports: BTreeMap<u32, PortEntry>,
     mac_owners: BTreeMap<Mac, u32>,
+    /// Explicit model selection for broadcast delivery (unit 4).
+    /// `false` on `new()`/`Default`: broadcast frames are declined
+    /// with `DroppedGroup` exactly as in units 1/2.
+    broadcast: bool,
 }
 
 impl EthernetSwitch {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Explicit selection of broadcast delivery (unit 4, review
+    /// 8126411735): a `ff:ff:ff:ff:ff:ff` frame is copied byte-exact
+    /// to every registered port of the segment except the ingress
+    /// port, all-or-nothing against the finite per-port inbox bounds.
+    /// This is a model-level choice for a caller that deliberately
+    /// wants broadcast; nothing in this crate constructs it
+    /// implicitly, and no configuration path selects it yet (the
+    /// VXLAN integration unit decides how the real config maps to
+    /// it).
+    pub fn with_broadcast() -> Self {
+        Self {
+            broadcast: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether this switch was explicitly built with broadcast
+    /// delivery (`with_broadcast()`).
+    pub fn broadcast_enabled(&self) -> bool {
+        self.broadcast
     }
 
     /// Register a port with its unicast endpoint MAC. One port owns one
@@ -169,9 +219,12 @@ impl EthernetSwitch {
     }
 
     /// Normal leave: remove the port and its MAC binding. Frames to its
-    /// MAC are no longer delivered, and a later registration of the
-    /// same port/MAC starts with an empty inbox (no stale frames from
-    /// the previous incarnation). Returns whether the port had been
+    /// MAC are no longer delivered, and — including the case where the
+    /// port still holds unreceived delivered frames in its inbox —
+    /// the whole port entry is released immediately: those pending
+    /// frames are dropped with the entry, never handed to a later
+    /// incarnation (a re-registration of the same port/MAC starts
+    /// with an empty inbox). Returns whether the port had been
     /// registered.
     pub fn unregister(&mut self, port: u32) -> bool {
         match self.ports.remove(&port) {
@@ -208,10 +261,13 @@ impl EthernetSwitch {
         // [12..14] — byte-level, as in the existing `vxlan.rs` codec.
         let mut dst = [0u8; 6];
         dst.copy_from_slice(&frame[0..6]);
-        if dst == BROADCAST_MAC {
-            // Normal broadcast delivery (unit 3, review 8126137613):
-            // the one group-addressed form this model delivers. The
-            // scope is exactly the registered ports of this segment
+        if dst == BROADCAST_MAC && self.broadcast {
+            // Normal broadcast delivery, only on the explicit
+            // `with_broadcast()` selection (unit 3; gated to explicit
+            // by unit 4, review 8126411735). On the default switch
+            // this branch is skipped and the frame falls through to
+            // the group-bit decline below — the units 1/2 default.
+            // The scope is exactly the registered ports of this segment
             // minus the ingress port (foldback prevention), the copy
             // is byte-exact, and delivery is all-or-nothing against
             // the finite per-port inbox bounds: if any recipient
@@ -241,8 +297,9 @@ impl EthernetSwitch {
             return Ok(ForwardOutcome::Broadcasted { recipients: count });
         }
         if dst[0] & 0x01 != 0 {
-            // Multicast (broadcast was handled above): delivery scope
-            // other than broadcast stays out of the model's scope.
+            // Group-addressed destination this switch does not
+            // deliver: multicast always, and broadcast unless the
+            // explicit `with_broadcast()` selection was made above.
             return Ok(ForwardOutcome::DroppedGroup);
         }
         if dst == sender_mac {
@@ -267,6 +324,39 @@ impl EthernetSwitch {
     /// the port is unregistered or the inbox is empty.
     pub fn recv(&mut self, port: u32) -> Option<Vec<u8>> {
         self.ports.get_mut(&port)?.inbox.pop_front()
+    }
+
+    // ---- minimal internal queue-resource counting (unit 4,
+    // review 8126411735) ----
+    //
+    // Computed sums over the bounded port table (never cached state,
+    // so they cannot drift). These make the model's queue-resource
+    // occupancy an observable countable number for normal use and
+    // release checks, WITHOUT any large allocation or load test: the
+    // worst-case theoretical queue-payload bound stays
+    // SEGMENT_CAP × PORT_CAP × INBOX_CAP × FRAME_CAP
+    // = 16 × 64 × 64 × 16,384 B = 1 GiB per `L2Network` (queue payload
+    // only, per-frame bookkeeping excluded). That is a model-level
+    // bound, deliberately NOT a measured RSS figure, and deliberately
+    // generous at this stage: the practical byte budget is derived
+    // from real configuration (underlay MTU, port counts) in the
+    // VXLAN integration unit, per AGENTS.md §15.3/§17. Iterating at
+    // most PORT_CAP inboxes keeps these O(ports × inbox) and bounded.
+
+    /// Total number of frames currently held in all port inboxes of
+    /// this segment.
+    pub fn queued_frames(&self) -> usize {
+        self.ports.values().map(|e| e.inbox.len()).sum()
+    }
+
+    /// Total queued frame bytes currently held in all port inboxes of
+    /// this segment (sum of stored frame lengths; bookkeeping memory
+    /// per frame is not counted).
+    pub fn queued_bytes(&self) -> usize {
+        self.ports
+            .values()
+            .map(|e| e.inbox.iter().map(|f| f.len()).sum::<usize>())
+            .sum()
     }
 }
 
@@ -427,9 +517,17 @@ mod tests {
         // Foldback: destination is the sending port itself.
         let own = eth_frame(MAC_A, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
         assert_eq!(sw.forward(1, &own), Ok(ForwardOutcome::DroppedFoldback));
+        // Broadcast destination on the DEFAULT switch: restored
+        // standing default (unit 4 correction, review 8126411735 —
+        // unit 3 had replaced this assert with a multicast example,
+        // which was a default-behavior change). Broadcast delivery
+        // exists only behind the explicit `with_broadcast()` selection
+        // (see the dedicated fixtures below).
+        let bc = eth_frame(BROADCAST_MAC, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        assert_eq!(sw.forward(1, &bc), Ok(ForwardOutcome::DroppedGroup));
         // Multicast destination (group bit, not the broadcast address):
-        // multicast delivery scope stays out of the model's scope
-        // (unit 3 delivers broadcast only).
+        // multicast delivery scope stays out of the model's scope in
+        // every configuration.
         let mc = eth_frame(
             [0x01, 0x00, 0x5E, 0, 0, 0x01],
             MAC_A,
@@ -601,11 +699,41 @@ mod tests {
         assert_eq!(net.segment(0).unwrap().recv(1).as_deref(), Some(&frame[..]));
     }
 
-    // ---- U4 unit 3 (review 8126137613): normal broadcast delivery ----
+    // ---- U4 unit 3 (review 8126137613), gated to explicit selection
+    // by unit 4 (review 8126411735): normal broadcast delivery ----
 
+    /// The restored standing default (review 8126411735): a normal
+    /// fixed broadcast frame on a DEFAULT switch is declined and no
+    /// port receives anything. Normal-input fixture only — the
+    /// standing-drop abnormal cases live in
+    /// `l2_standing_drop_policies` and are not part of this round's
+    /// targeted execution.
     #[test]
-    fn l2_broadcast_normal_delivery_three_ports() {
+    fn l2_broadcast_default_non_delivery() {
         let mut sw = EthernetSwitch::new();
+        assert!(!sw.broadcast_enabled(), "default is non-delivery");
+        sw.register(1, MAC_A).unwrap();
+        sw.register(2, MAC_B).unwrap();
+        sw.register(3, MAC_C).unwrap();
+        // One normal fixed frame addressed to the Ethernet broadcast.
+        let bc = eth_frame(BROADCAST_MAC, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        assert_eq!(sw.forward(1, &bc), Ok(ForwardOutcome::DroppedGroup));
+        // Declined, not queued: no port holds any frame.
+        assert_eq!(sw.queued_frames(), 0);
+        assert_eq!(sw.queued_bytes(), 0);
+        assert_eq!(sw.recv(1), None, "sender receives nothing");
+        assert_eq!(sw.recv(2), None, "port 2 receives nothing");
+        assert_eq!(sw.recv(3), None, "port 3 receives nothing");
+    }
+
+    /// The explicit selection (review 8126411735 keeps unit 3's
+    /// delivery semantics behind `with_broadcast()`): 3 ports, one
+    /// normal fixed frame, byte-exact to both non-ingress ports, no
+    /// foldback, no duplicates.
+    #[test]
+    fn l2_broadcast_explicit_delivery_three_ports() {
+        let mut sw = EthernetSwitch::with_broadcast();
+        assert!(sw.broadcast_enabled(), "explicit selection is observable");
         sw.register(1, MAC_A).unwrap();
         sw.register(2, MAC_B).unwrap();
         sw.register(3, MAC_C).unwrap();
@@ -625,5 +753,90 @@ mod tests {
         // Foldback prevention: the sender never receives its own
         // broadcast.
         assert_eq!(sw.recv(1), None, "no foldback to the broadcast sender");
+    }
+
+    // ---- U4 unit 4 (review 8126411735): pending-frame release and
+    // minimal queue-resource counting ----
+
+    /// Normal leave while the departing port still holds unreceived
+    /// delivered frames (review 8126411735 item 2): the whole entry
+    /// including those pending frames is released immediately, other
+    /// ports' pending frames are untouched, and a re-registration of
+    /// the same port/MAC starts from an empty inbox.
+    #[test]
+    fn l2_unregister_pending_frames_resource_release() {
+        let mut sw = EthernetSwitch::new();
+        sw.register(1, MAC_A).unwrap();
+        sw.register(2, MAC_B).unwrap();
+        sw.register(3, MAC_C).unwrap();
+        // Normal small fixed frames: two delivered to port 2 and one
+        // to port 3, all left unreceived in their inboxes.
+        let f2a = eth_frame(MAC_B, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        let f2b = eth_frame(MAC_B, MAC_A, ETHERTYPE_ARP, &[0x5B; 46]);
+        let f3 = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        assert_eq!(sw.forward(1, &f2a), Ok(ForwardOutcome::Delivered { to: 2 }));
+        assert_eq!(sw.forward(1, &f2b), Ok(ForwardOutcome::Delivered { to: 2 }));
+        assert_eq!(sw.forward(1, &f3), Ok(ForwardOutcome::Delivered { to: 3 }));
+        assert_eq!(sw.queued_frames(), 3, "three unreceived frames held");
+        assert_eq!(sw.queued_bytes(), f2a.len() + f2b.len() + f3.len());
+        // Normal leave of port 2 with its two frames still unreceived:
+        // both pending frames are released with the entry.
+        assert!(sw.unregister(2));
+        assert_eq!(sw.queued_frames(), 1, "only port 3's pending frame remains");
+        assert_eq!(sw.queued_bytes(), f3.len());
+        // Other ports' pending frames survive the leave byte-exact.
+        assert_eq!(sw.recv(3).as_deref(), Some(&f3[..]));
+        // Re-registration of the same port/MAC starts empty: the two
+        // old pending frames are gone, nothing is handed over.
+        sw.register(2, MAC_B).unwrap();
+        assert_eq!(sw.recv(2), None, "re-registered port starts empty");
+        assert_eq!(sw.queued_frames(), 0);
+        assert_eq!(sw.queued_bytes(), 0);
+        // Delivery to the re-registered port resumes normally.
+        assert_eq!(sw.forward(1, &f2a), Ok(ForwardOutcome::Delivered { to: 2 }));
+        assert_eq!(sw.recv(2).as_deref(), Some(&f2a[..]));
+        assert_eq!(sw.queued_frames(), 0, "drained again");
+    }
+
+    /// Minimal internal queue-resource counting (review 8126411735
+    /// item 3): the counters are computed sums over the bounded port
+    /// table — they rise exactly by the delivered frame lengths,
+    /// fall on receive, and fall to zero when a departing port's
+    /// pending frames are released. No large allocation or load test
+    /// is involved anywhere in this fixture.
+    #[test]
+    fn l2_queued_resource_counts_normal_use() {
+        let mut sw = EthernetSwitch::new();
+        sw.register(1, MAC_A).unwrap();
+        sw.register(2, MAC_B).unwrap();
+        sw.register(3, MAC_C).unwrap();
+        // Empty model: nothing queued.
+        assert_eq!(sw.queued_frames(), 0);
+        assert_eq!(sw.queued_bytes(), 0);
+        // One normal frame delivered but unreceived.
+        let f1 = eth_frame(MAC_B, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        assert_eq!(sw.forward(1, &f1), Ok(ForwardOutcome::Delivered { to: 2 }));
+        assert_eq!(sw.queued_frames(), 1);
+        assert_eq!(sw.queued_bytes(), f1.len());
+        // A second, different-length normal frame to another port:
+        // counts accumulate across ports by exact frame length.
+        let long_payload = [0x7A; 100];
+        let f2 = eth_frame(MAC_C, MAC_A, ETHERTYPE_ARP, &long_payload);
+        assert_eq!(sw.forward(1, &f2), Ok(ForwardOutcome::Delivered { to: 3 }));
+        assert_eq!(sw.queued_frames(), 2);
+        assert_eq!(sw.queued_bytes(), f1.len() + f2.len());
+        // Receiving a frame reduces the counts by exactly that frame.
+        assert_eq!(sw.recv(2).as_deref(), Some(&f1[..]));
+        assert_eq!(sw.queued_frames(), 1);
+        assert_eq!(sw.queued_bytes(), f2.len());
+        // A declined frame (unknown unicast) queues nothing.
+        let unk = eth_frame([0x02, 0, 0, 0, 0, 0xEE], MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        assert_eq!(sw.forward(1, &unk), Ok(ForwardOutcome::DroppedUnknown));
+        assert_eq!(sw.queued_frames(), 1);
+        assert_eq!(sw.queued_bytes(), f2.len());
+        // Leaving port 3 with its frame unreceived releases exactly it.
+        assert!(sw.unregister(3));
+        assert_eq!(sw.queued_frames(), 0);
+        assert_eq!(sw.queued_bytes(), 0);
     }
 }

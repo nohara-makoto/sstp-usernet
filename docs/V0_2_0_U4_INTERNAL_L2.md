@@ -1,8 +1,11 @@
-# U4 内部L2 — メモリ内Ethernetポートモデル（第1〜第3単位）
+# U4 内部L2 — メモリ内Ethernetポートモデル（第1〜第4単位）
 
 - 第1単位 review: 8125499151 (dot-review report=8125484343 への CONTINUE)
 - 第2単位 review: 8125870667 (dot-review report=8125853298 への CONTINUE。§8参照)
-- 第3単位 review: 8126137613 (dot-review report=8126123860 への CONTINUE。§10参照)
+- 第3単位 review: 8126137613 (dot-review report=8126123860 への CONTINUE。§10参照。
+  **ただし§10のBC既定動作は第4単位で訂正** — review 8126411735 が指摘した
+  「既定動作変更」を明示選択へ限定・既定非配送を復元。§11参照)
+- 第4単位 review: 8126411735 (dot-review report=8126398362 への CONTINUE。§11参照)
 - 対象: branch `fix/r41-abnormal-close-reconnect`、HEAD は本ファイルと同一コミット
 - 前提: docs/V0_2_0_USERNET_INTEGRATION.md §2（Linux bridge 参照の内部L2要件）、
   docs/V0_2_0_RELEASE_TRACKER.md「内部L2 未実装・必須」行
@@ -285,6 +288,131 @@ review指示により、全lib・router_integration・fault-injection・fuzz・�
 - 本ファイル §10（新規）
 - src/l2.rs（`BROADCAST_MAC` / `Broadcasted` outcome・fixture 1件新規・
   既存1件のbroadcast→マルチキャスト置換）
+- docs/V0_2_0_RELEASE_TRACKER.md（U4行・内部L2行の更新）
+
+秘密情報・認証情報・生ログ全文は含めていない。
+
+### 10.7 第3単位の訂正（review 8126411735、第4単位コミットで対応）
+
+review 8126411735 の指摘どおり、第3単位 (29e77b4) には重要な修正点があった。
+本節は §10 の歴史的記述を書き換えず、訂正として記録する。
+
+- §10.1・§10.3の実装は **`EthernetSwitch::new()/default()` の全インスタンスで
+  常時BC配送が有効** になる形で投入され、既存テストの「broadcast →
+  `DroppedGroup`」assertをマルチキャストMACに置換していた。これは明示設定の
+  実装ではなく**既定動作変更**であり、review指示（明示的に選択したモデル条件
+  のみ・既定group非配送は変えない）に反していた。
+- 対応: 第4単位でBC配送を `EthernetSwitch::with_broadcast()` の**明示選択のみ**
+  に限定し、`new()`/`Default` の既定を第1・2単位の非配送（broadcast も
+  `DroppedGroup`）へ復元した。`l2_standing_drop_policies` のbroadcast assertは
+  マルチキャスト例の**置換ではなく復元**として元のbroadcast MACに戻し
+  （マルチキャストassertも併存）、既定非配送は独立した通常fixture
+  `l2_broadcast_default_non_delivery` でも実測した。§10.4の「8/8 PASS」は
+  29e77b4 時点の旧コードに対する実測値であり、第4単位後のコードに対する
+  ものではない（第4単位の実測は §11.4 参照）。
+
+## 11. 第4単位 (review 8126411735) — BC明示選択化・既定復元 + 未受信キュー解放契約 + 最小内部資源計数
+
+review 8126411735 のCONTINUE指示（第3単位は条件付き成果）に対応。3項目:
+(1) BC動作の明示選択限定と既定非配送の復元、(2) 通常解放時に未受信フレームが
+残るケースの解放・空キュー契約、(3) 総キューpayload理論上限と実測RSSの区別に
+基づく実用総量予算の整理と最小限の内部資源計数。外部接続・実VNI配線・ソケット・
+製品設定への接続は一切なし。L3 (`router.rs`)・認証・ACL・世代管理は無変更。
+
+### 11.1 実装（src/l2.rs）
+
+1. **BC配送の明示選択化（訂正の本体）**:
+   - `EthernetSwitch` に私有权 `broadcast: bool` を追加。`new()`/`Default`
+     （derive）は `false` — **既定は第1・2単位どおり全グループ宛て非配送**
+     （broadcastも `DroppedGroup`）。`forward` のBC配送分岐は
+     `dst == BROADCAST_MAC && self.broadcast` にgate。
+   - 新規 `EthernetSwitch::with_broadcast()` のみがBC配送を選択する
+     （`broadcast_enabled()` で選択状態を観測可能）。クレート内にこの
+     コンストラクタを呼ぶ実経路は存在しない（実測はfixtureのみ）。設定経路・
+     製品配線での選択方法はVXLAN統合単位で決定する（先取りなし）。
+   - `L2Network::add_segment` は `EthernetSwitch::new()` のまま —
+     セグメントはすべて既定非配送。
+2. **未受信キュー解放契約の明文化**（`unregister` docコメント更新 + fixture）:
+   離脱ポートがinboxに未受信フレームを保持している場合も、port entryごと
+   （MAC束縛 + 有限inbox + 未受信フレーム）直ちに全解放。未受信フレームが
+   再登録後のポートへ引き継がれることはない。他ポートの未受信フレームは
+   離脱の影響を受けない（セグメント単位・ポート単位の解放）。
+3. **最小内部資源計数**: `queued_frames()` / `queued_bytes()` —
+   有界なポート表上の**計算和**（キャッシュ状態を持たないため整合が drift
+   しない）。計算量は O(ports × inbox)、PORT_CAP(64) で有界。大規模な状態追加・
+   メモリ確保なし。
+
+### 11.2 総キューpayload理論上限と実用総量予算の整理（review指示3項目め）
+
+- モデル上の理論上限は第3単位と同じく SEGMENT_CAP(16) × PORT_CAP(64) ×
+  INBOX_CAP(64) × FRAME_CAP(16,384B) = 1,073,741,824B（約1 GiB、
+  1フレームあたりの管理構造体は別）。**これはモデル上の上限であり実測RSS
+  とは別物**。1 GiBは「有限だが実用上大きい」値で、これは現時点の設計意図
+  （実測で制約するのではなく、後続の統合単位で実設定から導出する）。
+- 実用総量予算の方針: 統合単位で underlay_mtu（AGENTS §15.3 の underlay_mtu
+  − 50 による内側上限）・セグメント/ポート数・実RSS上限（AGENTS §17 の
+  ディスク/メモリ監視と同じ運用枠）から導出し、モデル定数と設定を接続する。
+  本単位は `queued_frames`/`queued_bytes` による**観測可能性の最小整備のみ**。
+- review指示どおり、大量メモリ確保・負荷試験は本ラウンド不要・未実施。
+
+### 11.3 fixture（メモリ内・固定フレーム・通常系のみ）
+
+1. 新規 `l2_broadcast_default_non_delivery` — 既定switch（3ポート）で正常
+   固定BCフレーム1件 → `DroppedGroup`、`queued_frames/bytes == 0`、全ポート
+   （送信元含む）無受信。**復元された既定の通常入力実測**（異常系は含まず）。
+2. 改名・更新 `l2_broadcast_explicit_delivery_three_ports`
+   （旧 `l2_broadcast_normal_delivery_three_ports`）— `with_broadcast()`
+   明示選択下で第3単位と同じBC配送semantics（`Broadcasted{recipients:2}`・
+   両受信ポートバイト一致・重複なし・折返しなし）を再実測。
+3. 新規 `l2_unregister_pending_frames_resource_release` — 未受信フレーム
+   3件（2件→port 2、1件→port 3）を残した通常状態から port 2 を離脱:
+   未受信2件はentryとともに即解放（計数も減少）、port 3 の未受信1件は
+   byte-exactで保持、同一 port/MAC 再登録は空inboxから、delivery再開後は
+   通常どおりバイト一致。**review指示2項目めの契約実測**。
+4. 新規 `l2_queued_resource_counts_normal_use` — 計数が配送フレーム長
+   （60B固定 + 100B固定の2長）で正確に増減、受領で減、非配送
+   （`DroppedUnknown`）は計数なし、未受信保持ポートの離脱で計数ゼロ。
+   60/114/160バイト級の小さい固定フレームのみ（大規模資源試験なし）。
+5. 復元 `l2_standing_drop_policies` — broadcast assertを元のbroadcast MACで
+   **復元**（マルチキャストassertと併存）。本試験は異常系（短フレーム等）を
+   含むため、本ラウンドの選択実行対象外（review指示）。コンパイル・clippyで
+   整合のみ確認。
+
+### 11.4 実測（env.sh 適用、toolchain 1.100.1、host debug ビルド）
+
+| 試験 | 実測 |
+| --- | --- |
+| 対象通常fixture 5件（既知ユニキャスト1 + 新規3 + 明示BC1）3回連続 (`cargo test --locked -p sstp-usernet --lib -- --exact <5名>`) | **各回 5/5 PASS**（5 passed; 0 failed; 0 ignored; 216 filtered out、0.00s、exit 0。3回とも同一結果） |
+| `cargo clippy --locked -p sstp-usernet --lib --no-deps -- -D warnings` | exit 0 |
+| `rustfmt --edition 2021 --check src/l2.rs` | clean（本コミットで src/l2.rs 全体を rustfmt 適用済み） |
+
+review指示により、l2モジュール全体（`l2_standing_drop_policies` 等の異常系
+含有試験を含む）・全lib・router_integration・fault-injection・fuzz・
+大量メモリ/負荷試験は本ラウンド実施対象外。全lib全体の最終実測は
+ae4bfb5 時点 212/0/2 のままであり、それ以降の全体libは未再実測
+（本単位の追加後に lib 全体は 221 テストとなる）。
+
+### 11.5 第4単位の未達・未測定（完了扱いにしない）
+
+- 明示BC選択 (`with_broadcast`) を呼ぶ実経路はまだ存在しない。VNI別BC範囲・
+  実VXLAN/VTEP・WSTP/SSTP実配線なし。設定値との接続（統合単位）未実装。
+- `DroppedInboxFull` のBC経路（all-or-nothing）・`DroppedOversize`・
+  `Broadcasted { recipients: 0 }` は本ラウンド到達未実測（過負荷・過大入力は
+  review指示対象外）。
+- マルチキャスト配送・未知ユニキャストflooding・動的MAC学習・FDB期限は
+  引き続き未実装（§8.2の設計整理どおり、挙動変更なし）。
+- 実用総量予算の実設定からの導出（§11.2）は統合単位待ち。ARP等のプロトコル
+  相互運用は未測定。
+- U2実コネクター統合・U3/U5 NOT RUN・U1残要件は不変。U4全体は引き続き
+  「部分」。依存込みclippyの依存側既存失敗 (wstp-experimental
+  type_complexity)、R42 standing NOT PASS（クライアント起点正常EOF両transport、
+  no-Yamux 64MiB終端SHA不一致、Yamux分離、fuzz_smoke E0433）は不変。
+
+### 11.6 証跡（第4単位分）
+
+- 本ファイル §10.7（訂正記録）+ §11（新規）
+- src/l2.rs（`broadcast` flag + `with_broadcast()`/`broadcast_enabled()`・
+  gate修正・`queued_frames`/`queued_bytes`・fixture 3件新規 + 1件復元改名）
 - docs/V0_2_0_RELEASE_TRACKER.md（U4行・内部L2行の更新）
 
 秘密情報・認証情報・生ログ全文は含めていない。
