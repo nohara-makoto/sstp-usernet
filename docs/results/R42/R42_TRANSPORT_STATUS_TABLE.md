@@ -10,8 +10,8 @@ Purpose: concise current-status table for the R42 normal data-exchange contrast 
 | データ完全性 | `engineio_websocket_transport_rpk_echo` (WebSocket, loopback TCP, same payload) | PASS | echo byte match; inner TLS 1.3 asserted; 1 passed / 0 failed / 1 filtered out; ~0.39s (this run: cargo test -p wstp-experimental --features engineio-client --test engineio_rpk engineio_websocket_transport_rpk_echo) |
 | データ完全性 | direct TCP 64MiB (managed echo target, route=direct) | PASS | 67108864/67108864 bytes, SHA-256 match, full close observed (docs/results/R42/EVIDENCE_DIRECT_64M.md) |
 | 通常EOF | direct TCP 64MiB | PASS | full_eof (peer close) received=true (docs/results/R42/EVIDENCE_DIRECT_64M.md) |
-| 通常EOF | actual polling transport | NOT PASS / 実測 | clean EOF (Ok(0)) on the client stream not observed (client=ConnectionLost, server=CleanEof) (docs/results/R42/POLLING_NORMAL_TERMINATION_EVIDENCE.md) |
-| 通常EOF | actual WebSocket transport | NOT PASS / 実測 | clean EOF (Ok(0)) on the client stream not observed (client=ConnectionLost, server=CleanEof) (docs/results/R42/WEBSOCKET_NORMAL_TERMINATION_EVIDENCE.md) |
+| 通常EOF | actual polling transport | NOT PASS / 実測 | clean EOF (Ok(0)) on the client stream not observed (client=ConnectionLost, server=CleanEof); fixture now sends the server-side close_notify (verified emitted), cause localized to the client adapter write-shutdown semantics (docs/results/R42/POLLING_NORMAL_TERMINATION_EVIDENCE.md, review 8119555882 section) |
+| 通常EOF | actual WebSocket transport | NOT PASS / 実測 | clean EOF (Ok(0)) on the client stream not observed (client=ConnectionLost, server=CleanEof); fixture now sends the server-side close_notify (verified emitted), cause localized to the client adapter write-shutdown semantics (docs/results/R42/WEBSOCKET_NORMAL_TERMINATION_EVIDENCE.md, review 8119555882 section) |
 | 後処理 | axum server task (no-connection test `polling_transport_server_task_collection`) | PASS | task join Ok within 5s via standard graceful shutdown (docs/results/R42/POLLING_NORMAL_TERMINATION_EVIDENCE.md) |
 | 後処理 | per-connection echo task (connection test) | PASS | task join Ok within 5s, exit CleanEof; axum serve future success not proven (docs/results/R42/POLLING_NORMAL_TERMINATION_EVIDENCE.md) |
 | 後処理 | axum server task (WebSocket, no-connection test `websocket_transport_server_task_collection`) | PASS | task join Ok within 5s via standard graceful shutdown (docs/results/R42/WEBSOCKET_NORMAL_TERMINATION_EVIDENCE.md) |
@@ -21,12 +21,12 @@ Purpose: concise current-status table for the R42 normal data-exchange contrast 
 ## Known unachieved items (not PASS)
 
 - no-Yamux 64MiB (`t64`/`t_recon`/`ws64`): full bytes received but terminal SHA mismatch (match:false, first_mismatch=0) — NOT PASS / UNVERIFIED.
-- actual polling transport: the normal termination contract (both client stream and server-side echo handler task clean EOF) does not hold (client=ConnectionLost, server=CleanEof) — NOT PASS / 実測 (docs/results/R42/POLLING_NORMAL_TERMINATION_EVIDENCE.md).
-- actual WebSocket transport: the normal termination contract (both client stream and server-side echo handler task clean EOF) does not hold (client=ConnectionLost, server=CleanEof) — NOT PASS / 実測 (docs/results/R42/WEBSOCKET_NORMAL_TERMINATION_EVIDENCE.md).
+- actual polling transport: the normal termination contract (both client stream and server-side echo handler task clean EOF) does not hold (client=ConnectionLost, server=CleanEof) — NOT PASS / 実測. With the fixture correction (server-side close_notify now sent and verified emitted), the cause is localized to the client adapter's write-shutdown semantics: `PipeStream::poll_shutdown` fires the same shutdown notification as Drop and the default-build client inbound pump exits on it, so the client's own write shutdown terminates its receive path before the server close_notify can arrive (docs/results/R42/POLLING_NORMAL_TERMINATION_EVIDENCE.md, review 8119555882 section).
+- actual WebSocket transport: same observation and same localization as the polling transport (shared client adapter path) — NOT PASS / 実測 (docs/results/R42/WEBSOCKET_NORMAL_TERMINATION_EVIDENCE.md, review 8119555882 section).
 - Yamux connection isolation defect (iso7/9/10) — FAIL/BLOCKED, recorded in docs/results/R42/yamux/ISOLATION_DEFECT.md (separate from this table).
 - R43 large-scale repetition — not run (deferred).
 
 ## Next candidate (one independent unverified item)
 
-1. client ストリームが clean EOF (Ok(0)) で閉じること（通常終了の未達）。現状、Polling も WebSocket とも実測で client=ConnectionLost（server=CleanEof）のため NOT PASS / 実測 (docs/results/R42/POLLING_NORMAL_TERMINATION_EVIDENCE.md, docs/results/R42/WEBSOCKET_NORMAL_TERMINATION_EVIDENCE.md)。
+1. クライアント側 clean EOF (Ok(0)) の残る未達は製品クライアントアダプタの write-shutdown 時の受信パス終了という設計的事項に局所化された（review 8119555882 section参照）。製品コード変更は本試験側反復の範囲外のため、所有者の判断事項。実測を変えずに追加の独立対照とするなら server-initiated close（クライアント書込み shutdown なしでサーバ側からの close_notify を受ける）という別契約の小規模対照が候補だが、今回は未実施。
 

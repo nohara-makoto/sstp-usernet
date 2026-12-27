@@ -23,9 +23,15 @@
 //! Test-only harness; no product runtime change.
 //!
 //! Observed (test-only): the data exchange and the no-further-data
-//! check hold; the server-side echo task joined Ok with CleanEof; the
-//! client stream observed a connection error instead of a clean EOF
-//! (recorded in the evidence document).
+//! check hold; the server-side echo task joined Ok with CleanEof (and,
+//! since the review 8119555882 fixture correction, the handler sends
+//! the server-side close_notify on the clean-EOF path, verified
+//! emitted via the drain-completed shutdown); the client stream still
+//! observed a connection error instead of a clean EOF, localized to
+//! the client adapter's write-shutdown semantics (the client inbound
+//! pump exits on the same shutdown notification as Drop, so the
+//! receive path ends before the server close_notify can arrive;
+//! recorded in the evidence document).
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -108,6 +114,17 @@ async fn start_polling_test_server() -> PollingTestServer {
                                 Err(_) => break ServerEchoExit::ConnectionLost,
                             }
                         };
+                        // Standard TLS close on the clean-EOF path: send the
+                        // server-side close_notify before the stream is
+                        // dropped (rustls send_close_notify semantics). Without
+                        // it the peer observes "peer closed connection without
+                        // sending TLS close_notify" (UnexpectedEof), which is a
+                        // connection error, not a clean EOF.
+                        if matches!(exit, ServerEchoExit::CleanEof) {
+                            tls.shutdown()
+                                .await
+                                .expect("echo handler close_notify shutdown failed");
+                        }
                         exit
                     }
                     Err(e) => panic!("server tls accept failed: {e}"),

@@ -32,6 +32,28 @@ Purpose: record the outcome of the latest PR #2 dot review items: the normal ter
 - Verified boundary: via the actual polling transport, normal data exchange (ping echo) is complete; after the client write half-close, no further data follows the consumed echo; the server-side task joins Ok (clean resource release) within 5s; the server-side echo handler task exit was CleanEof.
 - Observed detail: the observed close reasons were client=ConnectionLost (the client stream read returned an error, not Ok(0)) and server=CleanEof (the server side observed a clean TLS EOF, Ok(0)). The client stream read error was: "peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof".
 
+## Normal termination procedure comparison and fixture correction (review 8119555882)
+
+Comparison of the documented normal connection termination procedure against the test echo handler's normal-termination processing (upstream libraries, unmodified):
+
+- rustls: `send_close_notify` "Queues a close_notify warning alert to be sent ... This informs the peer that the connection is being closed" (rustls-0.23.x `src/common_state.rs`); a stream that ends without close_notify is reported with the documented error "peer closed connection without sending TLS close_notify" (rustls `src/conn.rs` `UNEXPECTED_EOF_MESSAGE`).
+- tokio-rustls 0.26.x: `AsyncWrite::poll_shutdown` sends close_notify and then forwards poll_shutdown to the underlying IO (`src/client.rs` / `src/server.rs`).
+- Previous fixture processing (clear fixture-side difference): the echo handler exited on read Ok(0) and dropped the inner TLS stream without any server-side shutdown, i.e. it never sent its own close_notify. Under the documented procedure the peer (client) then necessarily observes the UnexpectedEof error, not a clean EOF.
+- Fixture correction (test-side only, minimal): on the clean-EOF path the echo handler now performs the standard server-side TLS shutdown (`tls.shutdown().await`, result checked) before returning, so the server close_notify is sent through the adapter. `rustfmt --edition 2021 --check` on the two fixture files: clean.
+
+Result (latest run, after the fixture correction; one bounded run each transport):
+
+- Command: `cargo test -p wstp-experimental --features engineio-client --test polling_termination polling_transport_normal_data_then_termination`
+- Result: FAILED (0 passed; 1 failed; finished in 0.06s). Observed close reasons: client=ConnectionLost, server=CleanEof. The client stream read error is still "peer closed connection without sending TLS close_notify: ...unexpected-eof".
+
+New localization (code-path reading, consistent with all observations):
+
+- The server-side close_notify IS emitted: the echo handler's `tls.shutdown()` returned Ok, and `PipeStream::poll_shutdown` returns Ok only after the server outbound pump reported drain completion, which happens only after `emit_binary` accepted the frame (wstp/src/adapter.rs poll_shutdown; wstp/src/engine_server.rs outbound pump). The handler task joined Ok with exit CleanEof.
+- The client's close_notify was delivered (the server observed CleanEof, i.e. it processed the client's close_notify record).
+- The remaining difference is on the client side of the adapter: tokio-rustls forwards poll_shutdown to the client `PipeStream`, whose `poll_shutdown` fires the same `shutdown_notify` as `Drop` (wstp/src/adapter.rs), and the default-build client inbound pump exits on that notification (wstp/src/engine_client.rs inbound task). The client's own write-side shutdown therefore terminates its receive path before the server's close_notify can arrive; the subsequent read observes the closed inbound channel and rustls reports the documented UnexpectedEof.
+- This matches the product's own recorded design note ("Never infer a full close from write EOF alone"; the receive-survives-write-close alternative exists only behind the experimental `engineio-fork` + `WSTP_EXPLICIT_WS_DISCONNECT` path, R40.8).
+- Conclusion: with the corrected fixture the clean client EOF (Ok(0)) after a client write half-close remains NOT PASS / 実測, now localized to the client adapter's write-shutdown semantics (product code; not changed in this test-side iteration). The earlier state where the fixture echo handler never sent close_notify was a real deviation from the documented procedure but was not sufficient to explain the observation. A server-initiated-close control (no client write shutdown) was not run this iteration (not attempted; separate decision needed because it exercises a different contract).
+
 ## Server task collection test (independent local test)
 
 - Test: `polling_transport_server_task_collection` (`wstp/tests/polling_termination.rs`)
