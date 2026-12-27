@@ -5,17 +5,20 @@
 //! Engine.IO polling transport level): normal data exchange (client sends
 //! "ping", the echo handler returns "ping"), then half-close of the client
 //! write side. After the echoed data is consumed, the client stream must
-//! not return further data. After the half-close, the normal termination
-//! contract requires both the client stream and the server-side
-//! echo handler task to observe a clean EOF (Ok(0)).
-//! The server-side per-connection task must join Ok within a bounded
-//! deadline (clean resource release).
+//! not return further data.
 //!
-//! Contract assertion (test-only): the test asserts
-//! (ClientExit::CleanEof, ServerEchoExit::CleanEof); the observed close
-//! reasons must match. A connection error observation fails the test.
+//! The test observes each boundary separately: the normal data exchange,
+//! the absence of further data, the client stream clean EOF (Ok(0)),
+//! and the server-side echo handler task join Ok with a clean EOF
+//! (Ok(0)). The normal termination contract passes only if both clean
+//! EOFs are observed; a connection-error observation fails the test.
 //!
 //! Test-only harness; no product runtime change.
+//!
+//! Observed (test-only): the data exchange and the no-further-data
+//! check hold; the server-side echo task joined Ok with CleanEof; the
+//! client stream observed a connection error instead of a clean EOF
+//! (recorded in the evidence document).
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,6 +30,7 @@ use wstp_experimental::keys::generate_identity;
 use wstp_experimental::rpk::{client_config, server_config, server_name};
 
 /// Exit reason of the server-side echo handler task.
+#[derive(Debug)]
 enum ServerEchoExit {
     /// The server side observed a clean TLS EOF (read returned Ok(0)).
     CleanEof,
@@ -35,6 +39,7 @@ enum ServerEchoExit {
 }
 
 /// Exit reason observed on the client side after the half-close.
+#[derive(Debug)]
 enum ClientExit {
     /// The client stream observed a clean EOF (read returned Ok(0)).
     CleanEof,
@@ -119,8 +124,8 @@ async fn run_polling_normal_termination() {
         .unwrap_or_else(|_| panic!("shutdown timed out"))
         .unwrap();
 
-    // The client stream must not return further data after the echoed
-    // data was consumed.
+    // Observation: the client stream must not return further data
+    // after the echoed data was consumed.
     let mut eof_buf = [0u8; 1];
     let read_out = tokio::time::timeout(Duration::from_secs(5), tls.read(&mut eof_buf))
         .await
@@ -128,10 +133,14 @@ async fn run_polling_normal_termination() {
     let client_exit = match read_out {
         Ok(0) => ClientExit::CleanEof,
         Ok(_) => panic!("client stream must not return further data"),
-        Err(_) => ClientExit::ConnectionLost,
+        Err(e) => {
+            eprintln!("client stream read error: {e}");
+            ClientExit::ConnectionLost
+        }
     };
 
-    // The server-side per-connection task joins Ok within a bounded deadline.
+    // Observation: the server-side per-connection task joins Ok
+    // within a bounded deadline.
     let handle = task_handles
         .lock()
         .unwrap()
@@ -141,15 +150,15 @@ async fn run_polling_normal_termination() {
         .await
         .unwrap_or_else(|_| panic!("server task join timed out"))
         .expect("server task join failed");
-    // The task must join Ok; the contract requires the normal termination:
-    // both the client stream and the server-side echo handler task
-    // observed a clean EOF (Ok(0)).
-    if !matches!(
-        (client_exit, server_exit),
-        (ClientExit::CleanEof, ServerEchoExit::CleanEof)
-    ) {
-        panic!("unexpected close observation");
-    }
+
+    // Normal termination contract: only a clean EOF (Ok(0)) on both
+    // the client stream and the server-side echo handler task passes;
+    // any connection-error observation fails the test.
+    assert!(
+        matches!(client_exit, ClientExit::CleanEof)
+            && matches!(server_exit, ServerEchoExit::CleanEof),
+        "normal termination contract requires a clean EOF (Ok(0)) on both the client stream and the server-side echo handler task; client={client_exit:?} server={server_exit:?}"
+    );
 }
 
 #[tokio::test]

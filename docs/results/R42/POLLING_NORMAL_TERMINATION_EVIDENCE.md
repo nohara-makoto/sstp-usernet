@@ -22,14 +22,14 @@ Purpose: record the outcome of the single item requested by the latest PR #2 dot
 - Contract (test-only fixture; no product runtime change):
   - Normal data exchange: the client sends b"ping" over the polling transport; the echo handler returns b"ping" (data completeness).
   - After the exchange, the client half-closes its write side (`tls.shutdown()`).
-  - The client stream must not return further data after the echoed data was consumed.
-  - The server-side echo handler task distinguishes a clean TLS EOF (read Ok(0)) from a connection error (read Err), and checks each echo write_all/flush result (a failure fails the task).
-  - The normal termination contract: both the client stream and the server-side echo handler task must observe a clean EOF (Ok(0)) after the half-close; the test asserts (ClientExit::CleanEof, ServerEchoExit::CleanEof).
-  - The server-side per-connection task joins Ok within a bounded deadline (5s).
+  - Observation: the client stream must not return further data after the echoed data was consumed.
+  - Observation: the server-side echo handler task distinguishes a clean TLS EOF (read Ok(0)) from a connection error (read Err), and checks each echo write_all/flush result (a failure fails the task).
+  - Observation: the server-side per-connection task joins Ok within a bounded deadline (5s).
+  - Normal termination contract (pass condition): both the client stream and the server-side echo handler task must observe a clean EOF (Ok(0)) after the half-close; the test fails unless both clean EOFs are observed (the observed values are reported together in the final assertion message).
   - The whole test has a finite overall deadline (15s).
-- Result: the test does not pass as a normal-termination pass test. The data exchange, the no-further-data check, and the task join Ok check hold, but the final normal termination contract assertion fails (panic: "unexpected close observation") because the observed close reasons were client=ConnectionLost (connection error) and server=CleanEof (clean EOF).
-- Verified boundary: via the actual polling transport, normal data exchange (ping echo) is complete; after the client write half-close, no further data follows the consumed echo; the server-side task joins Ok (clean resource release) within 5s.
-- Observed detail: the observed close reasons were client=ConnectionLost (the client stream read returned an error, not Ok(0)) and server=CleanEof (the server side observed a clean TLS EOF, Ok(0)).
+- Result (refined fixture; latest run): the test still fails the normal termination contract. Verified boundary holds: normal data exchange (ping echo) is complete; after the client write half-close, no further data follows the consumed echo; the server-side task joined Ok with exit CleanEof. The client clean EOF (Ok(0)) is not observed, so the contract assertion fails (panic message reports both observed values).
+- Verified boundary: via the actual polling transport, normal data exchange (ping echo) is complete; after the client write half-close, no further data follows the consumed echo; the server-side task joins Ok (clean resource release) within 5s; the server-side echo handler task exit was CleanEof.
+- Observed detail: the observed close reasons were client=ConnectionLost (the client stream read returned an error, not Ok(0)) and server=CleanEof (the server side observed a clean TLS EOF, Ok(0)). The client stream read error was: "peer closed connection without sending TLS close_notify: unexpected EOF".
 
 ## Small-payload local regression (1MiB) via the no-Yamux polling transport
 
