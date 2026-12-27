@@ -1,6 +1,6 @@
 # R42 transport status table (data completeness / normal EOF / post-connection cleanup)
 
-Purpose: concise current-status table for the R42 normal data-exchange contrast requested by the latest dot review (review comment 8113923675). The three contract items are separated: data completeness, normal EOF, and post-connection cleanup. Past invalid tests and unmeasured items are not marked PASS.
+Purpose: concise current-status table for the R42 normal data-exchange contrast requested by the latest dot review (review comment 8115805864). The three contract items are separated: data completeness, normal EOF, and post-connection cleanup. Past invalid tests and unmeasured items are not marked PASS.
 
 ## Status table
 
@@ -10,21 +10,23 @@ Purpose: concise current-status table for the R42 normal data-exchange contrast 
 | データ完全性 | `engineio_websocket_transport_rpk_echo` (WebSocket, loopback TCP, same payload) | PASS | echo byte match; inner TLS 1.3 asserted; 1 passed / 0 failed / 1 filtered out; ~0.39s (this run: cargo test -p wstp-experimental --features engineio-client --test engineio_rpk engineio_websocket_transport_rpk_echo) |
 | データ完全性 | direct TCP 64MiB (managed echo target, route=direct) | PASS | 67108864/67108864 bytes, SHA-256 match, full close observed (docs/results/R42/EVIDENCE_DIRECT_64M.md) |
 | 通常EOF | direct TCP 64MiB | PASS | full_eof (peer close) received=true (docs/results/R42/EVIDENCE_DIRECT_64M.md) |
-| 通常EOF | actual polling transport | UNVERIFIED | clean EOF (Ok(0)) on the client stream not observed (client=ConnectionLost) (docs/results/R42/POLLING_NORMAL_TERMINATION_EVIDENCE.md) |
-| 通常EOF | actual WebSocket transport | UNVERIFIED | no EOF/termination measurement exists for the WebSocket transport |
+| 通常EOF | actual polling transport | NOT PASS / 実測 | clean EOF (Ok(0)) on the client stream not observed (client=ConnectionLost, server=CleanEof) (docs/results/R42/POLLING_NORMAL_TERMINATION_EVIDENCE.md) |
+| 通常EOF | actual WebSocket transport | NOT PASS / 実測 | clean EOF (Ok(0)) on the client stream not observed (client=ConnectionLost, server=CleanEof) (docs/results/R42/WEBSOCKET_NORMAL_TERMINATION_EVIDENCE.md) |
 | 後処理 | axum server task (no-connection test `polling_transport_server_task_collection`) | PASS | task join Ok within 5s via standard graceful shutdown (docs/results/R42/POLLING_NORMAL_TERMINATION_EVIDENCE.md) |
 | 後処理 | per-connection echo task (connection test) | PASS | task join Ok within 5s, exit CleanEof; axum serve future success not proven (docs/results/R42/POLLING_NORMAL_TERMINATION_EVIDENCE.md) |
+| 後処理 | axum server task (WebSocket, no-connection test `websocket_transport_server_task_collection`) | PASS | task join Ok within 5s via standard graceful shutdown (docs/results/R42/WEBSOCKET_NORMAL_TERMINATION_EVIDENCE.md) |
+| 後処理 | per-connection echo task (WebSocket, connection test `websocket_transport_normal_data_then_termination`) | PASS | task join Ok within 5s, exit CleanEof (docs/results/R42/WEBSOCKET_NORMAL_TERMINATION_EVIDENCE.md) |
 | 後処理 | relay unit path (relay_bidirectional unit tests) | PASS | relay task join Ok within 5s (PipeStream unit path only; see docs/results/R42/UNIT_TEST_RELAY_TERMINATION.md) |
 
 ## Known unachieved items (not PASS)
 
 - no-Yamux 64MiB (`t64`/`t_recon`/`ws64`): full bytes received but terminal SHA mismatch (match:false, first_mismatch=0) — NOT PASS / UNVERIFIED.
-- actual polling transport: the normal termination contract (both client stream and server-side echo handler task clean EOF) does not hold (client=ConnectionLost, server=CleanEof).
-- actual WebSocket transport: no EOF/termination measurement.
+- actual polling transport: the normal termination contract (both client stream and server-side echo handler task clean EOF) does not hold (client=ConnectionLost, server=CleanEof) — NOT PASS / 実測 (docs/results/R42/POLLING_NORMAL_TERMINATION_EVIDENCE.md).
+- actual WebSocket transport: the normal termination contract (both client stream and server-side echo handler task clean EOF) does not hold (client=ConnectionLost, server=CleanEof) — NOT PASS / 実測 (docs/results/R42/WEBSOCKET_NORMAL_TERMINATION_EVIDENCE.md).
 - Yamux connection isolation defect (iso7/9/10) — FAIL/BLOCKED, recorded in docs/results/R42/yamux/ISOLATION_DEFECT.md (separate from this table).
 - R43 large-scale repetition — not run (deferred).
 
 ## Next candidate (one independent unverified item)
 
-1. actual polling/WebSocket transport で client ストリームが clean EOF (Ok(0)) で閉じること（通常終了の未達）。
+1. client ストリームが clean EOF (Ok(0)) で閉じること（通常終了の未達）。現状、Polling も WebSocket とも実測で client=ConnectionLost（server=CleanEof）のため NOT PASS / 実測 (docs/results/R42/POLLING_NORMAL_TERMINATION_EVIDENCE.md, docs/results/R42/WEBSOCKET_NORMAL_TERMINATION_EVIDENCE.md)。
 
