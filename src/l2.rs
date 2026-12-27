@@ -22,6 +22,12 @@
 //!   sender port (the standing bridge rule of
 //!   docs/V0_2_0_USERNET_INTEGRATION.md §2)
 //!
+//! Unit 2 (review 8125870667) adds the explicit finite-resource
+//! contract (port table, segment table, frame length; AGENTS.md §8.1)
+//! and `L2Network`: a bounded set of independent in-memory segments
+//! with per-segment port/MAC namespaces. Segments share nothing, so a
+//! frame inside one segment cannot reach another.
+//!
 //! Deliberately NOT in this unit (mapping tracked in
 //! docs/V0_2_0_U4_INTERNAL_L2.md): dynamic MAC learning, FDB caps and
 //! expiry, VNI-scoped forwarding (VXLAN integration), unknown-unicast
@@ -37,6 +43,21 @@ use crate::vxlan::ETH_LEN;
 /// limit (AGENTS.md §8.1 finite-resource rule).
 const INBOX_CAP: usize = 64;
 
+/// Maximum registered ports in one segment. The static registration
+/// table is the model's FDB; this bounds both maps (`ports`,
+/// `mac_owners`) per segment. Value is a model-level design choice;
+/// the integration unit ties it to configuration.
+const PORT_CAP: usize = 64;
+
+/// Maximum segments in one `L2Network` (finite segment contract).
+const SEGMENT_CAP: usize = 16;
+
+/// Maximum accepted frame length in bytes. A finite memory bound for
+/// the in-memory model, deliberately above common Ethernet and jumbo
+/// sizes; the VXLAN integration unit derives the real bound from the
+/// configured underlay MTU (AGENTS.md §15.3: underlay_mtu - 50).
+const FRAME_CAP: usize = 16 * 1024;
+
 /// Ethernet MAC address of a registered port endpoint.
 pub type Mac = [u8; 6];
 
@@ -50,6 +71,13 @@ pub enum L2Error {
     NotUnicastMac,
     /// The port id is not registered.
     PortNotRegistered,
+    /// The segment's port table is at its finite capacity (`PORT_CAP`).
+    PortTableFull,
+    /// The segment id already exists in the network.
+    SegmentAlreadyExists,
+    /// The network's segment table is at its finite capacity
+    /// (`SEGMENT_CAP`).
+    SegmentTableFull,
 }
 
 /// Result of one forwarding attempt.
@@ -67,6 +95,8 @@ pub enum ForwardOutcome {
     DroppedGroup,
     /// Destination inbox full (finite per-port bound).
     DroppedInboxFull,
+    /// Frame longer than the model's finite frame bound (`FRAME_CAP`).
+    DroppedOversize,
     /// Frame shorter than the Ethernet II header.
     DroppedMalformed,
 }
@@ -102,6 +132,12 @@ impl EthernetSwitch {
         }
         if self.mac_owners.contains_key(&mac) {
             return Err(L2Error::MacAlreadyInUse);
+        }
+        // Finite port-table contract (AGENTS.md §8.1): the static FDB is
+        // bounded per segment; a normal registration beyond the bound
+        // is refused, never queued or silently dropped.
+        if self.ports.len() >= PORT_CAP {
+            return Err(L2Error::PortTableFull);
         }
         self.ports.insert(
             port,
@@ -145,6 +181,11 @@ impl EthernetSwitch {
         if frame.len() < ETH_LEN {
             return Ok(ForwardOutcome::DroppedMalformed);
         }
+        if frame.len() > FRAME_CAP {
+            // Finite memory contract: an oversized frame is dropped with
+            // a distinct outcome rather than copied into an inbox.
+            return Ok(ForwardOutcome::DroppedOversize);
+        }
         // Ethernet II header: dst [0..6], src [6..12], ethertype
         // [12..14] — byte-level, as in the existing `vxlan.rs` codec.
         let mut dst = [0u8; 6];
@@ -175,6 +216,58 @@ impl EthernetSwitch {
     /// the port is unregistered or the inbox is empty.
     pub fn recv(&mut self, port: u32) -> Option<Vec<u8>> {
         self.ports.get_mut(&port)?.inbox.pop_front()
+    }
+}
+
+/// A bounded set of independent in-memory L2 segments (U4 unit 2).
+///
+/// Segments share nothing: port ids and MAC bindings are per-segment
+/// namespaces, and a frame forwarded inside one segment can never
+/// reach another. The segment count is bounded (`SEGMENT_CAP`), and
+/// every segment carries the same finite contract (`PORT_CAP` ports,
+/// `INBOX_CAP` frames per port inbox, `FRAME_CAP` bytes per frame).
+///
+/// The segment id is a plain namespace key for the in-memory model. It
+/// is not yet a VXLAN VNI mapping; VNI-scoped forwarding (per-VNI MAC
+/// learning / FDB) is a later unit and no behavior here anticipates it.
+#[derive(Default)]
+pub struct L2Network {
+    segments: BTreeMap<u32, EthernetSwitch>,
+}
+
+impl L2Network {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add a new empty segment. Normal lifecycle entry at the segment
+    /// level; a re-added id starts empty (no stale ports or frames).
+    pub fn add_segment(&mut self, id: u32) -> Result<(), L2Error> {
+        if self.segments.contains_key(&id) {
+            return Err(L2Error::SegmentAlreadyExists);
+        }
+        if self.segments.len() >= SEGMENT_CAP {
+            return Err(L2Error::SegmentTableFull);
+        }
+        self.segments.insert(id, EthernetSwitch::new());
+        Ok(())
+    }
+
+    /// Normal leave at the segment level: the whole segment and all its
+    /// port/MAC bindings are removed. Returns whether the id existed.
+    pub fn remove_segment(&mut self, id: u32) -> bool {
+        self.segments.remove(&id).is_some()
+    }
+
+    /// Access one segment for register/forward/recv. `None` when the
+    /// id is not present.
+    pub fn segment(&mut self, id: u32) -> Option<&mut EthernetSwitch> {
+        self.segments.get_mut(&id)
+    }
+
+    /// Number of currently present segments.
+    pub fn segment_count(&self) -> usize {
+        self.segments.len()
     }
 }
 
@@ -299,5 +392,154 @@ mod tests {
         // Nothing was delivered through any of the drop outcomes above.
         assert_eq!(sw.recv(1), None);
         assert_eq!(sw.recv(2), None);
+    }
+
+    // ---- U4 unit 2 (review 8125870667): normal-path fixtures ----
+
+    /// Eight distinct fixed frames, one per ethertype/payload byte, so
+    /// per-frame byte equality is meaningful and FIFO order is
+    /// observable (each frame is unique).
+    fn frames_a_to_b() -> Vec<Vec<u8>> {
+        (0..8u8)
+            .map(|i| {
+                let payload: [u8; 46] = [i; 46];
+                let ethertype = if i % 2 == 0 {
+                    ETHERTYPE_IPV4
+                } else {
+                    ETHERTYPE_ARP
+                };
+                eth_frame(MAC_B, MAC_A, ethertype, &payload)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn l2_multi_frame_fifo_order_and_byte_match() {
+        let mut sw = EthernetSwitch::new();
+        sw.register(1, MAC_A).unwrap();
+        sw.register(2, MAC_B).unwrap();
+        sw.register(3, MAC_C).unwrap();
+        let frames = frames_a_to_b();
+        // Normal burst: all eight delivered to the destination port.
+        for (i, frame) in frames.iter().enumerate() {
+            assert_eq!(
+                sw.forward(1, frame),
+                Ok(ForwardOutcome::Delivered { to: 2 }),
+                "frame {i}"
+            );
+        }
+        // FIFO ordering and byte-exact delivery: frames come out in
+        // send order, each exactly the bytes that were forwarded.
+        for (i, frame) in frames.iter().enumerate() {
+            assert_eq!(sw.recv(2).as_deref(), Some(&frame[..]), "frame {i}");
+        }
+        assert_eq!(sw.recv(2), None, "inbox drained, no duplicates");
+        assert_eq!(sw.recv(3), None, "non-destination port received nothing");
+        assert_eq!(sw.recv(1), None, "sender port received nothing");
+    }
+
+    #[test]
+    fn l2_segments_are_independent_namespaces() {
+        let mut net = L2Network::new();
+        net.add_segment(10).unwrap();
+        net.add_segment(20).unwrap();
+        assert_eq!(net.segment_count(), 2);
+        // The same port ids AND the same MACs on both segments: port
+        // and MAC namespaces are per segment, so no conflict arises.
+        net.segment(10).unwrap().register(1, MAC_A).unwrap();
+        net.segment(10).unwrap().register(2, MAC_B).unwrap();
+        net.segment(20).unwrap().register(1, MAC_A).unwrap();
+        net.segment(20).unwrap().register(2, MAC_B).unwrap();
+        let frame = eth_frame(MAC_B, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        let back = eth_frame(MAC_A, MAC_B, ETHERTYPE_ARP, &PAYLOAD);
+        // Normal bidirectional delivery inside segment 10.
+        assert_eq!(
+            net.segment(10).unwrap().forward(1, &frame),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        assert_eq!(
+            net.segment(10).unwrap().recv(2).as_deref(),
+            Some(&frame[..])
+        );
+        assert_eq!(
+            net.segment(10).unwrap().forward(2, &back),
+            Ok(ForwardOutcome::Delivered { to: 1 })
+        );
+        assert_eq!(net.segment(10).unwrap().recv(1).as_deref(), Some(&back[..]));
+        // Segment 20 received nothing from segment 10 traffic.
+        assert_eq!(net.segment(20).unwrap().recv(1), None);
+        assert_eq!(net.segment(20).unwrap().recv(2), None);
+        // Independent normal delivery inside segment 20 (same bytes,
+        // separate namespace): both ports deliver and drain normally.
+        assert_eq!(
+            net.segment(20).unwrap().forward(1, &frame),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        assert_eq!(
+            net.segment(20).unwrap().recv(2).as_deref(),
+            Some(&frame[..])
+        );
+        // Segment-level normal leave: removing 10 drops only its own
+        // bindings; a re-added segment 10 starts with an empty
+        // namespace, while segment 20 keeps its registrations.
+        assert!(net.remove_segment(10));
+        assert_eq!(net.segment_count(), 1);
+        assert!(net.segment(10).is_none());
+        net.add_segment(10).unwrap();
+        net.segment(10).unwrap().register(1, MAC_A).unwrap();
+        assert_eq!(
+            net.segment(20).unwrap().register(1, MAC_C),
+            Err(L2Error::PortAlreadyRegistered),
+            "segment 20 bindings survive segment 10's removal/re-add"
+        );
+    }
+
+    #[test]
+    fn l2_finite_capacity_contract_normal_registrations() {
+        let mut net = L2Network::new();
+        // Segment table bound: SEGMENT_CAP normal additions succeed,
+        // the next normal addition is refused (finite contract, not a
+        // malformed-input case).
+        for id in 0..SEGMENT_CAP as u32 {
+            net.add_segment(id).unwrap();
+        }
+        assert_eq!(net.segment_count(), SEGMENT_CAP);
+        assert_eq!(
+            net.add_segment(SEGMENT_CAP as u32),
+            Err(L2Error::SegmentTableFull)
+        );
+        assert_eq!(net.add_segment(0), Err(L2Error::SegmentAlreadyExists));
+        // Port table bound inside one segment: PORT_CAP normal
+        // registrations succeed, the next is refused.
+        for i in 0..PORT_CAP as u8 {
+            net.segment(0)
+                .unwrap()
+                .register(u32::from(i), [0x02, 0, 0, 0, 0, i])
+                .unwrap();
+        }
+        assert_eq!(
+            net.segment(0)
+                .unwrap()
+                .register(PORT_CAP as u32, [0x02, 0, 0, 0, 0, 0xAA]),
+            Err(L2Error::PortTableFull)
+        );
+        // The bound is per segment: another segment still accepts the
+        // same registrations (independent finite namespaces).
+        net.segment(1)
+            .unwrap()
+            .register(0, [0x02, 0, 0, 0, 0, 0])
+            .unwrap();
+        // Normal delivery still works at a full port table.
+        let frame = eth_frame(
+            [0x02, 0, 0, 0, 0, 1],
+            [0x02, 0, 0, 0, 0, 0],
+            ETHERTYPE_IPV4,
+            &PAYLOAD,
+        );
+        assert_eq!(
+            net.segment(0).unwrap().forward(0, &frame),
+            Ok(ForwardOutcome::Delivered { to: 1 })
+        );
+        assert_eq!(net.segment(0).unwrap().recv(1).as_deref(), Some(&frame[..]));
     }
 }

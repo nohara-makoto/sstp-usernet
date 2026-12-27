@@ -18,10 +18,10 @@ R42 (relay/transport termination + release prep) 完了 → v0.2.0 共通ユー�
 | U1 | 共通宛先判定と所有者管理を既存ルーターへ接続 | メモリ内2端末で転送・禁止・切断後IP再利用・旧応答破棄の自動試験 | 部分: 第1+第2単位完了 (第1: review 8124526253 対応分。入口種別+所有者メタデータ最小実装、通常2端末fixture 3/3。証跡 docs/V0_2_0_U1_ENTRY_META.md。第2: review 8124951157 対応分。通常解放→解放済みIPの別端末再利用fixture 3/3、register呼び出し元/公開API約束の記録、無効化設定の文書・実装対応確認、U2データ面境界整理。lib 206/206、router_integration 1/1。証跡 docs/V0_2_0_U1_IP_REUSE_LIFECYCLE.md)。禁止宛先・旧応答破棄の自動試験は未実施 (通常系のみの指示継続) |
 | U2 | SSTPとWSTPのIP経路を接続 (Alice↔Bob 双方向 TCP/UDP/Echo、WS/Polling個別記録) |  | 部分: 第1単位完了 (review 8125230185 対応分。PPP形式⇔一般IPv4表現の境界変換部品 `ppp::build_frame`/`ppp::split_ipv4`、既存3箇所の重複ビルダを集約・route() を等価再配線、固定データの双方向変換fixture 3/3、実PPP回帰 router_integration 1/1。証跡 docs/V0_2_0_U2_DATA_PLANE_BOUNDARY.md)。実コネクター統合・WSTP↔仮想IPは未実装 |
 | U3 | SOCKS5・仮想GW・外部NAT接続 (Charlie 発信/応答、複数CONNECT、GW許可/拒否、external_access無効時分離) |  | NOT RUN (サーバー側SOCKS5入口は未実装) |
-| U4 | 固定VXLAN対向接続 (Dave往復、ARP、MTU境界、戻り経路、別VNI非配送) |  | 部分: L3往復+mock VTEP試験あり (tests/vxlan_integration.rs, vxlan_external.rs)。実対向VTEP相互運用・MTU境界の全測定は未実施。内部L2第1単位 (メモリ内Ethernetポートモデル) 完了 — 下記内部L2行と docs/V0_2_0_U4_INTERNAL_L2.md 参照 |
+| U4 | 固定VXLAN対向接続 (Dave往復、ARP、MTU境界、戻り経路、別VNI非配送) |  | 部分: L3往復+mock VTEP試験あり (tests/vxlan_integration.rs, vxlan_external.rs)。実対向VTEP相互運用・MTU境界の全測定は未実施。内部L2第1+第2単位 (メモリ内Ethernetポートモデル + 有限資源契約/独立有限セグメント) 完了 — 下記内部L2行と docs/V0_2_0_U4_INTERNAL_L2.md 参照 |
 | U5 | 全構成の統合・回帰・利用手順 (方向マトリクス、既存未達判定、設定例、制約) |  | NOT RUN |
 
-内部L2 (Ethernet複数ポート、VNI別MAC学習/FDB上限・期限、折返し防止、未知宛先/BC転送範囲): **部分: 第1単位完了** (review 8125499151 対応分。メモリ内Ethernetポートモデル `src/l2.rs` — 通常登録・離脱・バイト一致既知ユニキャスト配送・折返し防止、固定フレームfixture 3/3、lib 212/0/2、router_integration 1/1。証跡 docs/V0_2_0_U4_INTERNAL_L2.md)。動学習・FDB期限・flooding・BC範囲・VXLAN/WSTP実配線は未実装・必須のまま。単一VTEPのL3往復や直通TCPのみでL2統合合格としない。
+内部L2 (Ethernet複数ポート、VNI別MAC学習/FDB上限・期限、折返し防止、未知宛先/BC転送範囲): **部分: 第1+第2単位完了** (第1: review 8125499151 対応分。メモリ内Ethernetポートモデル `src/l2.rs` — 通常登録・離脱・バイト一致既知ユニキャスト配送・折返し防止、固定フレームfixture 3/3、lib 212/0/2、router_integration 1/1。第2: review 8125870667 対応分。有限資源契約 (ポート表64/セグメント・セグメント16/ネットワーク・フレーム16,384B・inbox 64) と独立有限セグメント `L2Network`、複数フレームFIFO順序・バイト一致・セグメント間分離・上限契約の正常系fixture 3件 × 3回 3/3、clippy --no-deps exit 0。review指示により既存試験・全libは本ラウンド再実行せず (最終実測 ae4bfb5)。証跡 docs/V0_2_0_U4_INTERNAL_L2.md §8)。動学習・FDB期限・flooding・BC範囲は設計整理のみで挙動変更なし・VXLAN/WSTP実配線は未実装・必須のまま。単一VTEPのL3往復や直通TCPのみでL2統合合格としない。
 
 ## R41〜R44 残課題 (2026-12-28 集約)
 
