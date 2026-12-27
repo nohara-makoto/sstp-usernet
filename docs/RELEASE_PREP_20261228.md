@@ -122,3 +122,20 @@ master merge・tag・正式release・publish・権限変更を含まない。バ
 - 判定: **PASS（WARN 2件）**。脆弱性0・許可外ライセンス0・許可外ソース0。
   依存更新・対処は不要。残るのは ①advisory DBの鮮度（CI再実行で解消）、
   ②redox_syscall 0.5.18 の1クレート未確認（ホスト対象外のため影響なしと観測、CIで自然解消見込み）。
+
+## 11. 現行HEADでの標準musl静的ビルド再確認（review 8127281775、2026-12-28）
+
+§6 と同一環境・設定（env.sh、toolchain 1.100.1、`--locked`・既定featureのみ、依存更新・版番号変更なし）
+で現行HEADを再ビルドした。ディスク事前: /home 空き73G（しきい値内）。
+
+- 対象: HEAD `94c3536`（branch `fix/r41-abnormal-close-reconnect`）。
+- コマンド: `cargo build --locked --release --target x86_64-unknown-linux-musl`。
+  完了: **2m23s、exit 0**（§6 の `f710366` ビルド以降の U0〜U4 ソース変更の増分ビルド）。
+- 成果物: サイズ **13,049,232 bytes**、SHA-256
+  `9f45cd70759606b67ceb4bdf6aa1d22061326f5b4c1ad12986c26de70df4b8cf`。
+  `file`: static-pie linked, stripped。PT_INTERP **0** / DT_NEEDED **0**（静的PIEは許容）。
+  `--version` → `sstp-usernet 0.1.0`、exit 0（ローカル実行のみ）。
+- 保全: `builds/artifacts/u0-u4-musl-snapshot-20261228/sstp-usernet`（SHA-256一致確認済み）。
+  §6 の旧成果物（`064597c6…`）と host ビルド（`1a88cd89…`）も既存保全のまま。
+- 詳細な測定記録は [V0_2_0_U3_SURVEY.md](V0_2_0_U3_SURVEY.md) §4 を参照。
+  musl test・OCI smoke は CI要件のまま未実施。
