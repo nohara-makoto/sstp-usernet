@@ -41,7 +41,7 @@ master merge・tag・正式release・publish・権限変更を含まない。バ
 | clippy default + fault-injection | 直近round: default/engineio-client lib exit 0。fault-injection構成は正式前に要再実行 |
 | rustfmt | 注意: workspace全体の `cargo fmt --check` は baseline から既存差分あり（無関係ファイル不変の方針）。CI運用との整合は所有者判断 |
 | release-musl 後の非特権コンテナTLS smoke | CIに含む。正式前には現HEADでCI実行が必要 |
-| `cargo audit` / `cargo deny` / SBOM | audit.yml。両ツールはローカル導入済み（cargo-audit 0.23.0 / cargo-deny 0.22.3）。現HEAD lockでの再実行は次項目候補 |
+| `cargo audit` / `cargo deny` / SBOM | audit.yml。**今回実施・PASS（WARN 2件）**（§10参照）。ローカルadvisory DB（2026-12-16）+ `--no-fetch`/`--offline`、SBOM再生成済み。正式GO前にはCI側で最新DB再実行 |
 | 独立クライアント結合（phase5-probe） | CI対象。正式前必要 |
 | 24h Soak | 前回は INTERRUPTED（2026-12-17 ディスク枯渇、AGENTS §17.3）。**統合開発後の総合耐久試験として正式前の必須条件が未達** |
 
@@ -51,7 +51,7 @@ master merge・tag・正式release・publish・権限変更を含まない。バ
   allowlistは保守的（MIT/Apache-2.0/BSD/ISC/Unicode-3.0等）。sourcesはcrates.io以外deny。
 - 依存監査: `docs/AUDIT_v0.1.0-alpha.1.md`（CI cargo audit PASS・advisoryなし、当時）。
   統合用 `docs/INTEGRATION_SBOM.json`・`docs/DEPENDENCY_AUDIT_20261217.md` あり。
-  現HEADの `Cargo.lock`（baseから1行差分のみ）での再監査は次項目候補。
+  現HEADの `Cargo.lock` での再監査・deny・SBOM再生成は実施済み（§10参照）。
 
 ## 6. 今回の標準releaseビルド実測（review優先2）
 
@@ -89,10 +89,36 @@ master merge・tag・正式release・publish・権限変更を含まない。バ
 4. alpha.1 表記と version 0.1.0 の整合、配布物命名、WSTP/クライアントの正式採用可否は所有者判断。
 5. master merge・tag・GitHub release・publish・権限変更は本branchの範囲外（別承認）。
 
-## 9. 次ラウンドの独立実施候補（review優先3）
+## 9. 次ラウンドの独立実施候補（review優先3。1・3は§10で実施済み）
 
-- 現HEAD `Cargo.lock` での `cargo audit` / `cargo deny check` 実行と証跡化（ツール導入済み）。
 - `fuzz_smoke` E0433 修復（test-only、次項目候補として継続中）。
-- SBOM（SPDX）の現HEAD再生成と docs 反映。
 - README/設定例と現feature実装の最終照合（`--i-am-a-crazy-fool…` フラグ等の記述整合）。
 - 正式GOのためのCI full run計画（fault-injection clippy・musl test・コンテナsmoke・phase5-probe）の整備。
+
+## 10. 依存・ライセンス機械的確認の実測（review 8123974453、2026-12-28）
+
+方針: 既存のローカル管理済みadvisory DB・レジストリキャッシュ・導入済みツールのみ使用し、
+新規外部アクセス・依存更新・権限変更なし（review指示どおり）。証跡: `docs/cargo-audit-20261228.log`。
+
+- 対象lockfile: HEAD `43627d1` の `Cargo.lock`（SHA-256 `b684b04c…435b`、325依存、toolchain 1.100.1固定）。
+- `cargo audit --no-fetch`（cargo-audit 0.23.0）: **exit 0**。`Loaded 1651 security advisories`
+  （ローカルDB `~/.cargo/advisory-db` commit `6ec1da0`、最終更新2026-12-16）、
+  `Scanning Cargo.lock for vulnerabilities (325 crate dependencies)`、脆弱性指摘なし。
+  **WARN ①**: advisory DBが2026-12-16以降更新されていないため、それ以降の新規advisoryは
+  未カバー（外部取得を行わない方針）。正式GO前にはCI audit.ymlでの最新DB再実行が必要。
+- `cargo deny --offline check`（cargo-deny 0.22.3、`deny.toml`）: **advisories ok / bans ok /
+  licenses ok / sources ok、exit 0**（収集271クレート、licenses 0 errors / 0 warnings / 271 notes）。
+  **WARN ② / 未確認**: `redox_syscall v0.5.18` がローカルレジストリキャッシュに存在せず
+  offlineで取得不可のため、該当1クレートのlicense/srcの機械的確認は未確認。依存元は
+  `parking_lot_core` のRedox OS target限定dep（Cargo.lock全target記録のため残るもので、
+  `cargo tree -i redox_syscall@0.5.18` はhost対象グラフで不一致、Linux/muslビルドに不含）。
+  それ以外は全て許可list内。
+- SBOM再生成: `cargo metadata --format-version 1 --locked --offline` から CycloneDX 1.5
+  `docs/sbom.cdx.json` を再生成（旧99c9606版は commit `0c912d9` の履歴参照）。
+  components/dependencies **各283**（root `sstp-usernet` = application、他282 = library）、
+  `dependsOn`辺を193ノードに追加（旧版はrefのみ、辺なし）。JSON valid。
+  metadata-derivedのためarchive/source hashなし、全283パッケージにlicenseフィールドあり
+  （`license_file` crateはNOASSERTION、今回は該当なし）。limitationはpropertiesに記録済み。
+- 判定: **PASS（WARN 2件）**。脆弱性0・許可外ライセンス0・許可外ソース0。
+  依存更新・対処は不要。残るのは ①advisory DBの鮮度（CI再実行で解消）、
+  ②redox_syscall 0.5.18 の1クレート未確認（ホスト対象外のため影響なしと観測、CIで自然解消見込み）。

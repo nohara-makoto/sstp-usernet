@@ -1,0 +1,35 @@
+# Dependency/license mechanical verification evidence (2026-12-28, review 8123974453)
+# Target: HEAD 43627d1, branch fix/r41-abnormal-close-reconnect, Cargo.lock (locked)
+b684b04cfbcb792f105044709101e348a3d228596af763766b0e025b5046435b  Cargo.lock
+
+## cargo-audit 0.23.0 (audit 0.23.0) --no-fetch [advisory DB: local ~/.cargo/advisory-db commit 6ec1da0 2026-12-16, no network]
+$ cargo audit --no-fetch
+      Loaded 1651 security advisories (from /home/makoto/.cargo/advisory-db)
+    Scanning Cargo.lock for vulnerabilities (325 crate dependencies)
+exit code: 0
+
+## cargo-deny 0.22.3 --offline check (deny.toml; local cargo registry cache only)
+$ cargo deny --offline check
+2026-12-27 15:47:33 [ERROR] failed to fetch crates: error: failed to download `redox_syscall v0.5.18`
+
+Caused by:
+  attempting to make an HTTP request, but --offline was specified
+
+advisories ok, bans ok, licenses ok, sources ok
+exit code: 0
+
+## cargo-deny licenses detail
+2026-12-27 15:47:34 [INFO] using config from /home/makoto/wstp-work/repo-r41/deny.toml
+2026-12-27 15:47:34 [INFO] fetching crates for /home/makoto/wstp-work/repo-r41/Cargo.toml
+2026-12-27 15:47:34 [ERROR] failed to fetch crates: error: failed to download `redox_syscall v0.5.18`
+
+Caused by:
+  attempting to make an HTTP request, but --offline was specified
+
+2026-12-27 15:47:34 [INFO] gathering crates for /home/makoto/wstp-work/repo-r41/Cargo.toml
+2026-12-27 15:47:34 [INFO] gathered 271 crates in 536ms
+2026-12-27 15:47:34 [INFO] no workspace dependencies were declared
+2026-12-27 15:47:34 [INFO] checking licenses...
+2026-12-27 15:47:34 [INFO] licenses checked in 25ms
+ licenses ok: 0 errors, 0 warnings, 271 notes
+exit code: 0
