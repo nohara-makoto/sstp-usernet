@@ -195,6 +195,11 @@ impl VniLinkBridge {
         self.links.len()
     }
 
+    /// Snapshot of the explicit link table (read-only, cloned).
+    pub fn link_specs(&self) -> Vec<VniLinkSpec> {
+        self.links.values().cloned().collect()
+    }
+
     /// Number of L2 segments (one per link).
     pub fn segment_count(&self) -> usize {
         self.network.segment_count()

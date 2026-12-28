@@ -77,6 +77,10 @@ pub mod vxlan;
 /// review 8139915064, AGENTS.md §15.3). Non-test, non-socket.
 pub mod vxlan_link;
 
+/// Persistent L2 lifecycle owner (Phase 10a, unit 16, review 8141480242).
+/// Non-test, non-socket; default disabled, no config -> nothing generated.
+pub mod l2_lifecycle;
+
 /// In-memory Ethernet L2 port model (v0.2.0 U4 first unit,
 /// docs/V0_2_0_USERNET_INTEGRATION.md §2).
 pub mod l2;

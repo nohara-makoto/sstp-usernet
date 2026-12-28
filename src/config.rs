@@ -571,6 +571,11 @@ pub struct ResolvedConfig {
     pub saslauthd: Option<ResolvedSaslauthd>,
     /// Present only when network.vxlan is enabled (Phase 10).
     pub vxlan: Option<ResolvedVxlan>,
+    /// Internal explicit L2 lifecycle managed spec (unit 16). Never
+    /// deserialized from TOML (`Config` denies unknown fields and has no such
+    /// section); `None` = disabled/default. `[network.vxlan]` (L3) does not
+    /// set it. Internal/test entries only.
+    pub(crate) l2_lifecycle_spec: Option<crate::l2_lifecycle::L2LifecycleSpec>,
     /// `[server] enabled` (false = WSTP-only server).
     pub server_enabled: bool,
     /// Present only when [wstp] is enabled.
@@ -940,6 +945,7 @@ impl ResolvedConfig {
             server_enabled,
             wstp,
             super_crazy: false,
+            l2_lifecycle_spec: None,
         })
     }
 }
