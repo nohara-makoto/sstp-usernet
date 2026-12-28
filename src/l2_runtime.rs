@@ -440,6 +440,7 @@ impl Drop for L2Runtime {
 fn push_egress(
     egress: &mut BTreeMap<(u32, u32), mpsc::Sender<Vec<u8>>>,
     pending: &mut BTreeMap<(u32, u32), VecDeque<Vec<u8>>>,
+    pending_total: &mut usize,
     key: (u32, u32),
     bytes: Vec<u8>,
     stats: &RuntimeStats,
@@ -448,11 +449,12 @@ fn push_egress(
         Some(tx) => match tx.try_send(bytes) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(bytes)) => {
-                let queue = pending.entry(key).or_default();
-                if queue.len() >= PENDING_CAP {
+                if *pending_total >= PENDING_CAP {
+                    // Total pending bound reached: drop (counted).
                     stats.egress_dropped.fetch_add(1, Ordering::Relaxed);
                 } else {
-                    queue.push_back(bytes);
+                    pending.entry(key).or_default().push_back(bytes);
+                    *pending_total += 1;
                 }
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -469,6 +471,7 @@ fn push_egress(
 fn flush_pending(
     egress: &mut BTreeMap<(u32, u32), mpsc::Sender<Vec<u8>>>,
     pending: &mut BTreeMap<(u32, u32), VecDeque<Vec<u8>>>,
+    pending_total: &mut usize,
 ) {
     let keys: Vec<(u32, u32)> = pending.keys().copied().collect();
     for key in keys {
@@ -479,15 +482,25 @@ fn flush_pending(
             while let Some(bytes) = queue.pop_front() {
                 let sent = match egress.get_mut(&key) {
                     Some(tx) => tx.try_send(bytes),
-                    None => break,
+                    None => {
+                        // Port reclaimed: the frame is dropped with the queue.
+                        *pending_total = pending_total.saturating_sub(1);
+                        break;
+                    }
                 };
                 match sent {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        *pending_total = pending_total.saturating_sub(1);
+                    }
                     Err(mpsc::error::TrySendError::Full(bytes)) => {
                         queue.push_front(bytes);
                         break;
                     }
-                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        // Port/channel closed: the frame is dropped.
+                        *pending_total = pending_total.saturating_sub(1);
+                        break;
+                    }
                 }
             }
             queue.is_empty()
@@ -502,6 +515,7 @@ fn forward(
     lifecycle: &mut crate::l2_lifecycle::L2Lifecycle,
     egress: &mut BTreeMap<(u32, u32), mpsc::Sender<Vec<u8>>>,
     pending: &mut BTreeMap<(u32, u32), VecDeque<Vec<u8>>>,
+    pending_total: &mut usize,
     key: (u32, u32),
     frame: Vec<u8>,
     stats: &RuntimeStats,
@@ -540,7 +554,14 @@ fn forward(
         match sent {
             Ok(Some(bytes)) => {
                 stats.frames_out.fetch_add(1, Ordering::Relaxed);
-                push_egress(egress, pending, (vni, egress_port), bytes, stats);
+                push_egress(
+                    egress,
+                    pending,
+                    pending_total,
+                    (vni, egress_port),
+                    bytes,
+                    stats,
+                );
             }
             Ok(None) => {}
             Err(_) => {
@@ -558,6 +579,9 @@ async fn driver_loop(
     mut cmd: mpsc::Receiver<Cmd>,
     stats: Arc<RuntimeStats>,
 ) -> Option<L2LifecycleRelease> {
+    // Total number of frames currently held in the pending egress buffers
+    // (finite bound shared by all egress ports).
+    let mut pending_total: usize = 0;
     let mut tick = Box::pin(tokio::time::sleep(FLUSH_INTERVAL));
     loop {
         let event = poll_fn(|cx: &mut Context<'_>| -> Poll<DriverEvent> {
@@ -588,8 +612,16 @@ async fn driver_loop(
         match event {
             DriverEvent::Frame(key, frame) => {
                 if let Some(lifecycle) = owner.lifecycle_mut() {
-                    forward(lifecycle, &mut egress, &mut pending, key, frame, &stats);
-                    flush_pending(&mut egress, &mut pending);
+                    forward(
+                        lifecycle,
+                        &mut egress,
+                        &mut pending,
+                        &mut pending_total,
+                        key,
+                        frame,
+                        &stats,
+                    );
+                    flush_pending(&mut egress, &mut pending, &mut pending_total);
                 }
             }
             DriverEvent::Cmd(Cmd::Register {
@@ -613,7 +645,11 @@ async fn driver_loop(
                 // device handle is closed and nothing stale is delivered.
                 ingress.remove(&(vni, port));
                 egress.remove(&(vni, port));
-                pending.remove(&(vni, port));
+                if let Some(queue) = pending.remove(&(vni, port)) {
+                    // Frames still held in the dropped queue leave the
+                    // total bound.
+                    pending_total = pending_total.saturating_sub(queue.len());
+                }
                 let _ = ack.send(result);
             }
             DriverEvent::Cmd(Cmd::Shutdown { ack }) => {
@@ -630,7 +666,7 @@ async fn driver_loop(
                 // The egress channel may have drained since the frame was
                 // queued; flush the pending buffers now instead of waiting
                 // for another frame to wake the driver.
-                flush_pending(&mut egress, &mut pending);
+                flush_pending(&mut egress, &mut pending, &mut pending_total);
             }
         }
     }
@@ -910,5 +946,65 @@ role = "vxlans"
         assert_eq!(release.links_removed, 2);
         assert_eq!(release.segments_remaining, 0);
         assert!(close.release.is_some());
+    }
+
+    // The pending egress bound is global (PENDING_CAP total across all
+    // egress ports): one frame fills the device egress channel, further
+    // frames fill the shared pending buffer up to PENDING_CAP, and the
+    // next frame is dropped and counted.
+    #[test]
+    fn push_egress_total_pending_cap_bounds_all_ports() {
+        let (tx, _rx) = mpsc::channel::<Vec<u8>>(1);
+        let key = (1u32, 1u32);
+        let mut egress = BTreeMap::new();
+        egress.insert(key, tx);
+        let mut pending: BTreeMap<(u32, u32), VecDeque<Vec<u8>>> = BTreeMap::new();
+        let mut total: usize = 0;
+        let stats = Arc::new(RuntimeStats::default());
+        for i in 0..=PENDING_CAP + 1 {
+            push_egress(
+                &mut egress,
+                &mut pending,
+                &mut total,
+                key,
+                vec![i as u8],
+                &stats,
+            );
+        }
+        assert_eq!(total, PENDING_CAP, "total pending bound is PENDING_CAP");
+        let queued = pending.get(&key).expect("pending queue");
+        assert_eq!(
+            queued.len(),
+            PENDING_CAP,
+            "pending holds PENDING_CAP frames"
+        );
+        assert_eq!(
+            stats.egress_dropped(),
+            1,
+            "only the overflow frame is dropped"
+        );
+    }
+
+    // flush_pending must decrement the shared total for every frame that
+    // leaves the pending buffer (sent to a device egress channel) and
+    // remove the queue when it empties.
+    #[test]
+    fn flush_pending_reclaims_total_after_send() {
+        let (tx, _rx) = mpsc::channel::<Vec<u8>>(4);
+        let key = (1u32, 1u32);
+        let mut egress = BTreeMap::new();
+        egress.insert(key, tx);
+        let mut pending: BTreeMap<(u32, u32), VecDeque<Vec<u8>>> = BTreeMap::new();
+        let mut total: usize = 0;
+        for i in 0..2 {
+            pending.entry(key).or_default().push_back(vec![i as u8]);
+            total += 1;
+        }
+        flush_pending(&mut egress, &mut pending, &mut total);
+        assert_eq!(total, 0, "sent frames leave the pending total");
+        assert!(
+            !pending.contains_key(&key),
+            "empty pending queue is removed"
+        );
     }
 }
