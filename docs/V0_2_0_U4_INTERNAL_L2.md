@@ -1,4 +1,4 @@
-# U4 内部L2 — メモリ内Ethernetポートモデル（第1〜第12単位）
+# U4 内部L2 — メモリ内Ethernetポートモデル（第1〜第14単位）
 
 - 第1単位 review: 8125499151 (dot-review report=8125484343 への CONTINUE)
 - 第2単位 review: 8125870667 (dot-review report=8125853298 への CONTINUE。§8参照)
@@ -11,6 +11,8 @@
 - 第7単位 review: 8133539586 (dot-review report=8133523286 への CONTINUE。§14参照)
 - 第12単位 review: 8138638728 (dot-review report=8138615784 への CONTINUE。§19参照)
 - 第12訂正 review: 8139196744 (dot-review report=8139196744 への CONTINUE。§20参照)
+- 第13単位 review: 8139915064 (dot-review report=8140460041 への CONTINUE。§21参照)
+- 第14単位 review: 8140481647 (dot-review report=8140481647 への CONTINUE。§22参照)
 - 対象: branch `fix/r41-abnormal-close-reconnect`、HEAD は本ファイルと同一コミット
 - 前提: docs/V0_2_0_USERNET_INTEGRATION.md §2（Linux bridge 参照の内部L2要件）、
   docs/V0_2_0_RELEASE_TRACKER.md「内部L2 未実装・必須」行
@@ -962,3 +964,53 @@ review 8133539586 のCONTINUE指示（L2Network が既定の EthernetSwitch し�
 ### 21.5 証跡
 - `src/vxlan_link.rs`（新設、非test）、`src/lib.rs`（モジュール宣言）、`src/l2.rs`（`peek_port`、第13 fixture）、`docs/V0_2_0_U4_INTERNAL_L2.md`（本節）、`docs/V0_2_0_RELEASE_TRACKER.md`（内部L2行に第13を追記）
 - 秘密情報・認証情報・生ログ全文は含めていない。merge/tag/release/public化なし。既存branchへのcommit/pushのみ。
+
+## 22. 第14単位 (review 8140481647) — 3ポート以上の有限セグメント、連続FIFO、出力ポート識別、通常離脱
+
+### 22.1 スコープと設計判断
+- レビュー指摘: 現在の `VniLinkBridge` は 1 VNI=2 port 固定、毎回セグメント全体のキュー0を要求し、`send(vni)` が出力ポートを識別しない。3つ以上のEthernet入出口/VTEPや連続フレームに使えない。既存2port正常fixtureを保ち、既に管理された明示ポートのみを収容する3port以上の有限セグメント対応を非testコードで実装する。VNI/segmentの一意対応、既存の登録所有権、FDB、FIFO、上限を再利用。通常受信→実際のポート単位キューへ配送し、送出境界はどのegress portかを識別して取り出す契約にする。1フレームごとの全ネットワークidleは要求せず、既存の有限ポートFIFOに従って連続フレームを受け取り、該当ポートに1回ずつ送る。明示BCは登録済みの他ポートにのみ1コピー（端末数で増えない）、通常既知ユニキャストはlive FDBの出力だけ。未学習非配送・静的所有制約・同一ポート折返し防止・既存既定を維持。APIの増殖より既存コンポーネントの発展を優先。実ソケットは追加しない。
+- 実装判断:
+  - `VniLinkSpec.link_ports` を `[u32;2]` から `Vec<u32>` に変更。各リンクは2ポート以上、リンク内で重複なし、**bridge-globalで一意**（1ポートは1リンク/1セグメントに属する。同じ物理ポートが別VNIで黙って再解釈されない）。既存2port fixtureのVNI200はポート3/4に変更し、2portのシナリオ/検証は維持。新規fixtureは100=1/2/3、200=4/5。
+  - `receive` はセグメント全体のidleを要求しない。既存の `ingress_port` で注入し、結果からegress portを決定（ユニキャスト: 単一 `to`、BC: 登録済みの非ingressリンクポート全）。各egressポートのキュー長が1増加し、末尾フレームが入力内側フレームとバイト一致することを `peek_last_port`（新規読み取り専用API）で検証。既存キューがあってもよい（有限のポートFIFO/共有64MiB/セグメント予算が制約）。配送した場合は `inner`（このingressがキューしたフレーム）と `egress_ports` を返す。ドロップは `inner=None`、`egress_ports` 空で、成功を偽装しない。ドロップがキュー総数を増やした場合は `Invariant`。
+  - `send(vni, egress_port)` は指定ポートから1フレームだけ `recv_port` で取り出し、同じVNIで再カプセル化。空なら `None`、未登録なら `PortNotRegistered`、リンク外なら `NotALinkPort`。FIFO順なので、連続受信したフレームをポートごとに1コピーずつ順に送れる。
+  - `port_queued_frames(vni, port)` の読み取り専用アクセサを追加。`segment_queued_frames` は総数の観測のまま（idle要求ではない）。`EthernetSwitch::peek_port` は不変、`peek_last_port` は末尾を消費せず参照（FIFO/上限/共有予算は不変）。
+  - `BridgeError` に `Decap`（VXLAN復号失敗。以前の `InnerTooShort` への誤分類を廃止）、`InvalidLinkPorts`（2ポート未満/リンク内重複）、`DuplicatePort`（リンク間ポート重複）を追加。
+  - 2port fixtureは同一シナリオ（100/200、ARP/応答/データ/VNI分離/期限・再warm/port detach/再登録/remove 200）を維持し、VNI200を3/4、送信を明示egress（2port helperが他ポートを計算）に変更。期限後 `DroppedUnlearned`/キュー0、200継続、100再warm、port2 detach/再登録、remove 200後も100動作を再確認。
+  - 新fixture: VNI100は3ポート（port1 A/B、port2 C、port3 D）、VNI200は2ポート（port4 E、port5 F）。ARP A→D broadcastはegress [2,3]で各1コピー（port1背後のBで増えない）、応答D→Aは[1]、データA→Dは[3]。A→Dの3フレームをport3にキューしてFIFOで1→2→3の順に送出（誤ポート送出はNone）。port1背後のB→D broadcastも[2,3]の2コピー。port3にキューが残った状態でdetach→キュー/端末/FDB同時解放（総0、A→DはDroppedUnknown、DからのフレームはPortNotRegistered）、再登録後DがARPを送って再学習→A→D復帰。port2も同様にdetach→再登録→C再ARP→A→C復帰。VNI200の独立交換、remove 200後も100動作、削除済みVNIのdetachはUnknownVni。
+- 統合案（実接続の前提）は22.6に記録。実VTEP/実NIC/TUN/新規ソケット/未登録端末/新規信頼判断/設定デフォルト/認証・検証・ACL変更は対象外。実接続のPASSは主張しない。
+
+### 22.2 実装（非test製品コード + 通常fixture）
+- `src/vxlan_link.rs`（非test）: `VniLinkSpec`（`link_ports: Vec<u32>`）、`BridgeError`（`Decap`/`InvalidLinkPorts`/`DuplicatePort`追加）、`LinkIn`（`egress_ports`追加）、`VniLinkBridge`（構築時の2ポート以上/リンク内/リンク間ポート一意検査、`port_queued_frames`、`receive`の連続FIFO/egress_ports/末尾検証、`send(vni, egress_port)`）。ソケット/VTEP/TUN/実NICなし。`src/router.rs`/`src/usernet.rs` は未配線。
+- `src/l2.rs`（非test）: `EthernetSwitch::peek_last_port`（読み取り専用、末尾、非消費）。第13 fixtureを `Vec`/明示egress/VNI200=3,4に更新（2portシナリオ維持）。第14 fixture新規（3port/2VNI、連続FIFO、出力port識別、detach/再学習、VNI分離/link除去）。
+- `docs/V0_2_0_U4_INTERNAL_L2.md`（本節、ヘッダを第1〜第14に更新）、`docs/V0_2_0_RELEASE_TRACKER.md`（本節に相当する追記）。
+- 秘密情報・認証情報・生ログ全文は含めていない。merge/tag/release/public化なし。既存branchへのcommit/pushのみ。
+
+### 22.3 実測（実コマンド、env.sh 適用、host debug、toolchain 1.100.1）
+- `cargo fmt --all -- --check`: clean（exit 0）
+- `cargo clippy --locked -p sstp-usernet --all-targets -- -D warnings`: exit 0（警告なし）
+- `cargo test --locked -p sstp-usernet --lib l2_vxlan_link_bridge -- --test-threads=1`: **2/2 PASS**（新規1、既存1）
+- `cargo test --locked -p sstp-usernet --lib`: **249/0/2 PASS**（2 ignored perf bench、11.88s。既存248 + 新規1）
+- `cargo test --locked --workspace --lib`: 249/0/2（sstp）+ 36/0/0（wstp-experimental）= 285/0/2
+- `cargo build --locked`: 成功（debug、バイナリ含む）。musl release/静的検査は未再ビルド・未測定（既存musl成果物は本変更前のまま）。
+- 容量: ビルド前/後に /home 71G級、/ 77G、/tmp 1%級（AGENTS §17のしきい値内）。削除なし、増分ビルドのみ。
+- 新fixtureは0.00s、2/2。`l2_port_delivery` 7/7も全lib実行で再確認（追加の選択実行なし）。
+
+### 22.4 未達・未測定（完了扱いにしない）
+- 実VXLAN/実VTEP/アンダーレイUDP/ARP相互運用、実NIC/TUN/TAP、実NAT/実SSTP/PPP、Phase 10bのUDP転送/ルーター統合、負荷/スループット/RSS/メモリ、異常入力/fuzz、musl再ビルド/静的検査（PT_INTERP/DT_NEEDED）は未実施/未測定。`VniLinkBridge` は製品経路（`src/router.rs`/`src/usernet.rs`）に未配線で、実経路は0のまま。
+- モデル上の限界: 2ポート以上/intra-link対象外/マルチキャスト・flooding対象外/セグメントごとのFDB（VNIスコープの実学習ではない）/ポートIDはbridge-global。実eth portとVNI/VTEPの対応表は未実装（22.6の前提）。
+- 既存の未達（Yamux接続間干渉、Soak INTERRUPTED、R41.2/R41.3-B、client-initiated clean EOF、no-Yamux 64MiB SHA不一致、fuzz_smoke E0433、musl成果物の再確認なし）は不変。24h Soak/実クラスタ/物理VTEP/Windows/OCIは未実施（別承認）。
+- 22.6は設計/前提の記録であり、実装・実配線・実接続のPASSではない。
+
+### 22.5 証跡
+- `src/vxlan_link.rs`（非test、改修）、`src/l2.rs`（`peek_last_port`、第13 fixture更新、第14 fixture新設）、`docs/V0_2_0_U4_INTERNAL_L2.md`（本節）、`docs/V0_2_0_RELEASE_TRACKER.md`（追記）
+- 秘密情報・認証情報・生ログ全文は含めていない。merge/tag/release/public化なし。既存branchへのcommit/pushのみ。
+
+### 22.6 既存製品入口への統合案（L3維持・実接続の前提）
+- 現在の入口: `src/serve.rs` の `VxlanUplink::spawn` はUDPをbindし `recv_loop` を起動。`src/vxlan.rs` の `handle_frame` は固定peer IP/VNI、固定local/gateway MAC、ARP（固定gateway MAC/IP、ターゲットIP一致）またはIPv4（チェックサム/総長/MTU/TTL/フラグメント/ACL/flow）を検証し、IPv4はRouterへ。`src/router.rs` の `Route::Vxlan` は `VxlanUplink::send_from_vpn` で再カプセル化してpeerへ送る。**L3/ARP/ACL/flow/session所有権は `vxlan.rs` に残る**。`VniLinkBridge` はこの経路から呼ばれていない（実経路0）。
+- 統合候補（今回は実装しない）:
+  1. **L3を維持**: 既存のIPv4検証（TTL/チェックサム/総長/MTU/フラグメント）、ACL/flow/session/auth/IPCP/Crypto Bindingを変更しない。L2スイッチへの単純置換をしない。未知/期限後/折返し/未学習の既存の非配送判断を維持し、NATへの暗黙フォールバックをしない。
+  2. **L2入口/出口を明示分離**: `(vni, segment)` と bridgeリンクポートの対応表を設定/初期化で1箇所に限定。実eth port IDはbridge-globalで一意、固定peer/VNI/VTEP（アドレス/ポート）とローカルポートの対応を明示。ARP/BCはbridgeの明示モデルのみで行い、`vxlan.rs` の固定gateway ARPと所有権を混在させない（多ポート化でlocal MAC/gatewayをどう持つかは別途明示決定。黙って変更しない）。
+  3. **データパス**: アンダーレイRX→既存のpeer/VNI/MAC検証→`bridge.receive(vni, local_port, outer)`→egressごとに`send`/再カプセル化して既存UDP送信へ。L3-onlyで流す場合は、L2配送済みの内側IPv4を既存Routerへ渡し、既存のACL/flow/TTL/MTU検証を再度通す。TXは既存の`Route::Vxlan`/`send_from_vpn`側でL2入口に回す。ARP応答をbridgeに移す場合は、既存の固定gateway/IPとターゲットIPの判定を維持し、二重応答を防ぐ。
+  4. **非特権/資源**: 通常のUDPソケットのみ。TUN/TAP/raw/packet socket/追加Capability/sysctl/FW変更なし。detach/remove/セッション終了でポート/FDB/FIFO/フローを解放し、IP再利用時に旧状態を新セッションへ持ち込まない。上限（ポート数/FDB/キュー/フロー）とMTU（underlay_mtu-50等の既存導出）を設定から検証。
+  5. **検証の分け方**: 既存のin-memory 2port/3port fixtureでL2/配送/FIFO/detach/学習契約を確認（今回の範囲）。実UDP/実VTEP/実NICの統合は別途、隔離環境で固定peer/VNI/ポート対応とL3/ACLを含めて検証し、in-memory fixtureのPASSで実接続を主張しない。既存通常fixtureで確認できるのは境界/マッピング/契約まで。
+  6. **前提/未了**: 実eth portとVNI/VTEPの明示対応、固定gateway/local MACの多ポート方針、ARP学習範囲とBCの扱い、フロー所有権/cleanup、MTU/オーバーヘッド、ACL/ingressの新旧互換、設定デフォルト非変更。これらが確定するまで `VniLinkBridge` は未配線の実データ境界として残す。
