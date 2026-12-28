@@ -232,6 +232,9 @@ fn build_config(opts: &InitOptions, mode: AuthMode) -> Config {
         },
         limits: crate::config::Limits::default(),
         wstp: None,
+        // Experimental/internal `[l2_lifecycle]` stays disabled in `init`
+        // output; the generated config is unchanged apart from the absent key.
+        l2_lifecycle: None,
     }
 }
 

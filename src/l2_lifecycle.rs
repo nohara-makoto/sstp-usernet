@@ -2,8 +2,9 @@
 //!
 //! One explicit managed configuration (VNI -> segment -> link ports plus one
 //! fixed role per port) is held by a single owner for the lifetime of a
-//! server run. Product config has no L2 port/role section and never sets it:
-//! `[network.vxlan]` is the L3 uplink and must not be mistaken for this
+//! server run. The experimental/internal `[l2_lifecycle]` TOML table is the
+//! only config source; it describes in-memory VNI/segment/port-role entries
+//! only. `[network.vxlan]` is the L3 uplink and must not be mistaken for this
 //! boundary. Default disabled (`None`); no config -> nothing generated.
 //!
 //! The owner adds no socket, listener, VTEP, TUN/TAP, router/NAT, or external
@@ -11,16 +12,17 @@
 //! [`VniLinkBridge`] contracts (port FIFO, terminals, FDB, segment removal)
 //! and release all queued frames/FDB entries through those paths.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::vxlan_link::{BridgeError, LinkBoundary, LinkIn, PortRole, VniLinkBridge, VniLinkSpec};
 
 /// Explicit internal managed configuration for one L2 lifecycle.
 ///
-/// Not part of TOML: `Config` denies unknown fields and has no such section,
-/// and `check-config`/`init` never build it. Internal/test entries pass it
-/// explicitly; absent means disabled. Product `[network.vxlan]` (L3) is
+/// Not part of the SSTP product TOML schema: the experimental/internal
+/// `[l2_lifecycle]` section is the config surface and is resolved into this
+/// spec by `config::resolve_l2_lifecycle`; `check-config`/`init` never build
+/// it. Absent means disabled. Product `[network.vxlan]` (L3) is
 /// intentionally not converted into this spec.
 #[derive(Debug, Clone)]
 pub struct L2LifecycleSpec {
@@ -53,6 +55,12 @@ impl L2LifecycleSpec {
                 return Err(L2LifecycleError::RoleCoverage);
             }
         }
+        // A role entry for a VNI with no link would be retained by the owner
+        // forever (unit-16 defect): reject the surplus instead of keeping it.
+        let link_vnis: BTreeSet<u32> = links.iter().map(|spec| spec.vni).collect();
+        if roles.keys().any(|vni| !link_vnis.contains(vni)) {
+            return Err(L2LifecycleError::SurplusVni);
+        }
         // Validate the bridge table (duplicate VNI/segment/port, caps) before
         // the owner is constructed; the temporary bridge is dropped.
         let bridge = VniLinkBridge::new(&links).map_err(L2LifecycleError::Bridge)?;
@@ -74,6 +82,9 @@ pub enum L2LifecycleError {
     Empty,
     /// A link's port roles do not cover exactly its explicit ports once.
     RoleCoverage,
+    /// The role table contains a VNI with no link entry (surplus), which the
+    /// owner would retain forever.
+    SurplusVni,
     /// The VNI is not in the explicit link table.
     UnknownVni,
     /// The bridge rejected the link table (duplicate VNI/segment/port, too
@@ -87,6 +98,9 @@ impl fmt::Display for L2LifecycleError {
             L2LifecycleError::Empty => f.write_str("L2 lifecycle spec has no links"),
             L2LifecycleError::RoleCoverage => {
                 f.write_str("L2 lifecycle port roles do not cover a link's ports exactly once")
+            }
+            L2LifecycleError::SurplusVni => {
+                f.write_str("L2 lifecycle role table contains a VNI with no link entry")
             }
             L2LifecycleError::Bridge(e) => write!(f, "L2 link table rejected: {e:?}"),
             L2LifecycleError::UnknownVni => {
@@ -246,11 +260,18 @@ impl L2Lifecycle {
             .map_err(L2LifecycleError::Bridge)
     }
 
-    /// Normal leave of the whole link, removing the segment and mapping.
+    /// Normal leave of the whole link: removes the segment and mapping and
+    /// drops the fixed role entry, so a removed VNI no longer answers
+    /// `role`/`link_spec` and cannot linger in the role table. Other links
+    /// and their roles are untouched.
     pub fn remove_link(&mut self, vni: u32) -> Result<(), L2LifecycleError> {
         self.bridge
             .remove_link(vni)
-            .map_err(L2LifecycleError::Bridge)
+            .map_err(L2LifecycleError::Bridge)?;
+        // Keep the role table aligned with the bridge's link table (unit-16
+        // defect): the removed VNI must not keep answering with a stale role.
+        self.roles.remove(&vni);
+        Ok(())
     }
 
     /// Advance the link's segment virtual time; returns expired FDB entries.
@@ -348,8 +369,10 @@ impl L2Owner {
 /// Build the optional lifecycle owner for one server run.
 ///
 /// `None` = default disabled (no bridge/socket/task); `Some(spec)` builds
-/// exactly one owner or fails closed. `run_on_managed` uses this; product
-/// TOML never supplies a spec.
+/// exactly one owner or fails closed. `run_on_managed` uses this with
+/// `cfg.l2_lifecycle_spec`, which the experimental `[l2_lifecycle]` TOML
+/// table resolves (or `None` when absent); a test may also pass a spec
+/// directly.
 pub fn owner_for_run(spec: Option<L2LifecycleSpec>) -> Result<L2Owner, String> {
     L2Owner::new(spec).map_err(|e| format!("l2 lifecycle: {e}"))
 }
@@ -695,5 +718,213 @@ underlay_mtu = 1500
         let rel = owner.close().expect("enabled");
         assert_eq!(rel.links_removed, 1);
         assert_eq!(rel.segments_remaining, 0);
+    }
+
+    /// Base config for the experimental L2 lifecycle fixtures: in-memory
+    /// entries only, no socket/listener/VTEP/TUN/external I/O.
+    fn l2_lifecycle_config_toml(l2_block: &str) -> String {
+        format!(
+            r#"
+[server]
+listen = "127.0.0.1:8443"
+max_clients = 4
+
+[tls]
+cert_file = "fullchain.pem"
+key_file = "privkey.pem"
+server_name = "localhost"
+
+[auth]
+users_file = "users.toml"
+
+[network]
+subnet = "10.100.0.0/24"
+server_ip = "10.100.0.1"
+pool_start = "10.100.0.100"
+pool_end = "10.100.0.199"
+external_access = true
+{l2_block}"#
+        )
+    }
+
+    const L2_LIFECYCLE_TWO_VNI: &str = r#"
+[l2_lifecycle]
+[[l2_lifecycle.links]]
+vni = 100
+segment = 100
+[[l2_lifecycle.links.ports]]
+port = 1
+role = "ethernet"
+[[l2_lifecycle.links.ports]]
+port = 2
+role = "ethernet"
+
+[[l2_lifecycle.links]]
+vni = 200
+segment = 200
+[[l2_lifecycle.links.ports]]
+port = 3
+role = "ethernet"
+[[l2_lifecycle.links.ports]]
+port = 4
+role = "vxlans"
+"#;
+
+    // Unit 23 (review 8146130672): the actual config loader turns the
+    // experimental `[l2_lifecycle]` table into the run's L2 owner, and the
+    // in-memory Ethernet/VXLAN paths run through it for two VNIs with byte
+    // exact traffic, VNI separation, remove_link role cleanup, and a full
+    // close with no segment left. No socket/listener/VTEP/TUN/external I/O.
+    #[test]
+    fn l2_lifecycle_config_two_vni_round_trip_separation_remove_link_close() {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("sstp-l2cfg-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, l2_lifecycle_config_toml(L2_LIFECYCLE_TWO_VNI))
+            .expect("write config");
+        let resolved = crate::config::ResolvedConfig::load(&path).expect("config resolves");
+        let spec = resolved
+            .l2_lifecycle_spec
+            .expect("explicit [l2_lifecycle] spec");
+        assert_eq!(spec.links().len(), 2);
+        let mut owner = owner_for_run(Some(spec)).expect("owner from config");
+        assert!(owner.is_enabled());
+
+        const MAC_C: Mac = [0x02, 0, 0, 0, 0, 0x03];
+        {
+            let l2 = owner.lifecycle_mut().expect("one owner");
+            assert_eq!(l2.link_count(), 2);
+            assert_eq!(l2.segment_count(), 2);
+            assert_eq!(l2.role(100, 1), Some(PortRole::Ethernet));
+            assert_eq!(l2.role(200, 4), Some(PortRole::Vxlans));
+
+            // VNI 100: Ethernet A (port 1) -> Ethernet B (port 2), byte exact.
+            l2.register_port(100, 1, MAC_A).expect("A");
+            l2.register_port(100, 2, MAC_B).expect("B");
+            let bc0 = eth_frame(BROADCAST_MAC, MAC_A, ETHERTYPE_IPV4, &PAYLOAD_3);
+            let in_bc0 = l2.receive_ethernet(100, 1, &bc0).expect("bc0");
+            assert_eq!(in_bc0.egress_ports, vec![2]);
+            let _ = l2.send_ethernet(100, 2).expect("drain bc0");
+            let learn = eth_frame(MAC_A, MAC_B, ETHERTYPE_IPV4, &PAYLOAD_3);
+            let in_learn = l2.receive_ethernet(100, 2, &learn).expect("learn");
+            assert_eq!(in_learn.egress_ports, vec![1]);
+            let _ = l2.send_ethernet(100, 1).expect("drain learn");
+
+            let frame = eth_frame(MAC_B, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+            let in1 = l2.receive_ethernet(100, 1, &frame).expect("ingress 100");
+            assert_eq!(in1.egress_ports, vec![2]);
+            assert_eq!(
+                l2.send_ethernet(100, 2).expect("egress 100"),
+                Some(frame.clone())
+            );
+
+            // VNI 200: Ethernet C (port 3) -> VXLAN port 4 (re-encapsulated).
+            l2.register_port(200, 3, MAC_C).expect("C");
+            l2.register_port(200, 4, MAC_D).expect("D");
+            let bc1 = eth_frame(BROADCAST_MAC, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+            let in_bc1 = l2.receive_ethernet(200, 3, &bc1).expect("bc1");
+            assert_eq!(in_bc1.egress_ports, vec![4]);
+            let recap = l2
+                .send_vxlans(200, 4)
+                .expect("egress 200 vxlans")
+                .expect("recap");
+            let parsed = parse_packet(&recap, 200).expect("parse recap");
+            assert_eq!(inner_bytes(&parsed), bc1);
+            assert_eq!(l2.segment_queued_frames(100).expect("100 q"), 0);
+
+            // VNI 200: VXLAN port 4 -> Ethernet C (decapsulated).
+            let outer = build_packet(200, MAC_D, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+            let in2 = l2
+                .receive_vxlans(200, 4, &outer)
+                .expect("ingress 200 vxlans");
+            assert_eq!(in2.egress_ports, vec![3]);
+            let expected = eth_frame(MAC_C, MAC_D, ETHERTYPE_IPV4, &PAYLOAD_2);
+            assert_eq!(
+                l2.send_ethernet(200, 3).expect("egress 200 eth"),
+                Some(expected)
+            );
+
+            // Separation: no frame left in either segment or the VXLAN port.
+            assert_eq!(l2.segment_queued_frames(100).expect("100 q"), 0);
+            assert_eq!(l2.segment_queued_frames(200).expect("200 q"), 0);
+            assert_eq!(l2.port_queued_frames(200, 4).expect("port q"), 0);
+        }
+
+        // Remove VNI 100: its role entries must be gone (unit-16 defect), the
+        // bridge loses the link, and VNI 200 keeps working.
+        {
+            let l2 = owner.lifecycle_mut().expect("owner");
+            l2.remove_link(100).expect("remove 100");
+            assert_eq!(l2.link_count(), 1);
+            assert_eq!(l2.segment_count(), 1);
+            assert_eq!(l2.role(100, 1), None, "removed VNI must have no role");
+            assert_eq!(l2.role(100, 2), None, "removed VNI must have no role");
+            assert!(matches!(
+                l2.remove_link(100),
+                Err(L2LifecycleError::Bridge(BridgeError::UnknownVni))
+            ));
+            // VNI 200 continues: a fresh broadcast still egresses only port 4.
+            let bc2 = eth_frame(BROADCAST_MAC, MAC_C, ETHERTYPE_IPV4, &PAYLOAD);
+            let in_bc2 = l2.receive_ethernet(200, 3, &bc2).expect("bc2 after remove");
+            assert_eq!(in_bc2.egress_ports, vec![4]);
+            let _ = l2.send_vxlans(200, 4).expect("drain bc2");
+            // VNI 100 is gone from the bridge: its queue is not reachable,
+            // while VNI 200 is drained and empty (no cross-VNI leakage).
+            assert!(matches!(
+                l2.segment_queued_frames(100),
+                Err(L2LifecycleError::Bridge(BridgeError::UnknownVni))
+            ));
+            assert_eq!(l2.segment_queued_frames(200).expect("200 q"), 0);
+        }
+
+        // Full close: the remaining link is released, no segment remains, and
+        // the owner is consumed (no second close).
+        let rel = owner.close().expect("enabled");
+        assert_eq!(rel.links_removed, 1);
+        assert_eq!(rel.segments_remaining, 0);
+        assert!(!owner.is_enabled());
+        assert!(owner.close().is_none());
+    }
+
+    // Unit 23: a role entry for a VNI with no link is rejected at spec build
+    // (it would be retained by the owner forever), and an explicitly
+    // configured but empty `[l2_lifecycle]` table is a config error rather
+    // than a silent fallback to disabled.
+    #[test]
+    fn l2_lifecycle_spec_rejects_surplus_vni_and_empty_table() {
+        let link = VniLinkSpec {
+            vni: 100,
+            segment: 100,
+            link_ports: vec![1, 2],
+        };
+        let mut per_port = BTreeMap::new();
+        per_port.insert(1, PortRole::Ethernet);
+        per_port.insert(2, PortRole::Ethernet);
+        let mut roles = BTreeMap::new();
+        roles.insert(100, per_port);
+        let mut extra = BTreeMap::new();
+        extra.insert(7, PortRole::Ethernet);
+        roles.insert(200, extra);
+        assert!(matches!(
+            L2LifecycleSpec::new(vec![link], roles),
+            Err(L2LifecycleError::SurplusVni)
+        ));
+
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("sstp-l2empty-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            l2_lifecycle_config_toml("[l2_lifecycle]\nlinks = []\n"),
+        )
+        .expect("write config");
+        assert!(
+            crate::config::ResolvedConfig::load(&path).is_err(),
+            "empty explicit L2 table must fail closed"
+        );
     }
 }

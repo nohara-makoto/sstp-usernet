@@ -3,6 +3,7 @@
 //! Unknown keys, out-of-range values, duplicates, and unreadable files are hard
 //! errors. Relative paths are resolved against the config file's directory.
 
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
@@ -26,6 +27,14 @@ pub struct Config {
     /// default for every pre-existing SSTP config).
     #[serde(default)]
     pub wstp: Option<WstpCfg>,
+    /// Experimental/internal memory-only L2 lifecycle table (AGENTS.md
+    /// §15.3; docs/V0_2_0_U4_INTERNAL_L2.md). Absent = disabled
+    /// (`None`). It describes in-memory VNI/segment/port-role entries only:
+    /// no VTEP, NIC, TUN, socket, router, or NAT. A present-but-invalid
+    /// table is a config error (fail closed, no fallback). `[network.vxlan]`
+    /// is the L3 uplink and never fills this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l2_lifecycle: Option<L2LifecycleCfg>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -402,6 +411,119 @@ pub struct ResolvedVxlan {
     pub ingress_allow: Vec<ResolvedIngressRule>,
 }
 
+/// `[l2_lifecycle]` — experimental/internal, memory-only L2 lifecycle table
+/// (AGENTS.md §15.3; docs/V0_2_0_U4_INTERNAL_L2.md).
+///
+/// It declares VNI/segment/port entries plus the fixed role of each port, and
+/// nothing else. No VTEP, NIC, TUN, socket, router, or NAT is implied; the
+/// table is resolved into the existing `L2LifecycleSpec` and handed to
+/// `serve::run_on_managed` through `ResolvedConfig`. Absent = disabled.
+/// `[network.vxlan]` is the separate L3 uplink and is not converted into this.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct L2LifecycleCfg {
+    #[serde(default)]
+    pub links: Vec<L2LinkCfg>,
+}
+
+/// One explicit L2 link: a VNI, its L2 segment, and the link's ports.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct L2LinkCfg {
+    pub vni: u32,
+    pub segment: u32,
+    #[serde(default)]
+    pub ports: Vec<L2PortCfg>,
+}
+
+/// One port of an L2 link and its fixed role.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct L2PortCfg {
+    pub port: u32,
+    pub role: L2PortRole,
+}
+
+/// Fixed port role of an internal L2 link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum L2PortRole {
+    /// Ordinary local Ethernet port (plain Ethernet frames).
+    Ethernet,
+    /// Fixed managed VXLAN underlay port (RFC 7348 encapsulated frames).
+    Vxlans,
+}
+
+impl L2PortRole {
+    fn to_port_role(self) -> crate::vxlan_link::PortRole {
+        match self {
+            L2PortRole::Ethernet => crate::vxlan_link::PortRole::Ethernet,
+            L2PortRole::Vxlans => crate::vxlan_link::PortRole::Vxlans,
+        }
+    }
+}
+
+/// Build the explicit internal L2 lifecycle spec from `[l2_lifecycle]`, or
+/// `None` when the section is absent. Every VNI/segment/port entry is
+/// explicit; duplicate/conflicting tables and out-of-range values are config
+/// errors (fail closed, never a silent fallback to the L3 uplink).
+fn resolve_l2_lifecycle(
+    raw: &Config,
+) -> Result<Option<crate::l2_lifecycle::L2LifecycleSpec>, String> {
+    let Some(cfg) = &raw.l2_lifecycle else {
+        return Ok(None);
+    };
+    let mut links: Vec<crate::vxlan_link::VniLinkSpec> = Vec::with_capacity(cfg.links.len());
+    let mut roles: BTreeMap<u32, BTreeMap<u32, crate::vxlan_link::PortRole>> = BTreeMap::new();
+    for link in &cfg.links {
+        if link.vni == 0 || link.vni > 0x00FF_FFFF {
+            return Err(format!(
+                "l2_lifecycle vni {} must be 1..=16777215 (RFC 7348 24-bit VNI)",
+                link.vni
+            ));
+        }
+        if link.segment == 0 {
+            return Err(format!(
+                "l2_lifecycle vni {} segment must be non-zero",
+                link.vni
+            ));
+        }
+        if link.ports.is_empty() {
+            return Err(format!("l2_lifecycle vni {} declares no ports", link.vni));
+        }
+        let mut per_port: BTreeMap<u32, crate::vxlan_link::PortRole> = BTreeMap::new();
+        for port in &link.ports {
+            if port.port == 0 {
+                return Err(format!(
+                    "l2_lifecycle vni {} port must be non-zero",
+                    link.vni
+                ));
+            }
+            if per_port
+                .insert(port.port, port.role.to_port_role())
+                .is_some()
+            {
+                return Err(format!(
+                    "l2_lifecycle vni {} repeats port {}",
+                    link.vni, port.port
+                ));
+            }
+        }
+        links.push(crate::vxlan_link::VniLinkSpec {
+            vni: link.vni,
+            segment: link.segment,
+            link_ports: per_port.keys().copied().collect(),
+        });
+        roles.insert(link.vni, per_port);
+    }
+    // The bridge validates duplicate VNIs/segments/ports, the two-or-more
+    // port rule, PORT_CAP and the exact role coverage; surface its error as
+    // a config error without building an owner.
+    let spec = crate::l2_lifecycle::L2LifecycleSpec::new(links, roles)
+        .map_err(|e| format!("l2_lifecycle: {e}"))?;
+    Ok(Some(spec))
+}
+
 fn default_mru() -> usize {
     1400
 }
@@ -571,10 +693,10 @@ pub struct ResolvedConfig {
     pub saslauthd: Option<ResolvedSaslauthd>,
     /// Present only when network.vxlan is enabled (Phase 10).
     pub vxlan: Option<ResolvedVxlan>,
-    /// Internal explicit L2 lifecycle managed spec (unit 16). Never
-    /// deserialized from TOML (`Config` denies unknown fields and has no such
-    /// section); `None` = disabled/default. `[network.vxlan]` (L3) does not
-    /// set it. Internal/test entries only.
+    /// Internal explicit L2 lifecycle managed spec (unit 16/23): built from
+    /// the experimental `[l2_lifecycle]` TOML table, or `None` when absent
+    /// (default disabled). `[network.vxlan]` (L3) never sets it. Internal/test
+    /// entries only; no VTEP/NIC/TUN/socket/router/NAT.
     pub(crate) l2_lifecycle_spec: Option<crate::l2_lifecycle::L2LifecycleSpec>,
     /// `[server] enabled` (false = WSTP-only server).
     pub server_enabled: bool,
@@ -833,6 +955,10 @@ impl ResolvedConfig {
             }
         };
 
+        // Experimental/internal memory-only L2 lifecycle (§15.3): explicit
+        // table only; absent stays disabled. Never derived from the L3 uplink.
+        let l2_lifecycle_spec = resolve_l2_lifecycle(&raw)?;
+
         if raw.network.mru < 576 || raw.network.mru > 4095 {
             return Err("network.mru must be 576..=4095 (SSTP 12-bit length limit)".into());
         }
@@ -945,7 +1071,7 @@ impl ResolvedConfig {
             server_enabled,
             wstp,
             super_crazy: false,
-            l2_lifecycle_spec: None,
+            l2_lifecycle_spec,
         })
     }
 }
