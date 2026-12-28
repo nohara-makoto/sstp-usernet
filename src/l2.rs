@@ -143,8 +143,11 @@ const INBOX_CAP: usize = 64;
 /// Maximum registered ports in one segment. The static registration
 /// table is the model's FDB; this bounds both maps (`ports`,
 /// `mac_owners`) per segment. Value is a model-level design choice;
-/// the integration unit ties it to configuration.
-const PORT_CAP: usize = 64;
+/// the integration unit ties it to configuration. The product-side
+/// VXLAN link boundary (`src/vxlan_link.rs`) reuses this as the
+/// per-link port cap so a link cannot be configured beyond the L2
+/// port table it is built on.
+pub(crate) const PORT_CAP: usize = 64;
 
 /// Maximum segments in one `L2Network` (finite segment contract).
 const SEGMENT_CAP: usize = 16;
@@ -5029,5 +5032,494 @@ mod tests {
             bridge.link_spec(100).expect("100 spec").link_ports,
             vec![1, 2, 3]
         );
+    }
+
+    /// Unit 15 (review 8140983062): the product-side Ethernet/VXLAN
+    /// boundary (`LinkBoundary` with explicit per-port roles) combines
+    /// ordinary local Ethernet ports and fixed managed VXLAN ports in one
+    /// L2 segment. VNI 100: port1 Ethernet (A/B), port2 Ethernet (C),
+    /// port3 VXLAN (D); VNI 200: port4 VXLAN (E), port5 Ethernet (F).
+    /// Checks plain-Ethernet and VXLAN ingress/egress in both directions,
+    /// continuous FIFO drain, role coverage/mismatch, the bridge's explicit
+    /// port table, detach/re-attach for both roles, and VNI isolation.
+    /// In-memory fixed frames only: no socket, VTEP, NIC/TUN, or product
+    /// path.
+    #[test]
+    fn l2_vxlan_link_boundary_mixed_ethernet_and_vxlans_ports() {
+        use crate::l2::{L2Error, PORT_CAP};
+        use crate::vxlan_link::{BridgeError, LinkBoundary, PortRole, VniLinkBridge, VniLinkSpec};
+
+        // The link port cap is the L2 per-segment cap; a larger link is a
+        // configuration error, not a silent table overflow.
+        let huge_ports: Vec<u32> = (0..=(PORT_CAP as u32)).collect();
+        assert!(matches!(
+            VniLinkBridge::new(&[VniLinkSpec {
+                vni: 300,
+                segment: 300,
+                link_ports: huge_ports,
+            }]),
+            Err(BridgeError::TooManyPorts)
+        ));
+
+        let mut bridge = VniLinkBridge::new(&[
+            VniLinkSpec {
+                vni: 100,
+                segment: 100,
+                link_ports: vec![1, 2, 3],
+            },
+            VniLinkSpec {
+                vni: 200,
+                segment: 200,
+                link_ports: vec![4, 5],
+            },
+        ])
+        .expect("bridge builds");
+        assert_eq!(bridge.link_count(), 2);
+        assert_eq!(bridge.segment_count(), 2);
+
+        // VNI 100: port1 A/B (Ethernet), port2 C (Ethernet),
+        // port3 D (VXLAN). VNI 200: port4 E (VXLAN), port5 F (Ethernet).
+        bridge.register_port(100, 1, MAC_A).expect("A");
+        bridge.add_terminal(100, 1, MAC_B).expect("B");
+        bridge.register_port(100, 2, MAC_C).expect("C");
+        bridge.register_port(100, 3, MAC_D).expect("D");
+        bridge.register_port(200, 4, MAC_E).expect("E");
+        bridge.register_port(200, 5, MAC_F).expect("F");
+
+        // The bridge port table is explicit: non-link ports are refused by
+        // registration, terminals, detach, and ingress (no implicit table).
+        assert!(matches!(
+            bridge.register_port(100, 9, MAC_F),
+            Err(BridgeError::NotALinkPort)
+        ));
+        assert!(matches!(
+            bridge.add_terminal(100, 9, MAC_F),
+            Err(BridgeError::NotALinkPort)
+        ));
+        assert!(matches!(
+            bridge.detach_port(100, 9),
+            Err(BridgeError::NotALinkPort)
+        ));
+        let non_link_outer = build_packet(100, MAC_A, MAC_C, ETHERTYPE_IPV4, &PAYLOAD);
+        assert!(matches!(
+            bridge.receive(100, 9, &non_link_outer),
+            Err(BridgeError::NotALinkPort)
+        ));
+
+        let ip_a: [u8; 4] = [10, 0, 0, 1];
+        let ip_c: [u8; 4] = [10, 0, 0, 2];
+        let ip_d: [u8; 4] = [10, 0, 0, 3];
+        let ip_e: [u8; 4] = [10, 0, 1, 1];
+        let ip_f: [u8; 4] = [10, 0, 1, 2];
+
+        let arp_pair = |vni: u32, src: Mac, src_ip: [u8; 4], dst_ip: [u8; 4]| {
+            let payload = arp_request_payload(src, src_ip, dst_ip);
+            let inner = eth_frame(BROADCAST_MAC, src, ETHERTYPE_ARP, &payload);
+            let outer = build_packet(vni, src, BROADCAST_MAC, ETHERTYPE_ARP, &payload);
+            (inner, outer)
+        };
+        let arp_reply_pair =
+            |vni: u32, target: Mac, target_ip: [u8; 4], requester: Mac, requester_ip: [u8; 4]| {
+                let inner = eth_frame(
+                    target,
+                    requester,
+                    ETHERTYPE_ARP,
+                    &build_arp_reply(
+                        &parse_arp(&arp_request_payload(requester, requester_ip, target_ip))
+                            .expect("test ARP parses"),
+                        target,
+                        target_ip,
+                    ),
+                );
+                let outer = build_packet(vni, requester, target, ETHERTYPE_ARP, &inner[14..]);
+                (inner, outer)
+            };
+        let data_pair = |vni: u32, dst: Mac, src: Mac, payload: &[u8]| {
+            let inner = eth_frame(dst, src, ETHERTYPE_IPV4, payload);
+            let outer = build_packet(vni, src, dst, ETHERTYPE_IPV4, payload);
+            (inner, outer)
+        };
+
+        // Role coverage must be complete; missing/duplicate/extra roles are
+        // configuration errors, not implicit defaults.
+        assert!(matches!(
+            LinkBoundary::new(
+                &mut bridge,
+                100,
+                &[(1, PortRole::Ethernet), (2, PortRole::Ethernet)]
+            ),
+            Err(BridgeError::RoleCoverage)
+        ));
+        assert!(matches!(
+            LinkBoundary::new(
+                &mut bridge,
+                100,
+                &[
+                    (1, PortRole::Ethernet),
+                    (2, PortRole::Ethernet),
+                    (2, PortRole::Vxlans),
+                    (3, PortRole::Vxlans),
+                ]
+            ),
+            Err(BridgeError::RoleCoverage)
+        ));
+        assert!(matches!(
+            LinkBoundary::new(
+                &mut bridge,
+                100,
+                &[
+                    (1, PortRole::Ethernet),
+                    (2, PortRole::Ethernet),
+                    (3, PortRole::Vxlans),
+                    (9, PortRole::Ethernet),
+                ]
+            ),
+            Err(BridgeError::NotALinkPort)
+        ));
+
+        let mut b100 = LinkBoundary::new(
+            &mut bridge,
+            100,
+            &[
+                (1, PortRole::Ethernet),
+                (2, PortRole::Ethernet),
+                (3, PortRole::Vxlans),
+            ],
+        )
+        .expect("VNI 100 boundary");
+
+        // A role mismatch is an error, never a silent conversion: plain
+        // Ethernet ingress on a VXLAN port, and Ethernet egress on a VXLAN
+        // port, are refused.
+        let (_, req_outer_probe) = arp_pair(100, MAC_A, ip_a, ip_c);
+        assert!(matches!(
+            b100.receive_ethernet(3, &eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &PAYLOAD)),
+            Err(BridgeError::RoleMismatch)
+        ));
+        assert!(matches!(
+            b100.receive_vxlans(1, &req_outer_probe),
+            Err(BridgeError::RoleMismatch)
+        ));
+        assert!(matches!(
+            b100.send_ethernet(3),
+            Err(BridgeError::RoleMismatch)
+        ));
+
+        // --- VNI 100: Ethernet ingress A -> C broadcast, one copy on the
+        // Ethernet egress port2 and one on the VXLAN egress port3.
+        let (req_inner, req_outer) = arp_pair(100, MAC_A, ip_a, ip_c);
+        let in_req = b100
+            .receive_ethernet(1, &req_inner)
+            .expect("A->C Ethernet broadcast");
+        assert_eq!(
+            in_req.outcome,
+            PortForwardOutcome::Broadcasted { recipients: 2 }
+        );
+        assert_eq!(in_req.egress_ports, vec![2, 3]);
+        assert_eq!(in_req.inner.as_deref(), Some(&req_inner[..]));
+        assert_eq!(b100.port_queued_frames(2).expect("p2"), 1);
+        assert_eq!(b100.port_queued_frames(3).expect("p3"), 1);
+        // Ethernet egress returns the plain frame; VXLAN egress returns the
+        // exact underlay encoding.
+        assert_eq!(
+            b100.send_ethernet(2).expect("send p2 eth"),
+            Some(req_inner.clone())
+        );
+        assert_eq!(
+            b100.send_vxlans(3).expect("send p3 vxlan"),
+            Some(req_outer.clone())
+        );
+        assert_eq!(b100.send_ethernet(2).expect("p2 idle"), None);
+        assert_eq!(b100.send_vxlans(3).expect("p3 idle"), None);
+        assert_eq!(b100.segment_queued_frames().expect("q"), 0);
+
+        // --- D (VXLAN ingress) -> A (Ethernet egress): ARP reply.
+        let (reply_inner, reply_outer) = arp_reply_pair(100, MAC_A, ip_a, MAC_D, ip_d);
+        let in_reply = b100.receive_vxlans(3, &reply_outer).expect("D->A reply");
+        assert_eq!(
+            in_reply.outcome,
+            PortForwardOutcome::DeliveredLearned { to: 1 }
+        );
+        assert_eq!(in_reply.egress_ports, vec![1]);
+        assert_eq!(in_reply.inner.as_deref(), Some(&reply_inner[..]));
+        assert_eq!(
+            b100.send_ethernet(1).expect("send reply eth"),
+            Some(reply_inner.clone())
+        );
+
+        // --- A (Ethernet ingress) -> D (VXLAN egress): data, exact outer.
+        let (data_inner, data_outer) = data_pair(100, MAC_D, MAC_A, &PAYLOAD);
+        let in_data = b100.receive_ethernet(1, &data_inner).expect("A->D data");
+        assert_eq!(
+            in_data.outcome,
+            PortForwardOutcome::DeliveredLearned { to: 3 }
+        );
+        assert_eq!(in_data.egress_ports, vec![3]);
+        assert_eq!(
+            b100.send_vxlans(3).expect("send data vxlan"),
+            Some(data_outer.clone())
+        );
+
+        // --- D (VXLAN ingress) -> A (Ethernet egress): data, plain inner.
+        let (data2_inner, data2_outer) = data_pair(100, MAC_A, MAC_D, &PAYLOAD_2);
+        let in_data2 = b100.receive_vxlans(3, &data2_outer).expect("D->A data");
+        assert_eq!(
+            in_data2.outcome,
+            PortForwardOutcome::DeliveredLearned { to: 1 }
+        );
+        assert_eq!(in_data2.egress_ports, vec![1]);
+        assert_eq!(
+            b100.send_ethernet(1).expect("send data2 eth"),
+            Some(data2_inner.clone())
+        );
+
+        // --- Continuous FIFO on both directions, drained in order without a
+        // whole-segment idle requirement.
+        let f1 = data_pair(100, MAC_D, MAC_A, &PAYLOAD_2);
+        let f2 = data_pair(100, MAC_D, MAC_A, &PAYLOAD_3);
+        let f3 = data_pair(100, MAC_D, MAC_A, &[0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(
+            b100.receive_ethernet(1, &f1.0).expect("f1").egress_ports,
+            vec![3]
+        );
+        assert_eq!(b100.port_queued_frames(3).expect("p3"), 1);
+        assert_eq!(
+            b100.receive_ethernet(1, &f2.0).expect("f2").egress_ports,
+            vec![3]
+        );
+        assert_eq!(b100.port_queued_frames(3).expect("p3"), 2);
+        assert_eq!(
+            b100.receive_ethernet(1, &f3.0).expect("f3").egress_ports,
+            vec![3]
+        );
+        assert_eq!(b100.port_queued_frames(3).expect("p3"), 3);
+        assert_eq!(b100.send_vxlans(3).expect("f1"), Some(f1.1));
+        assert_eq!(b100.send_vxlans(3).expect("f2"), Some(f2.1));
+        assert_eq!(b100.send_vxlans(3).expect("f3"), Some(f3.1));
+        assert_eq!(b100.send_vxlans(3).expect("fifo idle"), None);
+
+        let g1 = data_pair(100, MAC_A, MAC_D, &PAYLOAD_2);
+        let g2 = data_pair(100, MAC_A, MAC_D, &PAYLOAD_3);
+        let g3 = data_pair(100, MAC_A, MAC_D, &[0x44, 0x55, 0x66, 0x77]);
+        assert_eq!(
+            b100.receive_vxlans(3, &g1.1).expect("g1").egress_ports,
+            vec![1]
+        );
+        assert_eq!(b100.port_queued_frames(1).expect("p1"), 1);
+        assert_eq!(
+            b100.receive_vxlans(3, &g2.1).expect("g2").egress_ports,
+            vec![1]
+        );
+        assert_eq!(b100.port_queued_frames(1).expect("p1"), 2);
+        assert_eq!(
+            b100.receive_vxlans(3, &g3.1).expect("g3").egress_ports,
+            vec![1]
+        );
+        assert_eq!(b100.port_queued_frames(1).expect("p1"), 3);
+        assert_eq!(b100.send_ethernet(1).expect("g1"), Some(g1.0));
+        assert_eq!(b100.send_ethernet(1).expect("g2"), Some(g2.0));
+        assert_eq!(b100.send_ethernet(1).expect("g3"), Some(g3.0));
+        assert_eq!(b100.send_ethernet(1).expect("g idle"), None);
+
+        assert_eq!(b100.segment_queued_frames().expect("100 idle"), 0);
+        drop(b100);
+
+        // VNI 200 is untouched by the VNI 100 exchange.
+        assert_eq!(bridge.segment_queued_frames(100).expect("100 idle2"), 0);
+        assert_eq!(bridge.segment_queued_frames(200).expect("200 idle"), 0);
+
+        // --- VNI 200: VXLAN ingress E -> Ethernet egress F, and Ethernet
+        // ingress F -> VXLAN egress E, isolated from VNI 100.
+        let mut b200 = LinkBoundary::new(
+            &mut bridge,
+            200,
+            &[(4, PortRole::Vxlans), (5, PortRole::Ethernet)],
+        )
+        .expect("VNI 200 boundary");
+        // Learn both directions with a normal ARP exchange before unicast
+        // data (the port-delivery model has no static fallback).
+        let (e_req_inner, e_req_outer) = arp_pair(200, MAC_E, ip_e, ip_f);
+        let in_e_req = b200.receive_vxlans(4, &e_req_outer).expect("E->F ARP");
+        assert_eq!(in_e_req.egress_ports, vec![5]);
+        assert_eq!(
+            b200.send_ethernet(5).expect("send e req eth"),
+            Some(e_req_inner)
+        );
+
+        let (e_reply_inner, e_reply_outer) = arp_reply_pair(200, MAC_E, ip_e, MAC_F, ip_f);
+        let in_e_reply = b200
+            .receive_ethernet(5, &e_reply_inner)
+            .expect("F->E ARP reply");
+        assert_eq!(in_e_reply.egress_ports, vec![4]);
+        assert_eq!(
+            b200.send_vxlans(4).expect("send e reply vxlan"),
+            Some(e_reply_outer)
+        );
+
+        let (e_inner, e_outer) = data_pair(200, MAC_F, MAC_E, &PAYLOAD_3);
+        let in_e = b200.receive_vxlans(4, &e_outer).expect("E->F");
+        assert_eq!(in_e.egress_ports, vec![5]);
+        assert_eq!(b200.send_ethernet(5).expect("send e eth"), Some(e_inner));
+
+        let (f_inner, f_outer) = data_pair(200, MAC_E, MAC_F, &PAYLOAD);
+        let in_f = b200.receive_ethernet(5, &f_inner).expect("F->E");
+        assert_eq!(in_f.egress_ports, vec![4]);
+        assert_eq!(b200.send_vxlans(4).expect("send f vxlan"), Some(f_outer));
+
+        assert_eq!(b200.segment_queued_frames().expect("200 idle"), 0);
+        drop(b200);
+        assert_eq!(
+            bridge.segment_queued_frames(100).expect("100 still idle"),
+            0
+        );
+        assert_eq!(
+            bridge.segment_queued_frames(200).expect("200 still idle"),
+            0
+        );
+
+        // --- Detach/re-attach for both roles on VNI 100. A detached port's
+        // queued frame, terminals, ownership and FDB entry release together;
+        // after re-registration the endpoint re-learns and delivery returns.
+        let mut b100b = LinkBoundary::new(
+            &mut bridge,
+            100,
+            &[
+                (1, PortRole::Ethernet),
+                (2, PortRole::Ethernet),
+                (3, PortRole::Vxlans),
+            ],
+        )
+        .expect("VNI 100 boundary re-attach");
+
+        // VXLAN port3 detach with a queued frame.
+        let pending = data_pair(100, MAC_D, MAC_A, &PAYLOAD);
+        assert_eq!(
+            b100b
+                .receive_ethernet(1, &pending.0)
+                .expect("pending vxlan")
+                .egress_ports,
+            vec![3]
+        );
+        assert_eq!(b100b.port_queued_frames(3).expect("p3"), 1);
+        b100b.detach_port(3).expect("detach port3");
+        assert_eq!(b100b.port_queued_frames(3).expect("p3 gone"), 0);
+        assert_eq!(b100b.segment_queued_frames().expect("seg"), 0);
+        let gone_to_d = data_pair(100, MAC_D, MAC_A, &PAYLOAD_2).0;
+        assert_eq!(
+            b100b
+                .receive_ethernet(1, &gone_to_d)
+                .expect("A->D after detach")
+                .outcome,
+            PortForwardOutcome::DroppedUnknown
+        );
+        assert!(matches!(
+            b100b.receive_vxlans(3, &data_pair(100, MAC_A, MAC_D, &PAYLOAD).1),
+            Err(BridgeError::L2(L2Error::PortNotRegistered))
+        ));
+        b100b.register_port(3, MAC_D).expect("re-attach D");
+        let (d_req_inner, d_req_outer) = arp_pair(100, MAC_D, ip_d, ip_a);
+        let in_d_req = b100b.receive_vxlans(3, &d_req_outer).expect("D re-arp");
+        assert_eq!(
+            in_d_req.outcome,
+            PortForwardOutcome::Broadcasted { recipients: 2 }
+        );
+        assert_eq!(in_d_req.egress_ports, vec![1, 2]);
+        assert_eq!(in_d_req.inner.as_deref(), Some(&d_req_inner[..]));
+        assert_eq!(
+            b100b.send_ethernet(1).expect("send d p1 eth"),
+            Some(d_req_inner.clone())
+        );
+        assert_eq!(
+            b100b.send_ethernet(2).expect("send d p2 eth"),
+            Some(d_req_inner.clone())
+        );
+        let (re_data_inner, re_data_outer) = data_pair(100, MAC_D, MAC_A, &PAYLOAD);
+        let in_re_data = b100b
+            .receive_ethernet(1, &re_data_inner)
+            .expect("A->D after relearn");
+        assert_eq!(
+            in_re_data.outcome,
+            PortForwardOutcome::DeliveredLearned { to: 3 }
+        );
+        assert_eq!(in_re_data.egress_ports, vec![3]);
+        assert_eq!(
+            b100b.send_vxlans(3).expect("send re data"),
+            Some(re_data_outer)
+        );
+
+        // Ethernet port2 detach with a queued frame. First let C ingress
+        // once so A has a live FDB entry for C (port delivery has no
+        // static fallback), then queue A -> C on port2 and detach it.
+        let (c_learn_inner, c_learn_outer) = arp_pair(100, MAC_C, ip_c, ip_a);
+        assert_eq!(
+            b100b
+                .receive_ethernet(2, &c_learn_inner)
+                .expect("C learn")
+                .egress_ports,
+            vec![1, 3]
+        );
+        assert_eq!(
+            b100b.send_ethernet(1).expect("send c learn p1"),
+            Some(c_learn_inner.clone())
+        );
+        assert_eq!(
+            b100b.send_vxlans(3).expect("send c learn p3"),
+            Some(c_learn_outer)
+        );
+        let pending_c = data_pair(100, MAC_C, MAC_A, &PAYLOAD_3);
+        assert_eq!(
+            b100b
+                .receive_ethernet(1, &pending_c.0)
+                .expect("pending eth")
+                .egress_ports,
+            vec![2]
+        );
+        assert_eq!(b100b.port_queued_frames(2).expect("p2"), 1);
+        b100b.detach_port(2).expect("detach port2");
+        assert_eq!(b100b.port_queued_frames(2).expect("p2 gone"), 0);
+        assert_eq!(b100b.segment_queued_frames().expect("seg2"), 0);
+        let gone_to_c = data_pair(100, MAC_C, MAC_A, &PAYLOAD).0;
+        assert_eq!(
+            b100b
+                .receive_ethernet(1, &gone_to_c)
+                .expect("A->C after detach")
+                .outcome,
+            PortForwardOutcome::DroppedUnknown
+        );
+        b100b.register_port(2, MAC_C).expect("re-attach C");
+        let (c_req_inner, c_req_outer) = arp_pair(100, MAC_C, ip_c, ip_a);
+        let in_c_req = b100b
+            .receive_ethernet(2, &c_req_inner)
+            .expect("C re-arp eth");
+        assert_eq!(
+            in_c_req.outcome,
+            PortForwardOutcome::Broadcasted { recipients: 2 }
+        );
+        assert_eq!(in_c_req.egress_ports, vec![1, 3]);
+        assert_eq!(in_c_req.inner.as_deref(), Some(&c_req_inner[..]));
+        assert_eq!(
+            b100b.send_ethernet(1).expect("send c p1 eth"),
+            Some(c_req_inner.clone())
+        );
+        assert_eq!(
+            b100b.send_vxlans(3).expect("send c p3 vxlan"),
+            Some(c_req_outer.clone())
+        );
+        let re_c_inner = data_pair(100, MAC_C, MAC_A, &PAYLOAD).0;
+        let in_re_c = b100b
+            .receive_ethernet(1, &re_c_inner)
+            .expect("A->C after relearn");
+        assert_eq!(
+            in_re_c.outcome,
+            PortForwardOutcome::DeliveredLearned { to: 2 }
+        );
+        assert_eq!(in_re_c.egress_ports, vec![2]);
+        assert_eq!(
+            b100b.send_ethernet(2).expect("send re c eth"),
+            Some(re_c_inner.clone())
+        );
+
+        assert_eq!(b100b.segment_queued_frames().expect("final idle"), 0);
+        drop(b100b);
     }
 }

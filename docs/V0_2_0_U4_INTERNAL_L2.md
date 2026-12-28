@@ -1003,6 +1003,7 @@ review 8133539586 のCONTINUE指示（L2Network が既定の EthernetSwitch し�
 
 ### 22.5 証跡
 - `src/vxlan_link.rs`（非test、改修）、`src/l2.rs`（`peek_last_port`、第13 fixture更新、第14 fixture新設）、`docs/V0_2_0_U4_INTERNAL_L2.md`（本節）、`docs/V0_2_0_RELEASE_TRACKER.md`（追記）
+- Unit 15（review 8140983062）: `src/vxlan_link.rs`（`PortRole`/`LinkBoundary`、port-table/port-cap 検査）、`src/l2.rs`（`pub(crate) PORT_CAP`、mixed-role fixture）、本節 §22.7、トラッカー追記。
 - 秘密情報・認証情報・生ログ全文は含めていない。merge/tag/release/public化なし。既存branchへのcommit/pushのみ。
 
 ### 22.6 既存製品入口への統合案（L3維持・実接続の前提）
@@ -1014,3 +1015,13 @@ review 8133539586 のCONTINUE指示（L2Network が既定の EthernetSwitch し�
   4. **非特権/資源**: 通常のUDPソケットのみ。TUN/TAP/raw/packet socket/追加Capability/sysctl/FW変更なし。detach/remove/セッション終了でポート/FDB/FIFO/フローを解放し、IP再利用時に旧状態を新セッションへ持ち込まない。上限（ポート数/FDB/キュー/フロー）とMTU（underlay_mtu-50等の既存導出）を設定から検証。
   5. **検証の分け方**: 既存のin-memory 2port/3port fixtureでL2/配送/FIFO/detach/学習契約を確認（今回の範囲）。実UDP/実VTEP/実NICの統合は別途、隔離環境で固定peer/VNI/ポート対応とL3/ACLを含めて検証し、in-memory fixtureのPASSで実接続を主張しない。既存通常fixtureで確認できるのは境界/マッピング/契約まで。
   6. **前提/未了**: 実eth portとVNI/VTEPの明示対応、固定gateway/local MACの多ポート方針、ARP学習範囲とBCの扱い、フロー所有権/cleanup、MTU/オーバーヘッド、ACL/ingressの新旧互換、設定デフォルト非変更。これらが確定するまで `VniLinkBridge` は未配線の実データ境界として残す。
+
+### 22.7 Ethernet/VXLAN 混在ロール境界（unit 15, review 8140983062）
+
+- 範囲: `src/vxlan_link.rs`（非test、非ソケット）に `PortRole`（`Ethernet`/`Vxlans`）と `LinkBoundary<'a>` を追加。1つのVNI/リンクの**全ポートに1つずつ**の明示ロールを要求し、`receive_ethernet`/`send_ethernet` は通常のEthernetバイト、`receive_vxlans`/`send_vxlans` は既存のRFC 7348コーデックを使う。Ethernet ingress→Ethernet egress（プレーンテキスト）/VXLAN egress（再カプセル化）、VXLAN ingress→Ethernet egress（プレーンテキスト）/VXLAN egress（再カプセル化）の全組み合わせを1セグメントで扱う。新しい配送経路やコーデックは追加しない。
+- ブリッジのport表契約: `VniLinkBridge::new` は1リンクのポート数が `l2::PORT_CAP`（64）を超えると `TooManyPorts` で拒否。`register_port`/`add_terminal`/`detach_port`/`receive`/`port_queued_frames`/`send` はリンクの明示port表にないポートを `NotALinkPort` で拒否（`send` は従来どおり、他は今回追加）。既存の2port/3port fixtureの挙動、既定の非ブロードキャスト/静的契約、設定デフォルトは変更しない。
+- fixture `l2_vxlan_link_boundary_mixed_ethernet_and_vxlans_ports`: VNI100 は port1 Ethernet (A/B)、port2 Ethernet (C)、port3 VXLAN (D)、VNI200 は port4 VXLAN (E)、port5 Ethernet (F)。通常のARP相当交換と双方向データ、両方向の連続FIFOドレイン（セグメント全体の空き待ちなし）、ロールの網羅/不一致検査、非linkポートの拒否、VNI分離（100の交換中に200はキュー0、逆も）、VXLANポートとEthernetポートの両方でキュー付き離脱→再登録→再学習→配送復帰を確認。65ポートリンクがport capで拒否されることも確認。
+- 実測: 新test 3回連続 PASS（1/1）。`cargo test --locked -p sstp-usernet --lib` 250/0/2（2 ignored perf bench）、workspace lib 250/0/2 + 36/0/0 = 286/0/2、`gateway_relay` 7/7、debug build OK、`cargo clippy --locked -p sstp-usernet --lib --no-deps -- -D warnings` 警告なし、変更ファイルの rustfmt clean。全libの249は新test追加により250へ置換（既存テストの削除・緩和なし）。
+- 統合対応（未実装）: `VxlanUplink::spawn`/`recv_loop`（UDP bind/recv）と `vxlan.rs::handle_frame`（peer/VNI/MAC/ARP/IPv4検証）はL3/ARP/ACL/flow/sessionの境界として維持。`Route::Vxlan`/`send_from_vpn` は送信側のまま。`LinkBoundary` は将来のL2エッジ（固定peer/VNI/VTEPとeth port対応、明示ロール、detach/remove/セッション終了の解放、非特権UDPのみ、in-memory fixtureと実UDP/VTEPの検証分離）の候補であり、呼び出し配線は未実施（実経路0）。`router.rs`/`usernet.rs` への配線、L3モードの置換、未登録MACの受入/信頼判断/ACL/認証/検証の拡張は行わない。
+- 未達/非主張: 実VXLAN/VTEP/アンダーレイUDP/ARP相互運用、実NIC/TUN/TAP、実NAT/SSTP/PPP、Phase 10bのルーター/UDP統合、負荷/RSS/メモリ、異常入力/fuzz、musl再ビルド/静的検査は未実施/未測定。`VniLinkBridge`/`LinkBoundary` は製品経路に未配線で、U4完了や実接続PASSではない。既存の未達（Yamux分離、Soak INTERRUPTED、R41.2/R41.3-B、client-initiated clean EOF、no-Yamux 64MiB SHA不一致、fuzz_smoke E0433、musl成果物の再確認なし）は不変。24h Soak/実クラスタ/物理VTEP/Windows/OCIは別承認。
+- 証跡: `src/vxlan_link.rs`（`PortRole`/`LinkBoundary`、port-table/port-cap、`receive_inner`/`recv_inner` 分離）、`src/l2.rs`（`pub(crate) PORT_CAP`、mixed-role fixture）、`docs/V0_2_0_RELEASE_TRACKER.md`（unit 15行）。秘密鍵/パスワード/NTハッシュ/トークン/PEM内容/生ログ全文は含まない。merge/tag/release/public化なし。
