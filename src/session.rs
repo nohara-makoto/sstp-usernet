@@ -32,6 +32,13 @@ pub struct SessionGate {
     unique_ip_reserved: bool,
     closing: Arc<AtomicBool>,
     reservation_alive: Option<Arc<AtomicBool>>,
+    /// Identity of the reservation this gate was built for, when it was built
+    /// through `for_reservation`/`with_reservation_identity`. The managed
+    /// active-TCP endpoint refuses to register a gate that is not tied to the
+    /// exact reservation it is given (same id, generation and alive flag), so
+    /// an arbitrary sid/IP cannot be paired with another session's gate.
+    reservation_id: Option<u64>,
+    reservation_generation: Option<u64>,
 }
 
 impl SessionGate {
@@ -59,6 +66,63 @@ impl SessionGate {
         self.unique_ip_reserved = true;
         self.reservation_alive = Some(alive);
         self
+    }
+
+    /// Bind this gate to one specific live reservation (id, generation and the
+    /// same alive-flag allocation). The managed active-TCP endpoint refuses to
+    /// register a gate that is not tied to the reservation it is given.
+    pub(crate) fn with_reservation_identity(mut self, id: u64, generation: u64) -> Self {
+        self.reservation_id = Some(id);
+        self.reservation_generation = Some(generation);
+        self
+    }
+
+    /// True only when this gate was built for exactly this reservation: same
+    /// session id, same generation and the same alive-flag allocation. The
+    /// managed endpoint calls this before registering, so a gate cannot be
+    /// swapped between reservations.
+    pub(crate) fn tied_to_reservation(&self, reservation: &Reservation) -> bool {
+        self.reservation_id == Some(reservation.session_id())
+            && self.reservation_generation == Some(reservation.generation)
+            && self
+                .reservation_alive
+                .as_ref()
+                .is_some_and(|alive| Arc::ptr_eq(alive, &reservation.alive_flag()))
+    }
+
+    /// Build the legitimate session gate for `reservation` with the PPP
+    /// conditions supplied by the caller (the real session path supplies the
+    /// authenticated/crypto-binding/LCP/IPCP state; this helper does not
+    /// invent them). The gate is bound to the reservation, so it cannot be
+    /// paired with a different sid/IP.
+    ///
+    /// Used by the in-crate fixture and by the real WSTP session path when it
+    /// is wired; the active bridge itself validates a supplied gate and does
+    /// not construct one from arbitrary booleans.
+    #[allow(dead_code)]
+    pub(crate) fn for_reservation(
+        reservation: &Reservation,
+        authenticated: bool,
+        crypto_binding_verified: bool,
+        lcp_opened: bool,
+        ipcp_opened: bool,
+    ) -> Self {
+        let mut gate = SessionGate::new()
+            .with_unique_ip_reserved(reservation.alive_flag())
+            .with_reservation_identity(reservation.session_id(), reservation.generation);
+        if authenticated {
+            gate = gate.with_authenticated();
+        }
+        if crypto_binding_verified {
+            gate = gate.with_crypto_binding_verified();
+        }
+        if lcp_opened {
+            gate = gate.with_lcp_opened();
+        }
+        if ipcp_opened {
+            gate = gate.with_ipcp_opened();
+        }
+        gate
     }
     /// Share the session's closing flag (set by the server on shutdown). The
     /// same flag is observed by every clone of this gate.

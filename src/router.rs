@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::session::SessionGate;
-use netstack_smoltcp::smoltcp::wire::{Icmpv4Message, Icmpv4Packet, Ipv4Packet};
+use netstack_smoltcp::smoltcp::wire::{Icmpv4Message, Icmpv4Packet, IpAddress, IpCidr, Ipv4Packet};
 use tokio::sync::mpsc;
 
 /// Maximum IPv4 packet size that can be carried in one SSTP data frame.
@@ -245,6 +245,22 @@ impl Router {
 
     pub fn server_ip(&self) -> Ipv4Addr {
         self.server_ip
+    }
+
+    /// The virtual subnet as a smoltcp CIDR, for components that need the
+    /// client's network/gateway without duplicating the address plan.
+    pub fn subnet_cidr(&self) -> IpCidr {
+        let (net, mask) = self.subnet;
+        let prefix = if mask == 0 {
+            0
+        } else {
+            mask.trailing_zeros() as u8
+        };
+        let octets = Ipv4Addr::from(net).octets();
+        IpCidr::new(
+            IpAddress::v4(octets[0], octets[1], octets[2], octets[3]),
+            prefix,
+        )
     }
 
     /// Register a session endpoint.
