@@ -100,10 +100,21 @@
 //! Unit 12 (review 8138638728) adds the port-level normal frame
 //! delivery contract: an explicit `with_port_delivery()` mode whose
 //! Ethernet-link ingress queues one frame per egress port (not once per
-//! terminal behind the port) in a per-port receive FIFO, with static
+//! terminal behind it) in a per-port receive FIFO, with static
 //! registration ownership authoritative and a live FDB entry that
 //! agrees with it supplying the learned delivery basis. The
 //! terminal-inbox path and `new()`/`Default` are unchanged.
+//!
+//! Unit 12 correction (review 8139196744): in port-delivery mode the
+//! live FDB entry must agree with static ownership and actually choose
+//! the egress; a missing/stale/expired entry is a non-delivery
+//! (`DroppedUnlearned`), never a static fallback. In the explicit
+//! port-delivery+BC combination the broadcast source is learned so an
+//! ARP-equivalent request can seed the reply's destination; the
+//! terminal-inbox BC path (`with_broadcast()` without port delivery)
+//! remains non-learning. The terminal-inbox and port FIFO queues share
+//! one per-segment payload budget, so the combined network bound stays
+//! 1 GiB, not 2 GiB.
 //!
 //! Unit 11 (review 8137838783) adds explicit multi-terminal ports and
 //! the first dynamic-FDB delivery path: one Ethernet-side port may own
@@ -160,6 +171,18 @@ const FDB_OBSERVE_WINDOW_SECS: u64 = 60;
 /// sizes; the VXLAN integration unit derives the real bound from the
 /// configured underlay MTU (AGENTS.md §15.3: underlay_mtu - 50).
 const FRAME_CAP: usize = 16 * 1024;
+
+/// Combined per-segment payload bound for every queue (the standing
+/// terminal inboxes and the unit 12 port-level FIFO):
+/// `PORT_CAP * INBOX_CAP * FRAME_CAP` (64 MiB with current values). The
+/// two queue families are alternative ingress paths in normal use, but
+/// the budget is shared and enforced at enqueue time, so a caller that
+/// uses both cannot exceed it; multiplied by `SEGMENT_CAP` this keeps the
+/// network total at 1 GiB rather than 2 GiB (unit 12 correction,
+/// review 8139196744). Model-level bound, not measured RSS.
+const fn switch_queue_payload_bound() -> usize {
+    PORT_CAP * INBOX_CAP * FRAME_CAP
+}
 
 /// Ethernet broadcast destination address. Delivery to it is the one
 /// group-addressed form this model implements, and only when the
@@ -218,6 +241,9 @@ pub enum ForwardOutcome {
     DroppedGroup,
     /// Destination inbox full (finite per-port bound).
     DroppedInboxFull,
+    /// Combined queue payload bound for this segment would be exceeded
+    /// (shared terminal-inbox/port-FIFO budget); nothing was queued.
+    DroppedPayloadBound,
     /// Frame longer than the model's finite frame bound (`FRAME_CAP`).
     DroppedOversize,
     /// Frame shorter than the Ethernet II header.
@@ -227,19 +253,17 @@ pub enum ForwardOutcome {
 /// Result of one unit 12 port-level ingress/forward. The standing
 /// terminal-inbox `ForwardOutcome` is unchanged. `DeliveredLearned`
 /// means a live FDB entry agreed with static ownership and was used as
-/// the delivery basis; `DeliveredStatic` means static ownership delivered
-/// the frame and the send did not create or refresh a learned entry
-/// (expired/stale/missing FDB). Both carry the egress port, and the frame
-/// is queued once on that port regardless of the number of terminal MACs
-/// behind it. Explicit broadcast reports the number of recipient ports.
+/// the delivery basis. In port mode there is no static fallback: a
+/// statically owned destination with no live agreeing FDB entry is
+/// `DroppedUnlearned`, and the send does not create or refresh a learned
+/// entry. Both carry the egress port, and the frame is queued once on
+/// that port regardless of the number of terminal MACs behind it.
+/// Explicit broadcast reports the number of recipient ports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortForwardOutcome {
     /// Delivered to `to` through a live FDB entry that agrees with static
     /// ownership (unit 12).
     DeliveredLearned { to: u32 },
-    /// Delivered to `to` through static registration ownership; the FDB
-    /// was absent/stale and was not refreshed by this send (unit 12).
-    DeliveredStatic { to: u32 },
     /// Explicit broadcast (`with_port_delivery_and_broadcast`) copied the
     /// frame once to every other port of the segment, all-or-nothing
     /// against the finite per-port queue bounds.
@@ -250,11 +274,19 @@ pub enum PortForwardOutcome {
     /// Destination MAC has no registered owner and no learned entry:
     /// unknown unicast is not delivered (unchanged policy).
     DroppedUnknown,
+    /// Destination MAC has a static owner but no live FDB entry agreeing
+    /// with it (unlearned or expired): port-mode unicast is not
+    /// delivered and no learning is created by this send. Unit 12
+    /// correction (review 8139196744) removes the old static fallback.
+    DroppedUnlearned,
     /// Destination is the ingress port (including a different terminal
     /// behind it): foldback prevention.
     DroppedFoldback,
     /// Destination port queue is full (finite per-port bound).
     DroppedInboxFull,
+    /// Combined queue payload bound for this segment would be exceeded
+    /// (shared terminal-inbox/port-FIFO budget); nothing was queued.
+    DroppedPayloadBound,
     /// Frame longer than the model's finite frame bound (`FRAME_CAP`).
     DroppedOversize,
     /// Frame shorter than the Ethernet II header.
@@ -744,6 +776,9 @@ impl EthernetSwitch {
                 }
             }
             let count = recipients.len();
+            if !self.shared_queue_room(frame.len().saturating_mul(count)) {
+                return Ok(ForwardOutcome::DroppedPayloadBound);
+            }
             for &(port, mac) in &recipients {
                 if let Some(entry) = self.ports.get_mut(&port) {
                     if let Some(inbox) = entry.inbox_mut(&mac) {
@@ -825,6 +860,9 @@ impl EthernetSwitch {
         // For a single-terminal port this is the same inbox as before;
         // for a multi-terminal port it is the per-terminal inbox, so
         // the frame reaches the destination terminal, not a sibling.
+        if !self.shared_queue_room(frame.len()) {
+            return Ok(ForwardOutcome::DroppedPayloadBound);
+        }
         let entry = self.ports.get_mut(&to).ok_or(L2Error::PortNotRegistered)?;
         let inbox = entry.inbox_mut(&dst).ok_or(L2Error::PortNotRegistered)?;
         if inbox.len() >= INBOX_CAP {
@@ -865,9 +903,14 @@ impl EthernetSwitch {
     /// that port (already managed). Ordinary unicast is learned from the
     /// actual source observation only; sending to a destination never
     /// writes the FDB. One frame is queued per egress port, regardless
-    /// of the number of terminal MACs behind it. This is a separate
-    /// contract from the terminal-inbox `forward`/`recv_terminal` path,
-    /// which remains available and unchanged. Requires the explicit
+    /// of the number of terminal MACs behind it. In this mode a
+    /// statically owned destination without a live FDB entry agreeing
+    /// with it is `DroppedUnlearned` (no static fallback); in the
+    /// explicit port-delivery+BC combination the broadcast source is
+    /// learned so an ARP-equivalent request can seed the reply. This is
+    /// a separate contract from the terminal-inbox
+    /// `forward`/`recv_terminal` path, which remains available and
+    /// unchanged. Requires the explicit
     /// `with_port_delivery()`/`with_port_delivery_and_broadcast()`
     /// selection; otherwise `PortDeliveryDisabled`.
     pub fn ingress_port(&mut self, from: u32, frame: &[u8]) -> Result<PortForwardOutcome, L2Error> {
@@ -902,13 +945,23 @@ impl EthernetSwitch {
         if dst == BROADCAST_MAC && self.broadcast {
             // One copy per egress port, not one per terminal behind the
             // port. All-or-nothing against the finite per-port queue
-            // bound; broadcast is not a learning source (unit 6).
+            // bound and the shared per-segment payload budget. In the
+            // explicit port-delivery+BC combination the registered
+            // source is learned so an ARP-equivalent request can seed
+            // the reply's destination (unit 12 correction); the
+            // terminal-inbox BC path (`with_broadcast()` without port
+            // delivery) remains non-learning.
+            self.fdb.observe(sender_mac, from, self.now);
             let recipients: Vec<u32> = self
                 .ports
                 .keys()
                 .copied()
                 .filter(|&port| port != from)
                 .collect();
+            let count = recipients.len();
+            if !self.shared_queue_room(frame.len().saturating_mul(count)) {
+                return Ok(PortForwardOutcome::DroppedPayloadBound);
+            }
             for &port in &recipients {
                 let queue = self
                     .port_queues
@@ -918,7 +971,6 @@ impl EthernetSwitch {
                     return Ok(PortForwardOutcome::DroppedInboxFull);
                 }
             }
-            let count = recipients.len();
             for &port in &recipients {
                 if let Some(queue) = self.port_queues.get_mut(&port) {
                     queue.push_back(frame.to_vec());
@@ -941,23 +993,26 @@ impl EthernetSwitch {
         if dst == sender_mac {
             return Ok(PortForwardOutcome::DroppedFoldback);
         }
-        let (to, learned) = match self.mac_owners.get(&dst) {
+        let to = match self.mac_owners.get(&dst) {
             Some(&owner) => {
                 if owner == from {
                     return Ok(PortForwardOutcome::DroppedFoldback);
                 }
-                // Static ownership is authoritative. A live FDB entry
-                // that agrees supplies the learned basis; a stale or
-                // missing entry falls back to static without refreshing
-                // the FDB, so the send does not make the destination
-                // learned.
+                // Unit 12 correction (review 8139196744): static
+                // ownership is authoritative for the destination's
+                // port, but the live FDB must agree and actually choose
+                // the egress. A missing/stale/expired entry is not a
+                // static fallback and is not learned by this send.
                 match self.fdb.get(&dst) {
-                    Some(entry) if entry.port == owner => (owner, true),
-                    _ => (owner, false),
+                    Some(entry) if entry.port == owner => owner,
+                    _ => return Ok(PortForwardOutcome::DroppedUnlearned),
                 }
             }
             None => return Ok(PortForwardOutcome::DroppedUnknown),
         };
+        if !self.shared_queue_room(frame.len()) {
+            return Ok(PortForwardOutcome::DroppedPayloadBound);
+        }
         let queue = self
             .port_queues
             .get_mut(&to)
@@ -966,11 +1021,7 @@ impl EthernetSwitch {
             return Ok(PortForwardOutcome::DroppedInboxFull);
         }
         queue.push_back(frame.to_vec());
-        Ok(if learned {
-            PortForwardOutcome::DeliveredLearned { to }
-        } else {
-            PortForwardOutcome::DeliveredStatic { to }
-        })
+        Ok(PortForwardOutcome::DeliveredLearned { to })
     }
 
     /// Pop the oldest frame from a port's unit 12 port-level receive
@@ -1008,18 +1059,20 @@ impl EthernetSwitch {
     // load test: each path is independently bounded by
     // SEGMENT_CAP × PORT_CAP × INBOX_CAP × FRAME_CAP
     // = 16 × 64 × 64 × 16,384 B = 1 GiB per `L2Network` (queue payload
-    // only, per-frame bookkeeping excluded). The standing terminal-inbox
-    // path is that 1 GiB; the unit 12 port-level path has one queue per
-    // port and is independently 1 GiB; when both paths can hold frames
-    // the combined worst case is 2 GiB
-    // (`total_queued_payload_upper_bound`). Each is a model-level bound,
-    // deliberately NOT a measured RSS figure, and deliberately generous
-    // at this stage: the practical byte budget is derived from real
-    // configuration (underlay MTU, port counts) in the VXLAN integration
-    // unit, per AGENTS.md §15.3/§17. Unit 11 keeps total terminals per
-    // segment within PORT_CAP, so there are at most PORT_CAP terminal
-    // inboxes; unit 12 keeps one queue per port, so at most PORT_CAP port
-    // queues. Iterating at most PORT_CAP inboxes/queues keeps these
+    // only, per-frame bookkeeping excluded). The terminal-inbox path
+    // and the unit 12 port-level path are each bounded by that network
+    // total, but the two queue families also share one per-segment
+    // budget (`switch_queue_payload_bound`, 64 MiB per segment with
+    // current values) enforced at enqueue time, so using both cannot
+    // double the combined network bound: `total_queued_payload_upper_bound`
+    // stays 1 GiB. Each is a model-level bound, deliberately NOT a
+    // measured RSS figure, and deliberately generous at this stage: the
+    // practical byte budget is derived from real configuration (underlay
+    // MTU, port counts) in the VXLAN integration unit, per
+    // AGENTS.md §15.3/§17. Unit 11 keeps total terminals per segment
+    // within PORT_CAP, so there are at most PORT_CAP terminal inboxes;
+    // unit 12 keeps one queue per port, so at most PORT_CAP port queues.
+    // Iterating at most PORT_CAP inboxes/queues keeps these
     // O(terminals × inbox / ports × queue) and bounded.
 
     /// Total number of frames currently held in all terminal inboxes and
@@ -1059,6 +1112,15 @@ impl EthernetSwitch {
             .map(|q| q.iter().map(|f| f.len()).sum::<usize>())
             .sum();
         terminals + ports
+    }
+
+    /// Whether `extra` bytes of new queue payload fit in this switch's
+    /// shared per-segment budget. Computed from the existing queue
+    /// contents (no cached counter), so it cannot drift; the terminal
+    /// inbox and port FIFO families share one budget (unit 12 correction,
+    /// review 8139196744).
+    fn shared_queue_room(&self, extra: usize) -> bool {
+        self.queued_bytes().saturating_add(extra) <= switch_queue_payload_bound()
     }
 }
 
@@ -1241,14 +1303,15 @@ impl L2Network {
             .checked_mul(FRAME_CAP)
     }
 
-    /// Combined worst-case queue payload when both the standing
-    /// terminal-inbox path and the unit 12 port-level path can hold
-    /// frames: twice the per-path bound (2 GiB with current values).
-    /// The paths are independent queue types and both remain finite;
-    /// this is a model bound, not measured RSS.
+    /// Combined queue payload bound for the whole network:
+    /// `switch_queue_payload_bound()` (64 MiB per segment) × `SEGMENT_CAP`
+    /// (16) = 1 GiB with current values. The terminal-inbox and port FIFO
+    /// paths share the per-segment budget and are enforced at enqueue
+    /// time, so using both cannot produce the old 2 GiB sum; this is a
+    /// model bound, not measured RSS. Returns `None` only if the product
+    /// would overflow `usize`.
     pub fn total_queued_payload_upper_bound() -> Option<usize> {
-        let per_path = Self::queued_payload_upper_bound()?;
-        per_path.checked_mul(2)
+        switch_queue_payload_bound().checked_mul(SEGMENT_CAP)
     }
 }
 
@@ -1264,6 +1327,7 @@ mod tests {
     const MAC_C: Mac = [0x02, 0, 0, 0, 0, 0x03];
     const MAC_D: Mac = [0x02, 0, 0, 0, 0, 0x04];
     const MAC_E: Mac = [0x02, 0, 0, 0, 0, 0x05];
+    const MAC_F: Mac = [0x02, 0, 0, 0, 0, 0x06];
 
     /// Fixed Ethernet II frame (dst, src, ethertype, payload) built as
     /// plain bytes. The model must deliver exactly these bytes.
@@ -3306,18 +3370,19 @@ mod tests {
         assert_eq!(sw.register(3, MAC_E), Ok(()));
         assert_eq!(sw.terminal_count(), 5);
 
-        // Warm-up: C -> A (A not learned: static fallback), then
-        // A -> C and E -> C so C/E have live entries for the learned
-        // checks. The C -> A frame is consumed; the A -> C queue is
-        // drained in FIFO order below.
+        // Warm-up: C -> A before A has sent anything is not learned, so
+        // port mode drops it without a static fallback (but still learns
+        // C); A -> C then delivers and learns A, after which C -> A is
+        // deliverable. The A -> C frame is drained, then the FIFO below
+        // starts from an empty port 2.
         let c_to_a = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &[0x11; 46]);
         assert_eq!(
             sw.ingress_port(2, &c_to_a),
-            Ok(PortForwardOutcome::DeliveredStatic { to: 1 })
+            Ok(PortForwardOutcome::DroppedUnlearned)
         );
-        assert_eq!(sw.port_queued_frames(1), 1);
-        assert_eq!(sw.port_queued_bytes(1), c_to_a.len());
-        assert_eq!(sw.recv_port(1).as_deref(), Some(&c_to_a[..]));
+        assert_eq!(sw.port_queued_frames(1), 0);
+        assert_eq!(sw.port_queued_bytes(1), 0);
+        assert_eq!(sw.recv_port(1), None);
         assert_eq!(sw.fdb_entry(&MAC_C).map(|e| (e.port, e.hits)), Some((2, 1)));
         assert!(sw.fdb_entry(&MAC_A).is_none());
 
@@ -3338,11 +3403,13 @@ mod tests {
             "sending to C does not update C's observation"
         );
         assert_eq!(sw.fdb_entry(&MAC_A).map(|e| (e.port, e.hits)), Some((1, 1)));
+        assert_eq!(sw.recv_port(2).as_deref(), Some(&a_to_c[..]));
+        assert_eq!(sw.port_queued_frames(2), 0);
 
-        // FIFO order on port 2: two more A -> C frames (the first is
-        // still queued; all three drain below in order).
+        // FIFO order on port 2: three A -> C frames drain in order.
         let a_to_c2 = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &[0x33; 46]);
         let a_to_c3 = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &[0x44; 46]);
+        let a_to_c4 = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &[0x55; 46]);
         assert_eq!(
             sw.ingress_port(1, &a_to_c2),
             Ok(PortForwardOutcome::DeliveredLearned { to: 2 })
@@ -3351,10 +3418,14 @@ mod tests {
             sw.ingress_port(1, &a_to_c3),
             Ok(PortForwardOutcome::DeliveredLearned { to: 2 })
         );
+        assert_eq!(
+            sw.ingress_port(1, &a_to_c4),
+            Ok(PortForwardOutcome::DeliveredLearned { to: 2 })
+        );
         assert_eq!(sw.port_queued_frames(2), 3);
-        assert_eq!(sw.recv_port(2).as_deref(), Some(&a_to_c[..]));
         assert_eq!(sw.recv_port(2).as_deref(), Some(&a_to_c2[..]));
         assert_eq!(sw.recv_port(2).as_deref(), Some(&a_to_c3[..]));
+        assert_eq!(sw.recv_port(2).as_deref(), Some(&a_to_c4[..]));
         assert_eq!(sw.port_queued_frames(2), 0);
 
         // Warm E -> C so E has a live entry; C -> E and D -> E are then
@@ -3432,31 +3503,32 @@ mod tests {
         assert_eq!(sw.fdb_entry(&MAC_C).map(|e| (e.port, e.hits)), Some((2, 1)));
     }
 
-    /// Unit 12 learning/expiry: live agreeing FDB entry is used; a send
-    /// to the destination does not update its last_seen/hits; after the
-    /// 60s window static fallback delivers without treating the
-    /// destination as learned (no refresh); the next ingress observation
-    /// re-learns; unknown unicast remains non-delivered. In-memory,
-    /// fixed frames, normal paths.
+    /// Unit 12 learning/expiry (correction): live agreeing FDB entry is
+    /// used; a send to the destination does not update its
+    /// last_seen/hits; after the 60s window an unlearned destination is
+    /// dropped without static fallback, and the next ingress observation
+    /// re-learns so delivery resumes; unknown unicast remains
+    /// non-delivered. In-memory, fixed frames, normal paths.
     #[test]
-    fn l2_port_delivery_live_fdb_and_expiry_static_fallback_relearn() {
+    fn l2_port_delivery_live_fdb_and_expiry_unlearned_relearn() {
         let mut sw = EthernetSwitch::with_port_delivery();
         assert_eq!(sw.register(1, MAC_A), Ok(()));
         assert_eq!(sw.register(2, MAC_C), Ok(()));
 
-        // C -> A: C learned on ingress; A has no FDB entry, so static
-        // fallback and not learned. Consume the frame.
+        // C -> A: C learned on ingress; A has no FDB entry, so port mode
+        // drops it (no static fallback) and learns C. The frame is not
+        // queued.
         let c_to_a = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &[0x11; 46]);
         assert_eq!(
             sw.ingress_port(2, &c_to_a),
-            Ok(PortForwardOutcome::DeliveredStatic { to: 1 })
+            Ok(PortForwardOutcome::DroppedUnlearned)
         );
+        assert_eq!(sw.port_queued_frames(1), 0);
         assert_eq!(
             sw.fdb_entry(&MAC_C).map(|e| (e.port, e.last_seen, e.hits)),
             Some((2, 0, 1))
         );
         assert!(sw.fdb_entry(&MAC_A).is_none());
-        assert_eq!(sw.recv_port(1).as_deref(), Some(&c_to_a[..]));
 
         // A -> C: A learned; C live, so learned. The send to C must not
         // update C's last_seen/hits.
@@ -3482,22 +3554,19 @@ mod tests {
         assert_eq!(sw.advance_time(1), 2, "60s boundary expires all");
         assert_eq!(sw.fdb_entries(), 0);
 
-        // After expiry, C -> A2 re-learns C but A is static-only:
-        // delivered via static and not treated as learned (no refresh).
+        // After expiry, C -> A2 re-learns C but A is unlearned: dropped,
+        // not static, and A is not learned. The frame is not queued.
         let c_to_a2 = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &[0x33; 46]);
         assert_eq!(
             sw.ingress_port(2, &c_to_a2),
-            Ok(PortForwardOutcome::DeliveredStatic { to: 1 })
+            Ok(PortForwardOutcome::DroppedUnlearned)
         );
+        assert_eq!(sw.port_queued_frames(1), 0);
         assert_eq!(
             sw.fdb_entry(&MAC_C).map(|e| (e.port, e.last_seen, e.hits)),
             Some((2, 60, 1))
         );
-        assert!(
-            sw.fdb_entry(&MAC_A).is_none(),
-            "static fallback does not learn A"
-        );
-        assert_eq!(sw.recv_port(1).as_deref(), Some(&c_to_a2[..]));
+        assert!(sw.fdb_entry(&MAC_A).is_none(), "drop does not learn A");
 
         // A -> C2 re-learns A and uses C's live entry (learned). The
         // send to C again must not update C.
@@ -3560,7 +3629,12 @@ mod tests {
         assert_eq!(sw.port_queued_frames(2), 1);
         assert_eq!(sw.port_queued_frames(3), 1);
         assert_eq!(sw.port_queued_frames(1), 0, "no ingress foldback");
-        assert_eq!(sw.fdb_entries(), 0, "broadcast is not a learning source");
+        assert_eq!(
+            sw.fdb_entries(),
+            1,
+            "port-mode BC learns the registered source (unit 12 correction)"
+        );
+        assert_eq!(sw.fdb_entry(&MAC_A).map(|e| e.port), Some(1));
         assert_eq!(
             sw.recv_terminal(2, MAC_C),
             None,
@@ -3571,15 +3645,16 @@ mod tests {
         assert_eq!(sw.recv_port(3).as_deref(), Some(&bc[..]));
 
         // Ordinary unicast after the broadcast: C -> E (E not learned:
-        // static), then E -> C (E learned, C live: learned). Each is one
-        // frame on the egress port.
+        // dropped, no static fallback), then E -> C (E learned, C live:
+        // learned), then C -> E (both learned). Each is one frame on the
+        // egress port.
         let c_to_e = eth_frame(MAC_E, MAC_C, ETHERTYPE_IPV4, &[0x11; 46]);
         assert_eq!(
             sw.ingress_port(2, &c_to_e),
-            Ok(PortForwardOutcome::DeliveredStatic { to: 3 })
+            Ok(PortForwardOutcome::DroppedUnlearned)
         );
-        assert_eq!(sw.port_queued_frames(3), 1);
-        assert_eq!(sw.recv_port(3).as_deref(), Some(&c_to_e[..]));
+        assert_eq!(sw.port_queued_frames(3), 0);
+        assert_eq!(sw.fdb_entry(&MAC_C).map(|e| e.port), Some(2));
 
         let e_to_c = eth_frame(MAC_C, MAC_E, ETHERTYPE_IPV4, &[0x22; 46]);
         assert_eq!(
@@ -3588,9 +3663,18 @@ mod tests {
         );
         assert_eq!(sw.port_queued_frames(2), 1);
         assert_eq!(sw.recv_port(2).as_deref(), Some(&e_to_c[..]));
+
+        let c_to_e2 = eth_frame(MAC_E, MAC_C, ETHERTYPE_IPV4, &[0x33; 46]);
+        assert_eq!(
+            sw.ingress_port(2, &c_to_e2),
+            Ok(PortForwardOutcome::DeliveredLearned { to: 3 })
+        );
+        assert_eq!(sw.port_queued_frames(3), 1);
+        assert_eq!(sw.recv_port(3).as_deref(), Some(&c_to_e2[..]));
         assert_eq!(sw.fdb_entry(&MAC_E).map(|e| e.port), Some(3));
         assert_eq!(sw.fdb_entry(&MAC_C).map(|e| e.port), Some(2));
-        assert_eq!(sw.fdb_entries(), 2);
+        assert_eq!(sw.fdb_entry(&MAC_A).map(|e| e.port), Some(1));
+        assert_eq!(sw.fdb_entries(), 3);
     }
 
     /// Unit 12 release/default/old-path contract: a port-level FIFO is
@@ -3598,10 +3682,11 @@ mod tests {
     /// terminal-inbox path remains available and unchanged on the same
     /// switch; the default `new()`/`Default` refuses the port-level path
     /// and keeps its static terminal contract; the explicit
-    /// port-delivery+broadcast constructor sets both selections. In-memory,
-    /// fixed frames, normal paths.
+    /// port-delivery+broadcast constructor sets both selections. In the
+    /// port-delivery mode every unicast delivery is learned (no static
+    /// fallback). In-memory, fixed frames, normal paths.
     #[test]
-    fn l2_port_delivery_release_and_default_static_contract() {
+    fn l2_port_delivery_release_and_default_contract() {
         let mut sw = EthernetSwitch::with_port_delivery();
         assert_eq!(sw.register(1, MAC_A), Ok(()));
         assert_eq!(sw.add_terminal(1, MAC_B), Ok(()));
@@ -3705,12 +3790,40 @@ mod tests {
             assert_eq!(sw.register(2, MAC_C), Ok(()));
         }
 
+        // Warm-up: C -> A is unlearned first and dropped (no static
+        // fallback), but the ingress observes C; A -> C then delivers
+        // and learns A. Drain both directions before the FIFO fill.
+        let warm_c_to_a = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &[0x00; 46]);
+        assert_eq!(
+            net.segment(1).unwrap().ingress_port(2, &warm_c_to_a),
+            Ok(PortForwardOutcome::DroppedUnlearned)
+        );
+        let warm_a_to_c = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &[0x01; 46]);
+        assert_eq!(
+            net.segment(1).unwrap().ingress_port(1, &warm_a_to_c),
+            Ok(PortForwardOutcome::DeliveredLearned { to: 2 })
+        );
+        assert_eq!(
+            net.segment(1).unwrap().recv_port(2).as_deref(),
+            Some(&warm_a_to_c[..])
+        );
+        assert_eq!(net.segment(1).unwrap().port_queued_frames(2), 0);
+        assert_eq!(
+            net.segment(1).unwrap().ingress_port(2, &warm_c_to_a),
+            Ok(PortForwardOutcome::DeliveredLearned { to: 1 })
+        );
+        assert_eq!(
+            net.segment(1).unwrap().recv_port(1).as_deref(),
+            Some(&warm_c_to_a[..])
+        );
+        assert_eq!(net.segment(1).unwrap().port_queued_frames(1), 0);
+
         let mut frames: Vec<Vec<u8>> = Vec::new();
         for i in 0..64u8 {
             let frame = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &[i; 46]);
             assert_eq!(
                 net.segment(1).unwrap().ingress_port(1, &frame),
-                Ok(PortForwardOutcome::DeliveredStatic { to: 2 })
+                Ok(PortForwardOutcome::DeliveredLearned { to: 2 })
             );
             frames.push(frame);
         }
@@ -3751,7 +3864,7 @@ mod tests {
         let resumed = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &[0x11; 46]);
         assert_eq!(
             net.segment(1).unwrap().ingress_port(1, &resumed),
-            Ok(PortForwardOutcome::DeliveredStatic { to: 2 })
+            Ok(PortForwardOutcome::DeliveredLearned { to: 2 })
         );
         assert_eq!(net.segment(1).unwrap().port_queued_frames(2), 1);
         assert_eq!(
@@ -3759,10 +3872,435 @@ mod tests {
             Some(&resumed[..])
         );
 
-        // Finite bounds: terminal path 1 GiB, port path 1 GiB, combined
-        // 2 GiB (model-level accounting, not RSS).
+        // Finite bounds: each path's network bound is 1 GiB, but the
+        // per-segment shared budget (64 MiB) × SEGMENT_CAP keeps the
+        // combined network bound at 1 GiB, not 2 GiB (model-level,
+        // not RSS).
         assert_eq!(L2Network::queued_payload_upper_bound(), Some(1 << 30));
         assert_eq!(L2Network::port_queued_payload_upper_bound(), Some(1 << 30));
-        assert_eq!(L2Network::total_queued_payload_upper_bound(), Some(2 << 30));
+        assert_eq!(L2Network::total_queued_payload_upper_bound(), Some(1 << 30));
+        assert_eq!(
+            switch_queue_payload_bound().checked_mul(SEGMENT_CAP),
+            Some(1 << 30)
+        );
+    }
+
+    /// Unit 12 correction (review 8139196744): explicit port-delivery +
+    /// broadcast learns the registered broadcast source, so an
+    /// ARP-equivalent request/reply resolves and then normal bidirectional
+    /// data is delivered; after expiry an unlearned destination is
+    /// dropped (no static fallback) and re-observation restores delivery.
+    /// In-memory, fixed ARP frames, normal paths only.
+    #[test]
+    fn l2_port_delivery_arp_exchange_bidirectional_and_expiry() {
+        let mut sw = EthernetSwitch::with_port_delivery_and_broadcast();
+        assert_eq!(sw.register(1, MAC_A), Ok(()));
+        assert_eq!(sw.add_terminal(1, MAC_B), Ok(()));
+        assert_eq!(sw.register(2, MAC_C), Ok(()));
+        assert_eq!(sw.register(3, MAC_E), Ok(()));
+
+        let ip_a: [u8; 4] = [10, 0, 0, 1];
+        let ip_c: [u8; 4] = [10, 0, 0, 2];
+        let req_payload = arp_request_payload(MAC_A, ip_a, ip_c);
+        let request = eth_frame(BROADCAST_MAC, MAC_A, ETHERTYPE_ARP, &req_payload);
+
+        // ARP request: one copy per other port (port 2, port 3), not per
+        // terminal behind port 1 (A/B), and A's source is learned.
+        assert_eq!(
+            sw.ingress_port(1, &request),
+            Ok(PortForwardOutcome::Broadcasted { recipients: 2 })
+        );
+        assert_eq!(sw.fdb_entry(&MAC_A).map(|e| e.port), Some(1));
+        assert_eq!(sw.port_queued_frames(2), 1);
+        assert_eq!(sw.port_queued_frames(3), 1);
+        assert_eq!(sw.port_queued_frames(1), 0, "no ingress foldback");
+        assert_eq!(sw.recv_port(2).as_deref(), Some(&request[..]));
+        assert_eq!(sw.recv_port(3).as_deref(), Some(&request[..]));
+
+        // C replies to A: C is learned on ingress, A is live from the
+        // broadcast, so the reply is delivered once to port 1 (not once
+        // per terminal A/B).
+        let reply = eth_frame(
+            MAC_A,
+            MAC_C,
+            ETHERTYPE_ARP,
+            &build_arp_reply(
+                &parse_arp(&req_payload).expect("test ARP request parses"),
+                MAC_C,
+                ip_c,
+            ),
+        );
+        assert_eq!(
+            sw.ingress_port(2, &reply),
+            Ok(PortForwardOutcome::DeliveredLearned { to: 1 })
+        );
+        assert_eq!(sw.port_queued_frames(1), 1);
+        assert_eq!(sw.port_queued_frames(2), 0);
+        assert_eq!(sw.recv_port(1).as_deref(), Some(&reply[..]));
+        assert_eq!(sw.port_queued_frames(1), 0);
+
+        // Normal bidirectional data is learned both ways.
+        let a_to_c = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        assert_eq!(
+            sw.ingress_port(1, &a_to_c),
+            Ok(PortForwardOutcome::DeliveredLearned { to: 2 })
+        );
+        let c_to_a = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+        assert_eq!(
+            sw.ingress_port(2, &c_to_a),
+            Ok(PortForwardOutcome::DeliveredLearned { to: 1 })
+        );
+        assert_eq!(sw.port_queued_frames(1), 1);
+        assert_eq!(sw.port_queued_frames(2), 1);
+        assert_eq!(sw.recv_port(1).as_deref(), Some(&c_to_a[..]));
+        assert_eq!(sw.recv_port(2).as_deref(), Some(&a_to_c[..]));
+        assert_eq!(sw.port_queued_frames(1), 0);
+        assert_eq!(sw.port_queued_frames(2), 0);
+
+        // Expiry: all entries clear. The first A -> C is unlearned and
+        // dropped (C has no entry), but the ingress still observes A;
+        // the following C -> A then delivers (C observed, A live), and
+        // the next A -> C delivers. No static fallback is used on the
+        // drop.
+        assert_eq!(sw.advance_time(60), 2);
+        assert_eq!(sw.fdb_entries(), 0);
+        let a_to_c2 = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &PAYLOAD_3);
+        assert_eq!(
+            sw.ingress_port(1, &a_to_c2),
+            Ok(PortForwardOutcome::DroppedUnlearned)
+        );
+        assert_eq!(sw.port_queued_frames(2), 0);
+        let c_to_a2 = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &PAYLOAD);
+        assert_eq!(
+            sw.ingress_port(2, &c_to_a2),
+            Ok(PortForwardOutcome::DeliveredLearned { to: 1 })
+        );
+        assert_eq!(sw.recv_port(1).as_deref(), Some(&c_to_a2[..]));
+        assert_eq!(sw.port_queued_frames(1), 0);
+        let a_to_c3 = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &PAYLOAD_2);
+        assert_eq!(
+            sw.ingress_port(1, &a_to_c3),
+            Ok(PortForwardOutcome::DeliveredLearned { to: 2 })
+        );
+        let c_to_a3 = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_3);
+        assert_eq!(
+            sw.ingress_port(2, &c_to_a3),
+            Ok(PortForwardOutcome::DeliveredLearned { to: 1 })
+        );
+        assert_eq!(sw.recv_port(1).as_deref(), Some(&c_to_a3[..]));
+        assert_eq!(sw.recv_port(2).as_deref(), Some(&a_to_c3[..]));
+        assert_eq!(sw.port_queued_frames(1), 0);
+        assert_eq!(sw.port_queued_frames(2), 0);
+    }
+
+    /// Unit 12 correction: broadcast source learning happens only in the
+    /// explicit port-delivery+BC combination. The terminal-inbox BC path
+    /// (`with_broadcast()` + `forward`) remains non-learning, and a
+    /// port-only switch declines a broadcast without learning.
+    #[test]
+    fn l2_port_delivery_broadcast_learning_only_in_port_mode() {
+        let bc = eth_frame(BROADCAST_MAC, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+
+        // Port delivery + BC: learns A on ingress, one copy per port.
+        let mut port_bc = EthernetSwitch::with_port_delivery_and_broadcast();
+        assert_eq!(port_bc.register(1, MAC_A), Ok(()));
+        assert_eq!(port_bc.register(2, MAC_B), Ok(()));
+        assert_eq!(
+            port_bc.ingress_port(1, &bc),
+            Ok(PortForwardOutcome::Broadcasted { recipients: 1 })
+        );
+        assert_eq!(port_bc.fdb_entry(&MAC_A).map(|e| e.port), Some(1));
+        assert_eq!(port_bc.fdb_entries(), 1);
+
+        // Terminal-inbox BC only: still delivers one copy per port but
+        // does not learn (standing unit 6 contract).
+        let mut term_bc = EthernetSwitch::with_broadcast();
+        assert_eq!(term_bc.register(1, MAC_A), Ok(()));
+        assert_eq!(term_bc.register(2, MAC_B), Ok(()));
+        assert_eq!(
+            term_bc.forward(1, &bc),
+            Ok(ForwardOutcome::Broadcasted { recipients: 1 })
+        );
+        assert_eq!(term_bc.fdb_entries(), 0);
+
+        // Port delivery without BC: broadcast is declined and not learned.
+        let mut port_only = EthernetSwitch::with_port_delivery();
+        assert_eq!(port_only.register(1, MAC_A), Ok(()));
+        assert_eq!(port_only.register(2, MAC_B), Ok(()));
+        assert_eq!(
+            port_only.ingress_port(1, &bc),
+            Ok(PortForwardOutcome::DroppedGroup)
+        );
+        assert_eq!(port_only.fdb_entries(), 0);
+    }
+
+    /// Test-only adapter: one VNI/segment/port pair. It encapsulates an
+    /// inner Ethernet frame with the shipped `vxlan.rs` codec, decapsulates
+    /// the underlay frame with the same codec, delivers the decoded inner
+    /// frame through the corrected port-delivery model on the selected
+    /// segment/port, takes exactly one port-level frame, and re-encapsulates
+    /// it. No socket, VTEP, underlay network, or product wiring is involved.
+    struct VniPortAdapter<'a> {
+        net: &'a mut L2Network,
+        vni: u32,
+        segment: u32,
+        ingress_port: u32,
+        egress_port: u32,
+    }
+
+    impl<'a> VniPortAdapter<'a> {
+        fn new(
+            net: &'a mut L2Network,
+            vni: u32,
+            segment: u32,
+            ingress_port: u32,
+            egress_port: u32,
+        ) -> Self {
+            Self {
+                net,
+                vni,
+                segment,
+                ingress_port,
+                egress_port,
+            }
+        }
+
+        fn encapsulate(&self, inner: &[u8]) -> Vec<u8> {
+            let dst: [u8; 6] = inner[0..6]
+                .try_into()
+                .expect("fixed test frame has a 6-byte dst MAC");
+            let src: [u8; 6] = inner[6..12]
+                .try_into()
+                .expect("fixed test frame has a 6-byte src MAC");
+            let ethertype = u16::from_be_bytes([inner[12], inner[13]]);
+            build_packet(self.vni, src, dst, ethertype, &inner[14..])
+        }
+
+        fn decapsulate(&self, frame: &[u8]) -> Vec<u8> {
+            let parsed = parse_packet(frame, self.vni)
+                .unwrap_or_else(|e| panic!("test VXLAN parse failed: {e}"));
+            eth_frame(
+                parsed.dst_mac,
+                parsed.src_mac,
+                parsed.ethertype,
+                &parsed.payload,
+            )
+        }
+
+        fn advance(&mut self, delta_secs: u64) -> usize {
+            self.net
+                .segment(self.segment)
+                .expect("test segment")
+                .advance_time(delta_secs)
+        }
+
+        /// One underlay -> decap -> model ingress -> one port-level frame
+        /// -> recap hop. Returns the ingress outcome and the delivered
+        /// inner frame (None when not delivered). The egress queue must
+        /// be clean before the hop and hold exactly one frame on delivery.
+        fn send(&mut self, inner: &[u8]) -> (PortForwardOutcome, Option<Vec<u8>>) {
+            let outer = self.encapsulate(inner);
+            let decoded = self.decapsulate(&outer);
+            assert_eq!(decoded, inner, "codec decap roundtrip");
+
+            let (outcome, got, queued) = {
+                let sw = self.net.segment(self.segment).expect("test segment");
+                assert_eq!(
+                    sw.port_queued_frames(self.egress_port),
+                    0,
+                    "egress queue clean before the hop"
+                );
+                let outcome = sw
+                    .ingress_port(self.ingress_port, &decoded)
+                    .expect("ingress_port");
+                let queued = sw.port_queued_frames(self.egress_port);
+                let got = sw.recv_port(self.egress_port);
+                (outcome, got, queued)
+            };
+
+            match (&outcome, got) {
+                (
+                    PortForwardOutcome::DeliveredLearned { .. }
+                    | PortForwardOutcome::Broadcasted { .. },
+                    Some(frame),
+                ) => {
+                    assert_eq!(queued, 1, "one frame per egress port");
+                    assert_eq!(frame, decoded, "port delivery byte-exact");
+                    let recap = self.encapsulate(&frame);
+                    assert_eq!(recap, outer, "recap byte-exact");
+                    (outcome, Some(frame))
+                }
+                (_, None) => {
+                    assert_eq!(queued, 0, "no frame queued when not delivered");
+                    (outcome, None)
+                }
+                _ => panic!("unexpected queue content for {outcome:?}"),
+            }
+        }
+    }
+
+    /// Unit 12 correction + Phase 10a adapter: the shipped VXLAN codec
+    /// (`build_packet`/`parse_packet`) wraps an inner Ethernet frame and
+    /// moves it through the corrected explicit port-delivery model on one
+    /// segment/port pair, then re-encapsulates it; a second VNI/segment
+    /// proves VNI isolation. In-memory, fixed frames, no socket/VTEP/VNI
+    /// routing; test-only adapter, not wired to the product data path.
+    #[test]
+    fn l2_vxlan_adapter_port_delivery_roundtrip_and_vni_isolation() {
+        let mut net = L2Network::new();
+        net.add_segment_with(100, EthernetSwitch::with_port_delivery_and_broadcast())
+            .unwrap();
+        net.add_segment_with(200, EthernetSwitch::with_port_delivery_and_broadcast())
+            .unwrap();
+
+        // Segment 100: port1 A/B, port2 C. Segment 200: port1 D/E,
+        // port2 F.
+        {
+            let sw = net.segment(100).unwrap();
+            assert_eq!(sw.register(1, MAC_A), Ok(()));
+            assert_eq!(sw.add_terminal(1, MAC_B), Ok(()));
+            assert_eq!(sw.register(2, MAC_C), Ok(()));
+        }
+        {
+            let sw = net.segment(200).unwrap();
+            assert_eq!(sw.register(1, MAC_D), Ok(()));
+            assert_eq!(sw.add_terminal(1, MAC_E), Ok(()));
+            assert_eq!(sw.register(2, MAC_F), Ok(()));
+        }
+
+        // --- VNI 100: ARP-equivalent request/reply, then A -> C data.
+        {
+            let ip_a: [u8; 4] = [10, 0, 0, 1];
+            let ip_c: [u8; 4] = [10, 0, 0, 2];
+            let req = eth_frame(
+                BROADCAST_MAC,
+                MAC_A,
+                ETHERTYPE_ARP,
+                &arp_request_payload(MAC_A, ip_a, ip_c),
+            );
+            let (out, got) = VniPortAdapter::new(&mut net, 100, 100, 1, 2).send(&req);
+            assert_eq!(out, PortForwardOutcome::Broadcasted { recipients: 1 });
+            assert_eq!(got.as_deref(), Some(&req[..]));
+            let reply = eth_frame(
+                MAC_A,
+                MAC_C,
+                ETHERTYPE_ARP,
+                &build_arp_reply(
+                    &parse_arp(&arp_request_payload(MAC_A, ip_a, ip_c)).expect("test ARP parses"),
+                    MAC_C,
+                    ip_c,
+                ),
+            );
+            let (out, got) = VniPortAdapter::new(&mut net, 100, 100, 2, 1).send(&reply);
+            assert_eq!(out, PortForwardOutcome::DeliveredLearned { to: 1 });
+            assert_eq!(got.as_deref(), Some(&reply[..]));
+            let data = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+            let (out, got) = VniPortAdapter::new(&mut net, 100, 100, 1, 2).send(&data);
+            assert_eq!(out, PortForwardOutcome::DeliveredLearned { to: 2 });
+            assert_eq!(got.as_deref(), Some(&data[..]));
+        }
+
+        // VNI 100 delivered nothing into segment 200.
+        {
+            let sw = net.segment(200).unwrap();
+            assert_eq!(sw.port_queued_frames(2), 0);
+            assert_eq!(sw.recv_port(2), None);
+        }
+
+        // --- VNI 200: its own ARP exchange and data, isolated from 100.
+        {
+            let ip_d: [u8; 4] = [10, 1, 0, 1];
+            let ip_f: [u8; 4] = [10, 1, 0, 2];
+            let req = eth_frame(
+                BROADCAST_MAC,
+                MAC_D,
+                ETHERTYPE_ARP,
+                &arp_request_payload(MAC_D, ip_d, ip_f),
+            );
+            let (out, got) = VniPortAdapter::new(&mut net, 200, 200, 1, 2).send(&req);
+            assert_eq!(out, PortForwardOutcome::Broadcasted { recipients: 1 });
+            assert_eq!(got.as_deref(), Some(&req[..]));
+            let reply = eth_frame(
+                MAC_D,
+                MAC_F,
+                ETHERTYPE_ARP,
+                &build_arp_reply(
+                    &parse_arp(&arp_request_payload(MAC_D, ip_d, ip_f)).expect("test ARP parses"),
+                    MAC_F,
+                    ip_f,
+                ),
+            );
+            let (out, got) = VniPortAdapter::new(&mut net, 200, 200, 2, 1).send(&reply);
+            assert_eq!(out, PortForwardOutcome::DeliveredLearned { to: 1 });
+            assert_eq!(got.as_deref(), Some(&reply[..]));
+            let data = eth_frame(MAC_F, MAC_D, ETHERTYPE_IPV4, &PAYLOAD_2);
+            let (out, got) = VniPortAdapter::new(&mut net, 200, 200, 1, 2).send(&data);
+            assert_eq!(out, PortForwardOutcome::DeliveredLearned { to: 2 });
+            assert_eq!(got.as_deref(), Some(&data[..]));
+        }
+
+        // Neither segment leaked into the other; both queues drained.
+        {
+            let sw100 = net.segment(100).unwrap();
+            assert_eq!(sw100.port_queued_frames(2), 0);
+            assert_eq!(sw100.recv_port(2), None);
+            let sw200 = net.segment(200).unwrap();
+            assert_eq!(sw200.port_queued_frames(2), 0);
+            assert_eq!(sw200.recv_port(2), None);
+        }
+
+        // --- Expiry in one VNI/segment only: 100 drops a new A -> C,
+        // while 200 still delivers D -> F.
+        {
+            let mut ad100 = VniPortAdapter::new(&mut net, 100, 100, 1, 2);
+            assert_eq!(ad100.advance(60), 2, "A and C entries expire");
+            let stale = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &PAYLOAD_3);
+            let (out, got) = ad100.send(&stale);
+            assert_eq!(out, PortForwardOutcome::DroppedUnlearned);
+            assert_eq!(got, None);
+        }
+        {
+            let mut ad200 = VniPortAdapter::new(&mut net, 200, 200, 1, 2);
+            let data = eth_frame(MAC_F, MAC_D, ETHERTYPE_IPV4, &PAYLOAD_3);
+            let (out, got) = ad200.send(&data);
+            assert_eq!(out, PortForwardOutcome::DeliveredLearned { to: 2 });
+            assert_eq!(got.as_deref(), Some(&data[..]));
+        }
+
+        // --- Re-warm 100 and deliver again, still isolated from 200.
+        {
+            let ip_a: [u8; 4] = [10, 0, 0, 1];
+            let ip_c: [u8; 4] = [10, 0, 0, 2];
+            let req = eth_frame(
+                BROADCAST_MAC,
+                MAC_A,
+                ETHERTYPE_ARP,
+                &arp_request_payload(MAC_A, ip_a, ip_c),
+            );
+            let (out, _) = VniPortAdapter::new(&mut net, 100, 100, 1, 2).send(&req);
+            assert_eq!(out, PortForwardOutcome::Broadcasted { recipients: 1 });
+            let reply = eth_frame(
+                MAC_A,
+                MAC_C,
+                ETHERTYPE_ARP,
+                &build_arp_reply(
+                    &parse_arp(&arp_request_payload(MAC_A, ip_a, ip_c)).expect("test ARP parses"),
+                    MAC_C,
+                    ip_c,
+                ),
+            );
+            let (out, _) = VniPortAdapter::new(&mut net, 100, 100, 2, 1).send(&reply);
+            assert_eq!(out, PortForwardOutcome::DeliveredLearned { to: 1 });
+            let data = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+            let (out, got) = VniPortAdapter::new(&mut net, 100, 100, 1, 2).send(&data);
+            assert_eq!(out, PortForwardOutcome::DeliveredLearned { to: 2 });
+            assert_eq!(got.as_deref(), Some(&data[..]));
+        }
+        {
+            let sw100 = net.segment(100).unwrap();
+            assert_eq!(sw100.port_queued_frames(2), 0);
+            let sw200 = net.segment(200).unwrap();
+            assert_eq!(sw200.port_queued_frames(2), 0);
+        }
     }
 }

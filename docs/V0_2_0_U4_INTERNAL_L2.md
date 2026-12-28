@@ -10,6 +10,7 @@
 - 第6単位 review: 8127613103 (dot-review report=8127595433 への CONTINUE。§13参照)
 - 第7単位 review: 8133539586 (dot-review report=8133523286 への CONTINUE。§14参照)
 - 第12単位 review: 8138638728 (dot-review report=8138615784 への CONTINUE。§19参照)
+- 第12訂正 review: 8139196744 (dot-review report=8139196744 への CONTINUE。§20参照)
 - 対象: branch `fix/r41-abnormal-close-reconnect`、HEAD は本ファイルと同一コミット
 - 前提: docs/V0_2_0_USERNET_INTEGRATION.md §2（Linux bridge 参照の内部L2要件）、
   docs/V0_2_0_RELEASE_TRACKER.md「内部L2 未実装・必須」行
@@ -884,3 +885,38 @@ review 8133539586 のCONTINUE指示（L2Network が既定の EthernetSwitch し�
 - `src/router.rs`: IPv4転送/ICMP/ARP相当のL3ロジック。l2はその下位のL2リンクモデルで、現状は製品経路から未呼び出し（製品経路0）。次統合はL2→L3の接続点を明示してから行う。
 - `src/usernet`/NAT: 外部TCP/UDPのソケット中継。ポートFIFOはリンク側のモデルであり、NATデータパス/実ソケットとは未接続。実VXLAN/実対向VTEP/実NIC/TUN/実SSTP/PPPは未配線。
 - 次統合単位（別レビュー/承認後）: このポート単位契約を既存の通常コーデック/データ面に最小接続し、VNI/アンダーレイ/実対向VTEPの相互運用とMTU/戻り経路を実測する。実VNI/VTEP未接続のまま実機合格とはしない。設定デフォルト/製品経路の同時変更はしない。
+
+## 20. Review 8139196744: port-delivery correction and VXLAN adapter (unit 12 correction)
+
+### 20.1 対応（review指摘→実装/試験）
+- ポート単位配送の静的フォールバック廃止: `ingress_port` のport経路は、静的所有者がありFDBにlive一致がない場合 `DeliveredStatic` で配送せず `DroppedUnlearned`（学習も作らない）。`PortForwardOutcome::DeliveredStatic` を削除し `DroppedUnlearned` に改称（ポート経路のみ。端末inboxの `forward` の `ForwardOutcome` は不変）。既存の通常/異常fixtureの期待値を更新。
+- ブロードキャスト学習: `with_port_delivery_and_broadcast()` のみ、ingressでbroadcast/グループ宛ての送信元をFDBに学習（1ポート1フレーム複製は従来どおり、端末数非依存）。`with_port_delivery()` のBCは `DroppedGroup` で非学習、`with_broadcast()` の端末inbox BCは非学習（standing契約）。
+- FIFO/INBOX: 1ポート1フレームFIFO（`INBOX_CAP`）と`DroppedInboxFull`、ドレインで再開、`recv_port`は1フレーム。`queued_frames/bytes`は両経路合計。
+- 共有バジェット: 端末inboxとport FIFOが同一セグメントの `switch_queue_payload_bound()`（64 MiB）を共有し、enqueue時に `shared_queue_room` で判定。`total_queued_payload_upper_bound()` は 1 GiB（旧2 GiB）。既存の per-path `queued_payload_upper_bound`/`port_queued_payload_upper_bound` は 1 GiB のまま（各経路単独の上限）。
+- ARP相当往復/期限: `l2_port_delivery_arp_exchange_bidirectional_and_expiry`（3ポート、broadcast request/reply、データ双方向、60秒でA/C期限→最初のA→Cは `DroppedUnlearned`/キュー0、C→Aはdelivered、再A→C/C→Aで復元、FIFO/キュー計数）。
+- 学習条件の明示: `l2_port_delivery_broadcast_learning_only_in_port_mode`（port+BCのみ学習、terminal BCは非学習、port-onlyはDroppedGroup/非学習）。
+- VXLANアダプタ（test-only）: `VniPortAdapter` が `build_packet`/`parse_packet` で内側Ethernetをカプセル化/復号し、port-deliveryモデルで1ポート1フレーム配送、再カプセル化バイト一致。`l2_vxlan_adapter_port_delivery_roundtrip_and_vni_isolation` は2 VNI/2セグメント（100: A/B-C、200: D/E-F）でARP相当往復＋データ、クロスVNI/セグメント非配送、60秒後の100のみ `DroppedUnlearned`、200は継続、再warmで100復元。socket/VTEP/実NIC/TUNなし、製品経路0。
+- テスト名/期待値: `l2_port_delivery_one_frame_per_port_bidirectional_and_fifo` → `l2_port_delivery_release_and_default_contract`（static期待を `DroppedUnlearned`/非キュー/解放に更新）、FIFOテストはwarm-upと3フレームFIFOを追加、`DeliveredStatic` 期待を `DeliveredLearned`（live FDB）に更新。`DroppedUnlearned` の追加/置換はこのポート経路とテストのみ。
+
+### 20.2 実測（実コマンド、env.sh 適用、host debug、toolchain 1.100.1）
+- `cargo fmt --all -- --check`: clean（exit 0）
+- `cargo clippy --locked -p sstp-usernet --lib --no-deps -- -D warnings`: exit 0（警告なし）
+- `cargo test --locked -p sstp-usernet --lib l2_port_delivery -- --test-threads=1`: **7/7 PASS**（新規3、既存4）× 3回 各回 7/7
+- `cargo test --locked -p sstp-usernet --lib l2_ -- --test-threads=1`: **35/35 PASS**（新規3、既存32、214 filtered out）
+- `cargo test --locked -p sstp-usernet --lib`: **247/0/2 PASS**（2 ignored perf bench、23.48s）
+- `cargo test --locked --workspace --lib`: 実測（下記）
+- `cargo build --locked -p sstp-usernet --lib --release`（musl未再ビルドのため未実施。muslは従来SHA `caf00d06…` のままで、本変更のリンク/動作証明ではない）
+- 容量: ビルド前/後に /home 71G 空き、/ 77G、/tmp 1%（AGENTS §17のしきい値内）。削除なし、増分ビルドのみ。
+
+### 20.3 未達・未測定（完了扱いにしない）
+- テストはメモリ内モデル/固定フレームの正常系のみ。RSS/実メモリ/実デバイス測定ではない。VNIスコープの実学習/FDB/配送、VXLANのアンダーレイUDP転送/ルーター統合（Phase 10b）、実対向VTEP/実ARP相互運用、実NAT/実NIC/TUN/TAP/実SSTP/PPP、TCP/UDP/Echo実コネクター、負荷/スループットは未測定・未実装。
+- U3/U5統合本体は NOT RUN のまま。U4単体モデルは実配線されていない。ポート単位配送は試験fixture内の明示構成で、実VTEP/実NICへは未配線。
+- client-initiated clean EOF、no-Yamux 64MiB、Yamux分離、fuzz_smoke E0433、Soak INTERRUPTED は不変（未達/範囲外）。24h Soak/実クラスタ/物理VTEP/Windows/OCI は未実施（別承認）。
+- `with_port_delivery` は明示選択の試験用モード。実製品のデータパス（`src/router.rs`/`src/usernet.rs`）には未組み込みで、VNI接続は別単位。設定デフォルト変更なし。
+- musl release/静的リンク/PT_INTERP/DT_NEEDED の再確認は未実施（既存のmusl成果物は本変更前のまま）。
+
+### 20.4 証跡
+- `src/l2.rs`（非test: `DroppedUnlearned`/`shared_queue_room`/共有バジェット/docコメント、test-only fixture 3件とVNIアダプタ、docコメント）
+- `docs/V0_2_0_U4_INTERNAL_L2.md`（本節、ヘッダに第12訂正を追加）
+- `docs/V0_2_0_RELEASE_TRACKER.md`（内部L2行に第12訂正を追記）
+- 秘密情報・認証情報・生ログ全文は含めていない。正式release/merge/tagは別途承認。
