@@ -1095,6 +1095,99 @@ async fn connection(
     })
 }
 
+/// Outcome of the shared IPv4 exit processing for one received packet.
+enum RouteExit {
+    /// The packet took the ICMP dedicated path: the existing loop must
+    /// continue (ICMP never falls through to the TCP/UDP NAT).
+    Continue,
+    /// Exit processing complete; continue the loop normally.
+    Proceed,
+}
+
+/// Shared IPv4 exit processing for one authenticated session's packet.
+///
+/// This is the current `run_session` match on `Route`, moved verbatim: the
+/// entry gate (`!gate.network_ready() -> break`) stays in `run_session`, and
+/// each arm keeps its own readiness/external-ACL condition and the non-NAT
+/// ICMP handling. It adds no acceptance point, socket, policy, or default
+/// change; the existing authenticated context owners (sid, IP, gate, ACL,
+/// NAT, VXLAN) are passed by reference. The argument count is the existing
+/// session context; bundling it into a new struct would add an abstraction
+/// layer the review did not ask for.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_route_exit(
+    route: crate::router::Route,
+    sid: u64,
+    ip: std::net::Ipv4Addr,
+    gate: &crate::session::SessionGate,
+    acl: &crate::acl::Acl,
+    nat: &Option<crate::usernet::Usernet>,
+    vxlan: &Option<Arc<crate::vxlan::VxlanUplink>>,
+    icmp_timeout: Duration,
+) -> RouteExit {
+    match route {
+        crate::router::Route::Internal | crate::router::Route::Dropped => RouteExit::Proceed,
+        crate::router::Route::GatewayLocal { ipv4, .. } => {
+            if gate.network_ready() {
+                if let Some(nat) = &nat {
+                    if let Err(e) = nat.inject(ipv4) {
+                        tracing::debug!("nat inject: {e}");
+                    }
+                }
+            }
+            RouteExit::Proceed
+        }
+        crate::router::Route::Vxlan { dst, ipv4 } => {
+            // VXLAN-routed: ACL + readiness gate, never a NAT fallback
+            // (AGENTS.md §15.3).
+            if gate.network_ready() && acl.is_external_allowed(dst) {
+                if let Some(up) = &vxlan {
+                    if let Err(e) = up.send_from_vpn(sid, &ipv4).await {
+                        tracing::debug!("vxlan send: {e}");
+                    }
+                }
+            }
+            RouteExit::Proceed
+        }
+        crate::router::Route::External { dst, ipv4 } => {
+            if gate.network_ready() {
+                if let Some(nat) = &nat {
+                    if acl.is_external_allowed(dst) {
+                        // ICMP takes a dedicated path: an Echo Request goes
+                        // to the Ping Socket relay; any other or invalid
+                        // ICMP is dropped and MUST NOT fall through to the
+                        // TCP/UDP NAT.
+                        if is_icmpv4_packet(&ipv4) {
+                            if nat.icmp_enabled() {
+                                if let Some((ident, seq, payload)) = parse_icmp_echo_request(&ipv4)
+                                {
+                                    let req = crate::usernet::IcmpEchoRequest {
+                                        session_id: sid,
+                                        client_ip: ip,
+                                        dst,
+                                        ident,
+                                        seq,
+                                        payload,
+                                        deadline: tokio::time::Instant::now() + icmp_timeout,
+                                    };
+                                    if let Err(e) = nat.inject_icmp_echo(req) {
+                                        tracing::debug!("icmp echo: {e}");
+                                    }
+                                }
+                            }
+                            return RouteExit::Continue;
+                        }
+                        if let Err(e) = nat.inject(ipv4) {
+                            tracing::debug!("nat inject: {e}");
+                        }
+                    }
+                }
+            }
+            RouteExit::Proceed
+        }
+    }
+}
+
 /// Established session: register with the router and forward IPv4 frames.
 ///
 /// Teardown order (R07b): on any exit path the session (1) marks the gate
@@ -1384,77 +1477,26 @@ async fn run_session(
                                 // c2c-off), or a fully validated External dest.
                                 // Only External may reach the NAT, only if the
                                 // egress ACL also permits it and we are ready.
-                                // PPP split above: use the raw IPv4 entry directly (no re-wrap/
-                                // re-parse); both the PPP and raw entries share
-                                // one IPv4 validation/classification core.
-                                match router.route_ipv4(sid, payload) {
-                                    crate::router::Route::Internal
-                                    | crate::router::Route::Dropped => {}
-                                    crate::router::Route::GatewayLocal { ipv4, .. } => {
-                                        if gate.network_ready() {
-                                            if let Some(nat) = &nat {
-                                                if let Err(e) = nat.inject(ipv4) {
-                                                    tracing::debug!("nat inject: {e}");
-                                                }
-                                            }
-                                        }
-                                    }
-                                    crate::router::Route::Vxlan { dst, ipv4 } => {
-                                        // VXLAN-routed: ACL + readiness gate,
-                                        // never a NAT fallback (AGENTS.md §15.3).
-                                        if gate.network_ready() && acl.is_external_allowed(dst) {
-                                            if let Some(up) = &vxlan {
-                                                if let Err(e) = up.send_from_vpn(sid, &ipv4).await {
-                                                    tracing::debug!("vxlan send: {e}");
-                                                }
-                                            }
-                                        }
-                                    }
-                                    crate::router::Route::External { dst, ipv4 } => {
-                                        if gate.network_ready() {
-                                            if let Some(nat) = &nat {
-                                                if acl.is_external_allowed(dst) {
-                                                    // ICMP takes a dedicated path:
-                                                    // an Echo Request goes to the
-                                                    // Ping Socket relay; any other
-                                                    // or invalid ICMP is dropped and
-                                                    // MUST NOT fall through to the
-                                                    // TCP/UDP NAT.
-                                                    if is_icmpv4_packet(&ipv4) {
-                                                        if nat.icmp_enabled() {
-                                                            if let Some((
-                                                                ident, seq, payload,
-                                                            )) = parse_icmp_echo_request(
-                                                                &ipv4
-                                                            ) {
-                                                                let req = crate::usernet::IcmpEchoRequest {
-                                                                    session_id: sid,
-                                                                    client_ip: ip,
-                                                                    dst,
-                                                                    ident,
-                                                                    seq,
-                                                                    payload,
-                                                                    deadline: tokio::time::Instant::now()
-                                                                        + icmp_timeout,
-                                                                };
-                                                                if let Err(e) =
-                                                                    nat.inject_icmp_echo(req)
-                                                                {
-                                                                    tracing::debug!(
-                                                                        "icmp echo: {e}"
-                                                                    );
-                                                                }
-                                                            }
-                                                        }
-                                                        continue;
-                                                    }
-                                                    if let Err(e) = nat.inject(ipv4) {
-                                                        tracing::debug!("nat inject: {e}");
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
+                                // PPP split above: use the raw IPv4 entry
+                                // directly (no re-wrap/re-parse); both the PPP
+                                // and raw entries share one IPv4
+                                // validation/classification core. The exit
+                                // processing (permissions/fallbacks/ICMP
+                                // continue) is the shared dispatch_route_exit.
+                                match dispatch_route_exit(
+                                    router.route_ipv4(sid, payload),
+                                    sid,
+                                    ip,
+                                    &gate,
+                                    &acl,
+                                    &nat,
+                                    &vxlan,
+                                    icmp_timeout,
+                                )
+                                .await
+                                {
+                                    RouteExit::Continue => continue,
+                                    RouteExit::Proceed => {}
                                 }
                             }
                             crate::ppp::PROTO_LCP => {

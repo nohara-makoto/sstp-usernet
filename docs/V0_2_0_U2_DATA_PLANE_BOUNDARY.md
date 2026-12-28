@@ -353,3 +353,50 @@ review 8142121352 の指示（unit16 265950c の独立確認、U4のモデル拡
 - `docs/V0_2_0_U2_DATA_PLANE_BOUNDARY.md`（本節）、`docs/V0_2_0_U4_INTERNAL_L2.md`（§22.8 の実行回数訂正と U4 memo）
 - `docs/V0_2_0_RELEASE_TRACKER.md`（U2 行の更新）
 - 秘密情報・認証情報・生ログ全文は含まない。既存branchへのcommit/pushのみ、PR#1/merge/tag/release/public化なし。
+
+# U2第6単位 (review 8142756035) — Route出口処理の共通関数化と実run_session接続（U2/U3）
+
+review 8142756035 の指示（unit17 4f34019 の独立確認、U2/U3 unit18: `serve.rs` run_session の Route 出口処理を既存の sid/仮想IP/gate/ACL/NAT/VXLAN 参照を使う小さな共通関数にまとめ、実 run_session が呼ぶことまで実装。入口 gate/宛先判定/出口ごとの許可・外部アクセス/既定値/非NATフォールバック/ICMP専用処理/通常終了の制御フローは不変。External ICMP の `continue` と gate 未 ready の `break` の対応を保全し、差分で旧受入条件と等価であることを示す。独立した認可体系や大きな新抽象層は作らない。既存の管理下ローカル通常回帰の router_integration と gateway_relay の正常な選択fixtureのみ各1回。実経路の宛先/バイト一致、通常終了と解放、仮想GWと外部NATの区別を個別証拠。コードに必要な場合のみ最小追加。三重再実行/workspace全試験/L2無関係試験/musl再ビルドは不要。fmt/clippy は変更範囲。次 U3 は InternalResolver/ResolverContext の正常 TCP 入口を既存セッション/API に接続する段階的作業（今回は未接続箇所と既存 API を具体的に1箇所示すだけで、計画だけで完了扱いしない）。無料モデル、同じ branch へ commit/push、PR #1/merge/tag/release/public化なし。）に対応。作業 branch のみ、既存 loopback fixture、文書/コード保全のみ。新規 listener/ソケット/権限/認証/既定値/ポリシー/外部接続/TUN/raw/特権、異常系/fuzz/負荷、実VXLAN/実NIC/実NAT/実SSTP リンクは行っていない。
+
+## 16.1 独立確認（unit17 4f34019）
+
+- `git fetch origin 4f34019082a71175cd39323e5013d1bf84f8a7b8` → local HEAD と同一 SHA。
+- `src/router.rs`: 既存 `route` の検証本体を private `route_ipv4_inner` に移し、`route` は `split_ipv4`（ACFC `0xFF 0x03` 対応）のみ、`route_ipv4` は core へ直接。PPP/raw 両入口で同一の検証/分類/delivery。`build_frame` 再wrap/再parse は `route_ipv4` から削除。新 fixture `u2_ppp_acfc_and_raw_ipv4_same_contract` が TTL/checksum/両入口の配送同一性/通常解放を確認（テストコード）。
+- `src/serve.rs`: 実 SSTP の PROTO_IPV4 で split 済み `payload` を `route_ipv4(sid, payload)` に渡す（旧 `route(sid,&data)` の再parse/再wrap を廃止）。
+- 報告値の確認: `router_integration` 1/1、`gateway_relay` 9/9、full lib 256/0/2 は unit17 で確認（本ラウンドの unit18 変更後も、下の指定通常fixtureを再実行して PASS）。U4 の未定義 VNI は review 指摘の「role map 全体に余剰 VNI がないかの検査がない」点も未達メモに記載（§22.8 の remove_link 後の role 残存と合わせて、構築時検証のみで事後検査なし）。
+
+## 16.2 実装（unit18: 出口処理の共通関数化）
+
+- `src/serve.rs` に private `enum RouteExit { Continue, Proceed }` と `async fn dispatch_route_exit(route, sid, ip, gate, acl, nat, vxlan, icmp_timeout)` を追加。旧 `run_session` の `match router.route_ipv4(sid, payload)` の各アーム（Internal/Dropped、GatewayLocal、Vxlan、External の TCP/UDP と ICMP 専用）をそのまま移動し、External ICMP の `continue` は `RouteExit::Continue` を返して呼び出し側で `continue`、それ以外は `Proceed`。入口の `if !gate.network_ready() { break Ok(()) }` は `run_session` に残す。
+- 引数は既存の認証済みセッション文脈の参照（sid、仮想IP、gate、ACL、NAT、VXLAN、ICMP timeout）。新しい受付口/ソケット/ポリシー/既定値/認可体系は作らない。8 引数の clippy 警告は既存セッション文脈を構造体化しないための `#[allow(clippy::too_many_arguments)]`（`run_session` と同じ扱い）。
+- 差分の等価性: 旧アームの条件・副作用・ログ・フォールバックは同一。`continue` のみ戻り値に写像し、呼び出し側で同じ `continue`。gate 未 ready の break は呼び出し前に不変。External ICMP は ICMP なら Continue（TCP/UDP NAT に落ちない）、非 ICMP は従来どおり NAT inject。VXLAN は ACL+readiness、NAT フォールバックなし。GatewayLocal は readiness 時のみ NAT inject。Internal/Dropped は no-op。
+- 変更なし: 入口 gate、宛先判定（route_ipv4/コア）、出口ごとの許可・外部アクセス、既定値、非 NAT フォールバック、ICMP 専用処理、通常終了の制御フロー（teardown 順）。
+
+## 16.3 fixtureと実測（実コマンド、env.sh、toolchain 1.100.1、host debug、最終コミット状態）
+
+| 試験 | 実測 |
+| --- | --- |
+| `cargo test --locked -p sstp-usernet --test router_integration` | 1/1 PASS（2.63s、実 TLS/SSTP/PPP 2 セッションの内部 IPv4: ICMP Echo/Reply、UDP、TCP、送信元詐称ドロップ、TTL/チェックサム） |
+| `cargo test ... --test gateway_relay -- --exact gateway_tcp_relay_bidirectional_and_half_close` | 1/1 PASS（0.28s、仮想 GW の TCP 双方向/half-close） |
+| 同 `gateway_udp_relay_send_receive` | 1/1 PASS（0.19s、仮想 GW の UDP） |
+| 同 `gateway_icmp_echo_still_local` | 1/1 PASS（0.19s、ローカル ICMP） |
+| `cargo clippy --locked -p sstp-usernet --lib --no-deps -- -D warnings` | exit 0（警告なし。8 引数は allow 済み） |
+| `rustfmt --edition 2021 --check src/serve.rs` | clean |
+| `cargo build --locked` | exit 0（debug） |
+- 実行回数: 指定の通常fixtureのみ各1回（router_integration 1、gateway_relay 3 名×1）。full lib/workspace 全試験、三重再実行、L2 無関係試験、musl 再ビルドは実施せず（musl 未再ビルド・未測定）。
+- 容量: ビルド前 /home 68G 空き、/ 77G、/tmp 1%（AGENTS §17 内）。削除なし、増分ビルド。
+
+## 16.4 未達・未測定（完了扱いにしない）
+
+- 外部 ICMP（External arm の Ping Socket 経由）の実経路エンドツーエンドは、指定の通常fixtureには含まれない。`RouteExit::Continue` への写像は差分で示すが、外部 Ping Socket の実 Echo Reply 中継は別単位（U4/既存の未達）であり、本単位で PASS に含めない。
+- WSTP/TUN（InternalResolver/ResolverContext、internal_resolver None）、SOCKS5 内部転送、U4 実 VTEP/ARP/MTU/負荷/実 NAT/実 SSTP/PPP リンク/RSS は未実装/未測定。実ホストソケットへの内向き仮想 IP 迂回、新規ポリシー/権限/既定アクセス拡大なし。
+- U4 lifecycle の未達メモ（§22.8）: remove_link 後の role 残存/事後検査なし（review 指摘の role map 全体に余剰 VNI がないかの検査なしを含む）。U4 完了扱い・実接続 PASS ではない。
+- 設計/試験だけで U2/3/4 完了扱いしない。既存の standing NOT PASS（Yamux 分離、client-initiated clean EOF、no-Yamux 64MiB SHA 不一致、fuzz_smoke E0433、Soak INTERRUPTED）と U1 残要件は不変。
+- 依存込み clippy の依存側既存失敗（wstp-experimental type_complexity）は対象外（--no-deps クリーン）。all-targets clippy は既存 fuzz_smoke E0433 のため未使用。
+
+## 16.5 証跡
+
+- `src/serve.rs`（`RouteExit`/`dispatch_route_exit` と `run_session` の呼び出し）
+- `docs/V0_2_0_U2_DATA_PLANE_BOUNDARY.md`（本節）、`docs/V0_2_0_U4_INTERNAL_L2.md`（§22.8 の未達メモに role map 事後検査なしを追記）
+- `docs/V0_2_0_RELEASE_TRACKER.md`（U2 行の更新）
+- 秘密情報・認証情報・生ログ全文は含まない。既存 branch への commit/push のみ、PR #1/merge/tag/release/public化なし。
