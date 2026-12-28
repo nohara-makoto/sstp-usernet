@@ -572,6 +572,29 @@ pub struct L2Network {
     segments: BTreeMap<u32, EthernetSwitch>,
 }
 
+/// Read-only view of the in-memory L2 model's finite resource contract and
+/// current usage (U4 unit 9).
+///
+/// Contract values are the existing compile-time constants. Usage is computed
+/// on demand by reusing the existing per-segment sums (`queued_frames`,
+/// `queued_bytes`, `fdb_entries_total`); no cached counter or device access
+/// is added. This is an in-memory model/accounting view, not RSS or a real
+/// device measurement. The contract constants are compile-time today; in a
+/// future real integration they may become config-derived, while usage
+/// remains a runtime count of the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct L2ResourceSnapshot {
+    pub segment_cap: usize,
+    pub port_cap: usize,
+    pub frame_cap: usize,
+    pub inbox_cap: usize,
+    pub fdb_cap: usize,
+    pub segments: usize,
+    pub queued_frames: usize,
+    pub queued_bytes: usize,
+    pub fdb_entries: usize,
+}
+
 impl L2Network {
     pub fn new() -> Self {
         Self::default()
@@ -665,6 +688,36 @@ impl L2Network {
     /// that segment's entries from the total immediately.
     pub fn fdb_entries_total(&self) -> usize {
         self.segments.values().map(|s| s.fdb_entries()).sum()
+    }
+
+    /// Read-only snapshot of the finite contract constants and current model
+    /// usage (unit 9). Reuses the existing computed sums; no new counter is
+    /// stored. `fdb_entries` counts live learning entries (observation-only,
+    /// not a delivery queue).
+    pub fn resource_snapshot(&self) -> L2ResourceSnapshot {
+        L2ResourceSnapshot {
+            segment_cap: SEGMENT_CAP,
+            port_cap: PORT_CAP,
+            frame_cap: FRAME_CAP,
+            inbox_cap: INBOX_CAP,
+            fdb_cap: FDB_CAP,
+            segments: self.segments.len(),
+            queued_frames: self.queued_frames(),
+            queued_bytes: self.queued_bytes(),
+            fdb_entries: self.fdb_entries_total(),
+        }
+    }
+
+    /// Theoretical in-memory queue payload upper bound from the existing
+    /// contract constants: `SEGMENT_CAP × PORT_CAP × INBOX_CAP ×
+    /// FRAME_CAP` (1 GiB with the current values). This is a model bound,
+    /// not measured RSS. Returns `None` only if the product would overflow
+    /// `usize` (not reachable with the current constants).
+    pub fn queued_payload_upper_bound() -> Option<usize> {
+        SEGMENT_CAP
+            .checked_mul(PORT_CAP)?
+            .checked_mul(INBOX_CAP)?
+            .checked_mul(FRAME_CAP)
     }
 }
 
@@ -1582,6 +1635,81 @@ mod tests {
         assert_eq!(net.queued_frames(), 0);
         assert_eq!(net.queued_bytes(), 0);
         assert_eq!(net.segment_count(), 1, "segment 1 unaffected");
+    }
+
+    // ---- U4 unit 9 (review 8135928578): read-only resource contract /
+    // current usage for an explicit small normal configuration ----
+    //
+    // In-memory model only. The snapshot is an accounting view (caps +
+    // computed usage), not RSS or a device measurement. No limit change,
+    // load test, real wiring, or ACL change. Reuses the existing
+    // queued_frames/queued_bytes/fdb_entries_total sums.
+
+    #[test]
+    fn l2_resource_snapshot_contract_and_normal_usage() {
+        let empty = L2Network::new().resource_snapshot();
+        assert_eq!(empty.segment_cap, SEGMENT_CAP);
+        assert_eq!(empty.port_cap, PORT_CAP);
+        assert_eq!(empty.frame_cap, FRAME_CAP);
+        assert_eq!(empty.inbox_cap, INBOX_CAP);
+        assert_eq!(empty.fdb_cap, FDB_CAP);
+        assert_eq!(empty.segments, 0);
+        assert_eq!(empty.queued_frames, 0);
+        assert_eq!(empty.queued_bytes, 0);
+        assert_eq!(empty.fdb_entries, 0);
+        assert_eq!(
+            L2Network::queued_payload_upper_bound(),
+            Some(SEGMENT_CAP * PORT_CAP * INBOX_CAP * FRAME_CAP)
+        );
+        assert_eq!(L2Network::queued_payload_upper_bound(), Some(1 << 30));
+
+        let mut net = L2Network::new();
+        net.add_segment(1).unwrap();
+        net.segment(1).unwrap().register(1, MAC_A).unwrap();
+        net.segment(1).unwrap().register(2, MAC_B).unwrap();
+
+        // Normal registration only: no queue and no FDB entry yet.
+        let after_register = net.resource_snapshot();
+        assert_eq!(after_register.segments, 1);
+        assert_eq!(after_register.queued_frames, 0);
+        assert_eq!(after_register.queued_bytes, 0);
+        assert_eq!(after_register.fdb_entries, 0);
+
+        // One normal unicast delivered but unreceived: queue counts and the
+        // sender's observation entry appear; the snapshot stays consistent.
+        let f1 = eth_frame(MAC_B, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        assert_eq!(
+            net.segment(1).unwrap().forward(1, &f1),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        let with_frame = net.resource_snapshot();
+        assert_eq!(with_frame.segments, 1);
+        assert_eq!(with_frame.queued_frames, 1);
+        assert_eq!(with_frame.queued_bytes, f1.len());
+        assert_eq!(with_frame.fdb_entries, 1, "sender observed (unit 6)");
+
+        // Normal receive release: the queue returns to zero; the FDB
+        // observation remains (it is not a queued frame).
+        assert_eq!(net.segment(1).unwrap().recv(2).as_deref(), Some(&f1[..]));
+        let drained = net.resource_snapshot();
+        assert_eq!(drained.queued_frames, 0);
+        assert_eq!(drained.queued_bytes, 0);
+        assert_eq!(drained.fdb_entries, 1);
+
+        // Normal sender leave releases the observed FDB entry; the segment
+        // is then removed and the snapshot is empty again.
+        assert!(net.segment(1).unwrap().unregister(1));
+        let after_leave = net.resource_snapshot();
+        assert_eq!(after_leave.fdb_entries, 0);
+        assert_eq!(after_leave.queued_frames, 0);
+        assert_eq!(after_leave.queued_bytes, 0);
+
+        assert!(net.remove_segment(1));
+        let removed = net.resource_snapshot();
+        assert_eq!(removed.segments, 0);
+        assert_eq!(removed.queued_frames, 0);
+        assert_eq!(removed.queued_bytes, 0);
+        assert_eq!(removed.fdb_entries, 0);
     }
 
     // ---- U4 unit 6 (review 8127613103): finite FDB normal lifecycle
