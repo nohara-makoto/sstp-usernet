@@ -102,3 +102,30 @@ review 8133539586 の指示（U5 受入マトリクスはモデル/既存実コ�
 - ユーザー追加: `hash-password --user NAME` のTOML断片を `users.toml` に追加/置換（MS-CHAPv2互換モード、NTハッシュ）。Windowsには元のパスワードを入力する。PAP/Argon2id/saslauthdは第15章の実装後。
 - 制約: TUN/TAP/raw socket/特権/カーネル設定変更なし。実VXLAN対向・U3 SOCKS5サーバー入口・U5統合は未提供。外部NATは通常ソケットの中継で、外部からの新規着信/ポートフォワーディングは対象外。
 - 未実装の実機機能（VXLAN対向、U3 SOCKS5サーバー入口など）を使用できるとは書かない。設定例・文書の「対応」と「未実装」は本マトリクスの列（モデル/既存実コネクター/未実装/立証範囲）で区別する。
+
+## 7. 残作業の区分（a/b/c）と着手条件（review 8136827052）
+
+- 目的: 次の開発が小さなモデル追加や表記訂正の反復にならないよう、U0〜U5 と R41〜R44 の残りを (a) 既存の安全な製品処理の範囲で未完の実装（具体的なコード境界と受入条件）、(b) 新規の接続・権限・基本設計判断等が前提の実統合、(c) 独立した通常回帰・リリース準備 に分けて記録する。U4のモデルは新機能追加を止め、実配線未完を維持。U2/U3/U5は完了としない。R42の未達は維持。
+- 本roundの承認範囲: 既存branchのみ、通常メモリ内fixture、局所回帰、文書/既存コード保全。新規の外部接続・実NIC/TUN/VTEP/NAT、新規権限/ホスト設定、既定終了設計・認証/暗号/検証/アクセス制御の条件変更、異常系/fuzz/脆弱性再現、merge/tag/release/public化は対象外。
+
+### 7.1 区分
+
+| 対象 | 区分 | 具体的なコード境界/受入条件 | 現在の着手条件 |
+| --- | --- | --- | --- |
+| U1 禁止宛先・旧応答破棄の自動試験 | (c) | 既存 router のACL/所有者処理の既存境界。受入: 禁止宛先でソケット未生成、旧応答が新セッションへ混入しない、IP再利用で旧状態消去 | 既存ローカルfixtureのみ。外部対象/新規権限なし |
+| U2 `route_ipv4` の実使用経路・netstack-smoltcp TCP/UDP/Ping統合 | (b) | `router::route_ipv4` → `usernet::spawn` の stack-input/output 境界。受入: 実TCP/UDP/Echoのデータ一致・通常終了・解放、既存 T06/T07/T13/T17 維持 | 実ソケット/新規接続と配線設計の判断が必要。今回の承認範囲外 |
+| U3 サーバー側SOCKS5入口・GW許可/拒否 | (b) | 既存 `socks5.rs`/`relay.rs`/`Route::GatewayLocal` の入口境界。受入: Charlie発信/応答、複数CONNECT、GW許可/拒否、external_access無効時分離 | 新規入口・権限・設計判断。今回の承認範囲外 |
+| U4 VXLAN Phase 10b/10c（underlay UDP、L3/ACL/フロー、対向VTEP） | (b) | 既存 `vxlan.rs` コーデックと `l2.rs` モデルの実配線境界。受入: 固定VNI/対向VTEP相互運用、ACL、MTU、フラグメント、クリーンアップ | 新規UDP接続・権限/設計判断。U4モデルの新機能追加はしない。実配線は未完のまま |
+| U5 統合・回帰・利用手順 | (b) 統合 / (c) 文書・回帰 | `V0_2_0_USERNET_INTEGRATION.md` §5 の合否。受入: 方向マトリクス/回帰/利用手順の独立実測 | 統合は (b)。文書・通常回帰は (c) |
+| R41.2 INVALID_TRIAL 再試験 / R41.3-B 部分データのバイト完全性 | (c) | 既存ハーネスの試験妥当性（中断時刻/対象/終端の同一時刻対応）。受入: INVALID_TRIALの原因切り分けとバイト単位の完全性 | 既存ローカルfixtureの選択実行。負荷/外部対象なし |
+| R42 client-initiated clean EOF（Polling/WS） | (b) 設計+実装 | 既存 default pump の終了設計境界（`shutdown_notify`/`Drop` の合算）。受入: クライアント起点正常EOF/終了/解放の別立証。製品pump選択/終了設計の変更は所有者判断 | 設計判断と製品変更の承認待ち。本roundでは不変更 |
+| R42 Yamux接続間干渉 | 調査(c)→修正(b) | 既存 yamux relay/teardown の層境界。受入: 1 CONNECT kill後の他接続の進捗/SHA/EOF/期限内完了の対照、原因層の特定 | まず管理下隔離fixtureの対照。修正は原因特定の後、最小変更+回帰 |
+| R42 no-Yamux 64MiB 終端SHA不一致 / EOF伝播 | (c) | 既存fixture/契約の再確認と記録訂正。受入: 期待/受信SHA、EOF、fixture契約と中継の切り分け | 既存ローカルfixtureの対照。製品破損と先に断定しない |
+| R42 GC残課題 / Soak INTERRUPTED / fuzz_smoke E0433 | (c)（範囲外含む） | 既存の記録/ハーネス。受入: 残課題の再現/限界の記録。fuzz_smokeはtest-onlyで現行承認範囲外 | 既存証跡の保全。Soakは再開しない（別承認） |
+| リリース準備（U5利用手順/tracker/SBOM/README整合） | (c) | 既存文書の整合。受入: 未達を隠さず、現行で使えるもの/モデル/未実装/GOでないことを区別 | 文書のみ。全量試験/全ビルドの反復はしない |
+
+### 7.2 本ラウンドの実測（review 8136827052、HEAD e54c5ed）
+
+- musl release ビルド 1回（既存手順/既存増分領域、空き容量確認: /home 71G 級）: 13,049,232 B、SHA-256 `37501c6d5b617baab114aaea5374410193ade69551234ed2922cf972f7d3e5e7`、static-pie/stripped、PT_INTERP 0 / DT_NEEDED 0、`--version` → `sstp-usernet 0.1.0`、`--help` 提示。従来の `caf00d06…` は旧HEADのため流用しない（サイズ同一はリンク/動作の証明ではない）。
+- 通常回帰1件: 既存 `tests/usernet_integration.rs::external_tcp_via_sstp`（`--exact`）1/1 PASS（0.24s）。`usernet.rs` の stack-output タスク（netstack-smoltcp出力→PPPキュー、`ppp::build_frame` 経路）を実際に通し、TCP SYN/SYN-ACK/ACKとエコーペイロードのデータ一致を確認。データ一致 PASS。終了/解放は本fixtureに明示アサーションがないため**本fixtureでは未確認**（別fixtureで測らない）。`icmp_echo_task` 側（外部Ping SocketのEcho Reply→PPPキュー）を実Echo Replyで通す既存承認fixtureは無いため未測定。
+- 区分上の結論: 現承認範囲で新規に着手できる (a) 製品実装は特定できない（U1/U2/U3/U4の残は (b) か (c)）。優先候補の着手条件は 7.1 の U2（(b)）として明記。U4モデルは新機能追加をせず実配線未完を維持。R42未達は不変。

@@ -30,6 +30,13 @@ R42 (relay/transport termination + release prep) 完了 → v0.2.0 共通ユー�
 - R43 (反復), R44 (SOCKS5受入): 仕様§5から参照されるが本branchの記録上まだ定義されていない。U相の進行に合わせて個別に定義・追跡する。
 - 依存・ライセンス/SBOM: 326f6bf時点の機械的確認は保全済み (PR #2 report 8124242595)。最新DBでの全面監査PASS・正式GOとは別扱い。
 
+### 2026-12-28 残作業の区分（a/b/c）の要約と本ラウンド実測（review 8136827052）
+
+- 区分の詳細は `docs/V0_2_0_U5_ACCEPTANCE_MATRIX.md` §7（U0〜U5/R41〜R44 を (a) 既存安全処理内の未完実装、(b) 新規接続・権限・設計判断が前提の実統合、(c) 独立した通常回帰・リリース準備 に分類）。
+- 結論: U1 の禁止宛先/旧応答破棄は (c)。U2 の route_ipv4→usernet 配線、U3 SOCKS5 入口、U4 実VXLAN 配線、U5 統合は (b)。R41.2/R41.3-B・no-Yamux 64MiB/EOF・GC/Soak/文書整合は (c)。R42 client-initiated clean EOF は設計+実装 (b)、Yamux 干渉は 調査(c)→修正(b)。
+- 現承認範囲で新規に着手できる (a) 製品実装は特定できない。優先候補の着手条件は U2（(b)）: `router::route_ipv4` → `usernet::spawn` の stack-input/output 境界、受入は実TCP/UDP/Echoのデータ一致・通常終了・解放と既存 T06/T07/T13/T17 維持。実ソケット/新規接続と配線設計の判断が必要なため今回は着手しない。U4 モデルは新機能追加をせず実配線未完を維持。
+- 本ラウンド実測（HEAD e54c5ed）: musl release 13,049,232 B / SHA-256 `37501c6d5b617baab114aaea5374410193ade69551234ed2922cf972f7d3e5e7`（`caf00d06…` は旧HEADのため流用しない）、static-pie、PT_INTERP 0 / DT_NEEDED 0、`--version`/`--help` 確認。既存 `usernet_integration::external_tcp_via_sstp` 1/1 PASS（0.24s）で stack-output 経路のデータ一致を確認（終了/解放は本fixtureに明示アサーションなし、icmp_echo_task の実Echo Reply 経路は未測定）。
+
 ## 完了済みフェーズ
 
 | フェーズ | ブランチ | コミット | 状態 |
