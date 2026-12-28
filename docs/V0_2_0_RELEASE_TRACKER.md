@@ -37,6 +37,13 @@ R42 (relay/transport termination + release prep) 完了 → v0.2.0 共通ユー�
 - 現承認範囲で新規に着手できる (a) 製品実装は特定できない。優先候補の着手条件は U2（(b)）: `router::route_ipv4` → `usernet::spawn` の stack-input/output 境界、受入は実TCP/UDP/Echoのデータ一致・通常終了・解放と既存 T06/T07/T13/T17 維持。実ソケット/新規接続と配線設計の判断が必要なため今回は着手しない。U4 モデルは新機能追加をせず実配線未完を維持。
 - 本ラウンド実測（HEAD e54c5ed）: musl release 13,049,232 B / SHA-256 `37501c6d5b617baab114aaea5374410193ade69551234ed2922cf972f7d3e5e7`（`caf00d06…` は旧HEADのため流用しない）、static-pie、PT_INTERP 0 / DT_NEEDED 0、`--version`/`--help` 確認。既存 `usernet_integration::external_tcp_via_sstp` 1/1 PASS（0.24s）で stack-output 経路のデータ一致を確認（終了/解放は本fixtureに明示アサーションなし、icmp_echo_task の実Echo Reply 経路は未測定）。
 
+### 2026-12-28 追加 (review 8137122373)
+
+- 通常回帰: `tests/usernet_integration.rs::external_tcp_via_sstp` を拡張（テストのみ、製品コード変更なし）。既存のSSTP TCP echo経路で、(1) 外部接続1本の観測、(2) `CallDisconnect` 後の外部TCP EOFとechoタスク終了、(3) 仮想IPの解放とbobへの同一IP再割当、(4) `ServerHandle::shutdown` の完了（bob接続中）を個別アサート。3回連続PASS、`usernet_integration` 4/4 PASS、clippy/fmt clean。`setup`/`setup_ext` は `ServerHandle` を返すよう変更し、各テストは終了時に明示shutdown（fixture構成/設定/認証/ACLは不変）。
+- 経路の明確化: これはスクリプトPPPクライアントの `CallDisconnect` 経路。R42の transport client-initiated clean EOF（client write shutdown先行の `ConnectionLost`/`CleanEof`）とは別経路で、R42の該当未達はNOT PASSのまま。no-Yamux 64MiB SHA不一致も未達のまま。U2/U3/U4/U5は完了としない。
+- R43 (反復): 定義未確定。必要な定義/環境は、yamux分離層の原因特定（未特定）に先立つ管理下小規模対照fixtureと回帰、対象payload/接続数/pause/反復回数の範囲決定、大規模Soak環境。R43本体は未実行。
+- R44 (SOCKS5受入): 定義未確定。必要な定義/環境は、受入範囲（既存のどのSOCKS5前段/relay経路を正式受入とするか、Charlie発信/応答・複数CONNECT・GW許可/拒否・external_access無効時分離のどこまでか）とharness/環境。R44本体は未実行。
+
 ## 完了済みフェーズ
 
 | フェーズ | ブランチ | コミット | 状態 |

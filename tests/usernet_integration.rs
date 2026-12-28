@@ -83,11 +83,15 @@ struct Env {
     dir: std::path::PathBuf,
 }
 
-async fn setup(client_to_client: bool, allow_cidrs: &[&str]) -> Env {
+async fn setup(client_to_client: bool, allow_cidrs: &[&str]) -> (Env, serve::ServerHandle) {
     setup_ext(client_to_client, true, allow_cidrs).await
 }
 
-async fn setup_ext(client_to_client: bool, external_access: bool, allow_cidrs: &[&str]) -> Env {
+async fn setup_ext(
+    client_to_client: bool,
+    external_access: bool,
+    allow_cidrs: &[&str],
+) -> (Env, serve::ServerHandle) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     let id = N.fetch_add(1, Ordering::Relaxed);
@@ -121,15 +125,16 @@ async fn setup_ext(client_to_client: bool, external_access: bool, allow_cidrs: &
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let cfg2 = cfg.clone();
-    tokio::spawn(async move {
-        let _ = serve::run_on(listener, store, cfg2).await;
-    });
-    Env {
+    let handle = serve::run_on_managed(listener, store, cfg2)
+        .await
+        .expect("server start");
+    let env = Env {
         addr,
         ca: info.test_ca_path.unwrap(),
         cert: info.cert_path,
         dir,
-    }
+    };
+    (env, handle)
 }
 
 async fn handshake(env: &Env, username: &str, password: &str) -> (Client, Ipv4Addr) {
@@ -456,7 +461,7 @@ async fn external_udp_and_tcp_via_sstp() {
         }
     };
     let cidr = format!("{bind_ip}/32");
-    let env = setup(true, &[cidr.as_str()]).await;
+    let (env, _server) = setup(true, &[cidr.as_str()]).await;
     let (mut alice, ip_a) = handshake(&env, "alice", "clientPass").await;
 
     // UDP echo server on the non-loopback IP.
@@ -541,6 +546,7 @@ fn ipv4_udp_ext(src: Ipv4Addr, dst: Ipv4Addr, dport: u16, ttl: u8, payload: &[u8
 #[tokio::test]
 async fn external_tcp_via_sstp() {
     use netstack_smoltcp::smoltcp::wire::TcpPacket;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let bind_ip = match common::egress_ipv4_opt() {
         Some(ip) => ip,
         None => {
@@ -549,18 +555,30 @@ async fn external_tcp_via_sstp() {
         }
     };
     let cidr = format!("{bind_ip}/32");
-    let env = setup(false, &[cidr.as_str()]).await;
+    let (env, server) = setup(false, &[cidr.as_str()]).await;
     let (mut alice, ip_a) = handshake(&env, "alice", "clientPass").await;
 
-    // OS TCP echo server.
+    // OS TCP echo server. Reports whether it observed a normal EOF and how
+    // many connections it accepted, so the test can observe connection
+    // termination and task completion separately from the data exchange.
+    let accepts = Arc::new(AtomicUsize::new(0));
     let tl = tokio::net::TcpListener::bind((bind_ip, 0)).await.unwrap();
     let tport = tl.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        if let Ok((mut s, _)) = tl.accept().await {
+    let echo_done = {
+        let accepts = accepts.clone();
+        tokio::spawn(async move {
+            let Ok((mut s, _)) = tl.accept().await else {
+                return false;
+            };
+            accepts.fetch_add(1, Ordering::SeqCst);
             let mut b = [0u8; 512];
+            let mut saw_eof = false;
             loop {
                 match s.read(&mut b).await {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        saw_eof = true;
+                        break;
+                    }
                     Ok(n) => {
                         if s.write_all(&b[..n]).await.is_err() {
                             break;
@@ -569,8 +587,9 @@ async fn external_tcp_via_sstp() {
                     Err(_) => break,
                 }
             }
-        }
-    });
+            saw_eof
+        })
+    };
 
     let sport = 40000u16;
     let isn = 1000u32;
@@ -642,6 +661,52 @@ async fn external_tcp_via_sstp() {
         }
     }
     assert!(got, "TCP echo payload not received");
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "expected exactly one external TCP connection"
+    );
+
+    // Normal SSTP disconnect. The existing teardown closes the external TCP
+    // connection and reaps the NAT/writer before releasing the virtual IP.
+    let disc = build_control(MessageType::CallDisconnect, &[]).unwrap();
+    alice.write_all(&disc).await.unwrap();
+    alice.flush().await.unwrap();
+    let disc_ack = read_ctrl(&mut alice).await;
+    assert_eq!(
+        disc_ack.msg_type,
+        MessageType::CallDisconnectAck,
+        "expected CallDisconnectAck"
+    );
+
+    // The echo task must exit when the relay closes the external connection;
+    // this observes connection termination and task completion separately from
+    // the data exchange above.
+    let saw_eof = tokio::time::timeout(Duration::from_secs(5), echo_done)
+        .await
+        .expect("echo task did not exit after CallDisconnect")
+        .expect("echo task panicked");
+    assert!(
+        saw_eof,
+        "external TCP connection did not observe EOF after CallDisconnect"
+    );
+
+    // The teardown reaps the NAT/writer before dropping the reservation; allow
+    // a bounded margin before the next handshake instead of assuming
+    // instantaneous release.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (_bob, ip_b) = handshake(&env, "bob", "bobPass").await;
+    assert_eq!(
+        ip_b, ip_a,
+        "virtual IP must be released and reused after disconnect"
+    );
+
+    // Server task termination through the existing public handle, with bob
+    // still connected, and a bounded wait.
+    tokio::time::timeout(Duration::from_secs(8), server.shutdown())
+        .await
+        .expect("server shutdown did not complete");
+    drop(_bob);
     let _ = std::fs::remove_dir_all(&env.dir);
 }
 
@@ -673,7 +738,7 @@ async fn loopback_destination_creates_no_socket() {
         .await
         .expect("loopback bind always available");
     // Explicitly allow 127.0.0.1/32: loopback must still be denied.
-    let env = setup_ext(true, true, &["127.0.0.1/32"]).await;
+    let (env, _server) = setup_ext(true, true, &["127.0.0.1/32"]).await;
     let (mut alice, ip_a) = handshake(&env, "alice", "clientPass").await;
     send_data(
         &mut alice,
@@ -716,7 +781,7 @@ async fn denied_invalid_and_disabled_external_create_no_socket() {
             return; // egress IP unavailable -> skip (BLOCKED)
         };
         let cidr = format!("{bind_ip}/32");
-        let env = setup_ext(true, false, &[cidr.as_str()]).await;
+        let (env, _server) = setup_ext(true, false, &[cidr.as_str()]).await;
         let (mut alice, ip_a) = handshake(&env, "alice", "clientPass").await;
         send_data(
             &mut alice,
@@ -740,7 +805,7 @@ async fn denied_invalid_and_disabled_external_create_no_socket() {
         let Some(port) = udp_echo_counted(bind_ip, counter.clone()).await else {
             return;
         };
-        let env = setup_ext(true, true, &[]).await; // default allow_public, private IP denied
+        let (env, _server) = setup_ext(true, true, &[]).await; // default allow_public, private IP denied
         let (mut alice, ip_a) = handshake(&env, "alice", "clientPass").await;
         send_data(
             &mut alice,
@@ -765,7 +830,7 @@ async fn denied_invalid_and_disabled_external_create_no_socket() {
             return;
         };
         let cidr = format!("{bind_ip}/32");
-        let env = setup_ext(true, true, &[cidr.as_str()]).await;
+        let (env, _server) = setup_ext(true, true, &[cidr.as_str()]).await;
         let (mut alice, ip_a) = handshake(&env, "alice", "clientPass").await;
         let mut bad = ipv4_udp_ext(ip_a, bind_ip, port, 64, payload);
         bad[10] ^= 0xff; // corrupt IPv4 header checksum
