@@ -1,4 +1,4 @@
-# U4 内部L2 — メモリ内Ethernetポートモデル（第1〜第7単位）
+# U4 内部L2 — メモリ内Ethernetポートモデル（第1〜第12単位）
 
 - 第1単位 review: 8125499151 (dot-review report=8125484343 への CONTINUE)
 - 第2単位 review: 8125870667 (dot-review report=8125853298 への CONTINUE。§8参照)
@@ -9,6 +9,7 @@
 - 第5単位 review: 8126678292 (dot-review report=8126664590 への CONTINUE。§12参照)
 - 第6単位 review: 8127613103 (dot-review report=8127595433 への CONTINUE。§13参照)
 - 第7単位 review: 8133539586 (dot-review report=8133523286 への CONTINUE。§14参照)
+- 第12単位 review: 8138638728 (dot-review report=8138615784 への CONTINUE。§19参照)
 - 対象: branch `fix/r41-abnormal-close-reconnect`、HEAD は本ファイルと同一コミット
 - 前提: docs/V0_2_0_USERNET_INTEGRATION.md §2（Linux bridge 参照の内部L2要件）、
   docs/V0_2_0_RELEASE_TRACKER.md「内部L2 未実装・必須」行
@@ -829,3 +830,57 @@ review 8133539586 のCONTINUE指示（L2Network が既定の EthernetSwitch し�
 - `docs/V0_2_0_U4_INTERNAL_L2.md`（本節）
 - `docs/V0_2_0_RELEASE_TRACKER.md`（内部L2行と本節の追記）
 - 秘密情報・認証情報・生ログ全文は含めていない。正式release/merge/tagは別途承認。
+
+## 19. 第12単位 (review 8138638728) — ポート単位の通常フレーム配送契約（1ポート1フレーム、学習/静的フォールバック）
+
+### 19.1 スコープ・上流参照・ライセンス・独立実装判断
+- review 8138638728 の指示（既存の明示的な隔離in-memoryモデルで、端末別inbox契約を壊さずにEthernetリンク側ポートを受けるポート単位の通常フレーム配送契約を作る。既に管理された通常MACと明示登録ポートのみ。学習ポートは通常の送信元を実際に観測したときだけFDBを更新し、宛先への送信だけで最終観測時刻を更新しない。明示選択の別モードで学習済み既知宛先にlive FDBを実際に使い、期限後は静的フォールバックで学習済み扱いにせず、未学習（従来どおり非配送）と再学習を区別する。静的所有権は既存制約のまま、未登録端末の受入/新規信頼判断なし。new()/Default と unit11 互換。明示BCと学習の組合せ、ポート単位の受信FIFOと1ポート1フレーム（背後の端末数によらない）、既知宛先への通常双方向データ、期限・再学習、解放、既定静的契約を少数の正常fixtureで確認。ポート単位配送と端末シミュレーションを区別し、既存の有限キュー上限を保つ。内部配線の基礎として実装し、同じ端末別モデルの試験を増やすだけにしない。完了後、可能な既存通常コーデック/データ面接続点を整理し次統合へ。実VNI/VTEP未接続を実機合格としない。）を対応。
+- 上流参照（設計理解のみ。コード転用・新依存なし）:
+  - Linux bridge: https://docs.kernel.org/networking/bridge.html — IEEE 802.1Q bridgeの宛先MACによるフィルタ/転送、学習/エージング、ポート単位の転送、ブロードキャスト/フラッディングの設計参照。Linux kernel は GPL-2.0-only。本体はコードをコピーせず、独立したRustのメモリ内モデル。
+  - Linux VXLAN: https://docs.kernel.org/networking/vxlan.html — VXLANのカプセル化/VNI/UDP 4789/アンダーレイと、L2転送がブリッジに委譲される関係の参照。GPL-2.0-only。同上、コード転用なし。
+  - VDE Switch: https://github.com/virtualsquare/vde-2 — 仮想Ethernetスイッチのポート配線/学習/転送の設計参照。VDE 2本体は COPYING が GPL-2.0、libvdeplug は COPYING.libvdeplug が LGPL-2.1。コードは転用せず、新依存も追加しない。
+- 独立実装判断: 本モデルは `#![forbid(unsafe_code)]` のRustで、カーネル機能/TUN/raw socket/特権/外部コマンド/新規依存を一切使わない。上流の学習・ポート単位転送・キュー/期限の概念だけを参照し、GPL/LGPLのコード・ライブラリは取り込まない。VNI/VTEP/実NIC/TUN/実ネットワークへの配線は本単位の外。
+
+### 19.2 実装（`src/l2.rs` の非test製品コード）
+- `EthernetSwitch` に `port_queues: BTreeMap<u32, VecDeque<Vec<u8>>>`（ポート単位の受信FIFO）と `port_delivery: bool`（明示選択）を追加。`register` は空FIFOを同時に作成し、`unregister` はポートのFIFO/端末/FDBを同時解放。`recv_port` はFIFOから1フレーム取り出し、`port_queued_frames/bytes` はFIFOの会計。
+- `with_port_delivery()` / `with_port_delivery_and_broadcast()` / `port_delivery_enabled()` を追加。既定 `new()`/`Default` は port_delivery=false で `ingress_port` を `PortDeliveryDisabled` で拒否。`forward`/`recv_terminal`/単一ポートの送信元非再解析などの既存契約は不変。
+- `ingress_port(from, frame)`: リンク側として、Ethernet送信元が `from` の登録端末であることを検証（未登録/外部ソースは `SenderNotRegistered`）。長さゲートは既存の `FRAME_CAP`/`ETH_LEN`。ブロードキャストは明示 `with_port_delivery_and_broadcast()` のときだけ、他ポートへ1ポート1フレームで all-or-nothing 配布（`Broadcasted { recipients }`）し、学習源にしない。マルチキャストは `DroppedGroup`。通常ユニキャストは送信元のみ `fdb.observe`（宛先送信ではlast_seen/hitsを更新しない）。宛先は静的所有者を優先し、live FDBが一致すれば `DeliveredLearned { to }`、不在/staleなら `DeliveredStatic { to }`（FDBを更新しない）。同一ポート折返し・未知は従来どおり `DroppedFoldback`/`DroppedUnknown`。宛先FIFOが `INBOX_CAP` なら `DroppedInboxFull`（部分配送なし）。ポートあたり1フレームで、背後の端末数に依存しない。
+- `PortForwardOutcome` を追加（`DeliveredLearned`/`DeliveredStatic`/`Broadcasted`/`DroppedGroup`/`DroppedUnknown`/`DroppedFoldback`/`DroppedInboxFull`/`DroppedOversize`/`DroppedMalformed`）。既存の `ForwardOutcome` は変更なし。
+- `queued_frames`/`queued_bytes` は端末inboxとポートFIFOの合計（両経路）。`queued_payload_upper_bound` は既存の端末経路1 GiBのまま、`port_queued_payload_upper_bound` をポート経路1 GiBで追加、`total_queued_payload_upper_bound` を2 GiBで追加（モデル上の理論上限、RSSではない）。既存の1ポート64/フレーム16,384B/64ポート/16セグメントの有限上限は不変。
+- テスト5件（`#[cfg(test)]` のみ、正常系）: `l2_port_delivery_one_frame_per_port_bidirectional_and_fifo`（マルチ端末ポート間の双方向、1ポート1フレーム、FIFO順、siblingの端末inbox不変、同一ポート折返し、port2離脱でqueue/terminal/FDB解放とport3のpending保持、再登録は空から再学習）、`l2_port_delivery_live_fdb_and_expiry_static_fallback_relearn`（live一致でDeliveredLearned、宛先送信でlast_seen/hits不変、59/60秒境界、期限後staticフォールバックでDeliveredStaticかつ非学習、再観測で再学習、未知は非配送）、`l2_port_delivery_broadcast_learning_combination`（明示BCで他ポートへ1ポート1フレーム、BCは非学習、後のユニキャストで学習/静的の通常配送）、`l2_port_delivery_release_and_default_static_contract`（FIFO解放と他port保持、同一switchで旧terminal pathが動く、defaultはPortDeliveryDisabled/1MAC/ポート/default BC非配送、明示combinationの選択）、`l2_port_delivery_fifo_bound_and_network_accounting`（64でFIFO満杯→65目DroppedInboxFull/部分配送なし、FIFO順、ドレインで再開、`L2Network`/snapshotのqueued_frames/bytesにport FIFOを算入、bound 1/1/2 GiB）。
+
+### 19.3 実測（実コマンド、env.sh 適用、host debug、toolchain 1.100.1）
+- `cargo fmt --all -- --check`: clean（exit 0）
+- `cargo clippy --locked -p sstp-usernet --all-targets -- -D warnings`: exit 0（警告なし）
+- `cargo test --locked -p sstp-usernet --lib l2_port_delivery -- --test-threads=1`: **5/5 PASS**（新規5、241 filtered out）
+- `cargo test --locked -p sstp-usernet --lib l2_ -- --test-threads=1`: **32/32 PASS**（既存27 + 新規5、214 filtered out）
+- `cargo test --locked -p sstp-usernet --lib l2_register_leave_normal_lifecycle -- --test-threads=1`: 1/1 PASS（`register` の空FIFO追加の影響確認）
+- `cargo test --locked -p sstp-usernet --lib l2_multi_mac_release_and_static_default_contract -- --test-threads=1`: 1/1 PASS（`unregister` のFIFO解放/既存契約の影響確認）
+- review指示の範囲: 通常選択fixture・fmt/clippy。全lib/workspace/gateway relay/musl release/静的検査/負荷/実配線/実VNI/VTEP/実NIC/TUN/外部は未実施（未測定）。追加の静的ビルドなし。新規依存なし。
+- 容量: ビルド前/後に /home 71G 空き、/ 77G、/tmp 1%（AGENTS §17のしきい値内）。削除なし、増分ビルドのみ。
+
+### 19.4 未達・未測定（完了扱いにしない）
+- テストはメモリ内モデル/固定フレームの正常系のみ。RSS/実メモリ/実デバイス測定ではない。VNIスコープの実学習/FDB/配送、VXLANのアンダーレイUDP転送/ルーター統合（Phase 10b）、実対向VTEP/実ARP相互運用、実NAT/実NIC/TUN/TAP/実SSTP/PPP、TCP/UDP/Echo実コネクター、負荷/スループットは未測定・未実装。
+- U3/U5統合本体は NOT RUN のまま。U4単体モデルは実配線されていない。ポート単位配送は試験fixture内の明示構成で、実VTEP/実NICへは未配線。
+- client-initiated clean EOF、no-Yamux 64MiB、Yamux分離、fuzz_smoke E0433、Soak INTERRUPTED は不変（未達/範囲外）。24h Soak/実クラスタ/物理VTEP/Windows/OCI は未実施（別承認）。
+- `with_port_delivery` は明示選択の試験用モード。実製品のデータパス（`src/router.rs`/`src/usernet.rs`）には未組み込みで、VNI接続は別単位。設定デフォルト変更なし。
+
+### 19.5 訂正/区別の明記
+- ポートFIFO（`recv_port`）と端末inbox（`recv_terminal`）は別契約。ポート単位配送は1ポート1フレーム、端末inboxは宛先端末ごとの従来契約。両者は同一スイッチ上で併存し、互いに混入しない（fixtureで確認）。
+- `DeliveredLearned` はlive FDBが静的所有者と一致した場合のみ。`DeliveredStatic` は静的所有者で配送し、FDBを更新しない（期限後/stale/不在）。送信先を宛てること自体は学習ではない。FDBは新しい信頼源ではなく、未登録MACのownerを作らない。
+- 明示BCはポート単位で1フレーム（端末数によらない）。既存の端末inboxへ複製する `with_broadcast()` の単一/マルチ端末挙動は不変で、別選択。未知/グループの新しい配送範囲は追加しない。
+- `queued_frames/bytes` は両経路の合計。端末経路のみの既存fixtureは値が変わらない（port FIFOが空）。理論上限は端末1 GiB + ポート1 GiB + 併用時2 GiB（モデル上限、RSSではない）。既存の1ポート64等の上限は不変。
+- `ingress_port` のリンク側は単一ポートでもEthernet送信元を検証する（standing `forward` の送信元非再解析とは別の明示契約）。未登録端末の受入や新規信頼判断は行わない。
+- `register` が空FIFOを作るのは内部状態の追加で、公開API/挙動/既存カウント（端末経路のみ）は不変。`unregister` はFIFOも同時解放し、再登録は空から。
+
+### 19.6 証跡
+- `src/l2.rs`（非test: `port_queues`/`port_delivery`/constructors/`ingress_port`/`recv_port`/port FIFO accessors/`unregister`/queue accounting/bound APIs、test-only fixture 5件、docコメント）
+- `docs/V0_2_0_U4_INTERNAL_L2.md`（本節）
+- `docs/V0_2_0_RELEASE_TRACKER.md`（内部L2行に第12を追記）
+- 秘密情報・認証情報・生ログ全文は含めていない。正式release/merge/tagは別途承認。
+
+### 19.7 既存の通常コーデック/データ面接続点の整理（次統合の前提）
+- `src/vxlan.rs`: Ethernet II/IPv4/ARP の既存ビルド/パースコーデック（`build_packet`/`parse_packet`/`build_arp_reply`/`parse_arp`、`ETH_LEN`/`ETHERTYPE_*`）。L2モデルはバイトをそのまま保持し解釈しないため、次に実VTEP/アンダーレイへ配線する場合はこの既存コーデックをエンドポイント側で再利用する想定（モデル自体にARP/IPv4スタックは追加しない）。
+- `src/router.rs`: IPv4転送/ICMP/ARP相当のL3ロジック。l2はその下位のL2リンクモデルで、現状は製品経路から未呼び出し（製品経路0）。次統合はL2→L3の接続点を明示してから行う。
+- `src/usernet`/NAT: 外部TCP/UDPのソケット中継。ポートFIFOはリンク側のモデルであり、NATデータパス/実ソケットとは未接続。実VXLAN/実対向VTEP/実NIC/TUN/実SSTP/PPPは未配線。
+- 次統合単位（別レビュー/承認後）: このポート単位契約を既存の通常コーデック/データ面に最小接続し、VNI/アンダーレイ/実対向VTEPの相互運用とMTU/戻り経路を実測する。実VNI/VTEP未接続のまま実機合格とはしない。設定デフォルト/製品経路の同時変更はしない。
