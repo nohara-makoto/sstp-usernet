@@ -2263,13 +2263,16 @@ mod tests {
                 "inbox empty before each normal step"
             );
             // The model carries the inner Ethernet frame; the codec is
-            // the underlay representation around it.
+            // the underlay representation around it. Pass the decoded
+            // frame (not the original byte string) so the roundtrip-to-
+            // delivery continuity is explicit.
+            let decoded = unwrap_vxlan(&outer, TEST_VNI);
             assert_eq!(
-                seg.forward(from, &inner),
+                seg.forward(from, &decoded),
                 Ok(ForwardOutcome::Delivered { to: to_port })
             );
             let got = seg.recv(to_port).expect("destination port received");
-            assert_eq!(got, inner, "inner frame byte-exact through the model");
+            assert_eq!(got, decoded, "inner frame byte-exact through the model");
             assert_eq!(
                 wrap_vxlan(&got, TEST_VNI),
                 outer,

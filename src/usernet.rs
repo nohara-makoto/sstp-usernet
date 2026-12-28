@@ -637,8 +637,7 @@ pub fn spawn(
                                 if !gate2.network_ready() {
                                     return Ok(());
                                 }
-                                let mut ppp = 0x0021u16.to_be_bytes().to_vec();
-                                ppp.extend_from_slice(&pkt);
+                                let ppp = crate::ppp::build_frame(crate::ppp::PROTO_IPV4, &pkt);
                                 if tx.send(ppp).await.is_err() {
                                     tracing::warn!(
                                         task = "stack-output",
@@ -1760,8 +1759,7 @@ async fn icmp_echo_task(
             if !gate.network_ready() {
                 return;
             }
-            let mut ppp = 0x0021u16.to_be_bytes().to_vec();
-            ppp.extend_from_slice(&reply);
+            let ppp = crate::ppp::build_frame(crate::ppp::PROTO_IPV4, &reply);
             // Non-blocking: a full reply queue (or closed session) drops this reply.
             let _ = ppp_tx.try_send(ppp);
         }
