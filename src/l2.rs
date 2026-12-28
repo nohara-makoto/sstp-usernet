@@ -89,6 +89,13 @@
 //! for forwarding. Frames in those classes keep their distinct
 //! outcome so a later unit changes observable behavior, not a silent
 //! default.
+//!
+//! Unit 10 (review 8136163527) adds one test-only fixture that wraps
+//! ordinary inner Ethernet frames with the shipped `vxlan.rs` codec and
+//! moves them between registered ports of one in-memory segment. The
+//! fixture is the only place the two meet: there is still no production
+//! VXLAN/underlay/VTEP wiring, no VNI selection or access decision, and
+//! real VNI/VTEP/ARP interoperability is unchanged and unmeasured.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -724,7 +731,9 @@ impl L2Network {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vxlan::{build_arp_reply, parse_arp, ETHERTYPE_ARP, ETHERTYPE_IPV4};
+    use crate::vxlan::{
+        build_arp_reply, build_packet, parse_arp, parse_packet, ETHERTYPE_ARP, ETHERTYPE_IPV4,
+    };
 
     const MAC_A: Mac = [0x02, 0, 0, 0, 0, 0x01];
     const MAC_B: Mac = [0x02, 0, 0, 0, 0, 0x02];
@@ -745,6 +754,10 @@ mod tests {
     /// minimum Ethernet II frame size). Contents are arbitrary fixed
     /// bytes; no inner-packet validity is implied or checked at L2.
     const PAYLOAD: [u8; 46] = [0x5A; 46];
+    /// Distinct 46-byte payloads for the unit 10 codec roundtrip, so a
+    /// swapped/duplicated frame cannot pass a byte comparison.
+    const PAYLOAD_2: [u8; 46] = [0xA5; 46];
+    const PAYLOAD_3: [u8; 46] = [0x3C; 46];
 
     // ---- U4 unit 7 (review 8133539586): construction contract for
     // explicit-broadcast switches in independent segments, with normal
@@ -2168,5 +2181,131 @@ mod tests {
             Some((1, 1)),
             "one entry, one hit: the group frame was not a learning source"
         );
+    }
+
+    // ---- U4 unit 10 (review 8136163527): the shipped VXLAN codec and
+    // the in-memory L2 model combined in a test fixture only ----
+    //
+    // One fixed test VNI label is used as an opaque test constant. No
+    // socket, underlay, VTEP, network input, VNI selection, or access
+    // decision is involved; the model still moves an opaque Ethernet
+    // frame between registered ports, and the inner Ethernet frame must
+    // come back byte-identical on both sides. Neither `vxlan.rs` nor
+    // `l2.rs` production code is changed by this unit. Real VNI/VTEP
+    // boundaries and real ARP interoperability remain unmeasured.
+    /// Existing VXLAN codec + in-memory L2 model: codec roundtrip, normal
+    /// unicast delivery between two registered ports, per-step receive
+    /// and release, and re-encapsulation byte equality (test-only,
+    /// review 8136163527). No production wiring or new packet path.
+    #[test]
+    fn l2_vxlan_codec_roundtrip_and_normal_data_exchange() {
+        const TEST_VNI: u32 = 100; // fixed test label only
+
+        /// Wrap one inner Ethernet II frame with the existing codec:
+        /// VXLAN header + Ethernet header + inner payload.
+        fn wrap_vxlan(inner: &[u8], vni: u32) -> Vec<u8> {
+            let dst: [u8; 6] = inner[0..6].try_into().expect("6-byte dst MAC");
+            let src: [u8; 6] = inner[6..12].try_into().expect("6-byte src MAC");
+            let ethertype = u16::from_be_bytes([inner[12], inner[13]]);
+            build_packet(vni, src, dst, ethertype, &inner[14..])
+        }
+
+        /// Parse an outer VXLAN frame with the existing codec and
+        /// reassemble the inner Ethernet frame byte-for-byte.
+        fn unwrap_vxlan(frame: &[u8], vni: u32) -> Vec<u8> {
+            let parsed =
+                parse_packet(frame, vni).unwrap_or_else(|e| panic!("test codec parse failed: {e}"));
+            eth_frame(
+                parsed.dst_mac,
+                parsed.src_mac,
+                parsed.ethertype,
+                &parsed.payload,
+            )
+        }
+
+        let mut net = L2Network::new();
+        assert_eq!(net.add_segment(7), Ok(()));
+        {
+            let seg = net.segment(7).expect("test segment");
+            assert_eq!(seg.register(1, MAC_A), Ok(()));
+            assert_eq!(seg.register(2, MAC_B), Ok(()));
+        }
+
+        // Three normal unidirectional steps with distinct payloads:
+        // A->B, B->A, A->B. Each is received and released before the
+        // next, so a swapped, duplicated, or leftover frame cannot
+        // pass a byte comparison.
+        let steps: [(u32, u32, Mac, Mac, [u8; 46]); 3] = [
+            (1, 2, MAC_A, MAC_B, PAYLOAD),
+            (2, 1, MAC_B, MAC_A, PAYLOAD_2),
+            (1, 2, MAC_A, MAC_B, PAYLOAD_3),
+        ];
+        for (from, to_port, src, dst, payload) in steps {
+            let inner = eth_frame(dst, src, ETHERTYPE_IPV4, &payload);
+
+            // Codec roundtrip on the wire side before the model sees it,
+            // including the fixed VNI label.
+            let outer = wrap_vxlan(&inner, TEST_VNI);
+            assert_eq!(
+                unwrap_vxlan(&outer, TEST_VNI),
+                inner,
+                "ingress codec roundtrip (inner frame byte-exact)"
+            );
+            assert!(
+                parse_packet(&outer, TEST_VNI.wrapping_add(1)).is_err(),
+                "the fixed test VNI is the label actually used"
+            );
+
+            let seg = net.segment(7).expect("test segment");
+            assert_eq!(
+                seg.queued_frames(),
+                0,
+                "inbox empty before each normal step"
+            );
+            // The model carries the inner Ethernet frame; the codec is
+            // the underlay representation around it.
+            assert_eq!(
+                seg.forward(from, &inner),
+                Ok(ForwardOutcome::Delivered { to: to_port })
+            );
+            let got = seg.recv(to_port).expect("destination port received");
+            assert_eq!(got, inner, "inner frame byte-exact through the model");
+            assert_eq!(
+                wrap_vxlan(&got, TEST_VNI),
+                outer,
+                "re-encapsulated form byte-exact"
+            );
+            assert_eq!(
+                seg.queued_frames(),
+                0,
+                "received frame released; no leftover or swapped frame"
+            );
+        }
+
+        // Learning is observational and did not change delivery: two
+        // endpoints were seen (A twice, B once) while the model still
+        // delivered by static registration alone.
+        let seg = net.segment(7).expect("test segment");
+        assert_eq!(
+            seg.fdb_entries(),
+            2,
+            "one observational entry per seen endpoint"
+        );
+        assert_eq!(
+            seg.fdb_entry(&MAC_A).map(|e| (e.port, e.hits)),
+            Some((1, 2))
+        );
+        assert_eq!(
+            seg.fdb_entry(&MAC_B).map(|e| (e.port, e.hits)),
+            Some((2, 1))
+        );
+
+        // Normal release: segment removal drops ports, inboxes and
+        // learning entries; nothing remains queued or registered.
+        assert!(net.remove_segment(7));
+        assert_eq!(net.segment_count(), 0);
+        assert_eq!(net.queued_frames(), 0);
+        assert_eq!(net.queued_bytes(), 0);
+        assert_eq!(net.fdb_entries_total(), 0);
     }
 }

@@ -737,3 +737,47 @@ review 8133539586 のCONTINUE指示（L2Network が既定の EthernetSwitch し�
 - `docs/V0_2_0_RELEASE_TRACKER.md`（U4/内部L2行）
 - `docs/RELEASE_PREP_20261228.md`（§7）
 - 秘密情報・認証情報・生ログ全文は含めていない。正式release/merge/tagは別途承認。
+
+## 17. 第10単位 (review 8136163527) — 既存VXLANコーデックとL2メモリ内モデルのテストfixture内での組み合わせ
+
+### 17.1 スコープと設計判断
+- review 8136163527 の2項目目（U4: 既存VXLANコーデックとL2メモリ内モデルのfixture内組み合わせ）と3項目目（U5の既知制限・利用手順の最小更新）に対応。
+- U4: 既存のVXLANコーデック（`src/vxlan.rs` の `build_packet`/`parse_packet`）とL2メモリ内モデル（`src/l2.rs` の `EthernetSwitch`/`L2Network`）を、**試験fixture内でのみ**組み合わせる。明示的な通常の試験セグメント1つ（id 7）で「正常フレームの既存コーデック往復→メモリ内の既登録ポート間の通常データ交換→受信・解放」がバイト単位で期待値と一致することを1件の選択fixtureで確認する。VNIは固定の試験用ラベル（100）のみ。ネットワーク入力・新規VNI選択・信頼/アクセス判断・VNIスコープの学習/配送には接続しない。正常送受信ごとに受領とキュー解放を確認し、別フレームへのすり替え・残留を検出する。既存コーデック/本番処理の変更は不要。U4単体モデルが実配線されていない状態のままである点は明記する。
+- 設計判断: L2モデルが運ぶのは内側Ethernetフレーム（モデルはEthernet IIの宛先/送信元/MACを扱う）。VXLANカプセル化はその外側のunderlay表現なので、fixtureは内側フレームをモデルに渡し、外側フレームはコーデックで構築・逆構築して一致を確認する。VXLANヘッダをモデルのEthernetヘッダとして渡すと先頭6バイトがVXLANヘッダになり、転送先の宛先MACが誤る（fixture設計上の区別）。これは新規のパケット経路・配線・信頼源・VNI選択/アクセス判断の追加ではない。
+- U5: 最終受入表を基に、現行の通常製品配布で利用者が誤解しない既知制限・利用手順の記述を最小更新（本マトリクス §6 を追加）。現行機能/モデルのみ/未実装/正式リリース未達を区別し、R41〜R44の未達を隠さない。未実装の実機機能を使用できるとは書かない。新規試験成果のみ報告し、全lib・gateway relay・全releaseビルドの反復は行わない（review指示）。
+
+### 17.2 実装（test-only のみ、製品コードの非test変更なし）
+- `src/l2.rs`: `#[cfg(test)]` のfixture 1件 `l2_vxlan_codec_roundtrip_and_normal_data_exchange` を追加。テスト定数 `PAYLOAD_2`/`PAYLOAD_3`（46B、異なる内容）とtest imports（`build_packet`/`parse_packet`）を追加。ファイルdocコメントにunit 10の1段落を追加（docのみ）。`#[cfg(test)]` 以外の `src/l2.rs`/`src/vxlan.rs` のコード変更なし（製品経路0）。既存コーデック・モデル・既定動作・APIは不変。
+- テスト内容（1件・通常系のみ、異常系/fuzz/負荷なし）:
+  - テストセグメント7にポート1（A）と2（B）を登録。
+  - 3つの通常ステップ（A→B、B→A、A→B）を異なる46Bペイロードで実施。
+  - 各ステップ: (1) コーデックで内側→外側を構築し、外側をparseして内側へ戻しバイト一致（コーデック往復）。VNI 100 以外ではparseが拒否されること（固定ラベルが実際に使われている確認）。(2) モデルに内側Ethernetフレームを `forward`（from は送信元ポート、宛先は登録済みMACのポート）。(3) 宛先ポートで `recv` し、内側フレームがバイト一致、再カプセル化した外側が元の外側とバイト一致、inboxが0（残留・すり替えなし）。(4) 3ステップ後にFDBは観測専用で2エントリ（Aはhits 2、Bはhits 1）で、配送は静的登録のまま（学習は配送に不使用）。
+  - 最後にセグメント除去でポート/inbox/学習エントリが解放され、`queued_frames`/`queued_bytes`/`fdb_entries_total` が0。
+- VNIは固定の試験ラベルで、VNI選択・VNI別配送/学習・実VNI境界・ARP実相互運用は追加しない（未実装のまま）。
+
+### 17.3 実測（実コマンド、env.sh 適用、host debug）
+- `rustfmt --all -- --check`: clean（exit 0）
+- `cargo clippy --locked -p sstp-usernet --lib --no-deps --tests`: exit 0（警告なし）
+- 新規fixture `--exact`: 1/1 PASS（0.00s）
+- `cargo test --locked -p sstp-usernet --lib l2_`: **22/22 PASS**（既存21 + 新規1、214 filtered out）
+- `cargo test --locked -p sstp-usernet --lib`: **234/0/2**（+1、12.29s）
+- 反復しない（review指示）: workspace lib、gateway relay、全release/muslビルド。前回 6c246dc/4793fd1 の workspace lib 232/0/2 + wstp 36/0/0、gateway_relay 7/0 (33.26s)、musl release 13,049,232B / SHA `caf00d06…` は不変の対象だが本ラウンドの再実行ではない（muslは製品コードの非test変更がないため未再ビルド＝未測定）。
+- 容量: /home 空き 71G（AGENTS §17のしきい値内）、削除なし、増分ビルドのみ。
+
+### 17.4 未達・未測定（完了扱いにしない）
+- テストはメモリ内モデル/コーデックの正常系のみ。RSS/実メモリ/実デバイス測定ではない。VNIスコープの学習/FDB/配送、マルチキャスト/flooding、VXLANのアンダーレイUDP転送/ルーター統合（Phase 10b）、実対向VTEP/実ARP相互運用、実NAT/実NIC/TUN/TAP/実SSTP/PPP、TCP/UDP/Echo実コネクター、負荷/スループットは未測定・未実装。
+- U3/U5統合本体は NOT RUN のまま。U4単体モデルは実配線されていない。
+- client-initiated clean EOF、no-Yamux 64MiB、Yamux分離、fuzz_smoke E0433、Soak INTERRUPTED は不変（未達/範囲外）。24h Soak/実クラスタ/物理VTEP/Windows/OCI は未実施（別承認）。
+- musl release バイナリの再ビルド/静的検査は未実施（未測定）。非testの製品コード追加がないためSHAは同一と予想されるが、リンク/動作の証明ではない。
+
+### 17.5 訂正/区別の明記
+- 第10単位は `#[cfg(test)]` のfixtureのみで、非testの製品コード追加・変更なし（docコメント1段落を除く）。musl SHA の同一/未変更は「非test追加なし/DCE」によるもので、リンクや動作の証明ではない。非testの追加があればSHAは変化しうる（今回は未再ビルド）。
+- モデルが運ぶのは内側Ethernetフレーム。VXLANヘッダをモデルに渡す設計ではない（17.1）。コーデックの往復とモデルの配送は別々に検証し、外側の一致は再カプセル化で確認する。
+- 1 GiBの理論上限はモデル上限でRSSではない（不変）。`L2ResourceSnapshot`/`queued_payload_upper_bound` の位置づけも不変。
+
+### 17.6 証跡
+- `src/l2.rs`（test-only fixture 1件、テスト定数2つ、import、docコメント）
+- `docs/V0_2_0_U4_INTERNAL_L2.md`（本節）
+- `docs/V0_2_0_U5_ACCEPTANCE_MATRIX.md`（§3/§6）
+- `docs/V0_2_0_RELEASE_TRACKER.md`（U4行）
+- 秘密情報・認証情報・生ログ全文は含めていない。正式release/merge/tagは別途承認。

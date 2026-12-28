@@ -47,6 +47,7 @@ review 8133539586 の指示（U5 受入マトリクスはモデル/既存実コ�
 - U4 第8単位 (review 8135514056): `src/l2.rs` の `insert_segment` private helper への集約（公開API/挙動/BC既定非配送/離脱解放は不変、fixture追加なし）。l2 20/20、lib 232/0/2、workspace lib 232/0/2 + wstp 36/0/0、`gateway_relay` 7/0 (33.26s)、clippy --lib --tests clean（adapter の `type_complexity` 2件を type alias で解消）、workspace fmt clean。musl release ビルドは未達項目があるため今回繰り返さない（未測定）。
 - U2 第4単位: `src/router.rs` の TCP/Echo パケット表現 fixture 1件。`u2_` 4/4、lib 232/0/2、clippy/fmt clean。
 - U4 第9単位 (review 8135928578): `L2ResourceSnapshot`/`L2Network::resource_snapshot`/`queued_payload_upper_bound` の読み取り専用API＋通常小構成fixture 1件。l2 21/21、lib 233/0/2、モデル/会計値（RSSではない）、musl未再ビルド。
+- U4 第10単位 (review 8136163527): 既存VXLANコーデック（`src/vxlan.rs`）とL2メモリ内モデル（`src/l2.rs`）を**テストfixture内でのみ**組み合わせた1件（`l2_vxlan_codec_roundtrip_and_normal_data_exchange`）。固定試験VNI（100）でコーデック往復→内側Ethernetの通常配送/受信/解放→再カプセル化一致・inbox0（残留/すり替えなし）を確認。test-only、非testの製品コード追加なし（docコメント1段落）。l2 22/22、lib 234/0/2、clippy/fmt clean、モデル/コーデック正常系のみ（RSS/実VXLAN/実対向VTEP/実NAT/実NIC/TUN/TAP/実SSTP/PPP/負荷は未測定、musl未再ビルド）。U4単体モデルは実配線されていない。
 
 ### 3.1 メモリ内パケット表現と実コネクターの区別の明記
 
@@ -65,3 +66,39 @@ review 8133539586 の指示（U5 受入マトリクスはモデル/既存実コ�
 - 判定に必要な入力: 本マトリクス（モデル/実コネクター/未実装/立証範囲）、U0〜U5 の単位記録（R41〜R44）、R42 残課題、CI/依存/SBOM、Soak/実機/実クラスタの未実施区分。
 - 現状の判定: U2/U3/U4 は製品未統合、R42 の client-initiated clean EOF 等は未達、Soak は INTERRUPTED。したがって現時点の正式リリース判定は未達（GO ではない）。本節は判定資料の枠組みであり、PASS の記載ではない。
 - 次に必要な独立項目: 実コネクター統合（U2/U3/U5）、U3/U5 統合、U4 実対向VTEP/実NAT/実NIC、Soak/実機/実クラスタ（別承認）。追加の通常回帰は完了済み作業の再実行ではなく、未達項目の独立fixture/実測として実施。
+## 6. 利用者が誤解しやすい既知制限と利用手順（現行配布の最小記述／review 8136163527）
+
+- 目的: 通常製品配布の利用者が「何が今動くか」「何がモデル/テストだけか」「何が未実装か」「正式リリースか」を混同しないための最小記述。R41〜R44 の未達を隠さない。新規試験成果のみを書き、完了済み作業の反復はしない。
+
+### 6.1 この文書の位置づけ
+- U5（全構成の統合・回帰・利用手順）は NOT RUN のまま（`V0_2_0_USERNET_INTEGRATION.md` §5 の合格条件未達）。本節は現時点の立証範囲と利用上の注意の記録であり、PASS や GO の記載ではない。master/tag/Release/本番配備は別承認。
+
+### 6.2 現行で利用できるもの（正確に）
+- SSTPサーバー本体（v0.1基準）: Windows標準SSTPクライアント向け MS-CHAPv2/Crypto Binding/IPCP/仮想IPv4/外部TCP・UDP中継/非特権ICMP Echo（Ping Socketが使える環境のみ）。v0.1の既存実装と既存証跡の範囲。
+- モデル/単体試験: `src/l2.rs` のEthernetポートモデル、`src/router.rs` のメモリ内2端末ルーティング、`src/vxlan.rs` のVXLANコーデック。`l2_*`/`u2_*` テストで正常系が確認されているが、製品経路への配線は未完了（U2/U3/U4の統合は NOT RUN/部分）。
+- 既存部品（未配線）: `src/vxlan.rs` はコーデックのみでUDPのVXLAN転送/ルーター統合（Phase 10b）を含まない。`src/l2.rs` の読み取り専用リソースAPI（`L2ResourceSnapshot`/`queued_payload_upper_bound`）はモデル/会計値。
+
+### 6.3 モデル/テストのみ（実配線・実ネットワークの証明ではない）
+- `l2_*`/`u2_*` のPASSはメモリ内モデル/パケット表現の正常系。実ソケット・実NIC・実VTEP・実NAT・実SSTP/PPPのPASSではない。
+- 第10単位のVXLANコーデック＋モデルfixtureはテスト内のみ。VNIは固定の試験ラベル（100）で、VNI選択/信頼/アクセス判断・VNIスコープの学習/配送は未実装。
+- 1 GiBの理論上限とリソーススナップショットはモデル上限/会計値で、RSS/実メモリではない。
+- `src/l2.rs` の非test API（`add_segment_with` 等）は製品経路0（未参照/DCE）で、実配線の証明ではない。
+
+### 6.4 未実装（実機では使えない）
+- VXLANのアンダーレイUDP転送/ルーター統合（Phase 10b）、実対向VTEP/実ARP相互運用、VNIスコープの学習/FDB/配送、マルチキャスト/flooding、VXLANからの新規着信の明示許可運用。
+- U3のサーバー側SOCKS5入口（仮想IP割当・配線）、U5の統合/回帰/利用手順。
+- U2の実コネクター配線（`route_ipv4` の実使用経路、netstack-smoltcp TCP/UDP/Ping Socketの統合）。
+- MPPE/データ暗号化、IPv6、EAP/CHAP-MD5/MS-CHAPv1、RADIUS/LDAP/PAM/AD/OTPの本体実装、TUN/TAP、カーネル設定/ルーティング/FW変更。
+- PAP/Argon2id/saslauthd/VXLAN（第15章）は設計承認済みだが実装/検証待ち（別ブランチ）。通常ビルド/本番で平文PAPは不可。
+- 外部pingはPing Socketが使える環境のみで、使えない場合は `auto` で外部pingのみ無効（TCP/UDP・内部pingは継続）。Raw Socket/sysctl変更/補助コマンドへの依存はしない。
+
+### 6.5 正式リリース未達
+- 24h Soak は INTERRUPTED（2026-12-17、再開しない）。R42の client-initiated clean EOF は NOT PASS/実測。no-Yamux 64MiB 終端SHA不一致、Yamux接続間干渉、`fuzz_smoke` E0433（test-only/範囲外）は未達/範囲外。Windows/OCI/実クラスタ/物理VTEP/独立iperf3/24hは未検証（別承認）。
+- したがって「正式リリース」「GO」とは書かない。U2/U3/U4の製品未統合とR41〜R44の未達は残る。
+
+### 6.6 利用手順（現行で実際に使える範囲）
+- ビルド/試験: `cargo test --locked -p sstp-usernet --lib` などでモデル/既存試験を実行できる。これらは実ネットワークの証明ではない。musl静的ビルド/scratch OCI/実機の受入は別証跡・別承認。
+- サーバー: `./sstp-usernet init` → `check-config --config ./config/config.toml` → `serve --config ./config/config.toml`（v0.1手順）。`init` のテスト証明書は動作確認用で、Windowsの信頼登録（SHA-256確認後）とFQDN一致が必要。本番は既存の信頼済みCA証明書を使う。証明書の自動再読み込みはPEMペアの定期ポーリング（既定30秒）。
+- ユーザー追加: `hash-password --user NAME` のTOML断片を `users.toml` に追加/置換（MS-CHAPv2互換モード、NTハッシュ）。Windowsには元のパスワードを入力する。PAP/Argon2id/saslauthdは第15章の実装後。
+- 制約: TUN/TAP/raw socket/特権/カーネル設定変更なし。実VXLAN対向・U3 SOCKS5サーバー入口・U5統合は未提供。外部NATは通常ソケットの中継で、外部からの新規着信/ポートフォワーディングは対象外。
+- 未実装の実機機能（VXLAN対向、U3 SOCKS5サーバー入口など）を使用できるとは書かない。設定例・文書の「対応」と「未実装」は本マトリクスの列（モデル/既存実コネクター/未実装/立証範囲）で区別する。
