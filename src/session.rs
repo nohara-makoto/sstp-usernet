@@ -90,15 +90,15 @@ impl SessionGate {
                 .is_some_and(|alive| Arc::ptr_eq(alive, &reservation.alive_flag()))
     }
 
-    /// Build the legitimate session gate for `reservation` with the PPP
-    /// conditions supplied by the caller (the real session path supplies the
-    /// authenticated/crypto-binding/LCP/IPCP state; this helper does not
-    /// invent them). The gate is bound to the reservation, so it cannot be
-    /// paired with a different sid/IP.
+    /// Build a legitimate session gate for `reservation` from PPP conditions
+    /// supplied by the caller. This helper is used by in-crate fixtures/tests
+    /// only (for example the active-TCP bridge fixture). The real SSTP path
+    /// builds its gate after authentication/Crypto Binding/LCP/IPCP from the
+    /// live reservation and binds the reservation identity directly; it does
+    /// not call this helper with booleans.
     ///
-    /// Used by the in-crate fixture and by the real WSTP session path when it
-    /// is wired; the active bridge itself validates a supplied gate and does
-    /// not construct one from arbitrary booleans.
+    /// The gate is bound to the reservation, so it cannot be paired with a
+    /// different sid/IP.
     #[allow(dead_code)]
     pub(crate) fn for_reservation(
         reservation: &Reservation,
@@ -224,6 +224,12 @@ pub struct Reservation {
     registry: Arc<SessionRegistry>,
     id: u64,
     alive: Arc<AtomicBool>,
+    /// Owner handle. Public for existing API compatibility; this build does
+    /// not prevent mutation of these two public fields, so ownership/security
+    /// decisions must keep using the immutable reservation handle (id,
+    /// generation and alive flag) rather than treating them as authoritative.
+    /// Recording this as an open ownership-contract gap; no API-breaking
+    /// change is made here.
     pub username: String,
     pub ip: Ipv4Addr,
     pub generation: u64,

@@ -1942,6 +1942,27 @@ struct MruSet {
 /// RFC 1661 default MRU when the peer does not advertise one.
 const DEFAULT_PEER_MRU: usize = 1500;
 
+/// Build the legitimate session gate for a completed SSTP session from the
+/// live reservation. The PPP conditions are the ones already established by
+/// [`ppp_negotiate`] (authentication, Crypto Binding, LCP and IPCP are all
+/// opened). Binds the reservation identity (session id, generation and the
+/// same alive-flag allocation) so the managed active-TCP endpoint cannot pair
+/// this gate with a different reservation. Existing ready conditions and the
+/// public gate API are unchanged.
+fn gate_for_reservation(
+    reservation: &crate::session::Reservation,
+    closing: Arc<AtomicBool>,
+) -> SessionGate {
+    SessionGate::new()
+        .with_authenticated()
+        .with_crypto_binding_verified()
+        .with_lcp_opened()
+        .with_ipcp_opened()
+        .with_unique_ip_reserved(reservation.alive_flag())
+        .with_reservation_identity(reservation.session_id(), reservation.generation)
+        .with_closing(closing)
+}
+
 /// LCP + MS-CHAPv2 + Call Connected (Crypto Binding) + IPCP.
 /// Returns the (fully-gated) session gate, the reservation, and the negotiated
 /// per-session MRU set.
@@ -2210,13 +2231,7 @@ async fn ppp_negotiate(
         "ipcp opened, virtual ip assigned"
     );
 
-    let gate = crate::session::SessionGate::new()
-        .with_authenticated()
-        .with_crypto_binding_verified()
-        .with_lcp_opened()
-        .with_ipcp_opened()
-        .with_unique_ip_reserved(reservation.alive_flag())
-        .with_closing(closing);
+    let gate = gate_for_reservation(&reservation, closing);
     Ok((gate, reservation, mru, pap_state))
 }
 
@@ -3508,5 +3523,62 @@ mod tests {
             super::SUPER_CRAZY_FLAG,
             "--i-am-a-crazy-fool-holding-my-own-beer-without-security"
         );
+    }
+
+    #[test]
+    fn real_session_gate_is_bound_to_live_reservation() {
+        use crate::session::{IpAllocator, SessionRegistry};
+        use std::sync::atomic::AtomicU64;
+
+        static N: AtomicU64 = AtomicU64::new(0);
+        let id = N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("sstp-gate-{}-{id}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+[server]
+listen = "127.0.0.1:8443"
+max_clients = 4
+[tls]
+cert_file = "c.pem"
+key_file = "k.pem"
+[auth]
+users_file = "users.toml"
+[network]
+subnet = "10.100.0.0/24"
+server_ip = "10.100.0.1"
+pool_start = "10.100.0.100"
+pool_end = "10.100.0.102"
+"#,
+        )
+        .unwrap();
+        let cfg = ResolvedConfig::load(&cfg_path).unwrap();
+        let users: UsersFile = toml::from_str("").unwrap();
+        let alloc = Arc::new(IpAllocator::new(&cfg, &users).unwrap());
+        let reg = SessionRegistry::new(alloc);
+        let a = reg.reserve("alice", None).unwrap();
+        let b = reg.reserve("bob", None).unwrap();
+
+        let closing = Arc::new(AtomicBool::new(false));
+        let gate_a = gate_for_reservation(&a, closing.clone());
+        assert!(gate_a.tied_to_reservation(&a));
+        assert!(gate_a.network_ready());
+        assert!(!gate_a.tied_to_reservation(&b));
+
+        let gate_b = gate_for_reservation(&b, Arc::new(AtomicBool::new(false)));
+        assert!(gate_b.tied_to_reservation(&b));
+        assert!(!gate_b.tied_to_reservation(&a));
+
+        // A gate with all ready conditions but no reservation identity is not
+        // tied: the managed active-TCP endpoint must reject it.
+        let bare = SessionGate::new()
+            .with_authenticated()
+            .with_crypto_binding_verified()
+            .with_lcp_opened()
+            .with_ipcp_opened()
+            .with_unique_ip_reserved(a.alive_flag());
+        assert!(!bare.tied_to_reservation(&a));
     }
 }

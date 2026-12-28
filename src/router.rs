@@ -251,15 +251,14 @@ impl Router {
     /// client's network/gateway without duplicating the address plan.
     pub fn subnet_cidr(&self) -> IpCidr {
         let (net, mask) = self.subnet;
-        let prefix = if mask == 0 {
-            0
-        } else {
-            mask.trailing_zeros() as u8
-        };
+        // The mask is a contiguous prefix mask. `trailing_zeros` is 32 - prefix,
+        // so subtract it from 32; using it directly would return /8 for /24
+        // and /0 for /32.
+        let prefix = 32 - mask.trailing_zeros();
         let octets = Ipv4Addr::from(net).octets();
         IpCidr::new(
             IpAddress::v4(octets[0], octets[1], octets[2], octets[3]),
-            prefix,
+            prefix as u8,
         )
     }
 
@@ -862,6 +861,39 @@ mod tests {
 
     fn router(client_to_client: bool) -> Arc<Router> {
         Router::new(SERVER, SUBNET, 24, client_to_client, 1400)
+    }
+
+    #[test]
+    fn subnet_cidr_prefix_matches_subnet_prefix() {
+        // Regression: subnet_cidr() used mask.trailing_zeros(), which is
+        // 32 - prefix, so /24 reported /8 and /32 reported /0.
+        for (prefix, network) in [
+            (0, Ipv4Addr::new(0, 0, 0, 0)),
+            (8, Ipv4Addr::new(10, 0, 0, 0)),
+            (16, Ipv4Addr::new(10, 0, 0, 0)),
+            (24, Ipv4Addr::new(10, 100, 0, 0)),
+            (30, Ipv4Addr::new(10, 100, 0, 0)),
+            (32, Ipv4Addr::new(10, 100, 0, 0)),
+        ] {
+            let r = Router::new_with_gateway(
+                SERVER,
+                network,
+                prefix,
+                true,
+                1400,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+            );
+            let octets = network.octets();
+            let expected = IpCidr::new(
+                IpAddress::v4(octets[0], octets[1], octets[2], octets[3]),
+                prefix,
+            );
+            assert_eq!(r.subnet_cidr(), expected, "prefix /{prefix}");
+        }
     }
 
     /// Test registration metadata (existing PPP entry kind).
