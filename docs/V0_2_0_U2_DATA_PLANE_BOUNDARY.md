@@ -307,3 +307,49 @@ review 8133539586 の独立指示（U2のUDP実測を再利用し、既存の通
 - `docs/V0_2_0_U5_ACCEPTANCE_MATRIX.md`（新規: モデル/既存実コネクター/未実装/立証範囲の別列）
 - `docs/V0_2_0_RELEASE_TRACKER.md`（U2/U4 行と内部L2行の更新）
 - 秘密情報・認証情報・生ログ全文は含めていない。正式release/merge/tagは別途承認。
+
+# U2第5単位 (review 8142121352) — PPP/生IPv4の共通IPv4コアへの収束と実SSTP入口の接続（U2/U3）
+
+review 8142121352 の指示（unit16 265950c の独立確認、U4のモデル拡張停止とU2/U3の独立部分先行、共通L3データパスへの最小リファクタリング、U3既存hookの未接続対応づけ、U4 lifecycle の未達メモ、無料モデル・既存branch commit/push・証拠保全・PR#1/merge/tag/release/public化なし）に対応。作業branchのみ、通常メモリ内/既存loopback fixture、文書/コード保全のみ。新規listener/権限/外部接続/認証/ACL/既定値変更、TUN/raw/特権、異常系/fuzz/負荷、実VTEP/実NIC/実NAT/実SSTPリンクは行っていない。
+
+## 15.1 独立確認（unit16 265950c）
+
+- `git fetch origin 265950cf711172fbd0fbc3b54eb571aa68aa23a8` で remote の commit を取得し、local HEAD と一致（同一 SHA）。
+- `src/config.rs`: `ResolvedConfig.l2_lifecycle_spec` は `pub(crate)` の内部 Option。`Config` は deny_unknown_fields で該当セクションを持たず、resolve は `l2_lifecycle_spec: None`。grep 上の代入は resolve の None と `serve::run_on_managed` の `owner_for_run(cfg.l2_lifecycle_spec.clone())` のみで、TOML から設定される経路はない。fixture 1（`..._default_disabled_and_l3_config_does_not_create_it`）が `[network.vxlan] enabled` でも None/owner 無効を確認。
+- `src/serve.rs`: `run_on_managed` が `owner_for_run` で1所有者を構築し `ServerHandle.l2` が保持。`shutdown`/`Drop` は supervisor 停止より先に `self.l2.close()`（各ポート detach → `remove_link`、`segments_remaining` 確認）。unit16 の diff と一致。
+- `src/l2_lifecycle.rs`: `L2Lifecycle` は bridge と固定 role 表を1つ保持し、`boundary` は呼び出しごとにロールを選び直さず永続 role 表から `LinkBoundary` を構成。`close` は各ポート detach → `remove_link` → `segments_remaining` を報告し owner を消費。
+- 本ラウンドの実測（変更後）: 新規 ACFC 収束 fixture 3回 1/1、`u2_` 5/5（1回）、full lib 256/0/2（1回）、workspace lib 256+36=292/0/2（1回）、gateway_relay 9/9（1回）、router_integration 1/1（1回）、clippy --lib --no-deps -D warnings exit 0、rustfmt clean、build OK。unit16 の報告値（5×3、255/0/2、291/0/2、9/9）は本ラウンドのテスト追加（+1）により 256/292 に置換。l2_lifecycle 5件×3 は本ラウンドでも再確認（各回5/5、計15 runs）。full-suite の三重実行/全target/再ビルド/muslは実施せず（musl 未再ビルド・未測定）。
+
+## 15.2 実装（最小リファクタリング、製品コード2ファイル）
+
+- `src/router.rs`: 既存 `route` の PPP split 後の検証/分類本体を private `route_ipv4_inner(&self, from_sid, ip_packet)` に抽出。`route` は `split_ipv4`（ACFC `0xFF 0x03` 対応）のみ行い core へ委譲。`route_ipv4` は `build_frame` による再wrap/再parse をやめ、core へ直接委譲。検証・分類・delivery・Route 値・ICMPエラー/TTL/チェックサム/MTU/ACL/VXLAN/NAT分岐は一切変更なし（コア本体は同一コード）。`route_ipv4` の doc を実使用（`serve::run_session`）に更新。
+- `src/serve.rs`: `run_session` の PROTO_IPV4 分岐で、既に split 済みの `payload` を `router.route_ipv4(sid, payload)` に渡す（旧 `router.route(sid, &data)` の再parse/再wrapを廃止）。PPP ACFC/非IPv4制御フレーム（LCP等）は従来経路のまま。
+- テスト追加（`src/router.rs` の `#[cfg(test)]` のみ）: `u2_ppp_acfc_and_raw_ipv4_same_contract` 1件。ACFC付きPPPと生IPv4が同一 Route/同一配送バイト（TTL 64→63、チェックサム有効、双方向、残留/重複なし、通常解放）を確認。
+- 変更なし: router の検証順/ゲート/送信元/TTL/チェックサム/MTU/ACL/外部アクセス/セッション所有権/ICMP専用処理/非NATフォールバック、PPP ACFC、認証、既定値、listener/権限。
+
+## 15.3 fixtureと実測（実コマンド、env.sh、toolchain 1.100.1、host debug）
+
+- 新規 fixture 1件 ×3: 各回 1/1 PASS（3 runs、連続）。
+- `cargo test --locked -p sstp-usernet --lib u2_`: 5/5 PASS（既存4 + 新規1、1回）。
+- full lib: **256/0/2**（1回、11.76s）— unit16 の 255/0/2 から +1（新規 fixture）。
+- workspace lib: sstp-usernet **256/0/2** + wstp-experimental **36/0/0** = 292/0/2（1回）。
+- gateway_relay: **9/9**（1回、2.21s）— 既存の通常系（TCP/UDP half-close/許可/拒否/ICMP local 等）を1回。
+- router_integration: **1/1**（1回、0.72s）— 実TLS/SSTP/PPP 2セッションの内部IPv4（ICMP Echo/Reply、UDP、TCP、送信元詐称ドロップ、TTL/チェックサム）を、serve.rs の新しい route_ipv4 入口経由で実行。
+- clippy --lib --no-deps -D warnings: exit 0。rustfmt --check src/router.rs src/serve.rs: clean。cargo build --locked: exit 0。
+- 実行回数の正確な記録: 新規1 fixture 3 runs（3回連続）/ `u2_` 5件 1回 / full lib 1回 / workspace lib 1回 / gateway_relay 1回 / router_integration 1回。full-suite の三重実行/全target/musl再ビルドは実施せず（musl 未再ビルド・未測定）。
+- 容量: ビルド前 /home 68G 空き、/ 77G、/tmp 1%（AGENTS §17 内）。削除なし、増分ビルド。
+
+## 15.4 未達・未測定（完了扱いにしない）
+
+- 実サーバーで `Some(l2_lifecycle_spec)` の I/O は未配線（unit16 の実経路0）。実VXLAN/VTEP/アンダーレイUDP/ARP/MTU/負荷/実NAT/実SSTP/PPPリンク/RSSは未測定。
+- `route_ipv4` は今回 `serve::run_session` から実使用になるが、WSTP/TUN 側の未配線 hook（`wstp/src/relay.rs` の `InternalResolver`/`ResolverContext`、`serve.rs` の `build_wstp_config` の `internal_resolver: None`）は未接続のまま。既存 TCP と将来 UDP/TUN を混同しない。実ホストソケットへ内向き仮想IPを迂回させず、新規ポリシー/権限もなし。
+- U4 lifecycle の未達メモ（§22.8 にも記載）: `L2Lifecycle::remove_link` は bridge のリンク/セグメントを消すが role 表（`self.roles`）のエントリを削除しないため、除去後 VNI の `role()` は古いロールを返し得る（`boundary` は UnknownVni で拒否）。構築時は role 表と link 表の完全一致を検証するため未定義 VNI は作れないが、remove_link 後に role 表へリンク外 VNI が残る。pruning/事後検査は本単位では追加しない（U4完了扱い・実接続PASSではない）。同種の新規層は追加しない。
+- 設計/試験だけで U2/3/4 完了扱いしない。実コネクター（netstack-smoltcp の TCP/UDP/Ping Socket）統合、WSTP UDP/TUN、実VXLAN対向、負荷/メモリ、異常系/fuzz、musl/静的検査は未実施/未測定。既存の standing NOT PASS（Yamux分離、client-initiated clean EOF、no-Yamux 64MiB SHA不一致、fuzz_smoke E0433、Soak INTERRUPTED）とU1残要件は不変。
+- U4 はモデル/テストのみで実配線0。実接続PASSではない。
+
+## 15.5 証跡
+
+- `src/router.rs`（`route_ipv4_inner` 抽出/`route_ipv4` 直接委譲/新規 fixture 1件）、`src/serve.rs`（`run_session` の `route_ipv4` 呼び出し）
+- `docs/V0_2_0_U2_DATA_PLANE_BOUNDARY.md`（本節）、`docs/V0_2_0_U4_INTERNAL_L2.md`（§22.8 の実行回数訂正と U4 memo）
+- `docs/V0_2_0_RELEASE_TRACKER.md`（U2 行の更新）
+- 秘密情報・認証情報・生ログ全文は含まない。既存branchへのcommit/pushのみ、PR#1/merge/tag/release/public化なし。

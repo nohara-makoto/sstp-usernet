@@ -1384,7 +1384,10 @@ async fn run_session(
                                 // c2c-off), or a fully validated External dest.
                                 // Only External may reach the NAT, only if the
                                 // egress ACL also permits it and we are ready.
-                                match router.route(sid, &data) {
+                                // PPP split above: use the raw IPv4 entry directly (no re-wrap/
+                                // re-parse); both the PPP and raw entries share
+                                // one IPv4 validation/classification core.
+                                match router.route_ipv4(sid, payload) {
                                     crate::router::Route::Internal
                                     | crate::router::Route::Dropped => {}
                                     crate::router::Route::GatewayLocal { ipv4, .. } => {

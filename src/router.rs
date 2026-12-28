@@ -314,31 +314,24 @@ impl Router {
         u32::from(ip) & mask == u32::from(cidr.0) & mask
     }
 
-    /// Route one PPP frame (must carry IPv4) from `from_sid`.
+    /// Route one raw IPv4 datagram (the general, non-PPP representation) from
+    /// `from_sid`.
     ///
-    /// This is the single IPv4 validation path for the data plane. Every check
-    /// (length, checksum, fragment, TTL, source anti-spoof) happens here, and
-    /// only a packet that passes all of them can be classified as
-    /// [`Route::External`]. Invalid packets are [`Route::Dropped`] and are never
-    /// offered to the external NAT.
-    pub fn route(&self, from_sid: u64, frame: &[u8]) -> Route {
-        // PPP protocol must be IPv4 (0x0021). split_ipv4() delegates to
-        // split(), which also skips the optional Address/Control (0xFF 0x03)
-        // prefix that real peers send when ACFC has not been negotiated;
-        // reading the first two bytes directly dropped all such IPv4 packets
-        // (found by Phase 5 sstpc+pppd integration).
-        let ipbuf = match crate::ppp::split_ipv4(frame) {
-            Ok(v) => v,
-            Err(_) => return Route::Dropped,
-        };
-        let ip = match Ipv4Packet::new_checked(ipbuf) {
+    /// This is the common IPv4 validation/classification core: every check
+    /// (length, checksum, fragment, TTL, source anti-spoof, session gate,
+    /// MRU, next-hop MTU/TTL) and the internal/gateway/VXLAN/external
+    /// decision happen here. Only a packet passing all of it can be
+    /// classified as [`Route::External`]; invalid packets are
+    /// [`Route::Dropped`] and are never offered to the external NAT.
+    fn route_ipv4_inner(&self, from_sid: u64, ip_packet: &[u8]) -> Route {
+        let ip = match Ipv4Packet::new_checked(ip_packet) {
             Ok(p) => p,
             Err(_) => return Route::Dropped,
         };
         if ip.version() != 4 || ip.header_len() < 20 {
             return Route::Dropped;
         }
-        if ip.total_len() as usize != ipbuf.len() {
+        if ip.total_len() as usize != ip_packet.len() {
             return Route::Dropped;
         }
         // Inbound limit + source gate: the source session must be ready and obey
@@ -407,7 +400,7 @@ impl Router {
                     if allowed {
                         return Route::GatewayLocal {
                             port: p,
-                            ipv4: ipbuf.to_vec(),
+                            ipv4: ip_packet.to_vec(),
                         };
                     }
                 }
@@ -463,12 +456,12 @@ impl Router {
                     Icmpv4Message::TimeExceeded,
                     0,
                     None,
-                    ipbuf,
+                    ip_packet,
                 );
             }
             // Next-hop MTU is what the destination session can receive (its
             // advertised/ confirmed receive MRU) — a known value, not a guess.
-            if ipbuf.len() > dst_recv_mru {
+            if ip_packet.len() > dst_recv_mru {
                 if ip.dont_frag() {
                     // DF set and larger than the next-hop MTU: ICMP
                     // Destination Unreachable / Fragmentation Needed (RFC 792,
@@ -479,13 +472,13 @@ impl Router {
                         Icmpv4Message::DstUnreachable,
                         4, // Fragmentation Needed
                         Some(dst_recv_mru as u16),
-                        ipbuf,
+                        ip_packet,
                     );
                 }
                 // No DF but we do not fragment: drop.
                 return Route::Dropped;
             }
-            let mut out = ipbuf.to_vec();
+            let mut out = ip_packet.to_vec();
             {
                 let mut p = Ipv4Packet::new_unchecked(&mut out);
                 p.set_hop_limit(hop - 1);
@@ -523,11 +516,11 @@ impl Router {
                     Icmpv4Message::TimeExceeded,
                     0,
                     None,
-                    ipbuf,
+                    ip_packet,
                 );
             }
             if let Some(mtu) = self.vxlan_inner_mtu {
-                if ipbuf.len() > mtu {
+                if ip_packet.len() > mtu {
                     if ip.dont_frag() {
                         return self.send_icmp_error(
                             from_sid,
@@ -535,13 +528,13 @@ impl Router {
                             Icmpv4Message::DstUnreachable,
                             4,
                             Some(mtu as u16),
-                            ipbuf,
+                            ip_packet,
                         );
                     }
                     return Route::Dropped;
                 }
             }
-            let mut out = ipbuf.to_vec();
+            let mut out = ip_packet.to_vec();
             {
                 let mut p = Ipv4Packet::new_unchecked(&mut out);
                 p.set_hop_limit(hop - 1);
@@ -554,24 +547,46 @@ impl Router {
         // Validated external destination.
         Route::External {
             dst,
-            ipv4: ipbuf.to_vec(),
+            ipv4: ip_packet.to_vec(),
         }
     }
 
-    /// Route one raw IPv4 datagram (the general, non-PPP representation)
-    /// from `from_sid` (U2 data-plane boundary, second unit).
+    /// Route one PPP frame (must carry IPv4) from `from_sid`.
     ///
-    /// This is the minimal raw-IPv4 entry for non-PPP data-plane callers: it
-    /// wraps the datagram in the canonical PPP frame form with
-    /// [`crate::ppp::build_frame`] and delegates to [`Self::route`], so both
-    /// representations converge on the single IPv4 validation path — same
-    /// checks (length, checksum, fragment, TTL, source anti-spoof, gates),
-    /// same [`Route`] outcomes, and the same delivery channels. No new
-    /// validation, bypass, or classification is introduced here, and no
-    /// production caller exists yet (the only live entry today is PPP).
+    /// The PPP entry splits the frame (including the optional Address/Control
+    /// `0xFF 0x03` prefix that real peers send when ACFC has not been
+    /// negotiated) and hands the raw IPv4 datagram to
+    /// [`Self::route_ipv4_inner`]; it adds no validation of its own. Only a
+    /// packet passing the common core can be classified as
+    /// [`Route::External`]; invalid packets are [`Route::Dropped`] and are
+    /// never offered to the external NAT.
+    pub fn route(&self, from_sid: u64, frame: &[u8]) -> Route {
+        // PPP protocol must be IPv4 (0x0021). split_ipv4() delegates to
+        // split(), which also skips the optional Address/Control (0xFF 0x03)
+        // prefix that real peers send when ACFC has not been negotiated;
+        // reading the first two bytes directly dropped all such IPv4 packets
+        // (found by Phase 5 sstpc+pppd integration).
+        let ip_packet = match crate::ppp::split_ipv4(frame) {
+            Ok(v) => v,
+            Err(_) => return Route::Dropped,
+        };
+        self.route_ipv4_inner(from_sid, ip_packet)
+    }
+
+    /// Route one raw IPv4 datagram (the general, non-PPP representation) from
+    /// `from_sid`.
+    ///
+    /// This is the general raw-IPv4 entry for non-PPP data-plane callers. It
+    /// delegates directly to the common core
+    /// [`Self::route_ipv4_inner`] (no PPP re-wrap and no re-parse), so the PPP
+    /// entry ([`Self::route`]) and this entry share one IPv4
+    /// validation/classification path: same checks (length, checksum,
+    /// fragment, TTL, source anti-spoof, gates), same [`Route`] outcomes, and
+    /// the same delivery channels. No new validation, bypass, or
+    /// classification is introduced here. The production SSTP IPv4 entry in
+    /// `serve::run_session` calls this entry with the already-split payload.
     pub fn route_ipv4(&self, from_sid: u64, ip_packet: &[u8]) -> Route {
-        let frame = crate::ppp::build_frame(crate::ppp::PROTO_IPV4, ip_packet);
-        self.route(from_sid, &frame)
+        self.route_ipv4_inner(from_sid, ip_packet)
     }
 
     /// Session ID currently registered for `ip`, if any (VXLAN ingress
@@ -1692,6 +1707,58 @@ mod tests {
         assert_eq!(dst1, Ipv4Addr::new(8, 8, 8, 8));
         assert_eq!(ip1, ext, "PPP form carries the raw IPv4 bytes verbatim");
         assert_eq!(ip1, ip2, "both representations carry identical bytes");
+    }
+
+    // U2 next: the PPP entry's optional ACFC-prefixed form and the raw IPv4
+    // entry converge on the same core — identical Route outcome, identical
+    // delivered bytes (including TTL decrement/checksum), and normal release.
+    // Normal in-memory fixtures only; no abnormal/spoofed input.
+    #[tokio::test]
+    async fn u2_ppp_acfc_and_raw_ipv4_same_contract() {
+        let (router, mut rxa, mut rxb, _ga, _gb) = router_ab();
+        let pkt = ipv4_udp(A, B, 64, b"u2-acfc-raw");
+        let mut with_ac = vec![0xFFu8, 0x03];
+        with_ac.extend_from_slice(&ppp(&pkt));
+
+        assert!(matches!(router.route(1u64, &with_ac), Route::Internal));
+        let via_ppp = tokio::time::timeout(Duration::from_secs(2), rxb.recv())
+            .await
+            .expect("deadline: no frame delivered to B")
+            .expect("frame delivered to B");
+
+        assert!(matches!(router.route_ipv4(1u64, &pkt), Route::Internal));
+        let via_raw = tokio::time::timeout(Duration::from_secs(2), rxb.recv())
+            .await
+            .expect("deadline: no frame delivered to B")
+            .expect("frame delivered to B");
+
+        assert_eq!(
+            via_ppp, via_raw,
+            "ACFC-prefixed PPP and raw IPv4 deliver identical bytes"
+        );
+        assert_eq!(
+            &via_raw[..2],
+            &[0x00, 0x21],
+            "delivery channel is PPP frame form"
+        );
+        let ip = Ipv4Packet::new_checked(crate::ppp::split_ipv4(&via_raw).unwrap()).unwrap();
+        assert_eq!(ip.src_addr(), A);
+        assert_eq!(ip.dst_addr(), B);
+        assert_eq!(ip.hop_limit(), 63, "forwarding TTL decrement");
+        assert!(ip.verify_checksum(), "checksum valid after decrement");
+
+        // Reverse direction via the raw entry only; no duplicates/leaks.
+        let pkt_ba = ipv4_udp(B, A, 64, b"u2-acfc-reply");
+        assert!(matches!(router.route_ipv4(2u64, &pkt_ba), Route::Internal));
+        let out = tokio::time::timeout(Duration::from_secs(2), rxa.recv())
+            .await
+            .expect("deadline: no frame delivered to A")
+            .expect("frame delivered to A");
+        let ip = Ipv4Packet::new_checked(crate::ppp::split_ipv4(&out).unwrap()).unwrap();
+        assert_eq!(ip.dst_addr(), A);
+        assert!(ip.verify_checksum());
+        assert!(rxa.try_recv().is_err(), "no leftover frame on A");
+        assert!(rxb.try_recv().is_err(), "no leftover frame on B");
     }
 
     // U2 second unit, normal termination: after both endpoints release
