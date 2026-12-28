@@ -21,6 +21,15 @@
 //! A slow device therefore applies backpressure to its own path and never
 //! stalls the shared owner or another VNI.
 //!
+//! Bounds (unit 25): the frame byte size is bounded by the l2 model frame
+//! bound ([`crate::l2::FRAME_CAP`]) and is enforced before a frame is
+//! queued in the model: an oversized frame is dropped (counted). The
+//! theoretical payload upper bound is (max configured ports * 128 + 256)
+//! frames times `FRAME_CAP` bytes, separating the existing per-port FIFO
+//! (the pending queue) from frames temporarily held in the per-port
+//! ingress/egress channel buffers; it is a model bound, not a measured
+//! RSS value.
+//!
 //! FDB/segment time is not advanced by the runtime: the fixture virtual time
 //! ([`crate::l2::EthernetSwitch::advance_time`]) is not used here, and any
 //! runtime expiry would need an explicit monotonic clock, which this adapter
@@ -400,11 +409,18 @@ impl L2Runtime {
     pub async fn close(&mut self) -> L2RuntimeClose {
         let (ack, rx) = oneshot::channel();
         if self.cmd.send(Cmd::Shutdown { ack }).await.is_err() {
+            // The cmd channel is already closed: the driver task is gone.
+            // Await its join so `joined` reports the actual join result
+            // (a still-held handle is not proof of a join).
             let driver = self.driver.take();
-            return L2RuntimeClose {
-                joined: driver.is_some(),
-                release: None,
+            let (joined, release) = match driver {
+                Some(driver) => match driver.await {
+                    Ok(driver_release) => (true, driver_release),
+                    Err(_) => (false, None),
+                },
+                None => (false, None),
             };
+            return L2RuntimeClose { joined, release };
         }
         let reported = rx.await.ok().flatten();
         match self.driver.take() {
@@ -445,17 +461,18 @@ fn push_egress(
     bytes: Vec<u8>,
     stats: &RuntimeStats,
 ) {
+    // FIFO priority per port (unit 25): frames already pending for this
+    // port must be delivered first. A new frame must not overtake them
+    // through the device egress channel.
+    if pending.get(&key).is_some_and(|queue| !queue.is_empty()) {
+        enqueue_pending(pending, pending_total, key, bytes, stats);
+        return;
+    }
     match egress.get_mut(&key) {
         Some(tx) => match tx.try_send(bytes) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(bytes)) => {
-                if *pending_total >= PENDING_CAP {
-                    // Total pending bound reached: drop (counted).
-                    stats.egress_dropped.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    pending.entry(key).or_default().push_back(bytes);
-                    *pending_total += 1;
-                }
+                enqueue_pending(pending, pending_total, key, bytes, stats);
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 stats.egress_dropped.fetch_add(1, Ordering::Relaxed);
@@ -465,6 +482,24 @@ fn push_egress(
             // Port reclaimed by detach/close: no stale delivery.
             stats.egress_dropped.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+/// Append one frame to the per-port pending queue, bounded by the shared
+/// total `PENDING_CAP`. At the bound the frame is dropped and counted.
+fn enqueue_pending(
+    pending: &mut BTreeMap<(u32, u32), VecDeque<Vec<u8>>>,
+    pending_total: &mut usize,
+    key: (u32, u32),
+    bytes: Vec<u8>,
+    stats: &RuntimeStats,
+) {
+    if *pending_total >= PENDING_CAP {
+        // Total pending bound reached: drop (counted).
+        stats.egress_dropped.fetch_add(1, Ordering::Relaxed);
+    } else {
+        pending.entry(key).or_default().push_back(bytes);
+        *pending_total += 1;
     }
 }
 
@@ -520,6 +555,13 @@ fn forward(
     frame: Vec<u8>,
     stats: &RuntimeStats,
 ) {
+    // Frame size contract (unit 25): the existing l2 model frame bound is
+    // applied before the frame is queued in the model. An oversized
+    // frame is dropped (counted) and never reaches the model queues.
+    if frame.len() > crate::l2::FRAME_CAP {
+        stats.egress_dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     let (vni, port) = key;
     let role = match lifecycle.role(vni, port) {
         Some(role) => role,
@@ -582,6 +624,10 @@ async fn driver_loop(
     // Total number of frames currently held in the pending egress buffers
     // (finite bound shared by all egress ports).
     let mut pending_total: usize = 0;
+    // Round-robin cursor over the ingress keys (unit 25): frames are
+    // served in cyclic key order, starting after the key of the last
+    // served frame.
+    let mut ingress_turn: usize = 0;
     let mut tick = Box::pin(tokio::time::sleep(FLUSH_INTERVAL));
     loop {
         let event = poll_fn(|cx: &mut Context<'_>| -> Poll<DriverEvent> {
@@ -596,13 +642,27 @@ async fn driver_loop(
                     None => Poll::Ready(DriverEvent::CmdClosed),
                 };
             }
-            for (key, rx) in ingress.iter_mut() {
-                match rx.poll_recv(cx) {
-                    Poll::Ready(Some(frame)) => {
-                        return Poll::Ready(DriverEvent::Frame(*key, frame))
+            // Round-robin over the ingress keys (unit 25): scan starting
+            // after the key of the last served frame so a continuously
+            // ready low-key port does not starve higher-key ports. The
+            // scan still returns the first ready frame in cyclic order.
+            let keys: Vec<(u32, u32)> = ingress.keys().copied().collect();
+            let count = keys.len();
+            if count > 0 {
+                let start = ingress_turn % count;
+                for offset in 0..count {
+                    let index = (start + offset) % count;
+                    let key = keys[index];
+                    if let Some(rx) = ingress.get_mut(&key) {
+                        match rx.poll_recv(cx) {
+                            Poll::Ready(Some(frame)) => {
+                                ingress_turn = (index + 1) % count;
+                                return Poll::Ready(DriverEvent::Frame(key, frame));
+                            }
+                            Poll::Ready(None) => {}
+                            Poll::Pending => {}
+                        }
                     }
-                    Poll::Ready(None) => {}
-                    Poll::Pending => {}
                 }
             }
             Poll::Pending
@@ -641,14 +701,17 @@ async fn driver_loop(
                     Some(lifecycle) => lifecycle.detach_port(vni, port),
                     None => Err(L2LifecycleError::Empty),
                 };
-                // Reclaim the port's channels and pending frames so the
-                // device handle is closed and nothing stale is delivered.
-                ingress.remove(&(vni, port));
-                egress.remove(&(vni, port));
-                if let Some(queue) = pending.remove(&(vni, port)) {
-                    // Frames still held in the dropped queue leave the
-                    // total bound.
-                    pending_total = pending_total.saturating_sub(queue.len());
+                // Reclaim the port's channels and pending frames only
+                // when the detach succeeded, so the reclaim matches the
+                // result; a failed detach keeps the port.
+                if result.is_ok() {
+                    ingress.remove(&(vni, port));
+                    egress.remove(&(vni, port));
+                    if let Some(queue) = pending.remove(&(vni, port)) {
+                        // Frames still held in the dropped queue leave the
+                        // total bound.
+                        pending_total = pending_total.saturating_sub(queue.len());
+                    }
                 }
                 let _ = ack.send(result);
             }
@@ -710,8 +773,8 @@ mod tests {
     /// Two explicit VNIs from a real config file: VNI100 ports 1/2 Ethernet,
     /// VNI200 port 3 Ethernet and port 4 VXLAN. In-memory only.
     ///
-    /// The driver polls per-port ingress channels in key order, not FIFO
-    /// across ports, so the test keeps at most one frame pending on a port
+    /// The driver selects ready ingress frames in cyclic key order
+    /// (round-robin), so the test keeps at most one frame pending on a port
     /// before moving to the next send (a frame queued on port 1 that the
     /// driver has not picked up yet would otherwise be handed to port 2's
     /// ingress key first and change the order the assertions see).
@@ -813,10 +876,10 @@ role = "vxlans"
     // the destination port. Broadcast frames are used for the independent-VNI
     // and post-detach checks because they need no learning.
     //
-    // The driver polls per-port ingress channels in key order, not FIFO across
-    // ports, so a seed frame and the payloads that follow it must be
-    // interleaved per port in the test (no frames can be queued on a later
-    // key before the seed without being delivered first).
+    // The driver selects ready ingress frames in cyclic key order
+    // (round-robin), so a seed frame and the payloads that follow it must
+    // be interleaved per port in the test (no frames can be queued on a
+    // later key before the seed without being delivered first).
     #[tokio::test]
     async fn l2_runtime_two_vni_fifo_loopback_detach_close() {
         let mut rt = runtime_from_config();
@@ -833,9 +896,10 @@ role = "vxlans"
         // Learn B on port 2 with a normal unicast from A, then ordinary
         // unicast frames FIFO and byte exact on port 1, with no input
         // loopback and no extra copy. The driver polls per-port ingress
-        // channels in key order, so every frame is sent and drained before
-        // the next; a frame still queued when a later ingress key becomes
-        // ready would be handed to that port first and change the order.
+        // channels in cyclic key order, so every frame is sent and drained
+        // before the next; a frame still queued when a later ingress key
+        // becomes ready could be handed to that port first and change the
+        // order.
         // Establish the learned pair first: a broadcast from A via port 1
         // egresses a copy on port 2, then a unicast A->B via port 2
         // egresses a copy on port 1.
@@ -946,6 +1010,333 @@ role = "vxlans"
         assert_eq!(release.links_removed, 2);
         assert_eq!(release.segments_remaining, 0);
         assert!(close.release.is_some());
+    }
+
+    // Unit 25 (review 8161157180): a frame already pending for a port is
+    // delivered before a new frame that arrives after the device channel
+    // has room again; the new frame must not overtake it through the channel.
+    #[test]
+    fn push_egress_pending_keeps_fifo_before_new_frame() {
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(1);
+        let key = (1u32, 1u32);
+        let mut egress = BTreeMap::new();
+        egress.insert(key, tx);
+        let mut pending: BTreeMap<(u32, u32), VecDeque<Vec<u8>>> = BTreeMap::new();
+        let mut total: usize = 0;
+        let stats = Arc::new(RuntimeStats::default());
+
+        // Fill the channel, then let the device drain it so the next frame
+        // could legitimately enter the channel — but must not overtake the
+        // frame that is already pending.
+        push_egress(
+            &mut egress,
+            &mut pending,
+            &mut total,
+            key,
+            vec![0u8],
+            &stats,
+        );
+        push_egress(
+            &mut egress,
+            &mut pending,
+            &mut total,
+            key,
+            vec![1u8],
+            &stats,
+        );
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(vec![0u8]),
+            "first frame to the device"
+        );
+        assert_eq!(total, 1, "one frame pending");
+        push_egress(
+            &mut egress,
+            &mut pending,
+            &mut total,
+            key,
+            vec![2u8],
+            &stats,
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "new frame must not overtake the pending frame"
+        );
+        assert_eq!(total, 2, "both frames pending");
+
+        flush_pending(&mut egress, &mut pending, &mut total);
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(vec![1u8]),
+            "old pending frame first"
+        );
+        assert_eq!(total, 1, "one frame still pending");
+        flush_pending(&mut egress, &mut pending, &mut total);
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(vec![2u8]),
+            "new frame after old pending"
+        );
+        assert_eq!(total, 0, "pending drained");
+        assert_eq!(stats.egress_dropped(), 0, "nothing dropped");
+    }
+
+    // Unit 25 (review 8161157180): the pending bound is shared by all
+    // egress ports — two ports' queues sum to PENDING_CAP and the next
+    // frame on either port is dropped instead of exceeding the total.
+    #[test]
+    fn push_egress_two_egress_ports_share_pending_total() {
+        let (tx_a, _rx_a) = mpsc::channel::<Vec<u8>>(1);
+        let (tx_b, _rx_b) = mpsc::channel::<Vec<u8>>(1);
+        let key_a = (1u32, 1u32);
+        let key_b = (1u32, 2u32);
+        let mut egress = BTreeMap::new();
+        egress.insert(key_a, tx_a);
+        egress.insert(key_b, tx_b);
+        let mut pending: BTreeMap<(u32, u32), VecDeque<Vec<u8>>> = BTreeMap::new();
+        let mut total: usize = 0;
+        let stats = Arc::new(RuntimeStats::default());
+
+        // Port A: one frame in the channel (not counted), then pending up to
+        // one below the shared bound.
+        push_egress(
+            &mut egress,
+            &mut pending,
+            &mut total,
+            key_a,
+            vec![0u8],
+            &stats,
+        );
+        let mut n = 0usize;
+        while total < PENDING_CAP - 1 {
+            push_egress(
+                &mut egress,
+                &mut pending,
+                &mut total,
+                key_a,
+                vec![n as u8],
+                &stats,
+            );
+            n += 1;
+        }
+        assert_eq!(total, PENDING_CAP - 1, "A pending reaches bound - 1");
+        // A frame in B's channel is not counted either; the next B frame
+        // fills the shared bound, and the one after that is dropped.
+        push_egress(
+            &mut egress,
+            &mut pending,
+            &mut total,
+            key_b,
+            vec![0u8],
+            &stats,
+        );
+        assert_eq!(total, PENDING_CAP - 1, "B channel is not counted");
+        push_egress(
+            &mut egress,
+            &mut pending,
+            &mut total,
+            key_b,
+            vec![1u8],
+            &stats,
+        );
+        assert_eq!(total, PENDING_CAP, "B pending reaches the shared bound");
+        push_egress(
+            &mut egress,
+            &mut pending,
+            &mut total,
+            key_b,
+            vec![2u8],
+            &stats,
+        );
+        assert_eq!(total, PENDING_CAP, "bound is not exceeded");
+        assert_eq!(stats.egress_dropped(), 1, "overflow frame dropped");
+
+        let a_len = pending.get(&key_a).map_or(0, |queue| queue.len());
+        let b_len = pending.get(&key_b).map_or(0, |queue| queue.len());
+        assert_eq!(a_len + b_len, PENDING_CAP, "queues sum to the shared bound");
+        assert_eq!(total, a_len + b_len, "total accounts for both queues");
+    }
+
+    // Unit 25 (review 8161157180): ordinary small frames on two ports are
+    // delivered byte exact in order, both ports progress, and VNI 200 stays
+    // isolated. Fixed small memory-only fixture; no external I/O.
+    #[tokio::test]
+    async fn l2_runtime_two_port_simultaneous_frames_round_robin() {
+        let mut rt = runtime_from_config();
+        rt.register_port(100, 1, MAC_A).await.expect("A");
+        rt.register_port(100, 2, MAC_B).await.expect("B");
+        rt.register_port(200, 3, MAC_C).await.expect("C");
+        rt.register_port(200, 4, MAC_D).await.expect("D");
+
+        // Learn the pair with ordinary frames; the seed copies are consumed
+        // as they arrive, so both egress channels start empty.
+        let bc = eth_frame(BROADCAST, MAC_A, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 1)
+            .expect("h1")
+            .try_send(bc.clone())
+            .expect("bc");
+        assert_eq!(recv_eth(&mut rt, 100, 2).await, Some(bc));
+        let learn = eth_frame(MAC_A, MAC_B, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 2)
+            .expect("h2")
+            .try_send(learn.clone())
+            .expect("learn");
+        assert_eq!(recv_eth(&mut rt, 100, 1).await, Some(learn));
+
+        // Interleave a fixed small number on both ports and require each
+        // destination to receive its own sequence in order. The driver
+        // selects ingress keys cyclically, so the continuously ready low
+        // key port cannot suppress the other port.
+        const N: usize = 8;
+        let mut from_a: Vec<Vec<u8>> = Vec::new();
+        let mut from_b: Vec<Vec<u8>> = Vec::new();
+        for i in 0..N {
+            let payload_a = [i as u8; 46];
+            let fa = eth_frame(MAC_B, MAC_A, ETHERTYPE_IPV4, &payload_a);
+            rt.eth(100, 1)
+                .expect("h1")
+                .try_send(fa.clone())
+                .expect("send A->B");
+            from_a.push(fa);
+            let payload_b = [(i + 1) as u8; 46];
+            let fb = eth_frame(MAC_A, MAC_B, ETHERTYPE_IPV4, &payload_b);
+            rt.eth(100, 2)
+                .expect("h2")
+                .try_send(fb.clone())
+                .expect("send B->A");
+            from_b.push(fb);
+        }
+        for expected in &from_a {
+            assert_eq!(
+                recv_eth(&mut rt, 100, 2).await,
+                Some(expected.clone()),
+                "A->B frame in order"
+            );
+        }
+        for expected in &from_b {
+            assert_eq!(
+                recv_eth(&mut rt, 100, 1).await,
+                Some(expected.clone()),
+                "B->A frame in order"
+            );
+        }
+        assert!(rt.try_recv(100, 1).is_none(), "no extra copy on port 1");
+        assert!(rt.try_recv(100, 2).is_none(), "no extra copy on port 2");
+        assert!(rt.try_recv(200, 3).is_none(), "VNI 200 untouched");
+        assert!(rt.try_recv(200, 4).is_none(), "VNI 200 untouched");
+
+        // Normal close: driver joined and both segments released.
+        let close = rt.close().await;
+        assert!(close.joined, "driver joined normally");
+        let release = close.release.expect("reported release");
+        assert_eq!(release.links_removed, 2);
+        assert_eq!(release.segments_remaining, 0);
+    }
+
+    // Unit 25 (review 8161157180): a normal detach reclaims the port's
+    // queued/pending frames and channel, reports the detach, and the other
+    // VNI keeps working; a failed detach of an undeclared port reclaims
+    // nothing.
+    #[tokio::test]
+    async fn l2_runtime_detach_reclaims_pending_and_keeps_other_vni() {
+        let mut rt = runtime_from_config();
+        rt.register_port(100, 1, MAC_A).await.expect("A");
+        rt.register_port(100, 2, MAC_B).await.expect("B");
+        rt.register_port(200, 3, MAC_C).await.expect("C");
+        rt.register_port(200, 4, MAC_D).await.expect("D");
+
+        // Learn 1<->2 with ordinary frames; the seed copies are consumed.
+        let bc = eth_frame(BROADCAST, MAC_A, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 1)
+            .expect("h1")
+            .try_send(bc.clone())
+            .expect("bc");
+        assert_eq!(recv_eth(&mut rt, 100, 2).await, Some(bc));
+        let learn = eth_frame(MAC_A, MAC_B, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 2)
+            .expect("h2")
+            .try_send(learn.clone())
+            .expect("learn");
+        assert_eq!(recv_eth(&mut rt, 100, 1).await, Some(learn));
+
+        // A failed detach of an undeclared port must not reclaim anything:
+        // the live port and the other VNI still work afterwards.
+        assert!(
+            rt.detach_port(100, 999).await.is_err(),
+            "unknown port detach fails"
+        );
+        let bc2 = eth_frame(BROADCAST, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(200, 3)
+            .expect("h3")
+            .try_send(bc2.clone())
+            .expect("send bc2");
+        let outer = recv_vxlans(&mut rt, 200, 4)
+            .await
+            .expect("vxlans egress after failed detach");
+        let parsed = parse_packet(&outer, 200).expect("parse recap");
+        assert_eq!(inner_bytes(&parsed), bc2);
+
+        // Fill port 2's egress channel (64) so later frames overflow into
+        // the shared pending, then detach: queued/pending frames must not
+        // be delivered and the port handle must be gone.
+        // The ingress channel is also bounded (64); retry the overflow so the
+        // driver can drain it while we fill the egress side.
+        for i in 0..70u8 {
+            let f = eth_frame(MAC_B, MAC_A, ETHERTYPE_IPV4, &[i; 46]);
+            let mut sent = false;
+            for _ in 0..2000 {
+                match rt.eth(100, 1).expect("h1").try_send(f.clone()) {
+                    Ok(()) => {
+                        sent = true;
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        panic!("ingress channel closed while filling");
+                    }
+                }
+            }
+            assert!(sent, "ingress accepted fill frame");
+        }
+        let mut got = 0usize;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while got < 64 && tokio::time::Instant::now() < deadline {
+            if rt.try_recv(100, 2).is_some() {
+                got += 1;
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        }
+        assert_eq!(got, 64, "port 2 egress channel full");
+
+        rt.detach_port(100, 2).await.expect("detach with pending");
+        assert!(rt.eth(100, 2).is_none(), "detached port has no handle");
+        assert!(
+            rt.try_recv(100, 2).is_none(),
+            "detached port delivers nothing"
+        );
+        assert_eq!(rt.stats().detaches(), 1);
+
+        // The other VNI continues after the detach.
+        let bc3 = eth_frame(BROADCAST, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(200, 3)
+            .expect("h3")
+            .try_send(bc3.clone())
+            .expect("send bc3");
+        let outer3 = recv_vxlans(&mut rt, 200, 4)
+            .await
+            .expect("vxlans egress after detach");
+        let parsed3 = parse_packet(&outer3, 200).expect("parse recap 3");
+        assert_eq!(inner_bytes(&parsed3), bc3);
+
+        // Normal close: driver joined and both segments released.
+        let close = rt.close().await;
+        assert!(close.joined, "driver joined normally");
+        let release = close.release.expect("reported release");
+        assert_eq!(release.links_removed, 2);
+        assert_eq!(release.segments_remaining, 0);
     }
 
     // The pending egress bound is global (PENDING_CAP total across all

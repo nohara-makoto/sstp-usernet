@@ -173,7 +173,7 @@ const FDB_OBSERVE_WINDOW_SECS: u64 = 60;
 /// the in-memory model, deliberately above common Ethernet and jumbo
 /// sizes; the VXLAN integration unit derives the real bound from the
 /// configured underlay MTU (AGENTS.md §15.3: underlay_mtu - 50).
-const FRAME_CAP: usize = 16 * 1024;
+pub const FRAME_CAP: usize = 16 * 1024;
 
 /// Combined per-segment payload bound for every queue (the standing
 /// terminal inboxes and the unit 12 port-level FIFO):
