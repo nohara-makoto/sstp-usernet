@@ -894,6 +894,130 @@ mod tests {
         buf
     }
 
+    /// TCP header fields of an in-memory representation fixture (test
+    /// helper): the explicit port/sequence/acknowledgement/flag values,
+    /// bundled so the builders and assertions below stay within the
+    /// project's clippy argument bound.
+    #[derive(Clone, Copy)]
+    struct TcpFields {
+        sport: u16,
+        dport: u16,
+        seq: u32,
+        ack: u32,
+        syn: bool,
+        ack_flag: bool,
+    }
+
+    /// ICMPv4 Echo fields of an in-memory representation fixture (test
+    /// helper): identifier/sequence and the request/reply form.
+    #[derive(Clone, Copy)]
+    struct EchoFields {
+        identifier: u16,
+        sequence: u16,
+        reply: bool,
+    }
+
+    /// Ordinary IPv4/TCP segment builder (test helper): explicit ports,
+    /// sequence/acknowledgement numbers, SYN/ACK flags, a payload and
+    /// computed IPv4/TCP checksums. No fixed byte strings; the caller
+    /// verifies the result field by field before use.
+    fn ipv4_tcp(src: Ipv4Addr, dst: Ipv4Addr, ttl: u8, f: &TcpFields, payload: &[u8]) -> Vec<u8> {
+        let total = 20 + 20 + payload.len();
+        let mut buf = vec![0u8; total];
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut buf);
+            ip.set_version(4);
+            ip.set_header_len(20);
+            ip.set_total_len(total as u16);
+            ip.set_next_header(netstack_smoltcp::smoltcp::wire::IpProtocol::Tcp);
+            ip.set_src_addr(src);
+            ip.set_dst_addr(dst);
+            ip.set_hop_limit(ttl);
+            ip.clear_flags();
+            ip.set_dont_frag(true);
+        }
+        {
+            let src_ip: IpAddress = src.into();
+            let dst_ip: IpAddress = dst.into();
+            let mut tcp = netstack_smoltcp::smoltcp::wire::TcpPacket::new_unchecked(&mut buf[20..]);
+            tcp.set_src_port(f.sport);
+            tcp.set_dst_port(f.dport);
+            tcp.set_seq_number(netstack_smoltcp::smoltcp::wire::TcpSeqNumber(f.seq as i32));
+            tcp.set_ack_number(netstack_smoltcp::smoltcp::wire::TcpSeqNumber(f.ack as i32));
+            tcp.set_header_len(20);
+            tcp.clear_flags();
+            tcp.set_syn(f.syn);
+            tcp.set_ack(f.ack_flag);
+            tcp.set_window_len(65535);
+            tcp.payload_mut().copy_from_slice(payload);
+            tcp.fill_checksum(&src_ip, &dst_ip);
+        }
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut buf);
+            ip.fill_checksum();
+        }
+        buf
+    }
+
+    /// Ordinary ICMPv4 Echo (request or reply) builder (test helper):
+    /// explicit identifier/sequence, a payload and computed ICMPv4/IPv4
+    /// checksums. The reply form keeps the same identifier/sequence and
+    /// payload with the addresses swapped by the caller's arguments.
+    fn ipv4_echo(src: Ipv4Addr, dst: Ipv4Addr, ttl: u8, f: &EchoFields, payload: &[u8]) -> Vec<u8> {
+        let total = 20 + 8 + payload.len();
+        let mut buf = vec![0u8; total];
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut buf);
+            ip.set_version(4);
+            ip.set_header_len(20);
+            ip.set_total_len(total as u16);
+            ip.set_next_header(netstack_smoltcp::smoltcp::wire::IpProtocol::Icmp);
+            ip.set_src_addr(src);
+            ip.set_dst_addr(dst);
+            ip.set_hop_limit(ttl);
+            ip.clear_flags();
+            ip.set_dont_frag(true);
+        }
+        {
+            let mut ic = Icmpv4Packet::new_unchecked(&mut buf[20..]);
+            ic.set_msg_type(if f.reply {
+                Icmpv4Message::EchoReply
+            } else {
+                Icmpv4Message::EchoRequest
+            });
+            ic.set_msg_code(0);
+            ic.set_echo_ident(f.identifier);
+            ic.set_echo_seq_no(f.sequence);
+            ic.data_mut().copy_from_slice(payload);
+            ic.fill_checksum();
+        }
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut buf);
+            ip.fill_checksum();
+        }
+        buf
+    }
+
+    /// The normal reply to `request` from `from` to `to`: the same
+    /// identifier/sequence/payload with reversed addresses (a fixture
+    /// endpoint decision, not router behavior — the router forwards the
+    /// request and does not interpret ICMP).
+    fn echo_reply_packet(request: &[u8], from: Ipv4Addr, to: Ipv4Addr, ttl: u8) -> Vec<u8> {
+        let ip = Ipv4Packet::new_checked(request).expect("valid request IPv4");
+        let ic = Icmpv4Packet::new_checked(ip.payload()).expect("valid request ICMPv4");
+        ipv4_echo(
+            from,
+            to,
+            ttl,
+            &EchoFields {
+                identifier: ic.echo_ident(),
+                sequence: ic.echo_seq_no(),
+                reply: true,
+            },
+            ic.data(),
+        )
+    }
+
     fn ppp(ip: &[u8]) -> Vec<u8> {
         crate::ppp::build_frame(crate::ppp::PROTO_IPV4, ip)
     }
@@ -1658,6 +1782,400 @@ mod tests {
         assert!(matches!(router.route_ipv4(1, &pkt_ab), Route::Dropped));
         assert!(rxa.try_recv().is_err(), "no frame on A after release");
         assert!(rxb.try_recv().is_err(), "no frame on B after release");
+    }
+
+    // U2 fourth unit (review 8133539586): TCP and ICMP Echo packet
+    // representations through the same common IPv4 data path as the U2
+    // third unit's UDP evidence, reusing that unit's construction and
+    // parsing helpers and the two registered in-memory endpoints.
+    // Ordinary valid packets built through the existing smoltcp wire
+    // builders and field-verified before use; both directions; both the
+    // PPP and the general IPv4 representations; every delivery consumed;
+    // normal release. No new acceptance path, no verification change, no
+    // network, no connector: packet-level representation only.
+    #[tokio::test]
+    async fn u2_common_ipv4_representation_tcp_and_echo_round_trip() {
+        let (router, mut rxa, mut rxb, ga, gb) = router_ab();
+
+        // --- TCP: A -> B (SYN, then a data segment), both representations
+        let tcp_syn_ab = TcpFields {
+            sport: 50000,
+            dport: 443,
+            seq: 1000,
+            ack: 0,
+            syn: true,
+            ack_flag: false,
+        };
+        let tcp_data_ab = TcpFields {
+            sport: 50000,
+            dport: 443,
+            seq: 1001,
+            ack: 2001,
+            syn: false,
+            ack_flag: true,
+        };
+        let syn_ab = valid_tcp_packet(A, B, 64, &tcp_syn_ab, b"");
+        let data_ab = valid_tcp_packet(A, B, 64, &tcp_data_ab, b"u2-tcp-data");
+
+        assert!(matches!(router.route(1, &ppp(&syn_ab)), Route::Internal));
+        let syn_via_ppp = recv_frame(&mut rxb, "PPP form TCP SYN A->B").await;
+        assert_forwarded_tcp(&syn_via_ppp, &syn_ab, A, B, 63, &tcp_syn_ab, b"");
+
+        assert!(matches!(router.route_ipv4(1, &syn_ab), Route::Internal));
+        let syn_via_raw = recv_frame(&mut rxb, "raw IPv4 TCP SYN A->B").await;
+        assert_eq!(
+            syn_via_raw, syn_via_ppp,
+            "both representations byte-identical"
+        );
+
+        assert!(matches!(router.route(1, &ppp(&data_ab)), Route::Internal));
+        let data_via_ppp = recv_frame(&mut rxb, "PPP form TCP data A->B").await;
+        assert_forwarded_tcp(
+            &data_via_ppp,
+            &data_ab,
+            A,
+            B,
+            63,
+            &tcp_data_ab,
+            b"u2-tcp-data",
+        );
+
+        assert!(matches!(router.route_ipv4(1, &data_ab), Route::Internal));
+        let data_via_raw = recv_frame(&mut rxb, "raw IPv4 TCP data A->B").await;
+        assert_eq!(
+            data_via_raw, data_via_ppp,
+            "both representations byte-identical"
+        );
+
+        // --- TCP: B -> A through both representations
+        let tcp_syn_ba = TcpFields {
+            sport: 443,
+            dport: 50000,
+            seq: 2001,
+            ack: 1001,
+            syn: false,
+            ack_flag: true,
+        };
+        let tcp_data_ba = TcpFields {
+            sport: 443,
+            dport: 50000,
+            seq: 2002,
+            ack: 2002,
+            syn: false,
+            ack_flag: true,
+        };
+        let syn_ba = valid_tcp_packet(B, A, 64, &tcp_syn_ba, b"");
+        assert!(matches!(router.route(2, &ppp(&syn_ba)), Route::Internal));
+        let syn_ba_ppp = recv_frame(&mut rxa, "PPP form TCP SYN B->A").await;
+        assert_forwarded_tcp(&syn_ba_ppp, &syn_ba, B, A, 63, &tcp_syn_ba, b"");
+
+        let data_ba = valid_tcp_packet(B, A, 64, &tcp_data_ba, b"u2-tcp-reply");
+        assert!(matches!(router.route(2, &ppp(&data_ba)), Route::Internal));
+        let data_ba_ppp = recv_frame(&mut rxa, "PPP form TCP data B->A").await;
+        assert_forwarded_tcp(
+            &data_ba_ppp,
+            &data_ba,
+            B,
+            A,
+            63,
+            &tcp_data_ba,
+            b"u2-tcp-reply",
+        );
+
+        assert!(matches!(router.route_ipv4(2, &data_ba), Route::Internal));
+        let data_ba_raw = recv_frame(&mut rxa, "raw IPv4 TCP data B->A").await;
+        assert_eq!(
+            data_ba_raw, data_ba_ppp,
+            "both representations byte-identical"
+        );
+
+        // Every delivery was consumed: no leftover or duplicate frames.
+        assert!(rxa.try_recv().is_err(), "no leftover frame on A");
+        assert!(rxb.try_recv().is_err(), "no leftover frame on B");
+
+        // --- ICMP Echo: A -> B request, the fixture endpoint at B
+        // synthesizes the normal reply, and the reply comes back B -> A
+        let echo_req = EchoFields {
+            identifier: 0x1234,
+            sequence: 7,
+            reply: false,
+        };
+        let echo_reply = EchoFields {
+            identifier: 0x1234,
+            sequence: 7,
+            reply: true,
+        };
+        let echo_payload = b"u2-echo-payload";
+        let req_ab = valid_echo_packet(A, B, 64, &echo_req, echo_payload);
+        assert!(matches!(router.route(1, &ppp(&req_ab)), Route::Internal));
+        let req_via_ppp = recv_frame(&mut rxb, "PPP form echo request A->B").await;
+        assert_forwarded_echo(&req_via_ppp, &req_ab, A, B, 63, &echo_req, echo_payload);
+
+        assert!(matches!(router.route_ipv4(1, &req_ab), Route::Internal));
+        let req_via_raw = recv_frame(&mut rxb, "raw IPv4 echo request A->B").await;
+        assert_eq!(
+            req_via_raw, req_via_ppp,
+            "both representations byte-identical"
+        );
+
+        // The fixture endpoint at B answers with the same
+        // identifier/sequence/payload and reversed addresses, and the
+        // reply returns through both representations.
+        let reply_ba = echo_reply_packet(&req_ab, B, A, 64);
+        assert!(matches!(router.route(2, &ppp(&reply_ba)), Route::Internal));
+        let reply_via_ppp = recv_frame(&mut rxa, "PPP form echo reply B->A").await;
+        assert_forwarded_echo(
+            &reply_via_ppp,
+            &reply_ba,
+            B,
+            A,
+            63,
+            &echo_reply,
+            echo_payload,
+        );
+
+        assert!(matches!(router.route_ipv4(2, &reply_ba), Route::Internal));
+        let reply_via_raw = recv_frame(&mut rxa, "raw IPv4 echo reply B->A").await;
+        assert_eq!(
+            reply_via_raw, reply_via_ppp,
+            "both representations byte-identical"
+        );
+
+        assert!(rxa.try_recv().is_err(), "no leftover frame on A after echo");
+        assert!(rxb.try_recv().is_err(), "no leftover frame on B after echo");
+
+        // Normal release: both entries drop and neither representation
+        // routes, with no frames appearing afterwards.
+        drop(ga);
+        drop(gb);
+        assert!(router.entry(1).is_none(), "A deregistered");
+        assert!(router.entry(2).is_none(), "B deregistered");
+        assert!(matches!(router.route(1, &ppp(&req_ab)), Route::Dropped));
+        assert!(matches!(router.route_ipv4(1, &req_ab), Route::Dropped));
+        assert!(matches!(router.route(1, &ppp(&syn_ab)), Route::Dropped));
+        assert!(matches!(router.route_ipv4(1, &syn_ab), Route::Dropped));
+        assert!(rxa.try_recv().is_err(), "no frame on A after release");
+        assert!(rxb.try_recv().is_err(), "no frame on B after release");
+    }
+
+    /// Build an ordinary valid IPv4/TCP segment with explicit fields and
+    /// computed checksums, and assert it parses and verifies before it is
+    /// used as evidence (no fixed byte strings).
+    fn valid_tcp_packet(
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        ttl: u8,
+        f: &TcpFields,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let pkt = ipv4_tcp(src, dst, ttl, f, payload);
+        assert_valid_ipv4_tcp(&pkt, src, dst, ttl, f, payload);
+        pkt
+    }
+
+    /// Verify an IPv4/TCP segment field by field: version/IHL/total
+    /// length, addresses, TTL, protocol, IPv4 checksum, TCP ports,
+    /// sequence/acknowledgement numbers, SYN/ACK flags, payload identity
+    /// and TCP checksum.
+    fn assert_valid_ipv4_tcp(
+        pkt: &[u8],
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        ttl: u8,
+        f: &TcpFields,
+        payload: &[u8],
+    ) {
+        let ip = Ipv4Packet::new_checked(pkt).expect("valid IPv4 header");
+        assert_eq!(ip.version(), 4);
+        assert_eq!(ip.header_len(), 20);
+        assert_eq!(ip.total_len() as usize, pkt.len());
+        assert_eq!(ip.src_addr(), src);
+        assert_eq!(ip.dst_addr(), dst);
+        assert_eq!(ip.hop_limit(), ttl);
+        assert_eq!(
+            ip.next_header(),
+            netstack_smoltcp::smoltcp::wire::IpProtocol::Tcp
+        );
+        assert!(ip.verify_checksum(), "IPv4 header checksum valid");
+
+        let src_ip: IpAddress = src.into();
+        let dst_ip: IpAddress = dst.into();
+        let tcp = netstack_smoltcp::smoltcp::wire::TcpPacket::new_checked(ip.payload())
+            .expect("valid TCP header");
+        assert_eq!(tcp.src_port(), f.sport);
+        assert_eq!(tcp.dst_port(), f.dport);
+        assert_eq!(tcp.seq_number().0 as u32, f.seq);
+        assert_eq!(tcp.ack_number().0 as u32, f.ack);
+        assert_eq!(tcp.syn(), f.syn, "SYN flag");
+        assert_eq!(tcp.ack(), f.ack_flag, "ACK flag");
+        assert_eq!(tcp.payload(), payload, "TCP payload identity");
+        assert!(tcp.verify_checksum(&src_ip, &dst_ip), "TCP checksum valid");
+    }
+
+    /// Assert a delivered PPP/IPv4 TCP segment is the original with only
+    /// TTL decremented and the IPv4 header checksum recomputed: header
+    /// identity (all bytes except TTL and header checksum), length,
+    /// addresses, ports/sequence/acknowledgement/flags/payload identity,
+    /// and valid TCP checksum after forwarding.
+    fn assert_forwarded_tcp(
+        frame: &[u8],
+        original: &[u8],
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        expected_ttl: u8,
+        f: &TcpFields,
+        payload: &[u8],
+    ) {
+        assert_eq!(&frame[..2], &[0x00, 0x21], "PPP IPv4 protocol field");
+        let inner = crate::ppp::split_ipv4(frame).expect("split IPv4");
+        assert_eq!(
+            inner.len(),
+            original.len(),
+            "forwarding does not change the length"
+        );
+
+        // Header identity: everything except TTL (byte 8) and the IPv4
+        // header checksum (bytes 10..12) is byte-identical.
+        let mut a = original.to_vec();
+        let mut b = inner.to_vec();
+        for bytes in [&mut a, &mut b] {
+            bytes[8] = 0;
+            bytes[10..12].fill(0);
+        }
+        assert_eq!(a, b, "IPv4 header identical except TTL and header checksum");
+
+        let ip = Ipv4Packet::new_checked(inner).expect("parsed forwarded IPv4");
+        assert_eq!(ip.src_addr(), src);
+        assert_eq!(ip.dst_addr(), dst);
+        assert_eq!(ip.hop_limit(), expected_ttl);
+        assert!(ip.verify_checksum(), "forwarded IPv4 checksum valid");
+
+        let src_ip: IpAddress = src.into();
+        let dst_ip: IpAddress = dst.into();
+        let tcp = netstack_smoltcp::smoltcp::wire::TcpPacket::new_checked(ip.payload())
+            .expect("parsed forwarded TCP");
+        assert_eq!(tcp.src_port(), f.sport);
+        assert_eq!(tcp.dst_port(), f.dport);
+        assert_eq!(tcp.seq_number().0 as u32, f.seq);
+        assert_eq!(tcp.ack_number().0 as u32, f.ack);
+        assert_eq!(tcp.syn(), f.syn, "forwarded SYN flag");
+        assert_eq!(tcp.ack(), f.ack_flag, "forwarded ACK flag");
+        assert_eq!(
+            tcp.payload(),
+            payload,
+            "forwarded TCP payload byte-identical"
+        );
+        assert!(
+            tcp.verify_checksum(&src_ip, &dst_ip),
+            "forwarded TCP checksum valid"
+        );
+    }
+
+    /// Build an ordinary valid ICMPv4 Echo packet (request or reply) with
+    /// explicit identifier/sequence and a payload, and assert it parses
+    /// and verifies before it is used as evidence.
+    fn valid_echo_packet(
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        ttl: u8,
+        f: &EchoFields,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let pkt = ipv4_echo(src, dst, ttl, f, payload);
+        assert_valid_ipv4_echo(&pkt, src, dst, ttl, f, payload);
+        pkt
+    }
+
+    /// Verify an IPv4/ICMPv4 Echo packet field by field: addresses, TTL,
+    /// protocol, IPv4 checksum, message type/code, identifier, sequence,
+    /// payload identity and ICMPv4 checksum.
+    fn assert_valid_ipv4_echo(
+        pkt: &[u8],
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        ttl: u8,
+        f: &EchoFields,
+        payload: &[u8],
+    ) {
+        let ip = Ipv4Packet::new_checked(pkt).expect("valid IPv4 header");
+        assert_eq!(ip.version(), 4);
+        assert_eq!(ip.header_len(), 20);
+        assert_eq!(ip.total_len() as usize, pkt.len());
+        assert_eq!(ip.src_addr(), src);
+        assert_eq!(ip.dst_addr(), dst);
+        assert_eq!(ip.hop_limit(), ttl);
+        assert_eq!(
+            ip.next_header(),
+            netstack_smoltcp::smoltcp::wire::IpProtocol::Icmp
+        );
+        assert!(ip.verify_checksum(), "IPv4 header checksum valid");
+
+        let ic = Icmpv4Packet::new_checked(ip.payload()).expect("valid ICMPv4");
+        assert_eq!(
+            ic.msg_type(),
+            if f.reply {
+                Icmpv4Message::EchoReply
+            } else {
+                Icmpv4Message::EchoRequest
+            },
+            "ICMP message type"
+        );
+        assert_eq!(ic.msg_code(), 0, "ICMP code");
+        assert_eq!(ic.echo_ident(), f.identifier, "identifier");
+        assert_eq!(ic.echo_seq_no(), f.sequence, "sequence");
+        assert_eq!(ic.data(), payload, "echo payload identity");
+        assert!(ic.verify_checksum(), "ICMPv4 checksum valid");
+    }
+
+    /// Assert a delivered PPP/IPv4 Echo packet is the original with only
+    /// TTL decremented and the IPv4 header checksum recomputed, with the
+    /// message type/identifier/sequence/payload preserved.
+    fn assert_forwarded_echo(
+        frame: &[u8],
+        original: &[u8],
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        expected_ttl: u8,
+        f: &EchoFields,
+        payload: &[u8],
+    ) {
+        assert_eq!(&frame[..2], &[0x00, 0x21], "PPP IPv4 protocol field");
+        let inner = crate::ppp::split_ipv4(frame).expect("split IPv4");
+        assert_eq!(
+            inner.len(),
+            original.len(),
+            "forwarding does not change the length"
+        );
+
+        let mut a = original.to_vec();
+        let mut b = inner.to_vec();
+        for bytes in [&mut a, &mut b] {
+            bytes[8] = 0;
+            bytes[10..12].fill(0);
+        }
+        assert_eq!(a, b, "IPv4 header identical except TTL and header checksum");
+
+        let ip = Ipv4Packet::new_checked(inner).expect("parsed forwarded IPv4");
+        assert_eq!(ip.src_addr(), src);
+        assert_eq!(ip.dst_addr(), dst);
+        assert_eq!(ip.hop_limit(), expected_ttl);
+        assert!(ip.verify_checksum(), "forwarded IPv4 checksum valid");
+
+        let ic = Icmpv4Packet::new_checked(ip.payload()).expect("parsed forwarded ICMPv4");
+        assert_eq!(
+            ic.msg_type(),
+            if f.reply {
+                Icmpv4Message::EchoReply
+            } else {
+                Icmpv4Message::EchoRequest
+            },
+            "forwarded ICMP message type"
+        );
+        assert_eq!(ic.msg_code(), 0, "forwarded ICMP code");
+        assert_eq!(ic.echo_ident(), f.identifier, "forwarded identifier");
+        assert_eq!(ic.echo_seq_no(), f.sequence, "forwarded sequence");
+        assert_eq!(ic.data(), payload, "forwarded echo payload byte-identical");
+        assert!(ic.verify_checksum(), "forwarded ICMPv4 checksum valid");
     }
 
     /// Build an ordinary valid IPv4/UDP datagram with explicit fields and

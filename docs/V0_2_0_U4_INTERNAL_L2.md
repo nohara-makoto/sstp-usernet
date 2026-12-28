@@ -1,4 +1,4 @@
-# U4 内部L2 — メモリ内Ethernetポートモデル（第1〜第5単位）
+# U4 内部L2 — メモリ内Ethernetポートモデル（第1〜第7単位）
 
 - 第1単位 review: 8125499151 (dot-review report=8125484343 への CONTINUE)
 - 第2単位 review: 8125870667 (dot-review report=8125853298 への CONTINUE。§8参照)
@@ -7,6 +7,8 @@
   「既定動作変更」を明示選択へ限定・既定非配送を復元。§11参照)
 - 第4単位 review: 8126411735 (dot-review report=8126398362 への CONTINUE。§11参照)
 - 第5単位 review: 8126678292 (dot-review report=8126664590 への CONTINUE。§12参照)
+- 第6単位 review: 8127613103 (dot-review report=8127595433 への CONTINUE。§13参照)
+- 第7単位 review: 8133539586 (dot-review report=8133523286 への CONTINUE。§14参照)
 - 対象: branch `fix/r41-abnormal-close-reconnect`、HEAD は本ファイルと同一コミット
 - 前提: docs/V0_2_0_USERNET_INTEGRATION.md §2（Linux bridge 参照の内部L2要件）、
   docs/V0_2_0_RELEASE_TRACKER.md「内部L2 未実装・必須」行
@@ -584,3 +586,64 @@ review 8127613103 のCONTINUE指示（仕様§2の内部L2の未実装のうち�
 - ビルド: `/home/makoto/wstp-work/builds/target/x86_64-unknown-linux-musl/release/sstp-usernet`（上記SHA・サイズ、参考。l2は未リンク）
 
 秘密情報・認証情報・生ログ全文は含めていない。
+
+## 14. 第7単位 (review 8133539586) — 明示BCセグメントの生成契約 + 通常離脱/既定契約
+
+review 8133539586 のCONTINUE指示（L2Network が既定の EthernetSwitch しか生成できず、明示BC付きスイッチを複数独立セグメントのモデルに配置する構成経路がない／既存のデフォルト・静的登録・FDB観測・配送範囲は変えず、明示されたメモリ内モデルの利用者だけが既存BCモデルを選べる小さな生成契約を整える（既存生成処理・有限セグメント管理を再利用）／2つの独立した明示モデルセグメントの普通の登録済み端末で、既存ARP fixture相当の通常要求・応答/データと、もう一方の独立した通常受信、通常離脱時の資源解放を少数のfixtureで確認／既存既定非配送の動作を変えない／通常のモデル生成/機能を確認し、既存実測と新実測を区分、FDBは引き続き観測のみ／実コネクターやVNI境界の合格とはしない／独立してU2通常のデータ表現確認を整理し、TCPとEchoのパケット表現の確認状況を既存の通常テスト資産から特定、不足がある場合だけ既存APIで最小限の確認を追加／U5受入マトリクスをモデル/既存実コネクター/未実装の別列で現時点の立証範囲を明確化／同じ調査・全ビルドの反復は不要）に対応。作業branchのみ、無料モデル、通常メモリ内選択fixtureと通常の文書/コード保全のみ。新規外部転送、実NIC/TUN/VTEP/NAT、認証/暗号/検証/ACL変更、ホスト設定/権限変更、異常系/fuzz/脆弱性再現、公開/merge/tag/release は行っていない。
+
+### 14.1 スコープと設計判断
+
+- 生成契約（製品コード、`src/l2.rs` のみ）:
+  - `L2Network::add_segment_with(id, switch) -> Result<(), L2Error>` — 既存 `add_segment` と**同一の重複ID/`SEGMENT_CAP` 検査**を再利用し、渡されたスイッチを**再構築せずそのまま**挿入する。呼び出し側が既存の生成（`EthernetSwitch::new()` / `EthernetSwitch::with_broadcast()`）を選ぶ契約。既定のみの `add_segment` は変更しない（既定非配送を維持）。
+  - `L2Network::add_broadcast_segment(id)` — `EthernetSwitch::with_broadcast()` を作って `add_segment_with` に渡す便宜関数（同一の検査）。明示BCを選ぶ利用者向けの最小入口。
+  - ソケット・VTEP/VXLAN・NIC/TUN・ネットワーク設定・外部接続・ACL/認証には接続しない。製品経路からの呼び出しは 0（`router.rs`/`serve.rs`/`vxlan.rs` 等に配線なし）。
+- 配送判断は引き続き `mac_owners`（静的登録）のみ。FDB は観測専用で配送に使わない（単位6のまま）。BC/マルチキャスト/未知ユニキャストの扱いは不変。
+- U2（`src/router.rs` のテストのみ、製品コード変更なし）: TCP と ICMP Echo のパケット表現を、U2第3単位の UDP と同じ「既存の smoltcp wire ビルダで構築 → 使用前にフィールド単位で検証 → PPP/一般IPv4 双方向 → 毎回の受信 → 通常解放」の形で追加。TCP はポート/シーケンス/ACK/SYN/ACK フラグ/ペイロード、Echo は type/code/identifier/sequence/ペイロードを検証。B 側は Fixture エンドポイントとして通常の Echo Reply を組み立てて返す（ルーターは ICMP を解釈せず転送するだけ）。TCP/UDP/Echo の**実コネクター**（netstack-smoltcp 上の TCP 終端・UDP・Ping Socket）経由の通信は測定しない。
+- U5: `docs/V0_2_0_U5_ACCEPTANCE_MATRIX.md` を新規に追加し、方向/プロトコルごとに「モデル（メモリ内）」「既存実コネクター」「未実装」「現時点の立証範囲」を別列で記載（U5 本体は NOT RUN のまま）。
+
+### 14.2 実装（src/l2.rs: 製品コード約50行の追加＋doc、src/router.rs: テストのみ）
+
+- `L2Network`: `add_segment_with` / `add_broadcast_segment` を追加（doc に「既存の有限セグメント管理を再利用」「既定のみの `add_segment` は不変」「製品経路なし」を明記）。モジュールdocに第7単位を追記。
+- `src/router.rs` テスト: `u2_common_ipv4_representation_tcp_and_echo_round_trip` 1件と、ビルダ/検証/転送検証ヘルパ（`ipv4_tcp`/`ipv4_echo`/`echo_reply_packet`/`TcpFields`/`EchoFields`/`valid_tcp_packet`/`assert_valid_ipv4_tcp`/`assert_forwarded_tcp`/`valid_echo_packet`/`assert_valid_ipv4_echo`/`assert_forwarded_echo`）。`TcpFields`/`EchoFields` はテスト専用パラメータ束で、clippy の引数上限（7）を守るため。既存の `ipv4_udp`/`ipv4_icmp_echo`/`valid_udp_packet`/`assert_forwarded_udp` は無改変。
+- 既存の l2 18 テスト・router テスト・製品コード（`route_ipv4`/`route`/`deliver`/FDB/配送）のロジックは無改変。
+
+### 14.3 新規fixture（2件・メモリ内・固定フレーム・通常系のみ）
+
+1. `l2_network_two_explicit_bc_segments_arp_exchange_and_isolation` — 明示BCの独立2セグメント（1: 3端末、2: 2端末）。セグメント1で ARP 要求 broadcast（recipients 2、受信2はバイト一致、受信3もバイト一致、折返しなし、inbox 0）→ 所有者だけが既存 `build_arp_reply` でユニキャスト応答（受信1のみ、type/code/MAC/IP を `parse_arp` で確認）→ 解決後の双方向データ（バイト一致、各受信確認、inbox 0）。セグメント2は独自の通常受信（受信2でバイト一致、折返しなし）と逆方向（受信1でバイト一致）。**分離**: 要求配送直後と逆方向配送後に、セグメント2/1 の相手ポート inbox が空（クロスリークなし）、最後に `L2Network::queued_frames/queued_bytes == 0`。
+2. `l2_network_construction_contract_leave_release_and_default_contract` — 生成契約: `add_broadcast_segment`（1/3）と `add_segment`（2、既定）と `add_segment_with(4, EthernetSwitch::new())`（明示的に既定を渡す）を使い、既定セグメントの broadcast が `DroppedGroup` のまま、`add_segment_with` が渡した既定を勝手にBCへ昇格しないこと、重複IDの `add_segment_with(1, ...)` が `SegmentAlreadyExists` で拒否され既存セグメント（BC有効・既存登録/配送）が再構築されないことを確認。通常離脱: セグメント1/2 に未受信フレームを1件ずつ置き（totals 2/bytes 合計）、`remove_segment(1)` で totals が1/セグメント2の分だけ残り、受信で 0、`segment(1)` は `None`。再追加した id 1 は空（inbox 0/FDB 0）で、旧登録は `DroppedUnknown`（FDB は送信元のみ1件観測＝単位6の既存挙動、宛先MACのエントリなし）。最後にセグメント2の残りを解放し totals 0。
+
+### 14.4 実測（実コマンド、env.sh 適用、host debug ビルド）
+
+- `rustfmt --edition 2021 --check src/l2.rs src/router.rs`: clean（適用後）
+- `cargo clippy --locked -p sstp-usernet --lib --no-deps --tests`: exit 0（警告なし。初回は新規ヘルパの引数数で `too_many_arguments` が出たため、テスト専用の `TcpFields`/`EchoFields` に束ねて解消。`-D warnings` 相当をクリア）
+- `cargo test --locked -p sstp-usernet --lib l2_`: **20 passed / 0 failed**（既存18 + 新規2）を1回（新規fixtureのみ1回実行の指示。lib全体の反復は不要）
+- `cargo test --locked -p sstp-usernet --lib u2_`: **4 passed / 0 failed**（既存3 + 新規1）
+- `cargo test --locked -p sstp-usernet --lib`: **232 passed / 0 failed / 2 ignored**（ベースライン 229/0/2 = 231 tests から +3 = 第7単位の l2 2 + U2 1）
+- `cargo test --locked --workspace --lib`: sstp-usernet **232/0/2**、wstp-experimental **36/0/0**（exit 0）
+- `cargo test --locked -p sstp-usernet --test router_integration`: **1/1 PASS**（0.71s、既存のTLS/SSTP/PPP回帰）
+- `cargo build --locked --release --target x86_64-unknown-linux-musl`: exit 0。成果物 **13,049,232 B**、SHA-256 `caf00d069c9afea6f5a8888172aecc5545c9519b5eb1c1ecb186d9041c5d22bc`（= 221b88b 時点の既存ビルドと同一）。**製品コード変更なし（テスト/doc のみ）のためリリースバイナリはビット同一**。`file` static-pie/stripped、PT_INTERP 0 / DT_NEEDED 0、`--version` → `sstp-usernet 0.1.0`（exit 0）。新コードが製品バイナリで動くこと・リンクされることを意味しない（テストとモデル/表現の確認に留まる）。
+- 事前/事後容量: /home 空き 72 G 級（AGENTS §17 のしきい値内）。削除なし。`builds/target` は既存共有targetへの増分ビルドのみ。
+
+### 14.5 未達・未測定（完了扱いにしない）
+
+- モデルは依然どの製品経路からも実使用されていない（`pub mod l2` のみ、配線0）。本単位は「生成契約＋モデル内の通常機能/離脱解放」であり、VXLAN/WSTP 実配線・実対向VTEP・実NAT・実NIC・TUN/TAP は未実装/未測定。リリースバイナリに本コードはリンクされない（14.4）。
+- TCP/UDP/Echo の**実コネクター**（TCP終端/UDPデータグラム/非特権Ping Socket）を経由した実通信、SSTP/PPP 実リンク、WSTP/SOCKS5 入口、VXLAN 実対向、負荷/スループット/メモリは未測定。IPv4/TCP/Echo パケットレベルの正常性は実コネクターの正常性を意味しない。
+- `route_ipv4` の実使用経路は依然存在しない（テストのみ）。U2 実コネクター統合は未着手・未測定。
+- 未知ユニキャストflooding・マルチキャスト配送・VNI別（VXLAN統合）学習/FDB期限・VNIスコープは引き続き未実装。FDB はセグメント単位で観測のみ。
+- U1残要件（禁止宛先2端末fixture・旧応答破棄）、U3/U5 NOT RUN（本単位は U5 のマトリクス整備のみ）、R42 standing NOT PASS（クライアント起点正常EOF両transport、no-Yamux 64MiB終端SHA不一致、Yamux分離、fuzz_smoke E0433）、Soak INTERRUPTED は不変。依存込みclippyの依存側既存失敗（wstp-experimental `type_complexity`）も不変（`--no-deps` でクリーン）。
+- 実測は所有者管理のローカル隔離環境のみ。master merge・tag・release・本番配備は別承認。
+
+### 14.6 訂正（テスト記述の扱い）
+
+- 第7単位のfixture 2 では、未知宛先への通常ユニキャストで FDB が**送信元**を1件観測する（単位6の既存挙動: 観測は配送判定に先行するため drop でも増える）。初版のアサーション「FDB 0件」はこの既存挙動と矛盾したため、`DroppedUnknown`（宛先は配送されない）＋送信元1件/宛先MACのエントリなし、という**実装挙動に合わせたアサーション**に訂正した（実装ロジックの変更なし）。FDB を配送に使う仕組みは追加していない。
+- U2 第4単位は「TCP/Echo のパケット表現」の追加であり、TCP/UDP/Echo の実コネクター統合や `route_ipv4` の実使用経路の追加ではない。既存の UDP 第3単位の証跡は変更しない。
+
+### 14.7 証跡
+
+- `src/l2.rs`（`add_segment_with`/`add_broadcast_segment` と doc、`seg_mac` ヘルパ、fixture 2件）
+- `src/router.rs`（テストのみ: `u2_common_ipv4_representation_tcp_and_echo_round_trip` とヘルパ/フィールド束）
+- `docs/V0_2_0_U5_ACCEPTANCE_MATRIX.md`（新規: モデル/既存実コネクター/未実装/立証範囲の別列）
+- `docs/V0_2_0_U2_DATA_PLANE_BOUNDARY.md`（§14: U2第4単位）
+- `docs/V0_2_0_RELEASE_TRACKER.md`（U2/U4 行と内部L2行の更新）
+- ビルド: `/home/makoto/wstp-work/builds/target/x86_64-unknown-linux-musl/release/sstp-usernet`（14.4 の SHA・サイズ。製品コード不変のため 221b88b のビルドと同一）
+- 秘密情報・認証情報・生ログ全文は含めていない。正式release/merge/tagは別途承認。

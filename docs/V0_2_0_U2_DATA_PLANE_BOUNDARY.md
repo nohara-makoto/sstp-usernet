@@ -259,3 +259,51 @@ MS-CHAPv2 認証・IPCPによる実IP割当・内部 IPv4 転送）を通した�
 - `docs/V0_2_0_U4_INTERNAL_L2.md` §13.3/§13.4/§13.6（証跡訂正の記録）
 - `docs/V0_2_0_RELEASE_TRACKER.md`（U2/U4行の更新）
 - 秘密情報・認証情報・生ログ全文は含めていない。
+
+## 14. U2第4単位 (review 8133539586) — TCP / ICMP Echo のパケット表現（テストのみ）
+
+review 8133539586 の独立指示（U2のUDP実測を再利用し、既存の通常テスト資産からTCPとEchoのパケット表現の確認状況を特定する／メモリ内の通常パケット表現テストに不足がある場合だけ既存APIで最小限の確認を追加（実リンクや新規受付経路なし）／IPv4パケットとして実測した範囲とTCP/UDP/Echo実コネクター未測定を別記／U4/U2の残課題を正確にrelease trackerへ記録し、同じ調査・全ビルドの反復は不要）に対応。作業branchのみ、無料モデル、通常メモリ内選択fixtureと通常の文書/コード保全のみ。新規外部転送、実NIC/TUN/VTEP/NAT、認証/暗号/検証/ACL変更、ホスト設定/権限変更、異常系/fuzz/脆弱性再現、公開/merge/tag/release は行っていない。
+
+### 14.1 既存資産からの確認状況（着手前）
+
+| 表現 | 既存の通常テスト | 判断 |
+| --- | --- | --- |
+| IPv4/UDP（クライアント→クライアント、PPP/一般IPv4両表現、TTL/チェックサム/ペイロード/受信/通常解放） | `u2_common_ipv4_representation_valid_packet_round_trip`（第3単位、review 8133215694） | 充足。再利用のみ |
+| IPv4/TCP（クライアント→クライアント） | なし（`src/poc_phase1.rs` 等のPoCや他crateのTCPパケット利用はあるが、`router.rs` の通常2端末メモリ内表現テストは無い） | **不足** → 既存APIで最小限追加 |
+| IPv4/ICMP Echo（クライアント→クライアント） | なし。`ipv4_icmp_echo` は `router_local_icmp_echo`（宛先＝サーバIP、ローカル応答）と不正codeのドロップのみ。クライアント間のEcho要求/Reply表現は無い | **不足** → 既存APIで最小限追加 |
+
+### 14.2 実装（src/router.rs のテストのみ・製品コード変更なし）
+
+- 新規 fixture `u2_common_ipv4_representation_tcp_and_echo_round_trip` 1件。
+- ビルド/検証ヘルパ（既存の `ipv4_udp`/`valid_udp_packet`/`assert_forwarded_udp`/`recv_frame` と同じ方式、固定バイト列は使わない）: `ipv4_tcp`/`ipv4_echo`/`echo_reply_packet`（`TcpFields`/`EchoFields` はテスト専用パラメータ束）、`valid_tcp_packet`/`assert_valid_ipv4_tcp`/`assert_forwarded_tcp`、`valid_echo_packet`/`assert_valid_ipv4_echo`/`assert_forwarded_echo`。
+- 内容: TCP は A→B の SYN（ペイロードなし）と PSH|ACK データ、B→A の ACK と PSH|ACK データを、PPP 形式と一般 IPv4 形式の両方で送受信し、TTL 64→63・IPv4 ヘッダは TTL とヘッダチェックサムのみ変化・TCP チェックサム有効・ポート/seq/ACK/フラグ/ペイロードの同一性を毎回確認し、両表現の配送フレームがバイト完全一致することを確認。Echo は A→B の Echo Request（identifier 0x1234 / sequence 7 / ペイロード）を両表現で送り、B 側の Fixture エンドポイントが同一 identifier/sequence/ペイロード・逆アドレスの Echo Reply を組み立てて返し、A 側で type/code/identifier/sequence/ペイロードと TTL/チェックサムを確認。両方向とも全受信を消費し、残留/重複なし、通常解放（エントリ消滅・両表現 Dropped・以後フレームなし）を確認。
+- 変更なし: `route_ipv4`/`route`/`deliver`/FDB/配送/検証ロジック、既存UDP/Echo(ローカル)/TCP以外のテスト。`l2` の生成契約・fixture は別単位（U4 doc §14）。
+
+### 14.3 実測（実コマンド、env.sh 適用、host debug ビルド）
+
+- `cargo test --locked -p sstp-usernet --lib u2_`: **4 passed / 0 failed**（既存3 + 新規1、exit 0）
+- `cargo test --locked -p sstp-usernet --lib l2_`: **20 passed / 0 failed**（既存18 + 第7単位2。U4 doc §14.4）
+- `cargo test --locked -p sstp-usernet --lib`: **232 passed / 0 failed / 2 ignored**（ベースライン 229/0/2 から +3: U4第7単位2 + U2第4単位1）
+- `cargo test --locked --workspace --lib`: sstp-usernet **232/0/2**、wstp-experimental **36/0/0**（exit 0）
+- `cargo test --locked -p sstp-usernet --test router_integration`: **1/1 PASS**（0.71s、既存のTLS/SSTP/PPP回帰）
+- `cargo clippy --locked -p sstp-usernet --lib --no-deps --tests`: exit 0（警告なし。初回の `too_many_arguments` はテスト専用フィールド束で解消）
+- `rustfmt --edition 2021 --check src/l2.rs src/router.rs`: clean（適用後）
+- `cargo build --locked --release --target x86_64-unknown-linux-musl`: exit 0、**13,049,232 B**、SHA-256 `caf00d069c9afea6f5a8888172aecc5545c9519b5eb1c1ecb186d9041c5d22bc`（製品コード変更なし＝テスト/doc のみのため 221b88b ビルドとビット同一。PT_INTERP 0 / DT_NEEDED 0、`--version` exit 0）。テストコードのリンクを意味しない。
+- 事前/事後容量: /home 空き 72 G 級（AGENTS §17 のしきい値内）。削除なし。増分ビルドのみ。
+
+### 14.4 実測範囲と未測定（完了扱いにしない）
+
+- 実測した範囲: **IPv4 パケット（TCP と ICMP Echo を含む）のメモリ内往復**、PPP<->一般IPv4 境界のバイト同一性、TTL/チェックサム更新、ヘッダ/フラグ/識別子/ペイロードの同一性、毎回の受信、通常解放。UDP は第3単位（§13）で実測済み。
+- 未測定: TCP/UDP/Echo の**実コネクター**（netstack-smoltcp 上の TCP 終端・UDP データグラム・非特権 Ping Socket）を経由した実通信、SSTP/PPP 実リンク、WSTP/SOCKS5 入口、VXLAN 実対向、負荷/スループット/メモリ。IPv4 パケットレベルの正常性が実コネクターの正常性を意味しない。
+- `route_ipv4` の実使用経路は依然存在しない（テストのみ）。U2 実コネクター統合は未着手・未測定。
+- U1残要件（禁止宛先2端末fixture・旧応答破棄）、U3/U5 NOT RUN（U5 はマトリクス整備のみ）、U4実統合（実VXLAN対向/VNI境界/ARP実機）、R42 standing NOT PASS（クライアント起点正常EOF両transport、no-Yamux 64MiB終端SHA不一致、Yamux分離、fuzz_smoke E0433）、Soak INTERRUPTED は不変。依存込みclippyの依存側既存失敗（wstp-experimental `type_complexity`）も不変（`--no-deps` でクリーン）。
+- 実測は所有者管理のローカル隔離環境のみ。正式GO・master merge・tag・release・本番配備は別承認。
+
+### 14.5 証跡
+
+- `src/router.rs`（テストのみ: 新規 fixture 1件 + ヘルパ/フィールド束、`#[cfg(test)]`）
+- `src/l2.rs`（U4第7単位: 生成契約2メソッド＋fixture 2件。doc は U4 doc §14）
+- `docs/V0_2_0_U4_INTERNAL_L2.md` §14（U4第7単位の指示解釈/実装/fixture/実測/未達/訂正/証跡）
+- `docs/V0_2_0_U5_ACCEPTANCE_MATRIX.md`（新規: モデル/既存実コネクター/未実装/立証範囲の別列）
+- `docs/V0_2_0_RELEASE_TRACKER.md`（U2/U4 行と内部L2行の更新）
+- 秘密情報・認証情報・生ログ全文は含めていない。正式release/merge/tagは別途承認。

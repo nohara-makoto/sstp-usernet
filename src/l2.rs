@@ -67,6 +67,21 @@
 //! (`advance_time`), so expiry is deterministic and needs no real
 //! waiting.
 //!
+//! Unit 7 (review 8133539586) adds the small construction contract that
+//! lets an explicit in-memory model user place a caller-supplied switch
+//! (including `EthernetSwitch::with_broadcast()`) in each independent
+//! segment: `L2Network::add_segment_with` reuses the existing duplicate-id
+//! and `SEGMENT_CAP` checks and inserts the supplied switch as-is, and
+//! `add_broadcast_segment` is the convenience for the existing explicit
+//! broadcast model. `add_segment` still builds only the default switch,
+//! so the standing default non-delivery is unchanged. New normal fixtures
+//! show two independent explicit-BC segments (a normal ARP-equivalent
+//! request/reply/data exchange in one, its own normal receive in the
+//! other, no cross-segment leak), the contract preserving a supplied
+//! default switch, duplicate ids rejected without rebuilding a segment,
+//! and normal segment-level leave releasing that segment's pending frames
+//! from the whole-model totals while another segment stays untouched.
+//!
 //! Deliberately NOT in this unit (mapping tracked in
 //! docs/V0_2_0_U4_INTERNAL_L2.md): VNI-scoped forwarding (VXLAN
 //! integration), unknown-unicast flooding, and multicast delivery
@@ -575,6 +590,33 @@ impl L2Network {
         Ok(())
     }
 
+    /// Add a segment with a caller-supplied switch, reusing the existing
+    /// finite segment management: the duplicate-id and `SEGMENT_CAP`
+    /// checks are the same as `add_segment`, and the supplied switch is
+    /// inserted as-is, so its own model selection (default or explicit
+    /// broadcast, or any other existing construction) is preserved
+    /// rather than rebuilt. This is the small construction contract that
+    /// lets an in-memory model user place explicit-broadcast switches in
+    /// independent segments (unit 7). No socket, no VTEP, no network, and
+    /// no product path calls it yet.
+    pub fn add_segment_with(&mut self, id: u32, switch: EthernetSwitch) -> Result<(), L2Error> {
+        if self.segments.contains_key(&id) {
+            return Err(L2Error::SegmentAlreadyExists);
+        }
+        if self.segments.len() >= SEGMENT_CAP {
+            return Err(L2Error::SegmentTableFull);
+        }
+        self.segments.insert(id, switch);
+        Ok(())
+    }
+
+    /// Convenience for the explicit broadcast model: an empty segment
+    /// built by `EthernetSwitch::with_broadcast()`, reusing
+    /// `add_segment_with` for the same duplicate-id and capacity checks.
+    pub fn add_broadcast_segment(&mut self, id: u32) -> Result<(), L2Error> {
+        self.add_segment_with(id, EthernetSwitch::with_broadcast())
+    }
+
     /// Normal leave at the segment level: the whole segment and all its
     /// port/MAC bindings are removed. Returns whether the id existed.
     pub fn remove_segment(&mut self, id: u32) -> bool {
@@ -647,6 +689,317 @@ mod tests {
     /// minimum Ethernet II frame size). Contents are arbitrary fixed
     /// bytes; no inner-packet validity is implied or checked at L2.
     const PAYLOAD: [u8; 46] = [0x5A; 46];
+
+    // ---- U4 unit 7 (review 8133539586): construction contract for
+    // explicit-broadcast switches in independent segments, with normal
+    // ARP-equivalent exchange, normal receive in the other segment, and
+    // isolation. Purely in-memory, fixed frames, normal paths only:
+    // no socket, no VTEP/VXLAN, no NIC/TUN, no network. FDB remains
+    // observation-only (this unit adds no forwarding use of it). The
+    // model still does not interpret ARP; the existing `vxlan.rs` codec
+    // is reused from the endpoint side only.
+    #[test]
+    fn l2_network_two_explicit_bc_segments_arp_exchange_and_isolation() {
+        let mut net = L2Network::new();
+        assert_eq!(net.segment_count(), 0);
+        net.add_broadcast_segment(1).unwrap();
+        net.add_broadcast_segment(2).unwrap();
+        assert_eq!(net.segment_count(), 2);
+        assert!(net.segment(1).unwrap().broadcast_enabled());
+        assert!(net.segment(2).unwrap().broadcast_enabled());
+
+        let (mac_a, mac_b, mac_c) = (seg_mac(1, 1), seg_mac(1, 2), seg_mac(1, 3));
+        let (mac_d, mac_e) = (seg_mac(2, 1), seg_mac(2, 2));
+        net.segment(1).unwrap().register(1, mac_a).unwrap();
+        net.segment(1).unwrap().register(2, mac_b).unwrap();
+        net.segment(1).unwrap().register(3, mac_c).unwrap();
+        net.segment(2).unwrap().register(1, mac_d).unwrap();
+        net.segment(2).unwrap().register(2, mac_e).unwrap();
+
+        let ip_a: [u8; 4] = [10, 30, 0, 10];
+        let ip_b: [u8; 4] = [10, 30, 0, 20];
+        let ip_c: [u8; 4] = [10, 30, 0, 30];
+
+        // --- Segment 1: normal ARP-equivalent request broadcast ---
+        let req_payload = arp_request_payload(mac_a, ip_a, ip_b);
+        let req_frame = eth_frame(BROADCAST_MAC, mac_a, ETHERTYPE_ARP, &req_payload);
+        assert_eq!(
+            net.segment(1).unwrap().forward(1, &req_frame),
+            Ok(ForwardOutcome::Broadcasted { recipients: 2 })
+        );
+        // Isolation before draining: the other independent segment holds
+        // nothing (no cross-segment leak in either direction).
+        assert_eq!(
+            net.segment(2).unwrap().recv(1),
+            None,
+            "no cross-segment leak 1->2"
+        );
+        assert_eq!(
+            net.segment(2).unwrap().recv(2),
+            None,
+            "no cross-segment leak 1->2"
+        );
+        assert_eq!(net.segment(1).unwrap().queued_frames(), 2);
+        assert_eq!(net.segment(1).unwrap().queued_bytes(), 2 * req_frame.len());
+
+        let req_at_b = net
+            .segment(1)
+            .unwrap()
+            .recv(2)
+            .expect("request reaches port 2");
+        let req_at_c = net
+            .segment(1)
+            .unwrap()
+            .recv(3)
+            .expect("request reaches port 3");
+        assert_eq!(req_at_b, req_frame, "byte-exact copy at port 2");
+        assert_eq!(req_at_c, req_frame, "byte-exact copy at port 3");
+        assert_eq!(net.segment(1).unwrap().recv(1), None, "no foldback");
+        assert_eq!(net.segment(1).unwrap().queued_frames(), 0, "normal release");
+
+        // Endpoint decision at the fixture level: port 2 owns the
+        // requested IP and answers; port 3 does not own it and stays
+        // silent. Both requests are parsed with the existing codec.
+        let req_b = parse_arp(&req_at_b[ETH_LEN..]).expect("existing codec parses request");
+        assert_eq!(req_b.opcode, 1);
+        assert_eq!(req_b.sender_mac, mac_a);
+        assert_eq!(req_b.sender_ip, ip_a);
+        assert_eq!(req_b.target_ip, ip_b);
+        let req_c = parse_arp(&req_at_c[ETH_LEN..]).expect("existing codec parses request");
+        assert_eq!(req_c.target_ip, ip_b);
+        assert_ne!(req_c.target_ip, ip_c, "port 3 is not the owner");
+
+        // Directed normal reply from the owner to the requester, built
+        // by the existing `build_arp_reply`.
+        let reply_payload = build_arp_reply(&req_b, mac_b, ip_b);
+        let reply_frame = eth_frame(mac_a, mac_b, ETHERTYPE_ARP, &reply_payload);
+        assert_eq!(
+            net.segment(1).unwrap().forward(2, &reply_frame),
+            Ok(ForwardOutcome::Delivered { to: 1 })
+        );
+        let reply_at_a = net
+            .segment(1)
+            .unwrap()
+            .recv(1)
+            .expect("reply reaches requester");
+        assert_eq!(reply_at_a, reply_frame, "byte-exact reply at port 1");
+        assert_eq!(
+            net.segment(1).unwrap().recv(2),
+            None,
+            "sender receives nothing back"
+        );
+        assert_eq!(
+            net.segment(1).unwrap().recv(3),
+            None,
+            "reply reaches no other port"
+        );
+        let reply = parse_arp(&reply_at_a[ETH_LEN..]).expect("existing codec parses reply");
+        assert_eq!(reply.opcode, 2);
+        assert_eq!(reply.sender_mac, mac_b);
+        assert_eq!(reply.sender_ip, ip_b);
+        assert_eq!(reply.target_mac, mac_a);
+        assert_eq!(reply.target_ip, ip_a);
+        assert_eq!(net.segment(1).unwrap().queued_frames(), 0, "reply release");
+
+        // Normal directed data exchange after resolution, both ways.
+        let data_ab = eth_frame(mac_b, mac_a, ETHERTYPE_IPV4, &[0x11; 46]);
+        assert_eq!(
+            net.segment(1).unwrap().forward(1, &data_ab),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        assert_eq!(
+            net.segment(1).unwrap().recv(2).as_deref(),
+            Some(&data_ab[..]),
+            "data A->B byte-exact"
+        );
+        let data_ba = eth_frame(mac_a, mac_b, ETHERTYPE_IPV4, &[0x22; 46]);
+        assert_eq!(
+            net.segment(1).unwrap().forward(2, &data_ba),
+            Ok(ForwardOutcome::Delivered { to: 1 })
+        );
+        assert_eq!(
+            net.segment(1).unwrap().recv(1).as_deref(),
+            Some(&data_ba[..]),
+            "data B->A byte-exact"
+        );
+        assert_eq!(
+            net.segment(1).unwrap().queued_frames(),
+            0,
+            "normal release leaves nothing in segment 1"
+        );
+
+        // --- Segment 2: its own normal receive, independent of segment 1
+        let seg2_ab = eth_frame(mac_e, mac_d, ETHERTYPE_IPV4, &[0x33; 46]);
+        assert_eq!(
+            net.segment(2).unwrap().forward(1, &seg2_ab),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        assert_eq!(
+            net.segment(2).unwrap().recv(2).as_deref(),
+            Some(&seg2_ab[..]),
+            "segment 2 own data byte-exact"
+        );
+        assert_eq!(
+            net.segment(2).unwrap().recv(1),
+            None,
+            "no foldback in segment 2"
+        );
+        assert_eq!(net.queued_frames(), 0, "both segments released");
+
+        // Reverse direction: a segment 2 frame must not appear in
+        // segment 1 either (isolation checked with a live delivery).
+        let seg2_rev = eth_frame(mac_d, mac_e, ETHERTYPE_ARP, &[0x44; 46]);
+        assert_eq!(
+            net.segment(2).unwrap().forward(2, &seg2_rev),
+            Ok(ForwardOutcome::Delivered { to: 1 })
+        );
+        assert_eq!(
+            net.segment(1).unwrap().recv(1),
+            None,
+            "no cross-segment leak 2->1"
+        );
+        assert_eq!(
+            net.segment(1).unwrap().recv(3),
+            None,
+            "no cross-segment leak 2->1"
+        );
+        assert_eq!(
+            net.segment(2).unwrap().recv(1).as_deref(),
+            Some(&seg2_rev[..]),
+            "segment 2 receives its own reverse frame"
+        );
+        assert_eq!(net.queued_frames(), 0, "whole model released");
+    }
+
+    // ---- U4 unit 7 (review 8133539586): construction contract and
+    // normal segment-level leave release, plus the standing default
+    // contract. Purely in-memory, fixed frames, normal paths only: no
+    // socket, no VTEP/VXLAN, no NIC/TUN, no network. FDB remains
+    // observation-only.
+    #[test]
+    fn l2_network_construction_contract_leave_release_and_default_contract() {
+        let mut net = L2Network::new();
+        net.add_broadcast_segment(1).unwrap();
+        net.add_segment(2).unwrap();
+        net.add_broadcast_segment(3).unwrap();
+        assert_eq!(net.segment_count(), 3);
+
+        // Default segment 2: the standing non-delivery for broadcast is
+        // unchanged (a plain add_segment builds EthernetSwitch::new()).
+        net.segment(2).unwrap().register(1, seg_mac(2, 1)).unwrap();
+        net.segment(2).unwrap().register(2, seg_mac(2, 2)).unwrap();
+        let bc2 = eth_frame(BROADCAST_MAC, seg_mac(2, 1), ETHERTYPE_IPV4, &[0x51; 46]);
+        assert_eq!(
+            net.segment(2).unwrap().forward(1, &bc2),
+            Ok(ForwardOutcome::DroppedGroup),
+            "default segment must not deliver broadcast"
+        );
+        assert_eq!(net.segment(2).unwrap().queued_frames(), 0);
+
+        // General contract with an explicitly supplied default switch:
+        // it stays default (not silently upgraded to explicit broadcast).
+        net.add_segment_with(4, EthernetSwitch::new()).unwrap();
+        net.segment(4).unwrap().register(1, seg_mac(4, 1)).unwrap();
+        net.segment(4).unwrap().register(2, seg_mac(4, 2)).unwrap();
+        let bc4 = eth_frame(BROADCAST_MAC, seg_mac(4, 1), ETHERTYPE_IPV4, &[0x52; 46]);
+        assert_eq!(
+            net.segment(4).unwrap().forward(1, &bc4),
+            Ok(ForwardOutcome::DroppedGroup),
+            "add_segment_with preserves the supplied default selection"
+        );
+
+        // Duplicate id is refused and the existing segment is not
+        // rebuilt: the explicit broadcast selection still holds.
+        assert!(matches!(
+            net.add_segment_with(1, EthernetSwitch::new()),
+            Err(L2Error::SegmentAlreadyExists)
+        ));
+        assert_eq!(net.segment_count(), 4);
+        assert!(net.segment(1).unwrap().broadcast_enabled());
+        net.segment(1).unwrap().register(1, seg_mac(1, 1)).unwrap();
+        net.segment(1).unwrap().register(2, seg_mac(1, 2)).unwrap();
+        let dup = eth_frame(BROADCAST_MAC, seg_mac(1, 1), ETHERTYPE_IPV4, &[0x53; 46]);
+        assert_eq!(
+            net.segment(1).unwrap().forward(1, &dup),
+            Ok(ForwardOutcome::Broadcasted { recipients: 1 })
+        );
+        assert_eq!(
+            net.segment(1).unwrap().recv(2).as_deref(),
+            Some(&dup[..]),
+            "existing segment intact after the refused duplicate"
+        );
+        assert_eq!(net.segment(1).unwrap().recv(1), None, "no foldback");
+
+        // Pending frames in segments 1 and 2; segment 3 is empty.
+        let f1 = eth_frame(seg_mac(1, 2), seg_mac(1, 1), ETHERTYPE_IPV4, &[0x61; 46]);
+        assert_eq!(
+            net.segment(1).unwrap().forward(1, &f1),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        let f2 = eth_frame(seg_mac(2, 2), seg_mac(2, 1), ETHERTYPE_IPV4, &[0x62; 46]);
+        assert_eq!(
+            net.segment(2).unwrap().forward(1, &f2),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        assert_eq!(net.queued_frames(), 2);
+        assert_eq!(net.queued_bytes(), f1.len() + f2.len());
+
+        // Normal segment-level leave: segment 1's pending frame leaves
+        // the whole-model totals, segment 2's frame is untouched, and
+        // the removed segment is gone with its bindings.
+        assert!(net.remove_segment(1));
+        assert_eq!(net.segment_count(), 3);
+        assert_eq!(net.queued_frames(), 1, "segment 2 pending frame remains");
+        assert_eq!(net.queued_bytes(), f2.len());
+        assert_eq!(
+            net.segment(2).unwrap().recv(2).as_deref(),
+            Some(&f2[..]),
+            "segment 2 delivery unaffected by segment 1 leave"
+        );
+        assert_eq!(net.queued_frames(), 0);
+        assert!(net.segment(1).is_none(), "removed segment is gone");
+
+        // Re-adding the id starts empty: no stale port/MAC/FDB state.
+        net.add_segment(1).unwrap();
+        assert_eq!(net.segment(1).unwrap().queued_frames(), 0);
+        assert_eq!(net.segment(1).unwrap().fdb_entries(), 0);
+        net.segment(1).unwrap().register(1, seg_mac(1, 1)).unwrap();
+        let stale = eth_frame(seg_mac(1, 2), seg_mac(1, 1), ETHERTYPE_IPV4, &[0x63; 46]);
+        assert_eq!(
+            net.segment(1).unwrap().forward(1, &stale),
+            Ok(ForwardOutcome::DroppedUnknown),
+            "no stale registration after normal leave and re-add"
+        );
+        // The unknown destination is still not delivered, but the
+        // observational FDB records the source on the ordinary unicast
+        // path (unit 6: observation precedes the delivery decision, so a
+        // drop also records). No entry exists for the unknown dst MAC.
+        assert_eq!(
+            net.segment(1).unwrap().fdb_entries(),
+            1,
+            "only the observed source is recorded"
+        );
+        assert_eq!(
+            net.segment(1)
+                .unwrap()
+                .fdb_entry(&seg_mac(1, 1))
+                .map(|e| (e.port, e.hits)),
+            Some((1, 1))
+        );
+        assert!(net.segment(1).unwrap().fdb_entry(&seg_mac(1, 2)).is_none());
+
+        // Full release: the last pending frame leaves the totals.
+        net.segment(2).unwrap().register(3, seg_mac(2, 3)).unwrap();
+        let f3 = eth_frame(seg_mac(2, 2), seg_mac(2, 3), ETHERTYPE_IPV4, &[0x64; 46]);
+        assert_eq!(
+            net.segment(2).unwrap().forward(3, &f3),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        assert_eq!(net.queued_frames(), 1);
+        assert_eq!(net.segment(2).unwrap().recv(2).as_deref(), Some(&f3[..]));
+        assert_eq!(net.queued_frames(), 0, "whole model released");
+        assert_eq!(net.queued_bytes(), 0);
+    }
 
     #[test]
     fn l2_two_port_unicast_delivery_byte_exact() {
@@ -1241,6 +1594,14 @@ mod tests {
     /// u8 last octet is in range).
     fn mac_of_port(port: u32) -> Mac {
         [0x02, 0, 0, 0, 0, port as u8]
+    }
+
+    /// Fixed MAC of a terminal in a named explicit-BC segment of a
+    /// multi-segment model (unit 7). The segment octet keeps the
+    /// namespaces of independent segments visibly distinct while the
+    /// last octet stays in u8 range for small port counts.
+    fn seg_mac(segment: u32, port: u32) -> Mac {
+        [0x02, 0, 0, 0, (segment as u8) << 4, port as u8]
     }
 
     /// Forward every (ingress port, frame) pair and collect the
