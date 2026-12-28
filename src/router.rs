@@ -129,15 +129,19 @@ pub enum Route {
 
 /// How a registered endpoint entered the virtual network (AGENTS.md §3.1).
 ///
-/// `Ppp` is the only production entry today; the enum exists so the
-/// registration interface can name its entry type without further signature
-/// changes when future entries (WSTP / SOCKS5 server ingress) are added.
-/// This is descriptive metadata only: no routing, ownership, or access
-/// decision consults it (review 8124526253 keeps all checks unchanged).
+/// `Ppp` is the existing production entry; `TcpActive` names the shared
+/// active-stack bridge (U3 unit 20). The enum exists so the registration
+/// interface can name its entry type without further signature changes when
+/// future entries (WSTP / SOCKS5 server ingress) are added. This is
+/// descriptive metadata only: no routing, ownership, or access decision
+/// consults it (review 8124526253 keeps all checks unchanged).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EntryKind {
     /// A PPP session over SSTP (the existing, unchanged production entry).
     Ppp,
+    /// A shared active `TcpStack` bound to a registered endpoint (U3 unit 20,
+    /// internal-only bridge).
+    TcpActive,
 }
 
 /// Registration metadata naming the entry type and the owning account.

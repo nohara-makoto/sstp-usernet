@@ -50,7 +50,7 @@ async fn shared_active_tcp_roundtrip_memory_channel() {
         .mtu(1400)
         .build()
         .expect("build passive server stack");
-    let _server_runner = tokio::spawn(runner.expect("passive runner"));
+    let server_runner = tokio::spawn(runner.expect("passive runner"));
     let (mut server_sink, mut server_stream) = server.split();
 
     // Shared active stack: single virtual client IP, default gateway.
@@ -153,14 +153,20 @@ async fn shared_active_tcp_roundtrip_memory_channel() {
     .expect("write timeout")
     .expect("write");
     println!("stage: written");
-    let mut buf = [0u8; 64];
-    let n = tokio::time::timeout(Duration::from_secs(5), flow.read(&mut buf))
-        .await
-        .expect("read timeout")
-        .expect("read");
-    println!("stage: read {n}");
-    assert_eq!(&buf[..n], b"HELLO-SHARED-STACK", "echo byte mismatch");
-    flow.shutdown().await.ok();
+    let expected = b"HELLO-SHARED-STACK";
+    let mut echoed = Vec::with_capacity(expected.len());
+    let mut chunk = [0u8; 64];
+    while echoed.len() < expected.len() {
+        let n = tokio::time::timeout(Duration::from_secs(5), flow.read(&mut chunk))
+            .await
+            .expect("read timeout")
+            .expect("read");
+        assert!(n > 0, "unexpected EOF before full echo");
+        echoed.extend_from_slice(&chunk[..n]);
+    }
+    println!("stage: read {}", echoed.len());
+    assert_eq!(echoed, expected, "echo byte mismatch");
+    flow.shutdown().await.expect("flow shutdown");
     drop(flow);
     println!("stage: flow closed");
 
@@ -170,8 +176,14 @@ async fn shared_active_tcp_roundtrip_memory_channel() {
     );
     println!("stage: stack shutdown");
 
+    server_runner.abort();
+    let _ = server_runner.await;
     client_to_server.abort();
+    let _ = client_to_server.await;
     server_to_client.abort();
+    let _ = server_to_client.await;
     accept_task.abort();
+    let _ = accept_task.await;
     echo_task.abort();
+    let _ = echo_task.await;
 }
