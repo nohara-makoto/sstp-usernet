@@ -920,3 +920,8 @@ review 8133539586 のCONTINUE指示（L2Network が既定の EthernetSwitch し�
 - `docs/V0_2_0_U4_INTERNAL_L2.md`（本節、ヘッダに第12訂正を追加）
 - `docs/V0_2_0_RELEASE_TRACKER.md`（内部L2行に第12訂正を追記）
 - 秘密情報・認証情報・生ログ全文は含めていない。正式release/merge/tagは別途承認。
+
+### 20.5 上流設計との差と未達
+- 参照: Linux bridge（通常学習/ポート単位転送/フローティング）、Linux VXLAN（VNI/underlay/ARP）、VDE Switch（ユーザー空間ポート管理/通常転送）。本実装はこれらをコード転用せず、独立したメモリ内モデルのみ。上流のマルチキャスト/flooding/VNIスコープ/動的MAC学習の完全再現は対象外。
+- 差: 本モデルは明示選択のポート単位配送のみ、静的所有者+FDB live一致で配送、未学習/期限は非配送、BC送信元はport+BCのみ学習、ポートFIFOと端末inboxは共有64MiB/セグメント予算で総1GiB（経路の完全排他ではなく共有予算で二重計上を防ぐ）。端末別inboxのマルチ端末はunit11の既存契約で、port経路は1ポート1フレーム。VXLANアダプタはtest-onlyで、アンダーレイUDP/VTEP/実NIC/TUN/実NAT/実SSTP/PPP/負荷は未実装/未測定。
+- 未達: 実VNI/VTEP/アンダーレイ/ARP相互運用、VNIスコープの学習/FDB/配送、マルチキャスト/flooding、Phase 10bのUDP転送/ルーター統合、実対向VTEP/実NAT/実NIC/TUN/TAP/実SSTP/PPP、負荷/スループット/RSS/メモリ、異常入力/fuzz、musl再ビルド/静的検査（未測定）。U4単体モデルは実配線されていない。
