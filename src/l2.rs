@@ -577,17 +577,27 @@ impl L2Network {
         Self::default()
     }
 
-    /// Add a new empty segment. Normal lifecycle entry at the segment
-    /// level; a re-added id starts empty (no stale ports or frames).
-    pub fn add_segment(&mut self, id: u32) -> Result<(), L2Error> {
+    /// Insert a switch under `id` with the finite segment checks shared by
+    /// every construction entry: duplicate-id and `SEGMENT_CAP` rejection
+    /// before any insertion, then an unconditional insert. The supplied
+    /// switch is inserted as-is, so its own model selection (default or
+    /// explicit broadcast, or any other existing construction) is
+    /// preserved rather than rebuilt.
+    fn insert_segment(&mut self, id: u32, switch: EthernetSwitch) -> Result<(), L2Error> {
         if self.segments.contains_key(&id) {
             return Err(L2Error::SegmentAlreadyExists);
         }
         if self.segments.len() >= SEGMENT_CAP {
             return Err(L2Error::SegmentTableFull);
         }
-        self.segments.insert(id, EthernetSwitch::new());
+        self.segments.insert(id, switch);
         Ok(())
+    }
+
+    /// Add a new empty segment. Normal lifecycle entry at the segment
+    /// level; a re-added id starts empty (no stale ports or frames).
+    pub fn add_segment(&mut self, id: u32) -> Result<(), L2Error> {
+        self.insert_segment(id, EthernetSwitch::new())
     }
 
     /// Add a segment with a caller-supplied switch, reusing the existing
@@ -600,14 +610,7 @@ impl L2Network {
     /// independent segments (unit 7). No socket, no VTEP, no network, and
     /// no product path calls it yet.
     pub fn add_segment_with(&mut self, id: u32, switch: EthernetSwitch) -> Result<(), L2Error> {
-        if self.segments.contains_key(&id) {
-            return Err(L2Error::SegmentAlreadyExists);
-        }
-        if self.segments.len() >= SEGMENT_CAP {
-            return Err(L2Error::SegmentTableFull);
-        }
-        self.segments.insert(id, switch);
-        Ok(())
+        self.insert_segment(id, switch)
     }
 
     /// Convenience for the explicit broadcast model: an empty segment
