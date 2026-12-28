@@ -693,3 +693,47 @@ review 8133539586 のCONTINUE指示（L2Network が既定の EthernetSwitch し�
 - `docs/V0_2_0_RELEASE_TRACKER.md`（U4 行/内部L2 行）
 - `docs/RELEASE_PREP_20261228.md`（§7 既知制限/整合）
 - 秘密情報・認証情報・生ログ全文は含めていない。正式release/merge/tagは別途承認。
+
+## 16. 第9単位 (review 8135928578) — 読み取り専用リソース契約/使用量の表示
+
+### 16.1 スコープと設計判断
+- review 8135928578 の2項目目（U4モデルの実用資源契約を一段進める）に対応。既存定数から算出される全体理論payload上限 1 GiB は製品の実測RSSでなく大きめのモデル値である前提を維持。現行既定動作/上限は変えない。
+- メモリ内モデルの明示的な通常構成について、既存の有限セグメント/ポート/フレーム/受信キュー/観測FDBの契約値と現在の使用量を、一貫した読み取り専用APIで取得できるようにする。`L2ResourceSnapshot`（契約値5 + 使用量4: `segments`/`queued_frames`/`queued_bytes`/`fdb_entries`）、`L2Network::resource_snapshot()`、`L2Network::queued_payload_upper_bound() -> Option<usize>` を追加。
+- 使用量は既存の `queued_frames`/`queued_bytes`/`fdb_entries_total` の計算和を再利用。新しいキャッシュカウンタ、デバイスアクセス、実デバイス依存は追加しない。`fdb_entries` は観測専用エントリ（配送キューではない）。
+- 理論上限は既存定数の積（16×64×64×16,384 = 1 GiB）。`checked_mul` で `Option` を返し、panic しない。モデル値であり RSS ではない。
+- 対象外: 上限変更、負荷試験、実ネットワーク配線、アクセス制御変更。契約定数は現状コンパイル時定数で、今後の実統合で設定由来になる可能性があることをdocに明記。モデル値と実メモリ測定/実統合を区別する。
+
+### 16.2 実装（src/l2.rs、製品コードの読み取り専用API＋テスト）
+- `L2ResourceSnapshot`（pub struct、`Debug`/`Clone`/`Copy`/`PartialEq`/`Eq`、9フィールド）
+- `L2Network::resource_snapshot(&self) -> L2ResourceSnapshot`
+- `L2Network::queued_payload_upper_bound() -> Option<usize>`
+- テスト `l2_resource_snapshot_contract_and_normal_usage`（1件・通常系のみ）: 空スナップショットの契約/使用量、理論上限 1 GiB、登録→forward→receive→sender leave→segment removal での `segments`/`queued_frames`/`queued_bytes`/`fdb_entries` の推移、forward 後の `fdb_entries` 1（送信元観測）、receive 後も FDB 1（キューではない）、`unregister`/segment removal で 0。
+
+### 16.3 実測（実コマンド、env.sh 適用、host debug）
+- `rustfmt --edition 2021 --check src/l2.rs`: clean
+- `cargo clippy --locked -p sstp-usernet --lib --no-deps --tests`: exit 0（警告なし）
+- 新規fixture `--exact`: 1/1 PASS（0.00s）
+- `cargo test --locked -p sstp-usernet --lib l2_`: **21/21 PASS**（既存20 + 新規1）
+- `cargo test --locked -p sstp-usernet --lib`: **233/0/2**（+1、11.93s）
+- ワークスペース lib / gateway_relay は本ラウンドでは再実行しない（review 指示: 既存全lib/gateway relay の再実行は不要）。前回 6c246dc の workspace lib 232/0/2 + wstp 36/0/0、gateway_relay 7/0 (33.26s) は不変の対象だが、本ラウンドの再実行ではない。
+- 容量: /home 空き 71G 級（AGENTS §17内）、削除なし、増分ビルドのみ
+- musl release ビルド: 未達項目があるため未再ビルド（未測定）。前回 837b1e8 の 13,049,232 B / SHA `caf00d06…` は本ラウンドの製品コード追加前の値。参照/DCEが外れれば SHA は変化しうる。
+
+### 16.4 未達・未測定（完了扱いにしない）
+- スナップショットはモデル/会計値。RSS/実メモリ測定/実デバイス測定ではない。実統合（VXLAN/WSTP/実NAT/実NIC/TUN/TAP）や実コネクターの正常性は未測定。
+- 契約定数は現状コンパイル時定数。将来の設定由来化は未実装/未測定。上限変更・負荷・実配線・ACL変更は対象外。
+- client-initiated clean EOF、no-Yamux 64MiB、Yamux分離、fuzz_smoke E0433、Soak INTERRUPTED は不変（未達/未測定）。
+- 24h Soak/実クラスタ/物理VTEP/Windows/OCI は未実施（別承認）。
+
+### 16.5 訂正/区別の明記
+- 1 GiB は `SEGMENT_CAP×PORT_CAP×INBOX_CAP×FRAME_CAP` のモデル上限であり、実測RSSではない。`resource_snapshot()` の使用量もメモリ内モデルのカウントで、プロセスのRSS/確保メモリではない。
+- `add_segment_with`/`add_broadcast_segment`/`insert_segment`/`L2ResourceSnapshot`/`resource_snapshot`/`queued_payload_upper_bound` は `src/l2.rs` の非testコード（製品経路0）。musl SHA 同一は未参照/DCEによるもので、非testコード追加がない証明ではない。
+- U5 ではメモリ内パケット表現（`u2_*`、`src/router.rs` テスト）と実コネクターの正常終了（`src/usernet.rs`/`tests/router_integration.rs`）を別項目として扱う（U5 更新参照）。
+
+### 16.6 証跡
+- `src/l2.rs`（`L2ResourceSnapshot`/`resource_snapshot`/`queued_payload_upper_bound`、fixture 1件）
+- `docs/V0_2_0_U4_INTERNAL_L2.md`（本節）
+- `docs/V0_2_0_U5_ACCEPTANCE_MATRIX.md`（§3/§4/§5 更新）
+- `docs/V0_2_0_RELEASE_TRACKER.md`（U4/内部L2行）
+- `docs/RELEASE_PREP_20261228.md`（§7）
+- 秘密情報・認証情報・生ログ全文は含めていない。正式release/merge/tagは別途承認。

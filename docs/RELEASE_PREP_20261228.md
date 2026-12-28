@@ -90,6 +90,7 @@ master merge・tag・正式release・publish・権限変更を含まない。バ
   `src/l2.rs` の `add_segment_with`/`add_broadcast_segment` は非testの公開in-memory API
   （製品経路0/未参照/DCE）で、第7単位の「テスト/docのみ＝製品コード変更なし」は訂正。
   musl release バイナリは未達項目があるため未再ビルド（未測定）。
+- 2026-12-28 追加: U4 第9単位（review 8135928578）は `L2ResourceSnapshot`/`resource_snapshot`/`queued_payload_upper_bound` の読み取り専用API＋通常小構成fixture 1件。l2 21/21、lib 233/0/2、モデル/会計値（RSSではない）、musl未再ビルド。U5 受入表は24-28行に commit/試験名/経路/実結果を追記し、§3.1 でモデル/パケット表現と実コネクター正常終了の区別、§5 でリリース候補判定の構成を追加。未達（client-initiated clean EOF、no-Yamux 64MiB、Yamux分離、fuzz_smoke E0433、Soak INTERRUPTED）は不変。
 - 実機未検証: 2端末相互通信、Windows reconnect、直接443 vs SNI比較、実Ping Socket環境、OCI実行。
 
 ## 8. 残る受入判断・未達（不変・本整理では解決しない）
