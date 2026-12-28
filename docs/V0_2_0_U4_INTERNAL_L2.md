@@ -925,3 +925,40 @@ review 8133539586 のCONTINUE指示（L2Network が既定の EthernetSwitch し�
 - 参照: Linux bridge（通常学習/ポート単位転送/フローティング）、Linux VXLAN（VNI/underlay/ARP）、VDE Switch（ユーザー空間ポート管理/通常転送）。本実装はこれらをコード転用せず、独立したメモリ内モデルのみ。上流のマルチキャスト/flooding/VNIスコープ/動的MAC学習の完全再現は対象外。
 - 差: 本モデルは明示選択のポート単位配送のみ、静的所有者+FDB live一致で配送、未学習/期限は非配送、BC送信元はport+BCのみ学習、ポートFIFOと端末inboxは共有64MiB/セグメント予算で総1GiB（経路の完全排他ではなく共有予算で二重計上を防ぐ）。端末別inboxのマルチ端末はunit11の既存契約で、port経路は1ポート1フレーム。VXLANアダプタはtest-onlyで、アンダーレイUDP/VTEP/実NIC/TUN/実NAT/実SSTP/PPP/負荷は未実装/未測定。
 - 未達: 実VNI/VTEP/アンダーレイ/ARP相互運用、VNIスコープの学習/FDB/配送、マルチキャスト/flooding、Phase 10bのUDP転送/ルーター統合、実対向VTEP/実NAT/実NIC/TUN/TAP/実SSTP/PPP、負荷/スループット/RSS/メモリ、異常入力/fuzz、musl再ビルド/静的検査（未測定）。U4単体モデルは実配線されていない。
+
+## 21. 第13単位 (review 8139915064) — 製品側の VXLAN/ポート配送データ境界（非test・非ソケット）
+
+### 21.1 スコープと設計判断
+- レビュー指摘: 既存の正常VXLANコーデックと修正後の明示ポート配送を、test-only fixture ではなく製品用の小さな非ソケットデータ境界でつなぐ。VNI/セグメント/リンク側ポートの対応を1つの明示設定から導出し、入力境界（外側フレーム→復号→内側Ethernet配送）と出力境界（キュー済み内側フレーム→再カプセル化）を分ける。実VNI/VTEP/アンダーレイ/新規ソケット/未登録端末/既定値/製品経路は変更しない。既存の静的/端末モード、学習、有限予算は維持。
+- `src/vxlan_link.rs` を新設（非test、非ソケット）。`VniLinkSpec { vni, segment, link_ports: [u32;2] }` の明示テーブルから `VniLinkBridge` を構築し、VNIごとに1セグメントを `with_port_delivery_and_broadcast()` で生成。空設定、VNI/セグメント重複、同一ポートペアは構築時に拒否。
+- 入力 `receive(vni, ingress_port, outer)`: 既存 `vxlan::parse_packet` で復号 → 内側Ethernet II を14バイトヘッダのみ再構成（ARP/IPv4スタックなし）→ `EthernetSwitch::ingress_port(ingress_port, ...)` → 出力ポートのキューを `peek_port` で参照（消費しない）。配送/ブロードキャストなら内側フレームを返し、ドロップなら `None`（成功を偽装しない）。セグメントにキューがある場合は `EgressBusy`（1ホップ1フレーム）。配送結果とキュー有無の不一致、他ポートにフレームがある場合は `Invariant`。
+- 出力 `send(vni)`: リンクに1フレームだけある場合のみ `recv_port` で取り出し、同じVNIで `vxlan::build_packet` により再カプセル化して返す。0なら `None`、2以上は `EgressBusy`、リンク2ポート外なら `Invariant`。
+- 登録/離脱: `register_port`/`add_terminal`/`detach_port`（既存の `register`/`add_terminal`/`unregister` を使用。端末・静的所有権・FDB・ポートFIFOを同時解放）と `remove_link`（セグメントと明示マッピングを削除、他リンクは不変）。
+- 読み取り専用 `EthernetSwitch::peek_port` を追加（`recv_port` と同一バイトの先頭を消費しない。FIFO/上限/共有予算は不変、挙動変更なし）。
+- 2ポート・ポイントツーポイントのリンクを対象とし、同一ポート内（intra-link）の配送は対象外（ポート単位契約はポート間のみ）。セグメントに他のポート/未処理フレームがある場合は1ホップ1フレーム契約と矛盾するため `EgressBusy`/`Invariant` で止める。`src/router.rs`/`src/usernet.rs` には未配線で、実VTEP/アンダーレイ入口から `receive`/`send` を呼ぶ境界として位置づける（実ソケット/実VNI/VTEPは未実装・未測定）。
+- 既存の `with_port_delivery`（端末inbox）、既定非配送、`with_broadcast` の契約を変更しない。`VniLinkBridge` は明示選択の新しい境界で、既定セグメント生成や設定デフォルトに影響しない。
+
+### 21.2 実装（非test製品コード + 通常fixture 1件）
+- `src/vxlan_link.rs`: `VniLinkSpec`/`BridgeError`/`LinkIn`/`VniLinkBridge`（new, link_spec/link_count/segment_count/segment_queued_frames/advance, register_port/add_terminal/detach_port/remove_link, receive/send）と内側Ethernet再構成/再カプセル化のヘルパ。ソケット・VTEP・TUN・実NICなし。
+- `src/l2.rs`: `EthernetSwitch::peek_port`（読み取り専用）を追加。テスト `l2_vxlan_link_bridge_product_boundary_and_disconnect` は製品APIを直接使い、既存の `eth_frame`/`arp_request_payload`/`build_arp_reply`/`parse_arp` と固定ペイロードを再利用（test-only adapter は置換せず残す）。
+- fixture の内容: 2 VNI/2セグメント（100: port1 A/B, port2 C; 200: port1 D/E, port2 F）。ARP相当の要求ブロードキャスト（1ポート1コピー）→ 応答ユニキャスト → データ双方向で、内側バイト一致と再カプセル化の外側入力とのバイト一致を確認。VNI 100 の操作がセグメント200に漏れない（キュー0）ことも確認。`advance(100, 60)` で2エントリ期限 → 100は `DroppedUnlearned`/キュー0、200は継続 → 100を再warm（ARP/応答/データ）で復元し200と隔離。port2（C）を `detach_port` → 端末/FDB/FIFO解放、Cからのフレームは `PortNotRegistered`、A→Cは `DroppedUnknown`/非キュー → C再登録＋ARPで再学習し双方向が再びバイト一致。最後に `remove_link(200)` しても100が動作（link/segment 1/1）。
+
+### 21.3 実測（実コマンド、env.sh 適用、host debug、toolchain 1.100.1）
+- `cargo fmt --all -- --check`: clean（exit 0）
+- `cargo clippy --locked -p sstp-usernet --all-targets -- -D warnings`: exit 0（警告なし）
+- `cargo test --locked -p sstp-usernet --lib l2_ -- --test-threads=1`: **36/36 PASS**（新規1、既存35、214 filtered）
+- `cargo test --locked -p sstp-usernet --lib`: **248/0/2 PASS**（2 ignored perf bench、12.00s）
+- `cargo test --locked --workspace --lib`: 248/0/2（sstp）+ 36/0/0（wstp-experimental）= 284/0/2
+- `cargo build --locked`: 成功（debug、バイナリ含む）
+- 新規 fixture は 0.00s、3回実行（全lib 1回 + 個別2回）すべて 1/1 PASS。`l2_port_delivery` 7/7 も再確認。
+- 容量: /home 71G 空き、/ 77G、/tmp 12M/3.9G（約0.3%、AGENTS §17のしきい値内）。削除なし、増分ビルドのみ。
+
+### 21.4 未達・未測定（完了扱いにしない）
+- 実VXLAN/実VTEP/アンダーレイUDP/ARP相互運用、実NIC/TUN/TAP、実NAT/実SSTP/PPP、Phase 10bのUDP転送/ルーター統合、負荷/スループット/RSS/メモリ、異常入力/fuzz、musl再ビルド/静的検査（PT_INTERP/DT_NEEDED）は未実施/未測定。`VniLinkBridge` は製品経路（`src/router.rs`/`src/usernet.rs`）に未配線。
+- VNIスコープの学習/FDB/配送、マルチキャスト/flooding、VXLANのL3モードとの関係/実製品入口の特定は未実装/未測定（記録のみ: 将来のアンダーレイUDP受信→`receive`、送信→`send` の境界）。
+- 既存の未達（Yamux接続間干渉、Soak INTERRUPTED、R41.2/R41.3-B、client-initiated clean EOF、no-Yamux 64MiB SHA不一致、fuzz_smoke E0433、musl成果物の再確認なし）は不変。
+- 上流（Linux bridge/VXLAN/VDE）は設計参照のみでコード転用/新依存なし。2ポート限定・intra-link対象外・セグメント他ポート非対応というモデル上の差を残す。
+
+### 21.5 証跡
+- `src/vxlan_link.rs`（新設、非test）、`src/lib.rs`（モジュール宣言）、`src/l2.rs`（`peek_port`、第13 fixture）、`docs/V0_2_0_U4_INTERNAL_L2.md`（本節）、`docs/V0_2_0_RELEASE_TRACKER.md`（内部L2行に第13を追記）
+- 秘密情報・認証情報・生ログ全文は含めていない。merge/tag/release/public化なし。既存branchへのcommit/pushのみ。

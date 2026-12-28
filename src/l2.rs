@@ -1034,6 +1034,17 @@ impl EthernetSwitch {
         self.port_queues.get_mut(&port)?.pop_front()
     }
 
+    /// Peek the oldest frame in a port's unit 12 port-level receive FIFO
+    /// without consuming it. Returns `None` when the port is unregistered
+    /// or the FIFO is empty. The clone is the same bytes `recv_port` would
+    /// pop next; FIFO order, the per-port bound and the shared segment
+    /// budget are unchanged. Read-only, for callers that must observe a
+    /// queued frame before deciding to consume it (the product-side
+    /// VXLAN link boundary, `src/vxlan_link.rs`).
+    pub fn peek_port(&self, port: u32) -> Option<Vec<u8>> {
+        self.port_queues.get(&port)?.front().cloned()
+    }
+
     /// Number of frames currently held in a port's unit 12 port-level
     /// receive FIFO (0 when absent/empty). Same finite per-port bound as
     /// the terminal inboxes (`INBOX_CAP`).
@@ -4302,5 +4313,289 @@ mod tests {
             let sw200 = net.segment(200).unwrap();
             assert_eq!(sw200.port_queued_frames(2), 0);
         }
+    }
+
+    /// Unit 13 (review 8139915064): the product-side, non-test
+    /// VNI -> segment -> two-port link boundary (`src/vxlan_link.rs`)
+    /// reuses the shipped VXLAN codec and the corrected port-delivery
+    /// model. Two VNIs/segments (100: A/B on port1, C on port2; 200:
+    /// D/E on port1, F on port2) run ARP-equivalent request/reply and
+    /// bidirectional data with byte-exact recaps, VNI isolation, one
+    /// expiry/re-warm, and a normal port detach/re-attach plus whole-link
+    /// leave. In-memory fixed frames only: no socket, VTEP, NIC/TUN, or
+    /// product path.
+    #[test]
+    fn l2_vxlan_link_bridge_product_boundary_and_disconnect() {
+        use crate::vxlan_link::{BridgeError, VniLinkBridge, VniLinkSpec};
+
+        let mut bridge = VniLinkBridge::new(&[
+            VniLinkSpec {
+                vni: 100,
+                segment: 100,
+                link_ports: [1, 2],
+            },
+            VniLinkSpec {
+                vni: 200,
+                segment: 200,
+                link_ports: [1, 2],
+            },
+        ])
+        .expect("bridge builds");
+        assert_eq!(bridge.link_count(), 2);
+        assert_eq!(bridge.segment_count(), 2);
+
+        // Segment 100: port1 A/B, port2 C. Segment 200: port1 D/E, port2 F.
+        bridge.register_port(100, 1, MAC_A).expect("A");
+        bridge.add_terminal(100, 1, MAC_B).expect("B");
+        bridge.register_port(100, 2, MAC_C).expect("C");
+        bridge.register_port(200, 1, MAC_D).expect("D");
+        bridge.add_terminal(200, 1, MAC_E).expect("E");
+        bridge.register_port(200, 2, MAC_F).expect("F");
+
+        let ip_a: [u8; 4] = [10, 0, 0, 1];
+        let ip_c: [u8; 4] = [10, 0, 0, 2];
+        let ip_d: [u8; 4] = [10, 1, 0, 1];
+        let ip_f: [u8; 4] = [10, 1, 0, 2];
+
+        // Test fixture builders: (inner Ethernet frame, outer VXLAN frame).
+        let arp_req = |vni: u32, src: Mac, src_ip: [u8; 4], dst_ip: [u8; 4]| {
+            let inner = eth_frame(
+                BROADCAST_MAC,
+                src,
+                ETHERTYPE_ARP,
+                &arp_request_payload(src, src_ip, dst_ip),
+            );
+            let outer = build_packet(vni, src, BROADCAST_MAC, ETHERTYPE_ARP, &inner[14..]);
+            (inner, outer)
+        };
+        let arp_reply =
+            |vni: u32, target: Mac, target_ip: [u8; 4], requester: Mac, requester_ip: [u8; 4]| {
+                let inner = eth_frame(
+                    target,
+                    requester,
+                    ETHERTYPE_ARP,
+                    &build_arp_reply(
+                        &parse_arp(&arp_request_payload(requester, requester_ip, target_ip))
+                            .expect("test ARP parses"),
+                        target,
+                        target_ip,
+                    ),
+                );
+                let outer = build_packet(vni, requester, target, ETHERTYPE_ARP, &inner[14..]);
+                (inner, outer)
+            };
+        let data = |vni: u32, dst: Mac, src: Mac, payload: &[u8]| {
+            let inner = eth_frame(dst, src, ETHERTYPE_IPV4, payload);
+            (inner, build_packet(vni, src, dst, ETHERTYPE_IPV4, payload))
+        };
+
+        // --- VNI 100: ARP-equivalent A -> C broadcast, reply C -> A, data A -> C.
+        let (req_inner, req_outer) = arp_req(100, MAC_A, ip_a, ip_c);
+        let in_req = bridge.receive(100, 1, &req_outer).expect("arp request");
+        assert_eq!(
+            in_req.outcome,
+            PortForwardOutcome::Broadcasted { recipients: 1 }
+        );
+        assert_eq!(in_req.inner.as_deref(), Some(&req_inner[..]));
+        assert_eq!(bridge.send(100).expect("send").expect("recap"), req_outer);
+
+        let (reply_inner, reply_outer) = arp_reply(100, MAC_A, ip_a, MAC_C, ip_c);
+        let in_reply = bridge.receive(100, 2, &reply_outer).expect("arp reply");
+        assert_eq!(
+            in_reply.outcome,
+            PortForwardOutcome::DeliveredLearned { to: 1 }
+        );
+        assert_eq!(in_reply.inner.as_deref(), Some(&reply_inner[..]));
+        assert_eq!(bridge.send(100).expect("send").expect("recap"), reply_outer);
+
+        let (data_inner, data_outer) = data(100, MAC_C, MAC_A, &PAYLOAD);
+        let in_data = bridge.receive(100, 1, &data_outer).expect("data A->C");
+        assert_eq!(
+            in_data.outcome,
+            PortForwardOutcome::DeliveredLearned { to: 2 }
+        );
+        assert_eq!(in_data.inner.as_deref(), Some(&data_inner[..]));
+        assert_eq!(bridge.send(100).expect("send").expect("recap"), data_outer);
+
+        // VNI 100 delivered nothing into segment 200 (no queued frame).
+        assert_eq!(bridge.segment_queued_frames(200).expect("queued 200"), 0);
+
+        // --- VNI 200: its own exchange, isolated from 100.
+        let (req200_inner, req200_outer) = arp_req(200, MAC_D, ip_d, ip_f);
+        let in_req200 = bridge
+            .receive(200, 1, &req200_outer)
+            .expect("arp request 200");
+        assert_eq!(
+            in_req200.outcome,
+            PortForwardOutcome::Broadcasted { recipients: 1 }
+        );
+        assert_eq!(in_req200.inner.as_deref(), Some(&req200_inner[..]));
+        assert_eq!(
+            bridge.send(200).expect("send").expect("recap"),
+            req200_outer
+        );
+
+        let (reply200_inner, reply200_outer) = arp_reply(200, MAC_D, ip_d, MAC_F, ip_f);
+        let in_reply200 = bridge
+            .receive(200, 2, &reply200_outer)
+            .expect("arp reply 200");
+        assert_eq!(
+            in_reply200.outcome,
+            PortForwardOutcome::DeliveredLearned { to: 1 }
+        );
+        assert_eq!(in_reply200.inner.as_deref(), Some(&reply200_inner[..]));
+        assert_eq!(
+            bridge.send(200).expect("send").expect("recap"),
+            reply200_outer
+        );
+
+        let (data200_inner, data200_outer) = data(200, MAC_F, MAC_D, &PAYLOAD_2);
+        let in_data200 = bridge.receive(200, 1, &data200_outer).expect("data D->F");
+        assert_eq!(
+            in_data200.outcome,
+            PortForwardOutcome::DeliveredLearned { to: 2 }
+        );
+        assert_eq!(in_data200.inner.as_deref(), Some(&data200_inner[..]));
+        assert_eq!(
+            bridge.send(200).expect("send").expect("recap"),
+            data200_outer
+        );
+
+        // 100 still delivers and 200 did not leak into it.
+        let (again_inner, again_outer) = data(100, MAC_A, MAC_C, &PAYLOAD_3);
+        let in_again = bridge
+            .receive(100, 2, &again_outer)
+            .expect("data 100 again (C->A)");
+        assert_eq!(
+            in_again.outcome,
+            PortForwardOutcome::DeliveredLearned { to: 1 }
+        );
+        assert_eq!(in_again.inner.as_deref(), Some(&again_inner[..]));
+        assert_eq!(bridge.send(100).expect("send").expect("recap"), again_outer);
+
+        // --- Expiry: 100's A/C entries expire at 60s; 200 keeps its own.
+        assert_eq!(bridge.advance(100, 60).expect("advance"), 2);
+        let stale_outer = data(100, MAC_A, MAC_C, &PAYLOAD_3).1;
+        let in_stale = bridge.receive(100, 2, &stale_outer).expect("stale");
+        assert_eq!(in_stale.outcome, PortForwardOutcome::DroppedUnlearned);
+        assert_eq!(in_stale.inner, None);
+        assert_eq!(bridge.send(100).expect("send idle"), None);
+
+        // 200 still delivers after 100 expired.
+        let (after_inner, after_outer) = data(200, MAC_D, MAC_F, &PAYLOAD_3);
+        let in_after = bridge
+            .receive(200, 2, &after_outer)
+            .expect("data 200 after (F->D)");
+        assert_eq!(
+            in_after.outcome,
+            PortForwardOutcome::DeliveredLearned { to: 1 }
+        );
+        assert_eq!(in_after.inner.as_deref(), Some(&after_inner[..]));
+        assert_eq!(bridge.send(200).expect("send").expect("recap"), after_outer);
+
+        // --- Re-warm 100 and deliver again, still isolated from 200.
+        let (rewarm_req_inner, rewarm_req_outer) = arp_req(100, MAC_A, ip_a, ip_c);
+        let in_rewarm_req = bridge
+            .receive(100, 1, &rewarm_req_outer)
+            .expect("rewarm arp");
+        assert_eq!(
+            in_rewarm_req.outcome,
+            PortForwardOutcome::Broadcasted { recipients: 1 }
+        );
+        assert_eq!(in_rewarm_req.inner.as_deref(), Some(&rewarm_req_inner[..]));
+        assert_eq!(
+            bridge.send(100).expect("send").expect("recap"),
+            rewarm_req_outer
+        );
+
+        let (rewarm_reply_inner, rewarm_reply_outer) = arp_reply(100, MAC_A, ip_a, MAC_C, ip_c);
+        let in_rewarm_reply = bridge
+            .receive(100, 2, &rewarm_reply_outer)
+            .expect("rewarm reply");
+        assert_eq!(
+            in_rewarm_reply.outcome,
+            PortForwardOutcome::DeliveredLearned { to: 1 }
+        );
+        assert_eq!(
+            in_rewarm_reply.inner.as_deref(),
+            Some(&rewarm_reply_inner[..])
+        );
+        assert_eq!(
+            bridge.send(100).expect("send").expect("recap"),
+            rewarm_reply_outer
+        );
+
+        let (rewarm_data_inner, rewarm_data_outer) = data(100, MAC_A, MAC_C, &PAYLOAD);
+        let in_rewarm_data = bridge
+            .receive(100, 2, &rewarm_data_outer)
+            .expect("rewarm data (C->A)");
+        assert_eq!(
+            in_rewarm_data.outcome,
+            PortForwardOutcome::DeliveredLearned { to: 1 }
+        );
+        assert_eq!(
+            in_rewarm_data.inner.as_deref(),
+            Some(&rewarm_data_inner[..])
+        );
+        assert_eq!(
+            bridge.send(100).expect("send").expect("recap"),
+            rewarm_data_outer
+        );
+
+        // --- Normal detach of port2 (C) on 100: terminals/FDB/port FIFO
+        // release; a frame from C is no longer accepted and A -> C is not
+        // delivered. Re-attaching C re-learns and delivers again.
+        bridge.detach_port(100, 2).expect("detach port2");
+        assert_eq!(bridge.segment_queued_frames(100).expect("queued"), 0);
+        let gone_from_c_outer = data(100, MAC_A, MAC_C, &PAYLOAD).1;
+        assert!(matches!(
+            bridge.receive(100, 2, &gone_from_c_outer),
+            Err(BridgeError::L2(L2Error::PortNotRegistered))
+        ));
+        let gone_to_c_outer = data(100, MAC_C, MAC_A, &PAYLOAD_2).1;
+        let in_gone = bridge
+            .receive(100, 1, &gone_to_c_outer)
+            .expect("A->C after detach");
+        assert_eq!(in_gone.outcome, PortForwardOutcome::DroppedUnknown);
+        assert_eq!(in_gone.inner, None);
+
+        bridge.register_port(100, 2, MAC_C).expect("re-attach C");
+        let (rearp_inner, rearp_outer) = arp_req(100, MAC_A, ip_a, ip_c);
+        let in_rearp = bridge.receive(100, 1, &rearp_outer).expect("re-attach arp");
+        assert_eq!(
+            in_rearp.outcome,
+            PortForwardOutcome::Broadcasted { recipients: 1 }
+        );
+        assert_eq!(in_rearp.inner.as_deref(), Some(&rearp_inner[..]));
+        assert_eq!(bridge.send(100).expect("send").expect("recap"), rearp_outer);
+
+        let (re_data_inner, re_data_outer) = data(100, MAC_A, MAC_C, &PAYLOAD);
+        let in_re_data = bridge
+            .receive(100, 2, &re_data_outer)
+            .expect("re-attach data");
+        assert_eq!(
+            in_re_data.outcome,
+            PortForwardOutcome::DeliveredLearned { to: 1 }
+        );
+        assert_eq!(in_re_data.inner.as_deref(), Some(&re_data_inner[..]));
+        assert_eq!(
+            bridge.send(100).expect("send").expect("recap"),
+            re_data_outer
+        );
+
+        // --- Normal leave of the whole 200 link: 100 keeps working.
+        bridge.remove_link(200).expect("remove 200");
+        assert_eq!(bridge.link_count(), 1);
+        assert_eq!(bridge.segment_count(), 1);
+        let (final_inner, final_outer) = data(100, MAC_A, MAC_C, &PAYLOAD_3);
+        let in_final = bridge
+            .receive(100, 2, &final_outer)
+            .expect("final 100 (C->A)");
+        assert_eq!(
+            in_final.outcome,
+            PortForwardOutcome::DeliveredLearned { to: 1 }
+        );
+        assert_eq!(in_final.inner.as_deref(), Some(&final_inner[..]));
+        assert_eq!(bridge.send(100).expect("send").expect("recap"), final_outer);
     }
 }

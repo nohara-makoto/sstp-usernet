@@ -73,6 +73,10 @@ pub mod saslauthd;
 /// Userspace VXLAN codec (Phase 10a, AGENTS.md §15.3).
 pub mod vxlan;
 
+/// Product-side VXLAN <-> port-delivery L2 data boundary (Phase 10a,
+/// review 8139915064, AGENTS.md §15.3). Non-test, non-socket.
+pub mod vxlan_link;
+
 /// In-memory Ethernet L2 port model (v0.2.0 U4 first unit,
 /// docs/V0_2_0_USERNET_INTEGRATION.md §2).
 pub mod l2;
