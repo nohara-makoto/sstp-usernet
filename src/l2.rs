@@ -96,6 +96,20 @@
 //! fixture is the only place the two meet: there is still no production
 //! VXLAN/underlay/VTEP wiring, no VNI selection or access decision, and
 //! real VNI/VTEP/ARP interoperability is unchanged and unmeasured.
+//!
+//! Unit 11 (review 8137838783) adds explicit multi-terminal ports and
+//! the first dynamic-FDB delivery path: one Ethernet-side port may own
+//! several normal terminal MACs (each with its own inbox) through the
+//! explicit `add_terminal` construction, and an
+//! explicitly selected dynamic-delivery switch (`with_dynamic_delivery`)
+//! consults the finite FDB first for ordinary known-unicast delivery,
+//! using static registration ownership as the authoritative fallback and
+//! staleness check. The default `new()`/`Default` switch and the
+//! `register` one-MAC-per-port contract are unchanged. Unknown-unicast
+//! flooding and multicast delivery scopes remain out of scope; broadcast
+//! remains the explicit `with_broadcast()` selection and, for the first
+//! multi-terminal time, delivers to every terminal on a recipient port
+//! except the ingress port (the single-terminal cases are unchanged).
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -155,6 +169,9 @@ pub enum L2Error {
     MacAlreadyInUse,
     /// The MAC is not a unicast endpoint address (group bit set).
     NotUnicastMac,
+    /// A frame entered a multi-terminal port (unit 11) whose Ethernet
+    /// source is not one of that port's registered terminal MACs.
+    SenderNotRegistered,
     /// The port id is not registered.
     PortNotRegistered,
     /// The segment's port table is at its finite capacity (`PORT_CAP`).
@@ -193,9 +210,41 @@ pub enum ForwardOutcome {
     DroppedMalformed,
 }
 
+/// One registered Ethernet port and its terminals (unit 11).
+///
+/// The standing default (unit 1/2/6) is one terminal MAC per port with
+/// one inbox: `register` creates this shape and still refuses a second
+/// MAC on an existing port. The explicit `add_terminal` adds another
+/// terminal to a port, which then keeps one inbox per terminal MAC so a
+/// frame is delivered byte-exact to the destination terminal, not just
+/// to the port. The terminal list is static registration ownership;
+/// `FdbTable` remains the separate dynamic observation table.
 struct PortEntry {
-    mac: Mac,
-    inbox: VecDeque<Vec<u8>>,
+    macs: Vec<Mac>,
+    inboxes: BTreeMap<Mac, VecDeque<Vec<u8>>>,
+}
+
+impl PortEntry {
+    fn single(mac: Mac) -> Self {
+        let mut inboxes = BTreeMap::new();
+        inboxes.insert(mac, VecDeque::new());
+        Self {
+            macs: vec![mac],
+            inboxes,
+        }
+    }
+
+    fn contains_terminal(&self, mac: &Mac) -> bool {
+        self.macs.contains(mac)
+    }
+
+    fn inbox(&self, mac: &Mac) -> Option<&VecDeque<Vec<u8>>> {
+        self.inboxes.get(mac)
+    }
+
+    fn inbox_mut(&mut self, mac: &Mac) -> Option<&mut VecDeque<Vec<u8>>> {
+        self.inboxes.get_mut(mac)
+    }
 }
 
 /// One finite FDB learning entry (unit 6): the port that last observed
@@ -213,11 +262,13 @@ pub struct FdbEntry {
 
 /// Finite per-segment learning table (unit 6).
 ///
-/// Observational only: nothing in this crate consults a table entry to
-/// decide forwarding. Delivery remains on the static registration
-/// (`EthernetSwitch::mac_owners`), so the FDB can record and expire
-/// without changing what is delivered or to whom, and it never
-/// introduces an owner for an unregistered MAC.
+/// By default (units 1/2/6) this table is observational only: nothing
+/// consults an entry to decide forwarding. Unit 11 adds an explicit
+/// dynamic-delivery selection (`with_dynamic_delivery`) that consults a
+/// live entry first, but only when it agrees with the static registration
+/// ownership; stale entries are refreshed to the static port and a
+/// missing entry falls back to static ownership. It never introduces an
+/// owner for an unregistered MAC, so the unknown-unicast drop stays.
 #[derive(Debug, Default)]
 pub struct FdbTable {
     entries: BTreeMap<Mac, FdbEntry>,
@@ -316,9 +367,14 @@ pub struct EthernetSwitch {
     /// read from a real clock: expiry is driven only by explicit
     /// `advance_time` calls, so tests and the next unit control it.
     now: u64,
-    /// Finite observational learning table (unit 6). Never consulted
-    /// for delivery; `mac_owners` above stays the only owner truth.
+    /// Finite observational learning table (unit 6). Default delivery
+    /// does not consult it; `with_dynamic_delivery` (unit 11) consults
+    /// live entries first with static ownership as the authority.
     fdb: FdbTable,
+    /// Explicit model selection for dynamic FDB-first unicast delivery
+    /// (unit 11). `false` on `new()`/`Default`: delivery stays on the
+    /// static registration table exactly as in units 1/2/6.
+    dynamic_delivery: bool,
 }
 
 impl EthernetSwitch {
@@ -348,9 +404,32 @@ impl EthernetSwitch {
         self.broadcast
     }
 
-    /// Register a port with its unicast endpoint MAC. One port owns one
-    /// MAC and one MAC belongs to one port; both are enforced so the
-    /// known-unicast owner is always unambiguous.
+    /// Explicit selection for unit 11: ordinary unicast forwarding
+    /// consults the finite FDB first and uses a live entry that agrees
+    /// with static registration ownership; a stale entry is refreshed to
+    /// the static port and a missing entry falls back to static
+    /// ownership. Static ownership remains authoritative for which port
+    /// a terminal MAC belongs to and for the unknown-unicast drop. The
+    /// default `new()`/`Default` switch keeps static-only delivery, so
+    /// this selection is opt-in and does not change existing defaults.
+    pub fn with_dynamic_delivery() -> Self {
+        Self {
+            dynamic_delivery: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether this switch was built with the explicit dynamic-FDB
+    /// delivery selection (unit 11). `false` for `new()`/`Default`.
+    pub fn dynamic_delivery_enabled(&self) -> bool {
+        self.dynamic_delivery
+    }
+
+    /// Register a port with one unicast endpoint MAC (the standing
+    /// unit 1/2/6 contract): one port owns one MAC and one MAC belongs
+    /// to one port; both are enforced so the known-unicast owner is
+    /// always unambiguous. The explicit `add_terminal` is the separate
+    /// operation that adds further terminal MACs to an existing port.
     pub fn register(&mut self, port: u32, mac: Mac) -> Result<(), L2Error> {
         if mac[0] & 0x01 != 0 {
             // Group bit (broadcast and multicast included): not a
@@ -363,38 +442,64 @@ impl EthernetSwitch {
         if self.mac_owners.contains_key(&mac) {
             return Err(L2Error::MacAlreadyInUse);
         }
-        // Finite port-table contract (AGENTS.md §8.1): the static FDB is
-        // bounded per segment; a normal registration beyond the bound
-        // is refused, never queued or silently dropped.
-        if self.ports.len() >= PORT_CAP {
+        // Finite terminal-table contract (AGENTS.md §8.1): the static
+        // ownership/FDB is bounded per segment; a normal registration
+        // beyond the bound is refused, never queued or silently
+        // dropped. With one terminal per port this is the old
+        // `ports.len() >= PORT_CAP` check.
+        if self.terminal_count() >= PORT_CAP {
             return Err(L2Error::PortTableFull);
         }
-        self.ports.insert(
-            port,
-            PortEntry {
-                mac,
-                inbox: VecDeque::new(),
-            },
-        );
+        self.ports.insert(port, PortEntry::single(mac));
         self.mac_owners.insert(mac, port);
         Ok(())
     }
 
-    /// Normal leave: remove the port and its MAC binding. Frames to its
-    /// MAC are no longer delivered, and — including the case where the
-    /// port still holds unreceived delivered frames in its inbox —
-    /// the whole port entry is released immediately: those pending
-    /// frames are dropped with the entry, never handed to a later
-    /// incarnation (a re-registration of the same port/MAC starts
-    /// with an empty inbox). The port's finite FDB learning entry is
-    /// released in the same operation (unit 6), so a departed terminal
-    /// leaves no stale window behind. Returns whether the port had
-    /// been registered.
+    /// Explicitly add one normal terminal MAC behind an existing port
+    /// (unit 11). The port then owns several terminals, each with its
+    /// own inbox, while the static ownership table stays authoritative:
+    /// the MAC must be unicast, not already owned, and the segment's
+    /// total terminal count must stay within `PORT_CAP`. This does not
+    /// change the `register` one-MAC-per-port contract; callers that
+    /// need a multi-terminal port select it explicitly with this call.
+    pub fn add_terminal(&mut self, port: u32, mac: Mac) -> Result<(), L2Error> {
+        if mac[0] & 0x01 != 0 {
+            return Err(L2Error::NotUnicastMac);
+        }
+        if !self.ports.contains_key(&port) {
+            return Err(L2Error::PortNotRegistered);
+        }
+        if self.mac_owners.contains_key(&mac) {
+            return Err(L2Error::MacAlreadyInUse);
+        }
+        if self.terminal_count() >= PORT_CAP {
+            return Err(L2Error::PortTableFull);
+        }
+        if let Some(entry) = self.ports.get_mut(&port) {
+            entry.macs.push(mac);
+            entry.inboxes.insert(mac, VecDeque::new());
+        }
+        self.mac_owners.insert(mac, port);
+        Ok(())
+    }
+
+    /// Normal leave: remove the port and all its terminal MAC bindings.
+    /// Frames to those MACs are no longer delivered, and — including
+    /// the case where the port still holds unreceived delivered frames
+    /// in any terminal inbox — the whole port entry is released
+    /// immediately: those pending frames are dropped with the entry,
+    /// never handed to a later incarnation (a re-registration of the
+    /// same port/MAC starts with an empty inbox). Every terminal's
+    /// finite FDB learning entry is released in the same operation
+    /// (unit 6/11), so a departed terminal leaves no stale window
+    /// behind. Returns whether the port had been registered.
     pub fn unregister(&mut self, port: u32) -> bool {
         match self.ports.remove(&port) {
             Some(entry) => {
-                self.mac_owners.remove(&entry.mac);
-                self.fdb.remove(&entry.mac);
+                for mac in &entry.macs {
+                    self.mac_owners.remove(mac);
+                    self.fdb.remove(mac);
+                }
                 true
             }
             None => false,
@@ -404,6 +509,30 @@ impl EthernetSwitch {
     /// Whether the port is currently registered.
     pub fn is_registered(&self, port: u32) -> bool {
         self.ports.contains_key(&port)
+    }
+
+    /// Number of statically registered terminal MACs in this segment
+    /// (unit 11: one for the standing single-terminal ports, more for
+    /// explicit multi-terminal ports). Computed, never cached.
+    pub fn terminal_count(&self) -> usize {
+        self.ports.values().map(|entry| entry.macs.len()).sum()
+    }
+
+    /// The static terminal MACs of a port in registration order; empty
+    /// when the port is not registered. This is registration ownership,
+    /// not the dynamic FDB (unit 11).
+    pub fn terminals(&self, port: u32) -> &[Mac] {
+        self.ports
+            .get(&port)
+            .map(|entry| entry.macs.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Whether `mac` is a statically registered terminal on `port`.
+    pub fn is_terminal(&self, port: u32, mac: Mac) -> bool {
+        self.ports
+            .get(&port)
+            .is_some_and(|entry| entry.contains_terminal(&mac))
     }
 
     /// Advance the model clock by `delta_secs` and expire every FDB
@@ -435,19 +564,49 @@ impl EthernetSwitch {
     /// Forward one Ethernet II frame entered at port `from`. Delivery
     /// is byte-exact: the model stores the frame as given and never
     /// rewrites or re-encodes the header.
+    ///
+    /// Sender identity: the single registered terminal MAC for the
+    /// standing default (the Ethernet source field is not re-parsed,
+    /// units 1/2 contract). For an explicit multi-terminal port (unit
+    /// 11), the source field must select one of that port's registered
+    /// terminals; an unregistered source is rejected rather than
+    /// trusted. The FDB observes the sender on the ordinary unicast
+    /// path. Default delivery uses static registration ownership; with
+    /// the explicit `with_dynamic_delivery()` selection it consults a
+    /// live FDB entry first and uses it only when it agrees with the
+    /// static owner, refreshing stale entries and falling back to static
+    /// ownership otherwise. Unknown/group/flooding policy is unchanged.
     pub fn forward(&mut self, from: u32, frame: &[u8]) -> Result<ForwardOutcome, L2Error> {
-        let sender_mac = match self.ports.get(&from) {
-            Some(entry) => entry.mac,
-            None => return Err(L2Error::PortNotRegistered),
+        let sender_mac = {
+            // Look up the ingress first (unchanged error order: an
+            // unregistered port is PortNotRegistered even for a short
+            // frame), then apply the length gates, then select the
+            // sender. The block ends before any mutable use below.
+            let entry = self.ports.get(&from).ok_or(L2Error::PortNotRegistered)?;
+            if frame.len() < ETH_LEN {
+                return Ok(ForwardOutcome::DroppedMalformed);
+            }
+            if frame.len() > FRAME_CAP {
+                // Finite memory contract: an oversized frame is dropped
+                // with a distinct outcome rather than copied into an
+                // inbox.
+                return Ok(ForwardOutcome::DroppedOversize);
+            }
+            if entry.macs.len() == 1 {
+                // Standing default: the ingress port's registered MAC,
+                // no source-field re-parse (units 1/2 contract).
+                entry.macs[0]
+            } else {
+                // Unit 11 multi-terminal port: the Ethernet source must
+                // be one of this port's registered terminals. This is
+                // still a terminal managed by the model, not an
+                // untrusted new identity; a foreign source is rejected.
+                match frame[6..12].try_into() {
+                    Ok(src) if entry.contains_terminal(&src) => src,
+                    _ => return Err(L2Error::SenderNotRegistered),
+                }
+            }
         };
-        if frame.len() < ETH_LEN {
-            return Ok(ForwardOutcome::DroppedMalformed);
-        }
-        if frame.len() > FRAME_CAP {
-            // Finite memory contract: an oversized frame is dropped with
-            // a distinct outcome rather than copied into an inbox.
-            return Ok(ForwardOutcome::DroppedOversize);
-        }
         // Ethernet II header: dst [0..6], src [6..12], ethertype
         // [12..14] — byte-level, as in the existing `vxlan.rs` codec.
         let mut dst = [0u8; 6];
@@ -458,31 +617,35 @@ impl EthernetSwitch {
             // by unit 4, review 8126411735). On the default switch
             // this branch is skipped and the frame falls through to
             // the group-bit decline below — the units 1/2 default.
-            // The scope is exactly the registered ports of this segment
-            // minus the ingress port (foldback prevention), the copy
-            // is byte-exact, and delivery is all-or-nothing against
-            // the finite per-port inbox bounds: if any recipient
-            // inbox is full the frame is dropped for everyone rather
-            // than partially delivered. A registered sender MAC is
-            // always unicast (register rejects group MACs), so
+            // The scope is every terminal of every registered port of
+            // this segment except the ingress port (foldback
+            // prevention), the copy is byte-exact, and delivery is
+            // all-or-nothing against the finite per-terminal inbox
+            // bounds: if any recipient inbox is full the frame is
+            // dropped for everyone rather than partially delivered.
+            // Single-terminal ports yield the same recipient list and
+            // count as before. A registered sender MAC is always
+            // unicast (register/add_terminal reject group MACs), so
             // broadcast never collides with the foldback rule below.
-            let recipients: Vec<u32> = self
+            let recipients: Vec<(u32, Mac)> = self
                 .ports
-                .keys()
-                .copied()
-                .filter(|&port| port != from)
+                .iter()
+                .filter(|(port, _)| **port != from)
+                .flat_map(|(port, entry)| entry.macs.iter().map(|mac| (*port, *mac)))
                 .collect();
-            for &port in &recipients {
-                if let Some(entry) = self.ports.get(&port) {
-                    if entry.inbox.len() >= INBOX_CAP {
-                        return Ok(ForwardOutcome::DroppedInboxFull);
-                    }
+            for &(port, mac) in &recipients {
+                let entry = self.ports.get(&port).ok_or(L2Error::PortNotRegistered)?;
+                let inbox = entry.inbox(&mac).ok_or(L2Error::PortNotRegistered)?;
+                if inbox.len() >= INBOX_CAP {
+                    return Ok(ForwardOutcome::DroppedInboxFull);
                 }
             }
             let count = recipients.len();
-            for &port in &recipients {
+            for &(port, mac) in &recipients {
                 if let Some(entry) = self.ports.get_mut(&port) {
-                    entry.inbox.push_back(frame.to_vec());
+                    if let Some(inbox) = entry.inbox_mut(&mac) {
+                        inbox.push_back(frame.to_vec());
+                    }
                 }
             }
             return Ok(ForwardOutcome::Broadcasted { recipients: count });
@@ -493,72 +656,150 @@ impl EthernetSwitch {
             // explicit `with_broadcast()` selection was made above.
             return Ok(ForwardOutcome::DroppedGroup);
         }
-        // Unit 6 (finite FDB normal lifecycle): record or refresh one
+        // Unit 6/11 (finite FDB normal lifecycle): record or refresh one
         // learning entry for this ordinary unicast frame's sender.
-        // The sender identity is the ingress port's registered MAC —
-        // the model never re-parses the Ethernet source field (the
-        // units 1/2 contract), so no new trust source is introduced:
-        // the learned MAC is already a statically registered owner.
-        // This is purely observational: the delivery decision below
-        // still uses `mac_owners` alone, so learning never changes
-        // what is delivered, to whom, or the unknown-unicast drop
-        // (a learned MAC always has a registered port, and its entry
-        // is dropped when that port leaves).
+        // Default (units 1/2/6) the sender identity is the ingress
+        // port's registered MAC — the model never re-parses the
+        // Ethernet source field, so no new trust source is introduced.
+        // Unit 11 multi-terminal ports select the source among that
+        // port's registered terminals; it is still a statically owned
+        // terminal. This learning is observational by default; the
+        // explicit dynamic-delivery selection below consults it first
+        // only when it agrees with static ownership. The delivery
+        // decision never widens the unknown-unicast drop: a learned MAC
+        // always has a registered port/terminal, and its entry is
+        // dropped when that port leaves.
         self.fdb.observe(sender_mac, from, self.now);
         if dst == sender_mac {
-            // Never deliver a frame back to its ingress port.
+            // Never deliver a frame back to its ingress port. With a
+            // multi-terminal port this also covers a different terminal
+            // on the same port: the model does not deliver between
+            // terminals of one Ethernet-side port.
             return Ok(ForwardOutcome::DroppedFoldback);
         }
-        // MACs are unique per port, so the owner lookup cannot resolve
-        // back to the sender (its own MAC was handled above).
-        let to = match self.mac_owners.get(&dst) {
-            Some(&port) => port,
-            None => return Ok(ForwardOutcome::DroppedUnknown),
+        let to = if self.dynamic_delivery {
+            // Unit 11: static registration ownership is authoritative
+            // for which port a terminal MAC belongs to. The FDB is
+            // consulted first: a live entry that agrees with the static
+            // owner is used; a stale entry (e.g. after a re-registration
+            // or before a leave is reflected) is refreshed to the static
+            // port and never redirects traffic; a missing entry falls
+            // back to static ownership. This is the first unit where
+            // the dynamic table is consulted for normal known-unicast
+            // delivery, while the default static-only path is intact.
+            match self.mac_owners.get(&dst) {
+                Some(&owner) => {
+                    if owner == from {
+                        return Ok(ForwardOutcome::DroppedFoldback);
+                    }
+                    match self.fdb.get(&dst) {
+                        Some(entry) if entry.port == owner => entry.port,
+                        Some(_) => {
+                            self.fdb.observe(dst, owner, self.now);
+                            owner
+                        }
+                        None => owner,
+                    }
+                }
+                None => return Ok(ForwardOutcome::DroppedUnknown),
+            }
+        } else {
+            // Default/static-only path (units 1/2/6): unchanged for
+            // the standing one-terminal-per-port model. For a unit 11
+            // multi-terminal port, a destination owned by the ingress
+            // port is same-port foldback, not delivery.
+            match self.mac_owners.get(&dst) {
+                Some(&owner) => {
+                    if owner == from {
+                        return Ok(ForwardOutcome::DroppedFoldback);
+                    }
+                    owner
+                }
+                None => return Ok(ForwardOutcome::DroppedUnknown),
+            }
         };
-        let entry = self.ports.get_mut(&to).ok_or(L2Error::PortNotRegistered)?; // invariant: owner is always registered
-        if entry.inbox.len() >= INBOX_CAP {
+        // Deliver to the destination terminal's own inbox on `to`.
+        // For a single-terminal port this is the same inbox as before;
+        // for a multi-terminal port it is the per-terminal inbox, so
+        // the frame reaches the destination terminal, not a sibling.
+        let entry = self.ports.get_mut(&to).ok_or(L2Error::PortNotRegistered)?;
+        let inbox = entry.inbox_mut(&dst).ok_or(L2Error::PortNotRegistered)?;
+        if inbox.len() >= INBOX_CAP {
             return Ok(ForwardOutcome::DroppedInboxFull);
         }
-        entry.inbox.push_back(frame.to_vec());
+        inbox.push_back(frame.to_vec());
         Ok(ForwardOutcome::Delivered { to })
     }
 
-    /// Pop the oldest delivered frame from the port inbox. `None` when
-    /// the port is unregistered or the inbox is empty.
+    /// Pop the oldest delivered frame from the port's standing
+    /// single-terminal inbox (unit 1/2/6 contract). `None` when the
+    /// port is unregistered or that inbox is empty. For a multi-terminal
+    /// port (unit 11) this returns `None` rather than mixing per-terminal
+    /// streams; use `recv_terminal` for an explicit terminal.
     pub fn recv(&mut self, port: u32) -> Option<Vec<u8>> {
-        self.ports.get_mut(&port)?.inbox.pop_front()
+        let entry = self.ports.get_mut(&port)?;
+        if entry.macs.len() != 1 {
+            return None;
+        }
+        let mac = entry.macs[0];
+        entry.inbox_mut(&mac)?.pop_front()
+    }
+
+    /// Pop the oldest delivered frame addressed to one terminal MAC on a
+    /// port (unit 11). `None` when the port/terminal is not registered
+    /// or that terminal's inbox is empty. This is the per-terminal
+    /// receive counterpart of the static terminal ownership.
+    pub fn recv_terminal(&mut self, port: u32, mac: Mac) -> Option<Vec<u8>> {
+        let entry = self.ports.get_mut(&port)?;
+        if !entry.contains_terminal(&mac) {
+            return None;
+        }
+        entry.inbox_mut(&mac)?.pop_front()
     }
 
     // ---- minimal internal queue-resource counting (unit 4,
     // review 8126411735) ----
     //
-    // Computed sums over the bounded port table (never cached state,
-    // so they cannot drift). These make the model's queue-resource
-    // occupancy an observable countable number for normal use and
-    // release checks, WITHOUT any large allocation or load test: the
-    // worst-case theoretical queue-payload bound stays
+    // Computed sums over the bounded terminal/port table (never
+    // cached state, so they cannot drift). These make the model's
+    // queue-resource occupancy an observable countable number for
+    // normal use and release checks, WITHOUT any large allocation or
+    // load test: the worst-case theoretical queue-payload bound stays
     // SEGMENT_CAP × PORT_CAP × INBOX_CAP × FRAME_CAP
     // = 16 × 64 × 64 × 16,384 B = 1 GiB per `L2Network` (queue payload
     // only, per-frame bookkeeping excluded). That is a model-level
     // bound, deliberately NOT a measured RSS figure, and deliberately
     // generous at this stage: the practical byte budget is derived
     // from real configuration (underlay MTU, port counts) in the
-    // VXLAN integration unit, per AGENTS.md §15.3/§17. Iterating at
-    // most PORT_CAP inboxes keeps these O(ports × inbox) and bounded.
+    // VXLAN integration unit, per AGENTS.md §15.3/§17. Unit 11 keeps
+    // total terminals per segment within PORT_CAP, so there are at
+    // most PORT_CAP terminal inboxes and the bound still holds.
+    // Iterating at most PORT_CAP inboxes keeps these
+    // O(terminals × inbox) and bounded.
 
-    /// Total number of frames currently held in all port inboxes of
-    /// this segment.
+    /// Total number of frames currently held in all terminal inboxes
+    /// of this segment (unit 11 counts every terminal of a
+    /// multi-terminal port, not just the port's first MAC).
     pub fn queued_frames(&self) -> usize {
-        self.ports.values().map(|e| e.inbox.len()).sum()
+        self.ports
+            .values()
+            .map(|entry| entry.inboxes.values().map(|q| q.len()).sum::<usize>())
+            .sum()
     }
 
-    /// Total queued frame bytes currently held in all port inboxes of
-    /// this segment (sum of stored frame lengths; bookkeeping memory
+    /// Total queued frame bytes currently held in all terminal inboxes
+    /// of this segment (sum of stored frame lengths; bookkeeping memory
     /// per frame is not counted).
     pub fn queued_bytes(&self) -> usize {
         self.ports
             .values()
-            .map(|e| e.inbox.iter().map(|f| f.len()).sum::<usize>())
+            .map(|entry| {
+                entry
+                    .inboxes
+                    .values()
+                    .map(|q| q.iter().map(|f| f.len()).sum::<usize>())
+                    .sum::<usize>()
+            })
             .sum()
     }
 }
@@ -2310,5 +2551,449 @@ mod tests {
         assert_eq!(net.queued_frames(), 0);
         assert_eq!(net.queued_bytes(), 0);
         assert_eq!(net.fdb_entries_total(), 0);
+    }
+
+    // ---- U4 unit 11 (review 8137838783): explicit multi-terminal ports
+    // and the first dynamic-FDB delivery path ----
+    //
+    // Topology: port 1 has two normal terminal MACs (A, B), port 2 has
+    // C. The switch is explicitly selected for dynamic delivery, and
+    // every terminal is a statically registered terminal of the model.
+    // Frames are ordinary unicast, fixed, and consumed per step; no
+    // socket, VTEP/VXLAN, NIC/TUN, external target, abnormal input,
+    // spoofing-as-a-feature, flooding, or multicast scope is involved.
+    // The default new()/Default switch and its one-MAC register contract
+    // are checked separately in the release/default test.
+
+    /// Multi-terminal delivery: per-terminal byte-exact receive, FDB
+    /// entries with the static ports, same-port foldback for a different
+    /// terminal, unknown-unicast still dropped without creating an
+    /// owner, and a normal FDB update without duplicate entries.
+    #[test]
+    fn l2_multi_mac_port_fdb_delivery_byte_exact_and_foldback() {
+        let mut sw = EthernetSwitch::with_dynamic_delivery();
+        assert!(sw.dynamic_delivery_enabled());
+        assert_eq!(sw.register(1, MAC_A), Ok(()));
+        assert_eq!(sw.add_terminal(1, MAC_B), Ok(()));
+        assert_eq!(sw.register(2, MAC_C), Ok(()));
+        assert_eq!(sw.terminals(1), &[MAC_A, MAC_B]);
+        assert_eq!(sw.terminal_count(), 3);
+        assert!(sw.is_terminal(1, MAC_A));
+        assert!(sw.is_terminal(1, MAC_B));
+        assert!(!sw.is_terminal(1, MAC_C));
+
+        // Warm-up: every terminal is observed as a sender so the FDB
+        // has a live entry for all three before the exchange checks.
+        // Each frame is consumed and released before the next step.
+        let c_to_a = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &[0x11; 46]);
+        assert_eq!(
+            sw.forward(2, &c_to_a),
+            Ok(ForwardOutcome::Delivered { to: 1 })
+        );
+        assert_eq!(sw.recv_terminal(1, MAC_A).as_deref(), Some(&c_to_a[..]));
+        assert_eq!(sw.recv_terminal(1, MAC_B), None, "sibling inbox untouched");
+        assert_eq!(sw.recv_terminal(2, MAC_C), None);
+
+        let a_to_c = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &[0x22; 46]);
+        assert_eq!(
+            sw.forward(1, &a_to_c),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        assert_eq!(sw.recv_terminal(2, MAC_C).as_deref(), Some(&a_to_c[..]));
+        assert_eq!(sw.recv_terminal(1, MAC_A), None);
+
+        let b_to_c = eth_frame(MAC_C, MAC_B, ETHERTYPE_IPV4, &[0x33; 46]);
+        assert_eq!(
+            sw.forward(1, &b_to_c),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        assert_eq!(sw.recv_terminal(2, MAC_C).as_deref(), Some(&b_to_c[..]));
+        assert_eq!(sw.recv_terminal(1, MAC_B), None);
+
+        let c_to_b = eth_frame(MAC_B, MAC_C, ETHERTYPE_IPV4, &[0x44; 46]);
+        assert_eq!(
+            sw.forward(2, &c_to_b),
+            Ok(ForwardOutcome::Delivered { to: 1 })
+        );
+        assert_eq!(sw.recv_terminal(1, MAC_B).as_deref(), Some(&c_to_b[..]));
+        assert_eq!(sw.recv_terminal(1, MAC_A), None, "A inbox untouched");
+
+        // One live FDB entry per terminal, at the static ports. Hits
+        // count sender observations (including foldback/drop paths),
+        // not delivery successes, per the unit 6 contract.
+        assert_eq!(sw.fdb_entries(), 3);
+        assert_eq!(sw.fdb_entry(&MAC_A).map(|e| (e.port, e.hits)), Some((1, 1)));
+        assert_eq!(sw.fdb_entry(&MAC_B).map(|e| (e.port, e.hits)), Some((1, 1)));
+        assert_eq!(sw.fdb_entry(&MAC_C).map(|e| (e.port, e.hits)), Some((2, 2)));
+
+        // A multi-terminal port has no single-inbox view; per-terminal
+        // receive is explicit and does not mix siblings.
+        assert_eq!(sw.recv(1), None, "multi-terminal port has no single inbox");
+
+        // A foreign source on a multi-terminal port is rejected, not
+        // trusted and not learned: the source must be a terminal of the
+        // ingress port.
+        let foreign = eth_frame(MAC_C, [0x02, 0, 0, 0, 0, 0xEE], ETHERTYPE_IPV4, &[0x88; 46]);
+        assert_eq!(sw.forward(1, &foreign), Err(L2Error::SenderNotRegistered));
+        assert_eq!(sw.fdb_entries(), 3, "foreign source learns nothing");
+
+        // Same-port terminal-to-terminal is foldback, not delivery:
+        // A -> B on port 1 must not appear in either terminal inbox.
+        let a_to_b = eth_frame(MAC_B, MAC_A, ETHERTYPE_IPV4, &[0x55; 46]);
+        assert_eq!(sw.forward(1, &a_to_b), Ok(ForwardOutcome::DroppedFoldback));
+        assert_eq!(sw.recv_terminal(1, MAC_A), None);
+        assert_eq!(sw.recv_terminal(1, MAC_B), None);
+        assert_eq!(
+            sw.fdb_entry(&MAC_A).map(|e| e.hits),
+            Some(2),
+            "sender observed"
+        );
+
+        // Unknown unicast is still dropped, and learning creates no
+        // owner/entry for the unknown destination.
+        let unknown = [0x02, 0, 0, 0, 0, 0xEE];
+        let a_to_unknown = eth_frame(unknown, MAC_A, ETHERTYPE_IPV4, &[0x66; 46]);
+        assert_eq!(
+            sw.forward(1, &a_to_unknown),
+            Ok(ForwardOutcome::DroppedUnknown)
+        );
+        assert_eq!(sw.fdb_entries(), 3, "unknown destination learns no entry");
+        assert!(sw.fdb_entry(&unknown).is_none());
+        assert_eq!(sw.fdb_entry(&MAC_A).map(|e| e.hits), Some(3));
+
+        // A normal re-observation/update keeps delivery working and does
+        // not duplicate the FDB entry: A -> C again.
+        let a_to_c2 = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &[0x77; 46]);
+        assert_eq!(
+            sw.forward(1, &a_to_c2),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        assert_eq!(sw.fdb_entry(&MAC_A).map(|e| (e.port, e.hits)), Some((1, 4)));
+        assert_eq!(sw.fdb_entries(), 3, "update does not duplicate");
+        assert_eq!(sw.recv_terminal(2, MAC_C).as_deref(), Some(&a_to_c2[..]));
+        assert_eq!(sw.recv_terminal(1, MAC_A), None);
+    }
+
+    /// FDB expiry boundary in a multi-terminal segment: entries live at
+    /// 59s and expire exactly at 60s; expiry clears the dynamic entries
+    /// but static ownership still delivers normal known unicast, and
+    /// re-observation recreates the entry at the current virtual time
+    /// with a fresh count instead of reviving a stale window.
+    #[test]
+    fn l2_multi_mac_fdb_expiry_static_fallback_and_relearn() {
+        let mut sw = EthernetSwitch::with_dynamic_delivery();
+        assert_eq!(sw.register(1, MAC_A), Ok(()));
+        assert_eq!(sw.add_terminal(1, MAC_B), Ok(()));
+        assert_eq!(sw.register(2, MAC_C), Ok(()));
+
+        let c_to_a = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &[0x11; 46]);
+        assert_eq!(
+            sw.forward(2, &c_to_a),
+            Ok(ForwardOutcome::Delivered { to: 1 })
+        );
+        assert_eq!(sw.recv_terminal(1, MAC_A).as_deref(), Some(&c_to_a[..]));
+        let a_to_c = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &[0x22; 46]);
+        assert_eq!(
+            sw.forward(1, &a_to_c),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        assert_eq!(sw.recv_terminal(2, MAC_C).as_deref(), Some(&a_to_c[..]));
+        let b_to_c = eth_frame(MAC_C, MAC_B, ETHERTYPE_IPV4, &[0x33; 46]);
+        assert_eq!(
+            sw.forward(1, &b_to_c),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        assert_eq!(sw.recv_terminal(2, MAC_C).as_deref(), Some(&b_to_c[..]));
+        assert_eq!(sw.fdb_entries(), 3);
+
+        // Boundary: 59s keeps every entry; exactly 60s expires all three.
+        assert_eq!(sw.advance_time(59), 0, "59s keeps entries");
+        assert_eq!(sw.fdb_entries(), 3);
+        assert_eq!(sw.advance_time(1), 3, "60s boundary expires all");
+        assert_eq!(sw.fdb_entries(), 0, "no entry survives the window");
+
+        // Expiry clears the dynamic table, but static registration
+        // still delivers a normal known unicast and learns the sender.
+        let c_to_a2 = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &[0x44; 46]);
+        assert_eq!(
+            sw.forward(2, &c_to_a2),
+            Ok(ForwardOutcome::Delivered { to: 1 })
+        );
+        assert_eq!(sw.recv_terminal(1, MAC_A).as_deref(), Some(&c_to_a2[..]));
+        assert_eq!(sw.fdb_entries(), 1, "only the sender C is re-learned");
+        assert_eq!(
+            sw.fdb_entry(&MAC_C).map(|e| (e.port, e.last_seen, e.hits)),
+            Some((2, 60, 1))
+        );
+
+        // Re-observation of A recreates its entry at t=60 with a fresh
+        // count; delivery to C uses the live FDB entry that agrees with
+        // the static owner.
+        let a_to_c2 = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &[0x55; 46]);
+        assert_eq!(
+            sw.forward(1, &a_to_c2),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        assert_eq!(
+            sw.fdb_entry(&MAC_A).map(|e| (e.port, e.last_seen, e.hits)),
+            Some((1, 60, 1))
+        );
+        assert_eq!(sw.fdb_entries(), 2, "C and A live; B not re-observed");
+        assert_eq!(sw.recv_terminal(2, MAC_C).as_deref(), Some(&a_to_c2[..]));
+
+        // B's expired entry is not revived; B re-observation creates a
+        // fresh entry and delivery still works.
+        let b_to_c2 = eth_frame(MAC_C, MAC_B, ETHERTYPE_IPV4, &[0x66; 46]);
+        assert_eq!(
+            sw.forward(1, &b_to_c2),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        assert_eq!(
+            sw.fdb_entry(&MAC_B).map(|e| (e.port, e.last_seen, e.hits)),
+            Some((1, 60, 1))
+        );
+        assert_eq!(sw.fdb_entries(), 3);
+        assert_eq!(sw.recv_terminal(2, MAC_C).as_deref(), Some(&b_to_c2[..]));
+
+        // Advancing past the window expires all three again; static
+        // delivery remains available for a fresh frame.
+        assert_eq!(sw.advance_time(60), 3);
+        assert_eq!(sw.fdb_entries(), 0);
+        let c_to_b2 = eth_frame(MAC_B, MAC_C, ETHERTYPE_IPV4, &[0x77; 46]);
+        assert_eq!(
+            sw.forward(2, &c_to_b2),
+            Ok(ForwardOutcome::Delivered { to: 1 })
+        );
+        assert_eq!(sw.recv_terminal(1, MAC_B).as_deref(), Some(&c_to_b2[..]));
+        assert_eq!(
+            sw.fdb_entries(),
+            1,
+            "sender C re-learned, destination static"
+        );
+    }
+
+    /// Normal release of a multi-terminal port drops both terminals'
+    /// pending frames and FDB entries while another port is untouched;
+    /// re-registration starts empty and re-learns. Separately, the
+    /// default new()/Default switch is static-only: register still
+    /// enforces one MAC per port, single-MAC delivery is byte-exact,
+    /// the source field is not re-parsed, and add_terminal is the
+    /// explicit opt-in for a multi-terminal port.
+    #[test]
+    fn l2_multi_mac_release_and_static_default_contract() {
+        let mut sw = EthernetSwitch::with_dynamic_delivery();
+        assert_eq!(sw.register(1, MAC_A), Ok(()));
+        assert_eq!(sw.add_terminal(1, MAC_B), Ok(()));
+        assert_eq!(sw.register(2, MAC_C), Ok(()));
+
+        let a_to_c = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &[0x11; 46]);
+        assert_eq!(
+            sw.forward(1, &a_to_c),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        assert_eq!(sw.recv_terminal(2, MAC_C).as_deref(), Some(&a_to_c[..]));
+        assert_eq!(sw.fdb_entries(), 1, "A sender observed");
+        assert!(sw.fdb_entry(&MAC_A).is_some());
+        assert!(sw.fdb_entry(&MAC_B).is_none());
+
+        // Leave a second frame pending on the other port: releasing
+        // port 1 must not touch it.
+        let a_to_c_pending = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &[0x12; 46]);
+        assert_eq!(
+            sw.forward(1, &a_to_c_pending),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        assert_eq!(sw.fdb_entries(), 1, "same A sender entry, no new terminal");
+
+        assert!(sw.unregister(1));
+        assert!(!sw.is_registered(1));
+        assert!(sw.terminals(1).is_empty());
+        assert!(
+            sw.fdb_entry(&MAC_A).is_none(),
+            "A FDB released with the port"
+        );
+        assert!(sw.fdb_entry(&MAC_B).is_none());
+        assert_eq!(sw.fdb_entries(), 0);
+        assert_eq!(sw.terminal_count(), 1, "only C remains");
+        assert_eq!(
+            sw.queued_frames(),
+            1,
+            "pending frame still queued on port 2"
+        );
+        assert_eq!(
+            sw.recv_terminal(2, MAC_C).as_deref(),
+            Some(&a_to_c_pending[..]),
+            "the other port's pending frame is untouched"
+        );
+        assert_eq!(sw.queued_frames(), 0, "consumed, not released by the leave");
+        assert_eq!(sw.recv_terminal(2, MAC_C), None, "no duplicate frame");
+
+        // Re-registration starts clean: no stale A/B FDB entries, then
+        // explicit terminals and normal dynamic delivery.
+        assert_eq!(sw.register(1, MAC_A), Ok(()));
+        assert_eq!(sw.add_terminal(1, MAC_B), Ok(()));
+        assert_eq!(sw.terminal_count(), 3);
+        assert_eq!(sw.fdb_entries(), 0, "no stale FDB after re-registration");
+        let b_to_c = eth_frame(MAC_C, MAC_B, ETHERTYPE_IPV4, &[0x22; 46]);
+        assert_eq!(
+            sw.forward(1, &b_to_c),
+            Ok(ForwardOutcome::Delivered { to: 2 })
+        );
+        assert_eq!(sw.fdb_entry(&MAC_B).map(|e| (e.port, e.hits)), Some((1, 1)));
+        assert_eq!(sw.recv_terminal(2, MAC_C).as_deref(), Some(&b_to_c[..]));
+
+        // Default/static-only contract.
+        let mut def = EthernetSwitch::new();
+        assert!(!def.dynamic_delivery_enabled());
+        assert_eq!(def.register(1, MAC_A), Ok(()));
+        assert_eq!(def.register(2, MAC_B), Ok(()));
+        assert_eq!(def.register(3, MAC_C), Ok(()));
+        assert_eq!(def.terminals(1), &[MAC_A]);
+        assert_eq!(def.terminal_count(), 3);
+        // register still enforces one MAC per port (the standing
+        // contract); add_terminal is the explicit multi path.
+        assert_eq!(def.register(1, MAC_B), Err(L2Error::PortAlreadyRegistered));
+
+        // Default single-MAC delivery is byte-exact, including a
+        // destination that has no FDB entry yet (static fallback is
+        // the default path, not a dynamic selection).
+        let c_to_a = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &[0x33; 46]);
+        assert_eq!(
+            def.forward(3, &c_to_a),
+            Ok(ForwardOutcome::Delivered { to: 1 })
+        );
+        assert_eq!(def.recv(1).as_deref(), Some(&c_to_a[..]));
+        assert_eq!(def.recv(2), None);
+        assert_eq!(def.fdb_entries(), 1, "default learning is observational");
+
+        // Default single-MAC port does not re-parse the Ethernet source:
+        // the ingress port's registered MAC is the sender identity, so
+        // the source field MAC_B neither learns nor changes ownership.
+        let spoofed = eth_frame(MAC_C, MAC_B, ETHERTYPE_IPV4, &[0x44; 46]);
+        assert_eq!(
+            def.forward(1, &spoofed),
+            Ok(ForwardOutcome::Delivered { to: 3 })
+        );
+        assert_eq!(
+            def.fdb_entry(&MAC_A).map(|e| (e.port, e.hits)),
+            Some((1, 1))
+        );
+        assert!(
+            def.fdb_entry(&MAC_B).is_none(),
+            "default ignores the source field"
+        );
+
+        // Explicit multi-terminal opt-in on the default switch: A and B
+        // share port 1, and delivery is still static-only (no dynamic
+        // selection). B must first leave its old port (normal release)
+        // to free its MAC; the new port owns it exclusively.
+        assert!(def.unregister(2));
+        assert_eq!(def.add_terminal(1, MAC_B), Ok(()));
+        assert_eq!(def.terminals(1), &[MAC_A, MAC_B]);
+        let a_to_b = eth_frame(MAC_B, MAC_A, ETHERTYPE_IPV4, &[0x55; 46]);
+        assert_eq!(def.forward(1, &a_to_b), Ok(ForwardOutcome::DroppedFoldback));
+        let c_to_b = eth_frame(MAC_B, MAC_C, ETHERTYPE_IPV4, &[0x66; 46]);
+        assert_eq!(
+            def.forward(3, &c_to_b),
+            Ok(ForwardOutcome::Delivered { to: 1 })
+        );
+        assert_eq!(def.recv_terminal(1, MAC_B).as_deref(), Some(&c_to_b[..]));
+        assert_eq!(def.recv_terminal(1, MAC_A), None, "sibling inbox untouched");
+    }
+
+    /// Finite terminal capacity: total terminals per segment (including
+    /// multi-terminal ports) is bounded by PORT_CAP; a refused registration
+    /// changes no counts or entries. register keeps the one-MAC-per-port
+    /// contract even on a multi-terminal port; add_terminal is the
+    /// explicit multi path. A 32-port x 2-terminal segment reaches the
+    /// cap and delivers normally between ports, with same-port foldback.
+    #[test]
+    fn l2_multi_mac_terminal_capacity_and_register_contract() {
+        let mut sw = EthernetSwitch::with_dynamic_delivery();
+        for port in 1..=63u32 {
+            sw.register(port, mac_of_port(port)).unwrap();
+        }
+        assert_eq!(sw.terminal_count(), 63);
+        assert_eq!(sw.add_terminal(1, mac_of_port(64)), Ok(()));
+        assert_eq!(sw.terminal_count(), 64);
+        assert_eq!(
+            sw.add_terminal(1, mac_of_port(65)),
+            Err(L2Error::PortTableFull)
+        );
+        assert_eq!(sw.terminal_count(), 64, "refused add changes nothing");
+        assert_eq!(sw.fdb_entries(), 0);
+        // register refuses a second MAC on an existing port even when
+        // that port is already multi-terminal; the explicit path is
+        // add_terminal.
+        assert_eq!(
+            sw.register(1, mac_of_port(66)),
+            Err(L2Error::PortAlreadyRegistered)
+        );
+        let group = [0x01, 0, 0, 0, 0, 0x01];
+        assert_eq!(sw.add_terminal(2, group), Err(L2Error::NotUnicastMac));
+
+        // 32 ports x 2 terminals = 64; the next add is refused. A
+        // fresh switch keeps this capacity accounting independent.
+        let mut multi = EthernetSwitch::with_dynamic_delivery();
+        for port in 1..=32u32 {
+            multi.register(port, mac_of_port(port)).unwrap();
+            multi.add_terminal(port, mac_of_port(port + 100)).unwrap();
+        }
+        assert_eq!(multi.terminal_count(), 64);
+        assert_eq!(
+            multi.add_terminal(1, mac_of_port(200)),
+            Err(L2Error::PortTableFull)
+        );
+        assert_eq!(multi.terminal_count(), 64);
+
+        // Normal delivery between terminals on different ports, and
+        // same-port foldback between the two terminals of port 1.
+        let frame = eth_frame(mac_of_port(1), mac_of_port(102), ETHERTYPE_IPV4, &PAYLOAD);
+        assert_eq!(
+            multi.forward(2, &frame),
+            Ok(ForwardOutcome::Delivered { to: 1 })
+        );
+        assert_eq!(
+            multi.recv_terminal(1, mac_of_port(1)).as_deref(),
+            Some(&frame[..])
+        );
+        let same = eth_frame(mac_of_port(101), mac_of_port(1), ETHERTYPE_IPV4, &PAYLOAD_2);
+        assert_eq!(multi.forward(1, &same), Ok(ForwardOutcome::DroppedFoldback));
+        assert_eq!(multi.recv_terminal(1, mac_of_port(101)), None);
+    }
+
+    /// Explicit broadcast with a multi-terminal recipient port: the frame
+    /// goes to every terminal on the other ports and not back to the
+    /// ingress port; single-terminal counts/contents are unchanged.
+    /// Broadcast remains a non-learning source. No new group/unknown
+    /// scope, no abnormal input, no socket/VTEP/network.
+    #[test]
+    fn l2_multi_terminal_broadcast_explicit_selection() {
+        let mut sw = EthernetSwitch::with_broadcast();
+        assert_eq!(sw.register(1, MAC_A), Ok(()));
+        assert_eq!(sw.add_terminal(1, MAC_B), Ok(()));
+        assert_eq!(sw.register(2, MAC_C), Ok(()));
+
+        let to_c = eth_frame(BROADCAST_MAC, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        assert_eq!(
+            sw.forward(1, &to_c),
+            Ok(ForwardOutcome::Broadcasted { recipients: 1 })
+        );
+        assert_eq!(sw.recv_terminal(2, MAC_C).as_deref(), Some(&to_c[..]));
+        assert_eq!(sw.recv_terminal(1, MAC_A), None, "no ingress foldback");
+        assert_eq!(sw.recv_terminal(1, MAC_B), None, "no ingress foldback");
+
+        let to_ab = eth_frame(BROADCAST_MAC, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+        assert_eq!(
+            sw.forward(2, &to_ab),
+            Ok(ForwardOutcome::Broadcasted { recipients: 2 })
+        );
+        assert_eq!(sw.recv_terminal(1, MAC_A).as_deref(), Some(&to_ab[..]));
+        assert_eq!(sw.recv_terminal(1, MAC_B).as_deref(), Some(&to_ab[..]));
+        assert_eq!(sw.recv_terminal(2, MAC_C), None, "no ingress foldback");
+
+        // The broadcast path is not a learning source (unit 6 contract),
+        // even with multi-terminal ports.
+        assert_eq!(sw.fdb_entries(), 0, "broadcast is not a learning source");
     }
 }

@@ -781,3 +781,51 @@ review 8133539586 のCONTINUE指示（L2Network が既定の EthernetSwitch し�
 - `docs/V0_2_0_U5_ACCEPTANCE_MATRIX.md`（§3/§6）
 - `docs/V0_2_0_RELEASE_TRACKER.md`（U4行）
 - 秘密情報・認証情報・生ログ全文は含めていない。正式release/merge/tagは別途承認。
+
+## 18. 第11単位 (review 8137838783) — 1ポート背後の複数通常端末MACと動的FDBの初回配送利用
+
+### 18.1 スコープと設計判断
+- review 8137838783 の指示（1つのEthernet側ポートの背後に複数の通常端末MAC、静的登録所有権と動的な学習情報の区別、既存 `new()`/`Default` の静的契約の完全維持、明示的隔離モデル内の複数MAC・有限FDBの登録/更新/期限/通常離脱、動的FDBを通常の既知宛先配送に使う初回単位、複数端末の双方向送受信・FDB配送・受信バイト一致・同一ポート折返し防止・通常解放・静的既定契約不変の独立確認、未知宛先/グループの拡張なし、カウンタ追加でなく実配送、明示BC/上限/セグメント分離の維持、VNI接続は別単位）を対応。
+- 設計: `EthernetSwitch` のポートを「1端末MAC+1 inbox」から「複数の静的端末MAC+端末別inbox」へ拡張。`register` は従来どおり1ポート1MAC（既存契約）で、`add_terminal` が明示的に端末を追加する。`terminal_count()` は総端末数で `PORT_CAP` 以下に制限し、FDBエントリ数と構成上一致する（FDB_CAP=PORT_CAP）。
+- 動的配送は明示選択 `with_dynamic_delivery()` のみ。既定 `new()`/`Default` は static-only。`forward` は既定では `mac_owners` のみで配送し、動的選択では FDB を先に見て、静的所有者と一致する live エントリのポートを使用する。不一致（再登録や離脱反映前の stale）は静的所有者を優先し、FDB をその静的ポートへ更新する。未登録宛先は `DroppedUnknown` のまま。宛先が ingress ポートなら同一ポート折返し（マルチ端末では別端末も同様）。
+- 送信元: 単一ポートは従来どおりポートMAC（Ethernet送信元を再解析しない）。マルチ端末ポートは Ethernet 送信元がそのポートの登録端末であることを検証し、そうでなければ `SenderNotRegistered`。新規の信頼源や未登録端末の学習はしない（レビューの「試験側で管理された通常の端末/ポートのみ」に沿う）。
+- ブロードキャスト: 明示 `with_broadcast()` のまま。マルチ端末ポートでは受信ポートの各端末inboxへ配送する（単一端末ポートは従来と同じ受信者数/内容）。all-or-nothing は端末inbox上限で維持。グループ/未知の新しい範囲は追加しない。
+- 解放: `unregister(port)` は全端末の owner/FDB/inbox（未受信フレーム含む）を同時解放し、再登録は空から。`recv(port)` は単一端末の従来ビューで、マルチ端末では `None`（端末混在防止）とし、`recv_terminal(port, mac)` を使う。
+- 対象外: VNIスコープ/実VXLAN/VTEP、実NIC/TUN/外部、flooding、マルチキャストの新規範囲、異常入力/fuzz、製品経路への組み込み。実配線/実機PASSは主張しない。
+
+### 18.2 実装（`src/l2.rs` の非test製品コード）
+- `PortEntry` を `macs: Vec<Mac>` + `inboxes: BTreeMap<Mac, VecDeque<Vec<u8>>>` に拡張（単一端末は従来と同じ1件/1inbox）。
+- `register`: 総端末数 `>= PORT_CAP` で `PortTableFull`（単一端末では従来のポート数条件と同値）。`add_terminal`: 既存ポートに1端末追加、unicast/未使用/総端末上限を検査し、端末別inboxを追加。
+- `terminal_count`/`terminals`/`is_terminal`: 静的登録所有権の読み取りAPI。`dynamic_delivery_enabled`/`with_dynamic_delivery`: 明示選択。
+- `unregister`: 全端末の `mac_owners`/`fdb` を削除し、ポートentryごと未受信inboxを解放。
+- `recv`: 単一端末のみ従来動作、マルチ端末は `None`。`recv_terminal` を追加。
+- `forward`: マルチ端末ポートの送信元を登録端末から選択（外部ソースは `SenderNotRegistered`）。単一ポートは従来どおり送信元再解析なし。動的選択では FDB 優先・一致時使用・stale は静的ポートへ更新・未登録は静的フォールバック。既定は static-only だが、マルチ端末ポートの同一ポート宛ては折返し。配送は宛先端末のinboxへ。
+- `queued_frames`/`queued_bytes`: 全端末inboxの合計（総端末 <= PORT_CAP なので 1 GiB モデル上限は不変）。
+- テスト5件（`#[cfg(test)]` のみ、正常系）: `l2_multi_mac_port_fdb_delivery_byte_exact_and_foldback`（A/B=port1, C=port2 の温情→双方向、FDB 3件、折返し、未知登録なし、foreign source 拒否、更新で非重複）、`l2_multi_mac_fdb_expiry_static_fallback_and_relearn`（59/60 境界、期限後の static 配送、再観測で新規エントリ、Bの期限切れ非復活）、`l2_multi_mac_release_and_static_default_contract`（port1離脱でA/Bのpending/FDB解放、port2のpending保持、再登録は空、既定は static-only・source非再解析・`register` の1MAC/ポート契約・`add_terminal` が明示マルチ）、`l2_multi_mac_terminal_capacity_and_register_contract`（63+1=64、65個目拒否、32x2=64、マルチ間配送/同一ポート折返し）、`l2_multi_terminal_broadcast_explicit_selection`（明示BCでマルチ端末の受信ポートへ全端末配送、ingress折返しなし、BCは非学習源）。
+
+### 18.3 実測（実コマンド、env.sh 適用、host debug）
+- `cargo fmt --all -- --check`: clean（exit 0）
+- `cargo clippy --locked -p sstp-usernet --all-targets -- -D warnings`: exit 0（警告なし）
+- `cargo test --locked -p sstp-usernet --lib l2_`: **27/27 PASS**（既存22 + 新規5、214 filtered out）
+- `cargo test --locked -p sstp-usernet --lib`: **239 passed / 0 failed / 2 ignored**（+5、12.34s。ignoreは既存）
+- 反復しない（review指示）: workspace lib、gateway relay、musl release/静的検査、負荷/実配線。musl再ビルドは非test製品コード変更があるが、レビュー指示の「追加の静的ビルド不要」に従い未実施（未測定）。SHA/リンクの証明ではない。
+- 容量: /home 空きはAGENTS §17のしきい値内。削除なし、増分ビルドのみ。
+
+### 18.4 未達・未測定（完了扱いにしない）
+- テストはメモリ内モデル/固定フレームの正常系のみ。RSS/実メモリ/実デバイス測定ではない。VNIスコープの学習/FDB/配送、VXLANのアンダーレイUDP転送/ルーター統合（Phase 10b）、実対向VTEP/実ARP相互運用、実NAT/実NIC/TUN/TAP/実SSTP/PPP、TCP/UDP/Echo実コネクター、負荷/スループットは未測定・未実装。
+- U3/U5統合本体は NOT RUN のまま。U4単体モデルは実配線されていない。マルチ端末モデルは試験fixture内の明示構成で、実VTEP/実NICへは未配線。
+- client-initiated clean EOF、no-Yamux 64MiB、Yamux分離、fuzz_smoke E0433、Soak INTERRUPTED は不変（未達/範囲外）。24h Soak/実クラスタ/物理VTEP/Windows/OCI は未実施（別承認）。
+- 動的配送は明示選択の試験用モード。実製品のデータパス（`src/router.rs`/`src/usernet.rs`）には未組み込みで、VNI接続は別単位。設定デフォルト変更なし。
+
+### 18.5 訂正/区別の明記
+- FDBは新しい信頼源ではない。マルチ端末ポートの送信元は必ずそのポートの登録端末で、未登録ソースは拒否される。既定単一ポートの送信元非再解析はテストで固定。
+- `recv(port)` のマルチ端末での `None` は端末混在防止の明示的な契約。単一端末の従来挙動は不変。
+- ブロードキャストのマルチ端末展開（各端末inboxへ）は明示BC選択内の拡張で、単一端末ポートの受信者数/内容は不変。未知/グループの新しい配送範囲ではない。
+- 1 GiB の理論上限はモデル上限でRSSではない（不変）。`L2ResourceSnapshot` の位置づけも不変。総端末 <= PORT_CAP のため端末inbox数も PORT_CAP 以下。
+- 動的選択でも静的所有者が最終的な所有者/未知判定の真実源で、FDBは一致時のみ配送に使われる。stale FDBは静的ポートへ更新され、迂回しない。
+
+### 18.6 証跡
+- `src/l2.rs`（非test: `PortEntry`/capacity/`add_terminal`/accessors/`forward`/recv/queued、test-only fixture 5件、docコメント）
+- `docs/V0_2_0_U4_INTERNAL_L2.md`（本節）
+- `docs/V0_2_0_RELEASE_TRACKER.md`（内部L2行と本節の追記）
+- 秘密情報・認証情報・生ログ全文は含めていない。正式release/merge/tagは別途承認。
