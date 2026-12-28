@@ -84,6 +84,11 @@ pub mod vxlan_link;
 /// Non-test, non-socket; default disabled, no config -> nothing generated.
 pub mod l2_lifecycle;
 
+/// Runtime-owned L2 adapter (unit 24, review 8146796808): the single owner
+/// plus bounded per-port device handles and one driver task. Non-test,
+/// non-socket; built only for an explicit internal spec, no I/O.
+pub mod l2_runtime;
+
 /// In-memory Ethernet L2 port model (v0.2.0 U4 first unit,
 /// docs/V0_2_0_USERNET_INTEGRATION.md §2).
 pub mod l2;

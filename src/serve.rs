@@ -22,7 +22,6 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 
 use crate::config::ResolvedConfig;
-use crate::l2_lifecycle::L2Owner;
 use crate::sstp::{
     build_control, parse_frame, parse_http_head, validate_message, Attribute, ControlPacket, Frame,
     MessageType, ParseError, ATTR_CRYPTO_BINDING, ATTR_CRYPTO_BINDING_REQ, MAX_PACKET_LEN,
@@ -293,25 +292,21 @@ pub struct ServerHandle {
     reloader: Option<JoinHandle<()>>,
     vxlan_task: Option<JoinHandle<()>>,
     wstp_task: Option<JoinHandle<()>>,
-    /// Persistent L2 lifecycle (unit 16), if an explicit internal spec was
-    /// supplied. Disabled owner (None inside) = default/no config.
-    /// Released on shutdown/drop.
-    l2: L2Owner,
+    /// Runtime-managed L2 adapter (unit 24), if an explicit internal spec was
+    /// supplied. `None` = default/no config: no owner, task or socket.
+    /// Released on shutdown (awaited, release reported) / drop (best effort).
+    l2: Option<crate::l2_runtime::L2Runtime>,
     store: Arc<TlsStore>,
 }
 
 impl Drop for ServerHandle {
     fn drop(&mut self) {
-        // Release the explicit L2 lifecycle first through the existing
-        // detach/remove paths, then best-effort abort tasks. Never leave a
-        // closed owner usable or a detached task behind.
-        if let Some(rel) = self.l2.close() {
-            tracing::debug!(
-                links_removed = rel.links_removed,
-                segments_remaining = rel.segments_remaining,
-                queued_frames_released = rel.queued_frames_released,
-                "server: L2 lifecycle released on drop"
-            );
+        // Release the explicit L2 adapter first (best effort on drop: the
+        // normal path is ServerHandle::shutdown, which awaits the driver and
+        // reports the release), then best-effort abort tasks. Never leave a
+        // runtime or detached task behind.
+        if let Some(mut l2) = self.l2.take() {
+            l2.abort();
         }
         // Best effort: never leave tasks detached if the handle is dropped
         // without an explicit shutdown.
@@ -337,15 +332,21 @@ impl ServerHandle {
     /// stop accepting and close all sessions, then await the supervisor within
     /// [`SUPERVISOR_HARD`] (aborting it if it overruns).
     pub async fn shutdown(mut self) {
-        // Release the explicit L2 lifecycle before the supervisor/sessions
-        // stop: no owner or queued L2 state survives the run.
-        if let Some(rel) = self.l2.close() {
-            tracing::debug!(
-                links_removed = rel.links_removed,
-                segments_remaining = rel.segments_remaining,
-                queued_frames_released = rel.queued_frames_released,
-                "server: L2 lifecycle released on shutdown"
-            );
+        // Release the explicit L2 runtime before the supervisor/sessions
+        // stop: the driver exits, the owner is released through the existing
+        // detach/remove paths, and the release is reported. No owner, queued
+        // L2 state, or driver task survives the run.
+        if let Some(mut l2) = self.l2.take() {
+            let close = l2.close().await;
+            match (&close.joined, &close.release) {
+                (true, Some(rel)) => tracing::debug!(
+                    links_removed = rel.links_removed,
+                    segments_remaining = rel.segments_remaining,
+                    queued_frames_released = rel.queued_frames_released,
+                    "server: L2 runtime released on shutdown"
+                ),
+                _ => tracing::warn!("server: L2 runtime closed without a reported release"),
+            }
         }
         self.store.shutdown();
         let _ = self.stop.send(true);
@@ -695,10 +696,22 @@ pub async fn run_on_managed(
     );
     let users = Arc::new(UsersFile::load(&cfg.users_file)?);
     users.validate(&cfg)?;
-    // Explicit L2 lifecycle (unit 16): default None/disabled, no tasks or
-    // sockets spawned. An explicit internal spec builds exactly one owner;
-    // an invalid spec fails closed before any task is started.
-    let l2 = crate::l2_lifecycle::owner_for_run(cfg.l2_lifecycle_spec.clone())?;
+    // Explicit L2 lifecycle (unit 16/24): default None/disabled, no tasks or
+    // sockets spawned. An explicit internal spec builds exactly one runtime
+    // adapter (single owner + per-port handles + one driver task); an invalid
+    // spec fails closed before any task is started.
+    let l2_owner = crate::l2_lifecycle::owner_for_run(cfg.l2_lifecycle_spec.clone())?;
+    let l2 = if l2_owner.is_enabled() {
+        match crate::l2_runtime::L2Runtime::new(l2_owner) {
+            Ok(runtime) => Some(runtime),
+            Err(e) => {
+                store.shutdown();
+                return Err(format!("l2 runtime: {e}"));
+            }
+        }
+    } else {
+        None
+    };
     // Server-wide Argon2id parallelism budget and optional saslauthd client
     // (AGENTS.md §15.1.2/§15.2). Permits are held until the KDF/IPC work
     // actually finishes, even if the calling session goes away.

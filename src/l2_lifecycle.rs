@@ -165,6 +165,11 @@ impl L2Lifecycle {
         self.bridge.link_spec(vni)
     }
 
+    /// Read-only snapshot of all explicit links (unit 24 runtime adapter).
+    pub fn link_specs(&self) -> Vec<VniLinkSpec> {
+        self.bridge.link_specs()
+    }
+
     /// The fixed role of a link port, if it belongs to this lifecycle.
     pub fn role(&self, vni: u32, port: u32) -> Option<PortRole> {
         self.roles.get(&vni).and_then(|map| map.get(&port)).copied()
