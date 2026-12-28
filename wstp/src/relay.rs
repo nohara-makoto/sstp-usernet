@@ -896,7 +896,10 @@ where
 {
     let mut buf = [0u8; 8192];
     #[cfg(feature = "r39-layer-metrics")]
-    let d: u8 = match cfg.dir { RelayDir::Fwd => 0, RelayDir::Bwd => 1 };
+    let d: u8 = match cfg.dir {
+        RelayDir::Fwd => 0,
+        RelayDir::Bwd => 1,
+    };
     loop {
         // No per-direction read idle timer: a silent peer is not an error.
         let n = r.read(&mut buf).await?;
@@ -1525,16 +1528,8 @@ pub async fn handle_stream_with_gateway<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    handle_stream_with_gateway_kind(
-        tls,
-        policy,
-        gateway,
-        timeout,
-        limits,
-        RelayKind::Raw,
-        token,
-    )
-    .await
+    handle_stream_with_gateway_kind(tls, policy, gateway, timeout, limits, RelayKind::Raw, token)
+        .await
 }
 
 /// R35 PoC: same CONNECT/dial/policy, but bridge one Yamux stream to upstream.
@@ -2370,9 +2365,10 @@ mod tests {
         let (mut ba_read, mut ba_write) = tokio::io::split(ba);
         let (mut dc_read, mut dc_write) = tokio::io::split(dc);
 
-        let relay = tokio::spawn(async move {
-            relay_bidirectional(ab, cd, RelayLimits::disabled(), 0).await
-        });
+        let relay =
+            tokio::spawn(
+                async move { relay_bidirectional(ab, cd, RelayLimits::disabled(), 0).await },
+            );
 
         // Normal data A -> B.
         ba_write.write_all(b"ping").await.unwrap();
@@ -2426,9 +2422,10 @@ mod tests {
         let (mut ba_read, mut ba_write) = tokio::io::split(ba);
         let (mut dc_read, mut dc_write) = tokio::io::split(dc);
 
-        let relay = tokio::spawn(async move {
-            relay_bidirectional(ab, cd, RelayLimits::disabled(), 0).await
-        });
+        let relay =
+            tokio::spawn(
+                async move { relay_bidirectional(ab, cd, RelayLimits::disabled(), 0).await },
+            );
 
         // A -> B: ping.
         ba_write.write_all(b"ping").await.unwrap();
@@ -2459,12 +2456,18 @@ mod tests {
             .await
             .expect("dc_read EOF read timed out")
             .expect("dc_read read");
-        assert_eq!(n, 0, "dc_read must observe EOF after consuming all A->B data");
+        assert_eq!(
+            n, 0,
+            "dc_read must observe EOF after consuming all A->B data"
+        );
         let n2 = tokio::time::timeout(Duration::from_secs(5), ba_read.read(&mut eof_buf))
             .await
             .expect("ba_read EOF read timed out")
             .expect("ba_read read");
-        assert_eq!(n2, 0, "ba_read must observe EOF after consuming all B->A data");
+        assert_eq!(
+            n2, 0,
+            "ba_read must observe EOF after consuming all B->A data"
+        );
 
         // Relay task joins Ok within a finite deadline (clean resource release).
         let res = tokio::time::timeout(Duration::from_secs(5), relay)

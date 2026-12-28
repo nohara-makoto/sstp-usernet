@@ -108,7 +108,12 @@ pub fn relay_shutdown(dir: u8, ok: bool) {
 }
 
 pub fn relay_eof(dir: u8) {
-    emit(dir, "eof", 0, &format!("tx={} rx={}", tx_bytes(), rx_bytes()));
+    emit(
+        dir,
+        "eof",
+        0,
+        &format!("tx={} rx={}", tx_bytes(), rx_bytes()),
+    );
 }
 
 pub fn relay_error(dir: u8, kind: &str) {
@@ -139,7 +144,16 @@ pub fn stream_shutdown() {
 }
 
 pub fn stream_flush(ok: bool) {
-    emit(2, if ok { "stream_flush_ok" } else { "stream_flush_err" }, 0, "");
+    emit(
+        2,
+        if ok {
+            "stream_flush_ok"
+        } else {
+            "stream_flush_err"
+        },
+        0,
+        "",
+    );
 }
 
 pub fn stream_error(kind: &str) {

@@ -200,8 +200,7 @@ where
         };
         reply(&mut app, 0x00).await?;
         let session_token = tokio_util::sync::CancellationToken::new();
-        if let Err(e) =
-            crate::yamux_poc::run_session(tls, app, false, limits, session_token).await
+        if let Err(e) = crate::yamux_poc::run_session(tls, app, false, limits, session_token).await
         {
             eprintln!("wstp-socks5: yamux relay ended: {e}");
         }
@@ -257,19 +256,13 @@ where
     // Raw relay with half-close propagation and idle timeouts.
     #[cfg(feature = "r39-layer-metrics")]
     let metrics_conn = {
-        static FRONT_CONN: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(1);
+        static FRONT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         FRONT_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     };
     #[cfg(not(feature = "r39-layer-metrics"))]
     let metrics_conn = 0u64;
-    if let Err(e) = crate::relay::relay_bidirectional_half_close(
-        app,
-        tls,
-        limits,
-        metrics_conn,
-    )
-    .await
+    if let Err(e) =
+        crate::relay::relay_bidirectional_half_close(app, tls, limits, metrics_conn).await
     {
         eprintln!("wstp-socks5: relay ended: {e}");
     }

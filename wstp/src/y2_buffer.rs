@@ -107,11 +107,13 @@ impl Budget {
 
     /// Bytes currently charged (queued + partially consumed).
     pub fn used_bytes(&self) -> usize {
-        self.budget_bytes.saturating_sub(self.bytes.available_permits())
+        self.budget_bytes
+            .saturating_sub(self.bytes.available_permits())
     }
     /// Entry slots currently held.
     pub fn used_entries(&self) -> usize {
-        self.max_entries.saturating_sub(self.entries.available_permits())
+        self.max_entries
+            .saturating_sub(self.entries.available_permits())
     }
     pub fn max_used_bytes(&self) -> usize {
         self.max_used_bytes.load(Ordering::Relaxed)
@@ -171,7 +173,11 @@ impl Budget {
     }
 
     async fn acquire_entry(&self) -> Result<OwnedSemaphorePermit, ()> {
-        self.entries.clone().acquire_many_owned(1).await.map_err(|_| ())
+        self.entries
+            .clone()
+            .acquire_many_owned(1)
+            .await
+            .map_err(|_| ())
     }
 
     fn try_acquire_entry(&self) -> Option<OwnedSemaphorePermit> {
@@ -219,7 +225,9 @@ impl Drop for QueuedBytes {
 
 impl std::fmt::Debug for QueuedBytes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("QueuedBytes").field("len", &self.inner.len()).finish()
+        f.debug_struct("QueuedBytes")
+            .field("len", &self.inner.len())
+            .finish()
     }
 }
 
@@ -309,8 +317,7 @@ impl Tx {
             .acquire_entry()
             .await
             .map_err(|_| SendError::Closed)?;
-        self.enqueue(data, bytes_permit, entry_permit)
-            .await
+        self.enqueue(data, bytes_permit, entry_permit).await
     }
 
     /// Non-blocking send for sync engineioxide handlers.
@@ -399,7 +406,11 @@ pub fn pair(queue_capacity: usize, max_message: usize) -> (Tx, Rx, Arc<Budget>) 
     let (bytes, entries) = budget_for(queue_capacity, max_message);
     let budget = Budget::new(bytes, entries);
     let (tx, rx) = mpsc::channel::<QueuedBytes>(entries);
-    (Tx::new(budget.clone(), tx), Rx::new(budget.clone(), rx), budget)
+    (
+        Tx::new(budget.clone(), tx),
+        Rx::new(budget.clone(), rx),
+        budget,
+    )
 }
 
 /// Sizing from the existing CLI queue capacity / max message.
@@ -497,8 +508,13 @@ mod tests {
             tx.send(Bytes::from_static(b"blocked")),
         )
         .await;
-        assert!(res.is_ok(), "final send blocked: used={} entries={} max={}",
-                budget.used_bytes(), budget.used_entries(), budget.max_used_bytes());
+        assert!(
+            res.is_ok(),
+            "final send blocked: used={} entries={} max={}",
+            budget.used_bytes(),
+            budget.used_entries(),
+            budget.max_used_bytes()
+        );
         let _ = res.expect("send completes after drain");
         assert_eq!(
             budget.used_bytes(),
@@ -631,12 +647,20 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<QueuedBytes>(1024);
         let tx = Tx::new(budget.clone(), tx);
         for i in 0..5usize {
-            tx.try_send(Bytes::from(vec![i as u8; 200])).expect("first five fit");
+            tx.try_send(Bytes::from(vec![i as u8; 200]))
+                .expect("first five fit");
         }
         assert_eq!(budget.used_bytes(), 1000);
         assert_eq!(budget.used_entries(), 5);
-        assert!(tx.try_send(Bytes::from(vec![9u8; 200])).is_err(), "byte Full expected");
-        assert_eq!(budget.used_entries(), 5, "entry cap must not be the binding limit");
+        assert!(
+            tx.try_send(Bytes::from(vec![9u8; 200])).is_err(),
+            "byte Full expected"
+        );
+        assert_eq!(
+            budget.used_entries(),
+            5,
+            "entry cap must not be the binding limit"
+        );
         drop(tx);
         let got = drain_with_deadline(&mut rx, &budget, "byte limit drain").await;
         assert_eq!(got.len(), 1000);
@@ -651,12 +675,20 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<QueuedBytes>(4);
         let tx = Tx::new(budget.clone(), tx);
         for i in 0..4usize {
-            tx.try_send(Bytes::from(vec![i as u8; 100])).expect("first four fit");
+            tx.try_send(Bytes::from(vec![i as u8; 100]))
+                .expect("first four fit");
         }
         assert_eq!(budget.used_bytes(), 400);
         assert_eq!(budget.used_entries(), 4);
-        assert!(tx.try_send(Bytes::from(vec![9u8; 100])).is_err(), "entry Full expected");
-        assert_eq!(budget.used_bytes(), 400, "byte budget must not be the binding limit");
+        assert!(
+            tx.try_send(Bytes::from(vec![9u8; 100])).is_err(),
+            "entry Full expected"
+        );
+        assert_eq!(
+            budget.used_bytes(),
+            400,
+            "byte budget must not be the binding limit"
+        );
         drop(tx);
         let got = drain_with_deadline(&mut rx, &budget, "entry limit drain").await;
         assert_eq!(got.len(), 400);
@@ -668,8 +700,10 @@ mod tests {
         let budget = Budget::new(500, 2);
         let (tx, mut rx) = mpsc::channel::<QueuedBytes>(2);
         let tx = Tx::new(budget.clone(), tx);
-        tx.try_send(Bytes::from(vec![1u8; 200])).expect("first fits");
-        tx.try_send(Bytes::from(vec![2u8; 200])).expect("second fits");
+        tx.try_send(Bytes::from(vec![1u8; 200]))
+            .expect("first fits");
+        tx.try_send(Bytes::from(vec![2u8; 200]))
+            .expect("second fits");
         assert_eq!(budget.used_bytes(), 400);
         assert_eq!(budget.used_entries(), 2);
         // Third exceeds both bytes (600 > 500) and entries (3 > 2).
@@ -692,7 +726,11 @@ mod tests {
         assert_eq!(budget.used_bytes(), 1000);
         assert_eq!(budget.used_entries(), 1);
         let item = rx.recv().await.expect("item");
-        assert_eq!(budget.used_bytes(), 1000, "queued-but-held bytes remain charged");
+        assert_eq!(
+            budget.used_bytes(),
+            1000,
+            "queued-but-held bytes remain charged"
+        );
         drop(item);
         assert_eq!(budget.used_bytes(), 0, "last byte drop releases the budget");
         assert_eq!(budget.used_entries(), 0);
@@ -731,12 +769,16 @@ mod tests {
         let budget = Budget::new(1024, 64);
         let (tx, mut rx) = mpsc::channel::<QueuedBytes>(64);
         let mut tx = Tx::new(budget.clone(), tx);
-        tx.try_send(Bytes::from(vec![1u8; 1024])).expect("fill budget");
+        tx.try_send(Bytes::from(vec![1u8; 1024]))
+            .expect("fill budget");
         assert_eq!(budget.used_bytes(), 1024);
 
         // Parked on the byte budget; cancel it while waiting.
-        let parked = tokio::time::timeout(Duration::from_millis(100), tx.send(Bytes::from_static(b"x")))
-            .await;
+        let parked = tokio::time::timeout(
+            Duration::from_millis(100),
+            tx.send(Bytes::from_static(b"x")),
+        )
+        .await;
         assert!(parked.is_err(), "send should be parked");
         assert_eq!(budget.used_bytes(), 1024, "cancelled wait must not enqueue");
 
@@ -782,7 +824,8 @@ mod tests {
         let tx = Tx::new(budget.clone(), tx);
         for round in 0..5u32 {
             for _ in 0..4usize {
-                tx.try_send(Bytes::from(vec![round as u8; 200])).expect("fill round");
+                tx.try_send(Bytes::from(vec![round as u8; 200]))
+                    .expect("fill round");
             }
             assert_eq!(budget.used_bytes(), 800);
             assert_eq!(budget.used_entries(), 4);
@@ -819,16 +862,21 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<QueuedBytes>(8);
         let tx = Tx::new(budget.clone(), tx);
         for i in 0..8usize {
-            tx.try_send(Bytes::from(vec![i as u8; 100])).expect("first eight fit");
+            tx.try_send(Bytes::from(vec![i as u8; 100]))
+                .expect("first eight fit");
         }
         assert_eq!(budget.used_bytes(), 800);
         assert_eq!(budget.used_entries(), 8);
-        assert!(tx.try_send(Bytes::from(vec![9u8; 100])).is_err(), "entry Full expected");
+        assert!(
+            tx.try_send(Bytes::from(vec![9u8; 100])).is_err(),
+            "entry Full expected"
+        );
         assert_eq!(budget.used_bytes(), 800, "byte budget must not bind");
         // Free one entry, retry, then drain all.
         let item = rx.recv().await.expect("item");
         drop(item);
-        tx.try_send(Bytes::from(vec![8u8; 100])).expect("retry after entry release");
+        tx.try_send(Bytes::from(vec![8u8; 100]))
+            .expect("retry after entry release");
         drop(tx);
         let got = drain_with_deadline(&mut rx, &budget, "many small drain").await;
         assert_eq!(got.len(), 8 * 100);
@@ -880,7 +928,8 @@ mod tests {
         ));
         drop(rx.recv().await);
         assert_eq!(budget.used_entries(), 3);
-        tx.try_send(Bytes::from_static(b"y")).expect("retry after slot free");
+        tx.try_send(Bytes::from_static(b"y"))
+            .expect("retry after slot free");
     }
 
     #[tokio::test]

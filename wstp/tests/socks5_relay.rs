@@ -72,8 +72,13 @@ async fn socks5_connect_echo_and_half_close() {
             let policy = policy.clone();
             tokio::spawn(async move {
                 if let Ok(tls) = acceptor.accept(server_half).await {
-                    handle_stream(tls, policy, Duration::from_secs(5), RelayLimits::idle_after(Duration::from_secs(30)))
-                        .await;
+                    handle_stream(
+                        tls,
+                        policy,
+                        Duration::from_secs(5),
+                        RelayLimits::idle_after(Duration::from_secs(30)),
+                    )
+                    .await;
                 }
             });
         }
@@ -225,8 +230,13 @@ async fn abrupt_app_disconnect_reclaims_relay() {
             let policy = policy.clone();
             tokio::spawn(async move {
                 if let Ok(tls) = acceptor.accept(server_half).await {
-                    handle_stream(tls, policy, Duration::from_secs(5), RelayLimits::idle_after(Duration::from_secs(30)))
-                        .await;
+                    handle_stream(
+                        tls,
+                        policy,
+                        Duration::from_secs(5),
+                        RelayLimits::idle_after(Duration::from_secs(30)),
+                    )
+                    .await;
                 }
             });
         }

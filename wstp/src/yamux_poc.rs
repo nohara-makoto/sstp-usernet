@@ -120,10 +120,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
         }
     }
 
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         match Pin::new(&mut this.inner).poll_shutdown(cx) {
             Poll::Ready(Ok(())) => {
@@ -182,16 +179,13 @@ fn classify_close_error(e: &yamux::ConnectionError) -> CloseReason {
 
 #[cfg(test)]
 mod close_reason_tests {
-    use super::{classify_close_error, run_session, RelayLimits, CloseReason};
+    use super::{classify_close_error, run_session, CloseReason, RelayLimits};
     use tokio_util::sync::CancellationToken;
     use yamux::ConnectionError;
 
     #[test]
     fn classify_close_error_is_never_clean() {
-        let io = yamux::ConnectionError::Io(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "boom",
-        ));
+        let io = yamux::ConnectionError::Io(std::io::Error::new(std::io::ErrorKind::Other, "boom"));
         assert!(matches!(
             classify_close_error(&io),
             CloseReason::Transport(_)

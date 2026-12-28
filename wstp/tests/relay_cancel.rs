@@ -282,7 +282,10 @@ async fn ct07_parent_drop_cancels_both_directions() {
         let fut = relay_bidirectional(pair.a, pair.b, RelayLimits::disabled(), 0);
         let started = Instant::now();
         let res = tokio::time::timeout(Duration::from_millis(200), fut).await;
-        assert!(res.is_err(), "relay must not complete while both reads are pending");
+        assert!(
+            res.is_err(),
+            "relay must not complete while both reads are pending"
+        );
         assert!(started.elapsed() < Duration::from_secs(2));
 
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -339,7 +342,8 @@ async fn ct08_one_direction_panic_cancels_the_other() {
     let _ = _a_peer_rd;
 
     let handle = tokio::spawn(async move {
-        relay_bidirectional_with_token(a, b, RelayLimits::disabled(), CancellationToken::new()).await
+        relay_bidirectional_with_token(a, b, RelayLimits::disabled(), CancellationToken::new())
+            .await
     });
     let joined = tokio::time::timeout(CANCEL_DEADLINE, handle)
         .await
@@ -547,7 +551,13 @@ async fn ct13_idle_both_pending_disconnects() {
     let mut pair = Pair::new(1024);
     let started = Instant::now();
     let res = tokio::time::timeout(Duration::from_secs(5), async {
-        relay_bidirectional(pair.a, pair.b, RelayLimits::idle_after(Duration::from_millis(300)), 0).await
+        relay_bidirectional(
+            pair.a,
+            pair.b,
+            RelayLimits::idle_after(Duration::from_millis(300)),
+            0,
+        )
+        .await
     })
     .await;
     let elapsed = started.elapsed();
@@ -555,7 +565,10 @@ async fn ct13_idle_both_pending_disconnects() {
         Ok(Err(e)) => assert_eq!(e.kind(), io::ErrorKind::TimedOut, "idle must time out"),
         other => panic!("expected an idle timeout, got {other:?}"),
     }
-    assert!(elapsed < Duration::from_secs(3), "idle took too long: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "idle took too long: {elapsed:?}"
+    );
 }
 
 #[tokio::test]
@@ -573,13 +586,7 @@ async fn ct14_idle_uses_shared_progress() {
     } = pair;
 
     let handle = tokio::spawn(async move {
-        relay_bidirectional(
-            a,
-            b,
-            RelayLimits::idle_after(Duration::from_millis(300)),
-            0,
-        )
-        .await
+        relay_bidirectional(a, b, RelayLimits::idle_after(Duration::from_millis(300)), 0).await
     });
 
     let sender = tokio::spawn(async move {
@@ -677,9 +684,16 @@ async fn ct15_write_stall_aborts_with_explicit_limit() {
     .await;
     let elapsed = started.elapsed();
     match res {
-        Ok(Err(e)) => assert_eq!(e.kind(), io::ErrorKind::TimedOut, "write stall must time out"),
+        Ok(Err(e)) => assert_eq!(
+            e.kind(),
+            io::ErrorKind::TimedOut,
+            "write stall must time out"
+        ),
         other => panic!("expected a write-stall timeout, got {other:?}"),
     }
-    assert!(elapsed < Duration::from_secs(3), "write stall took too long: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "write stall took too long: {elapsed:?}"
+    );
     let _ = filler.await;
 }

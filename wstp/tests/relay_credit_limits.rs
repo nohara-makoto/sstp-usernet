@@ -17,11 +17,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
-use wstp_experimental::relay_credit::{
-    credit_bridge_measured, exchange_prelude, Config, Metrics,
-};
 use sha2::Digest;
-
+use wstp_experimental::relay_credit::{credit_bridge_measured, exchange_prelude, Config, Metrics};
 
 const CHUNK: usize = 64 * 1024;
 
@@ -29,13 +26,21 @@ const CHUNK: usize = 64 * 1024;
 fn fill_chunk(buf: &mut [u8], seed: u64, idx: u64) {
     let mut x = seed ^ idx.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     for b in buf.iter_mut() {
-        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
         *b = (x >> 24) as u8;
     }
 }
 
 fn cfg(window: u64, max_frame: u32, max_frames: u32, max_total: u64) -> Config {
-    Config::new(window, max_frame, max_frames, max_total, Duration::from_secs(60))
+    Config::new(
+        window,
+        max_frame,
+        max_frames,
+        max_total,
+        Duration::from_secs(60),
+    )
 }
 
 /// Streaming download: target streams `total` bytes (generated on the fly), the
@@ -62,8 +67,11 @@ async fn run_download(total: usize, c: Config, max_frame: u32) -> (bool, usize, 
         while sent < total {
             let n = CHUNK.min(total - sent);
             fill_chunk(&mut buf[..n], seed, idx);
-            if w.write_all(&buf[..n]).await.is_err() { break; }
-            sent += n; idx += 1;
+            if w.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+            sent += n;
+            idx += 1;
         }
         let _ = w.shutdown().await;
         let mut drain = [0u8; 16];
@@ -76,17 +84,34 @@ async fn run_download(total: usize, c: Config, max_frame: u32) -> (bool, usize, 
     let server_bridge = tokio::spawn(async move {
         let mut cs_raw = credit_listener.accept().await.unwrap().0;
         let tc = TcpStream::connect(target_addr).await.unwrap();
-        let pre = exchange_prelude(false, &mut cs_raw, &server_cfg).await.unwrap();
+        let pre = exchange_prelude(false, &mut cs_raw, &server_cfg)
+            .await
+            .unwrap();
         let metrics = Arc::new(Metrics::new());
-        let res = credit_bridge_measured(cs_raw, tc, false, &server_cfg, &pre, metrics.clone()).await;
-        (res, metrics.data_frames.load(Ordering::Relaxed), metrics.data_bytes.load(Ordering::Relaxed))
+        let res =
+            credit_bridge_measured(cs_raw, tc, false, &server_cfg, &pre, metrics.clone()).await;
+        (
+            res,
+            metrics.data_frames.load(Ordering::Relaxed),
+            metrics.data_bytes.load(Ordering::Relaxed),
+        )
     });
     // Client bridge: cc_raw <-> as_(app), upload direction (true).
     let client_bridge = tokio::spawn(async move {
         let mut cc_raw = TcpStream::connect(credit_addr).await.unwrap();
         let (as_, _) = app_listener.accept().await.unwrap();
-        let pre = exchange_prelude(true, &mut cc_raw, &client_cfg).await.unwrap();
-        credit_bridge_measured(cc_raw, as_, true, &client_cfg, &pre, Arc::new(Metrics::new())).await
+        let pre = exchange_prelude(true, &mut cc_raw, &client_cfg)
+            .await
+            .unwrap();
+        credit_bridge_measured(
+            cc_raw,
+            as_,
+            true,
+            &client_cfg,
+            &pre,
+            Arc::new(Metrics::new()),
+        )
+        .await
     });
     // App peer (reader): connect to app_addr, stream+hash `total` bytes.
     let (reader_tx, reader_rx) = oneshot::channel::<(usize, bool)>();
@@ -98,7 +123,9 @@ async fn run_download(total: usize, c: Config, max_frame: u32) -> (bool, usize, 
         let mut buf = vec![0u8; CHUNK];
         while got < total {
             let n = ar.read(&mut buf[..CHUNK.min(total - got)]).await.unwrap();
-            if n == 0 { break; }
+            if n == 0 {
+                break;
+            }
             sha.update(&buf[..n]);
             got += n;
         }
@@ -106,12 +133,14 @@ async fn run_download(total: usize, c: Config, max_frame: u32) -> (bool, usize, 
         // expected streaming hash
         let mut esha = sha2::Sha256::new();
         let mut ebuf = vec![0u8; CHUNK];
-        let mut sent = 0usize; let mut idx = 0u64;
+        let mut sent = 0usize;
+        let mut idx = 0u64;
         while sent < total {
             let n = CHUNK.min(total - sent);
             fill_chunk(&mut ebuf[..n], seed, idx);
             esha.update(&ebuf[..n]);
-            sent += n; idx += 1;
+            sent += n;
+            idx += 1;
         }
         let hash_ok = got_hash == format!("{:x}", esha.finalize());
         let _ = reader_tx.send((got, hash_ok));
@@ -130,19 +159,31 @@ async fn run_download(total: usize, c: Config, max_frame: u32) -> (bool, usize, 
 #[tokio::test]
 async fn default_unlimited_300mib_ok() {
     let total = 300 * 1024 * 1024;
-    let (ok, got, frames, bytes) = run_download(total, cfg(2_097_152, 65_536, u32::MAX, u64::MAX), 65_536).await;
-    assert!(ok, "300MiB unlimited should complete intact (got={got}, frames={frames}, bytes={bytes})");
+    let (ok, got, frames, bytes) =
+        run_download(total, cfg(2_097_152, 65_536, u32::MAX, u64::MAX), 65_536).await;
+    assert!(
+        ok,
+        "300MiB unlimited should complete intact (got={got}, frames={frames}, bytes={bytes})"
+    );
     assert_eq!(got, total);
     assert!(bytes >= total as u64, "stats bytes {} < {}", bytes, total);
-    assert!(frames > 4096, "expected >4096 credit frames, got {}", frames);
+    assert!(
+        frames > 4096,
+        "expected >4096 credit frames, got {}",
+        frames
+    );
 }
 
 /// 2) ~1M frames (1M frames x 64B = 64MiB, max_frame=64) unlimited OK.
 #[tokio::test]
 async fn default_unlimited_many_frames_ok() {
     let total = 1_000_000 * 64; // 64MiB as ~1M frames of 64B
-    let (ok, got, frames, _bytes) = run_download(total, cfg(2_097_152, 64, u32::MAX, u64::MAX), 64).await;
-    assert!(ok, "many-frames unlimited should complete (got={got}, frames={frames})");
+    let (ok, got, frames, _bytes) =
+        run_download(total, cfg(2_097_152, 64, u32::MAX, u64::MAX), 64).await;
+    assert!(
+        ok,
+        "many-frames unlimited should complete (got={got}, frames={frames})"
+    );
     assert!(frames > 4096, "expected >4096 frames, got {}", frames);
 }
 
@@ -150,16 +191,30 @@ async fn default_unlimited_many_frames_ok() {
 #[tokio::test]
 async fn admin_finite_max_frames_caps() {
     let total = 300 * 1024 * 1024;
-    let (ok, _got, frames, _bytes) = run_download(total, cfg(2_097_152, 65_536, 4_000, u64::MAX), 65_536).await;
+    let (ok, _got, frames, _bytes) =
+        run_download(total, cfg(2_097_152, 65_536, 4_000, u64::MAX), 65_536).await;
     assert!(!ok, "finite max_frames=4000 should not complete 300MiB");
-    assert!(frames <= 4_000, "frames {} exceeded admin max_frames 4000", frames);
+    assert!(
+        frames <= 4_000,
+        "frames {} exceeded admin max_frames 4000",
+        frames
+    );
 }
 
 /// 4) Admin finite max_total: 400MiB with max_total=300MiB -> capped/err (not OK).
 #[tokio::test]
 async fn admin_finite_max_total_caps() {
     let total = 400 * 1024 * 1024;
-    let (ok, got, _frames, _bytes) = run_download(total, cfg(2_097_152, 65_536, u32::MAX, 300 * 1024 * 1024), 65_536).await;
+    let (ok, got, _frames, _bytes) = run_download(
+        total,
+        cfg(2_097_152, 65_536, u32::MAX, 300 * 1024 * 1024),
+        65_536,
+    )
+    .await;
     assert!(!ok, "finite max_total=300MiB should not complete 400MiB");
-    assert!(got <= 300 * 1024 * 1024, "got {} exceeded admin max_total 300MiB", got);
+    assert!(
+        got <= 300 * 1024 * 1024,
+        "got {} exceeded admin max_total 300MiB",
+        got
+    );
 }

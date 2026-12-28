@@ -53,8 +53,13 @@ async fn setup(allow_loopback: bool) -> Harness {
             let policy = policy.clone();
             tokio::spawn(async move {
                 if let Ok(tls) = acceptor.accept(server_half).await {
-                    handle_stream(tls, policy, Duration::from_secs(5), RelayLimits::idle_after(Duration::from_secs(30)))
-                        .await;
+                    handle_stream(
+                        tls,
+                        policy,
+                        Duration::from_secs(5),
+                        RelayLimits::idle_after(Duration::from_secs(30)),
+                    )
+                    .await;
                 }
             });
         }

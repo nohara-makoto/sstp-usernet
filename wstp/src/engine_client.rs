@@ -122,9 +122,17 @@ fn disconnect_event(client: &socketio_next::engineio::Client, event: &str) {
     use std::io::Write;
     let sid = &client.handshake().sid;
     if std::env::var("WSTP_GC_CLIENT_TRACE").as_deref() == Ok("1")
-        && sid.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        && sid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
     {
-        let _ = writeln!(std::io::stderr().lock(), "WD sid={sid} event={event} revision=R40.9 tasks={}", tokio::runtime::Handle::current().metrics().num_alive_tasks());
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "WD sid={sid} event={event} revision=R40.9 tasks={}",
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        );
     }
 }
 
@@ -173,8 +181,7 @@ pub async fn connect_with_outer_ca(
         .map_err(|e| format!("connect: {e}"))?;
 
     #[cfg(feature = "y2-bounded-receive")]
-    let (in_tx, in_rx, _y2_budget) =
-        crate::y2_buffer::pair(queue_capacity, max_message);
+    let (in_tx, in_rx, _y2_budget) = crate::y2_buffer::pair(queue_capacity, max_message);
     #[cfg(not(feature = "y2-bounded-receive"))]
     let (in_tx, in_rx) = mpsc::channel::<Bytes>(queue_capacity);
     let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(queue_capacity);
@@ -192,7 +199,7 @@ pub async fn connect_with_outer_ca(
     let full_close = (cfg!(feature = "engineio-fork")
         && transport == ClientTransport::WebSocket
         && std::env::var("WSTP_EXPLICIT_WS_DISCONNECT").as_deref() == Ok("1"))
-        .then(|| stream.subscribe_drop());
+    .then(|| stream.subscribe_drop());
     if full_close.is_some() {
         disconnect_event(&client, "ARMED");
     }
@@ -209,7 +216,9 @@ pub async fn connect_with_outer_ca(
         let _ = legacy.as_mut().enable();
         let notified = async {
             match inbound_close.as_mut() {
-                Some(rx) => { let _ = rx.changed().await; }
+                Some(rx) => {
+                    let _ = rx.changed().await;
+                }
                 None => legacy.await,
             }
         };
@@ -262,14 +271,14 @@ pub async fn connect_with_outer_ca(
                     // reader has also been notified by full PipeStream Drop.
                     disconnect_event(&closing, "START");
                     let closer = closing.clone();
-                    let status = match tokio::time::timeout(
-                        Duration::from_secs(2), async move {
-                            if inbound.await.is_err() {
-                                return Err(());
-                            }
-                            closer.disconnect().await.map_err(|_| ())
+                    let status = match tokio::time::timeout(Duration::from_secs(2), async move {
+                        if inbound.await.is_err() {
+                            return Err(());
                         }
-                    ).await {
+                        closer.disconnect().await.map_err(|_| ())
+                    })
+                    .await
+                    {
                         Ok(Ok(())) => "OK",
                         Ok(Err(_)) => "ERR",
                         Err(_) => "TIMEOUT",
@@ -481,7 +490,6 @@ mod tests {
             eprintln!("R408_HALF_CLOSE reverse_bytes=262144 match=true peer_close=true");
         }).await.expect("half-close stalled");
     }
-
 
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;

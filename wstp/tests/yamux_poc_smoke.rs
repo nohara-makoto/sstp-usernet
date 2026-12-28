@@ -84,11 +84,11 @@ async fn spawn_backend_plain(echo: std::net::SocketAddr) -> std::net::SocketAddr
         let (srv_io, _) = listener.accept().await.unwrap();
         let upstream = TokioTcpStream::connect(echo).await.unwrap();
         let _ = wstp_experimental::relay::relay_bidirectional(
-                srv_io,
-                upstream,
-                RelayLimits::idle_after(Duration::from_secs(300)),
-            )
-            .await;
+            srv_io,
+            upstream,
+            RelayLimits::idle_after(Duration::from_secs(300)),
+        )
+        .await;
     });
     addr
 }

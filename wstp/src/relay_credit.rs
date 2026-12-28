@@ -473,26 +473,24 @@ impl Tx {
             return Err(CreditError::FrameTooLarge);
         }
         // Finite admin cumulative caps terminate the session; u32::MAX/u64::MAX
-            // mean "unlimited" (the default) so normal long sessions never end on
-            // a cumulative frame/byte count (P2). Saturating arithmetic: no
-            // overflow/underflow (overflow-checks on in release).
-            if self.max_frames != u32::MAX
-                && self.frames.saturating_add(1) > self.max_frames as u64
-            {
-                return Err(CreditError::FrameBudget);
+        // mean "unlimited" (the default) so normal long sessions never end on
+        // a cumulative frame/byte count (P2). Saturating arithmetic: no
+        // overflow/underflow (overflow-checks on in release).
+        if self.max_frames != u32::MAX && self.frames.saturating_add(1) > self.max_frames as u64 {
+            return Err(CreditError::FrameBudget);
+        }
+        if self.max_total != u64::MAX {
+            let remaining = self.max_total.saturating_sub(self.sent);
+            if self.sent >= self.max_total || n > remaining {
+                return Err(CreditError::Overflow);
             }
-            if self.max_total != u64::MAX {
-                let remaining = self.max_total.saturating_sub(self.sent);
-                if self.sent >= self.max_total || n > remaining {
-                    return Err(CreditError::Overflow);
-                }
-            }
-            if n > self.available() {
-                return Ok(false);
-            }
-            self.sent = self.sent.saturating_add(n);
-            self.frames = self.frames.saturating_add(1);
-            Ok(true)
+        }
+        if n > self.available() {
+            return Ok(false);
+        }
+        self.sent = self.sent.saturating_add(n);
+        self.frames = self.frames.saturating_add(1);
+        Ok(true)
     }
     fn grant(&mut self, cumulative: u64) -> Result<bool, CreditError> {
         if cumulative < self.acked {
@@ -844,11 +842,12 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let pre = exchange_prelude(false, &mut tls, cfg).await?;
-    let opcode = match tokio::time::timeout(connect_timeout, crate::relay::read_opcode(&mut tls)).await {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return Err(CreditError::Io(e)),
-        Err(_) => return Err(CreditError::Timeout),
-    };
+    let opcode =
+        match tokio::time::timeout(connect_timeout, crate::relay::read_opcode(&mut tls)).await {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => return Err(CreditError::Io(e)),
+            Err(_) => return Err(CreditError::Timeout),
+        };
     if opcode == crate::relay::CONTROL_UDP {
         tls.write_all(&[crate::relay::STATUS_OK])
             .await
@@ -957,7 +956,10 @@ mod cumulative_limit_boundary_tests {
         let mut t = tx(1 << 40, 65536, 3, u64::MAX);
         assert!(t.try_send(1000).unwrap());
         assert!(t.try_send(1000).unwrap());
-        assert!(t.try_send(1000).unwrap(), "3rd == max_frames must be allowed");
+        assert!(
+            t.try_send(1000).unwrap(),
+            "3rd == max_frames must be allowed"
+        );
         assert!(matches!(t.try_send(1000), Err(CreditError::FrameBudget)));
     }
 
@@ -965,14 +967,20 @@ mod cumulative_limit_boundary_tests {
     fn finite_max_total_just_below_equal_exceed() {
         let mut t = tx(1 << 40, 65536, u32::MAX, 1000);
         assert!(t.try_send(600).unwrap());
-        assert!(t.try_send(400).unwrap(), "total == max_total must be allowed");
+        assert!(
+            t.try_send(400).unwrap(),
+            "total == max_total must be allowed"
+        );
         assert!(matches!(t.try_send(1), Err(CreditError::Overflow)));
 
         let mut t2 = tx(1 << 40, 65536, u32::MAX, 1000);
         assert!(matches!(t2.try_send(1001), Err(CreditError::Overflow)));
 
         let mut t3 = tx(1 << 40, 65536, u32::MAX, 1000);
-        assert!(t3.try_send(1000).unwrap(), "exactly remaining must be allowed");
+        assert!(
+            t3.try_send(1000).unwrap(),
+            "exactly remaining must be allowed"
+        );
         assert!(matches!(t3.try_send(1), Err(CreditError::Overflow)));
     }
 
@@ -981,7 +989,10 @@ mod cumulative_limit_boundary_tests {
         // 5000 frames > the old 4096 default; counters only, no real transfer.
         let mut t = tx(1 << 40, 65536, u32::MAX, u64::MAX);
         for i in 0..5000 {
-            assert!(t.try_send(65536).unwrap(), "unlimited sentinel terminated at frame {i}");
+            assert!(
+                t.try_send(65536).unwrap(),
+                "unlimited sentinel terminated at frame {i}"
+            );
         }
     }
 
@@ -1025,7 +1036,10 @@ mod cumulative_limit_boundary_tests {
         let mut t = tx(100, 65536, u32::MAX, u64::MAX);
         assert!(t.try_send(100).unwrap());
         assert_eq!(t.available(), 0);
-        assert!(matches!(t.try_send(1), Ok(false)), "no credit, no underflow");
+        assert!(
+            matches!(t.try_send(1), Ok(false)),
+            "no credit, no underflow"
+        );
         assert!(t.grant(100).unwrap());
         assert_eq!(t.available(), 100);
         assert!(t.try_send(1).unwrap());
@@ -1039,8 +1053,12 @@ mod cumulative_limit_boundary_tests {
         buf.extend_from_slice(&encode_data(DIR0, b"cccc"));
         let peer = peer_limits(2, u64::MAX, 65536);
         let mut rx = RxState::new();
-        assert!(parse_frame_from_buf(&mut buf, &peer, &mut rx).unwrap().is_some());
-        assert!(parse_frame_from_buf(&mut buf, &peer, &mut rx).unwrap().is_some());
+        assert!(parse_frame_from_buf(&mut buf, &peer, &mut rx)
+            .unwrap()
+            .is_some());
+        assert!(parse_frame_from_buf(&mut buf, &peer, &mut rx)
+            .unwrap()
+            .is_some());
         let before = buf.len();
         assert!(matches!(
             parse_frame_from_buf(&mut buf, &peer, &mut rx),
@@ -1056,7 +1074,9 @@ mod cumulative_limit_boundary_tests {
         buf.extend_from_slice(&encode_data(DIR0, &[0u8; 60]));
         let peer = peer_limits(u32::MAX, 100, 65536);
         let mut rx = RxState::new();
-        assert!(parse_frame_from_buf(&mut buf, &peer, &mut rx).unwrap().is_some());
+        assert!(parse_frame_from_buf(&mut buf, &peer, &mut rx)
+            .unwrap()
+            .is_some());
         assert!(matches!(
             parse_frame_from_buf(&mut buf, &peer, &mut rx),
             Err(CreditError::Overflow)
@@ -1066,7 +1086,9 @@ mod cumulative_limit_boundary_tests {
         buf2.extend_from_slice(&encode_data(DIR0, &[0u8; 100]));
         let peer2 = peer_limits(u32::MAX, 100, 65536);
         let mut rx2 = RxState::new();
-        assert!(parse_frame_from_buf(&mut buf2, &peer2, &mut rx2).unwrap().is_some());
+        assert!(parse_frame_from_buf(&mut buf2, &peer2, &mut rx2)
+            .unwrap()
+            .is_some());
         assert_eq!(rx2.total, 100, "exactly remaining must be allowed");
     }
 }

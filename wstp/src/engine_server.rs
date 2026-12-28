@@ -296,11 +296,18 @@ impl EngineIoHandler for WstpHandler {
                                             )
                                             .await;
                                         let us = start.elapsed().as_micros();
-                                        sock.gc_trace(&format!("GC_OUTCOME value={result:?} tasks={}",
-                                            tokio::runtime::Handle::current().metrics().num_alive_tasks()));
+                                        sock.gc_trace(&format!(
+                                            "GC_OUTCOME value={result:?} tasks={}",
+                                            tokio::runtime::Handle::current()
+                                                .metrics()
+                                                .num_alive_tasks()
+                                        ));
                                         match result.legacy() {
-                                            Ok(()) => sock.gc_trace(&format!("GC_RESULT_OK elapsed_us={us}")),
-                                            Err(err) => sock.gc_trace(&format!("GC_RESULT_ERR reason={err:?} elapsed_us={us}")),
+                                            Ok(()) => sock
+                                                .gc_trace(&format!("GC_RESULT_OK elapsed_us={us}")),
+                                            Err(err) => sock.gc_trace(&format!(
+                                                "GC_RESULT_ERR reason={err:?} elapsed_us={us}"
+                                            )),
                                         }
                                         return;
                                     }
@@ -415,7 +422,8 @@ impl EngineIoHandler for WstpHandler {
         // relay/yamux driver/relay and their tasks stop promptly.  Normal
         // stream EOF does not call on_disconnect (the Engine.IO socket stays
         // open), so a half-close does not cancel the session.
-        socket.data
+        socket
+            .data
             .token
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -454,17 +462,21 @@ impl EngineIoHandler for WstpHandler {
                 Ok(()) => {}
                 Err(InboundError::Full) => {
                     #[cfg(feature = "wstp-diagnostics")]
-                    eprintln!("[DIAG on_binary] FULL queue_capacity={} cum_bytes={}",
-                             self.queue_capacity,
-                             DIAG_BYTES.load(Ordering::Relaxed));
+                    eprintln!(
+                        "[DIAG on_binary] FULL queue_capacity={} cum_bytes={}",
+                        self.queue_capacity,
+                        DIAG_BYTES.load(Ordering::Relaxed)
+                    );
                     drop(guard);
                     socket.close(DisconnectReason::TransportError);
                 }
                 Err(InboundError::Closed) => {
                     #[cfg(feature = "wstp-diagnostics")]
-                    eprintln!("[DIAG on_binary] CLOSED queue_capacity={} cum_bytes={}",
-                             self.queue_capacity,
-                             DIAG_BYTES.load(Ordering::Relaxed));
+                    eprintln!(
+                        "[DIAG on_binary] CLOSED queue_capacity={} cum_bytes={}",
+                        self.queue_capacity,
+                        DIAG_BYTES.load(Ordering::Relaxed)
+                    );
                     drop(guard);
                     socket.close(DisconnectReason::TransportError);
                 }

@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 #[cfg(feature = "y2-bounded-receive")]
 use wstp_experimental::adapter::PipeStream;
 #[cfg(feature = "y2-bounded-receive")]
-use wstp_experimental::y2_buffer::{self, Budget, QueuedBytes, Tx, TrySendError};
+use wstp_experimental::y2_buffer::{self, Budget, QueuedBytes, TrySendError, Tx};
 
 #[cfg(not(feature = "y2-bounded-receive"))]
 #[test]
@@ -28,10 +28,7 @@ fn y2_feature_off_by_default() {
 }
 
 #[cfg(feature = "y2-bounded-receive")]
-fn y2_channel(
-    budget_bytes: usize,
-    entries: usize,
-) -> (Tx, PipeStream, std::sync::Arc<Budget>) {
+fn y2_channel(budget_bytes: usize, entries: usize) -> (Tx, PipeStream, std::sync::Arc<Budget>) {
     // Real adapter read side (PipeStream) over a Y2 queue with a custom
     // budget; the write side stays the adapter's mpsc sender.
     let budget = Budget::new(budget_bytes, entries);
@@ -85,7 +82,9 @@ async fn y2_blocks_on_byte_budget_not_entry_count() {
 
     // While the producer is parked on the 4 MiB budget it must not finish
     // and must not drop data.
-    full_rx.await.expect("consumer never observed a full budget");
+    full_rx
+        .await
+        .expect("consumer never observed a full budget");
     assert!(
         !producer.is_finished(),
         "producer must block on the byte budget (used={} budget={})",
@@ -170,7 +169,9 @@ async fn y2_budget_released_only_after_last_byte() {
 async fn y2_empty_message_is_skipped_not_eof() {
     let (mut tx, mut reader, _budget) = y2_channel(16 * 1024 * 1024, 8192);
     tx.send(Bytes::new()).await.expect("empty send");
-    tx.send(Bytes::from_static(b"payload")).await.expect("data send");
+    tx.send(Bytes::from_static(b"payload"))
+        .await
+        .expect("data send");
 
     let mut buf = [0u8; 16];
     let n = reader.read(&mut buf).await.expect("read");
@@ -222,7 +223,10 @@ async fn y2_message_larger_than_budget_fails_closed() {
     .await
     .expect("must not block")
     .expect_err("must reject a message larger than the budget");
-    assert!(matches!(err, wstp_experimental::y2_buffer::SendError::TooLarge));
+    assert!(matches!(
+        err,
+        wstp_experimental::y2_buffer::SendError::TooLarge
+    ));
     assert_eq!(budget.used_bytes(), 0);
 }
 
