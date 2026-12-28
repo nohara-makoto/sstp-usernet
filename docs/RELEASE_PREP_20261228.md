@@ -77,8 +77,19 @@ master merge・tag・正式release・publish・権限変更を含まない。バ
   experimental pre-release 明記・セキュリティノート・実機検証状況（PASS基線 `4553ca4`、
   binary SHA `e8096b4e…`）あり。両READMEの内容同期は確認済み（同一構成）。
 - WSTP既知制限: Yamux分離欠陥（FAIL/BLOCKED・層未特定・`--yamux` 明示必須）、
-  client-initiated clean EOF 両transport未達（製品pump設計判断・所有者事項）、
-  no-Yamux 64MiB終端SHA不一致、`fuzz_smoke` E0433（test-only）。→ `docs/results/R42/` 参照。
+  client-initiated clean EOF 両transport未達（製品pump設計判断・所有者事項、
+  `docs/results/R42/CLIENT_LIFECYCLE_NORMAL_TERMINATION.md` §6 で既存実証の区分を追加、
+  新規テスト/測定なし）、
+  no-Yamux 64MiB終端SHA不一致、`fuzz_smoke` E0433（test-only、範囲外）。
+  → `docs/results/R42/` 参照。
+- 2026-12-28 追加: U4 第8単位（`src/l2.rs` private `insert_segment` への内部整理、
+  公開API/挙動/BC既定/離脱契約不変、fixture追加なし）を実装。l2 20/20、lib 232/0/2、
+  workspace lib 232/0/2 + wstp 36/0/0、gateway_relay 7/0 (33.26s)、clippy --lib clean
+  （adapter の type_complexity 2件を type alias で解消、wstp-experimental の既存2警告は不変）、
+  workspace fmt clean（既存87ブロックの formatting-only cleanup を独立commit `9726c7e`）。
+  `src/l2.rs` の `add_segment_with`/`add_broadcast_segment` は非testの公開in-memory API
+  （製品経路0/未参照/DCE）で、第7単位の「テスト/docのみ＝製品コード変更なし」は訂正。
+  musl release バイナリは未達項目があるため未再ビルド（未測定）。
 - 実機未検証: 2端末相互通信、Windows reconnect、直接443 vs SNI比較、実Ping Socket環境、OCI実行。
 
 ## 8. 残る受入判断・未達（不変・本整理では解決しない）

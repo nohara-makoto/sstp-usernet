@@ -603,7 +603,7 @@ review 8133539586 のCONTINUE指示（L2Network が既定の EthernetSwitch し�
 
 ### 14.2 実装（src/l2.rs: 製品コード約50行の追加＋doc、src/router.rs: テストのみ）
 
-- `L2Network`: `add_segment_with` / `add_broadcast_segment` を追加（doc に「既存の有限セグメント管理を再利用」「既定のみの `add_segment` は不変」「製品経路なし」を明記）。モジュールdocに第7単位を追記。
+- `L2Network`: `add_segment_with` / `add_broadcast_segment` を追加（doc に「既存の有限セグメント管理を再利用」「既定のみの `add_segment` は不変」「製品経路なし」を明記）。公開APIは `src/l2.rs` の**非test**コードに追加（製品経路0）。モジュールdocに第7単位を追記。
 - `src/router.rs` テスト: `u2_common_ipv4_representation_tcp_and_echo_round_trip` 1件と、ビルダ/検証/転送検証ヘルパ（`ipv4_tcp`/`ipv4_echo`/`echo_reply_packet`/`TcpFields`/`EchoFields`/`valid_tcp_packet`/`assert_valid_ipv4_tcp`/`assert_forwarded_tcp`/`valid_echo_packet`/`assert_valid_ipv4_echo`/`assert_forwarded_echo`）。`TcpFields`/`EchoFields` はテスト専用パラメータ束で、clippy の引数上限（7）を守るため。既存の `ipv4_udp`/`ipv4_icmp_echo`/`valid_udp_packet`/`assert_forwarded_udp` は無改変。
 - 既存の l2 18 テスト・router テスト・製品コード（`route_ipv4`/`route`/`deliver`/FDB/配送）のロジックは無改変。
 
@@ -621,12 +621,12 @@ review 8133539586 のCONTINUE指示（L2Network が既定の EthernetSwitch し�
 - `cargo test --locked -p sstp-usernet --lib`: **232 passed / 0 failed / 2 ignored**（ベースライン 229/0/2 = 231 tests から +3 = 第7単位の l2 2 + U2 1）
 - `cargo test --locked --workspace --lib`: sstp-usernet **232/0/2**、wstp-experimental **36/0/0**（exit 0）
 - `cargo test --locked -p sstp-usernet --test router_integration`: **1/1 PASS**（0.71s、既存のTLS/SSTP/PPP回帰）
-- `cargo build --locked --release --target x86_64-unknown-linux-musl`: exit 0。成果物 **13,049,232 B**、SHA-256 `caf00d069c9afea6f5a8888172aecc5545c9519b5eb1c1ecb186d9041c5d22bc`（= 221b88b 時点の既存ビルドと同一）。**製品コード変更なし（テスト/doc のみ）のためリリースバイナリはビット同一**。`file` static-pie/stripped、PT_INTERP 0 / DT_NEEDED 0、`--version` → `sstp-usernet 0.1.0`（exit 0）。新コードが製品バイナリで動くこと・リンクされることを意味しない（テストとモデル/表現の確認に留まる）。
+- `cargo build --locked --release --target x86_64-unknown-linux-musl`: exit 0。成果物 **13,049,232 B**、SHA-256 `caf00d069c9afea6f5a8888172aecc5545c9519b5eb1c1ecb186d9041c5d22bc`（= 221b88b 時点の既存ビルドと同一）。**製品ソースへのAPI追加（非test）だが製品経路0/未参照のため、リリースバイナリはビット同一（SHA同一はリンク/動作の証明ではない）**。`file` static-pie/stripped、PT_INTERP 0 / DT_NEEDED 0、`--version` → `sstp-usernet 0.1.0`（exit 0）。新コードが製品バイナリで動くこと・リンクされることを意味しない（テストとモデル/表現の確認に留まる）。
 - 事前/事後容量: /home 空き 72 G 級（AGENTS §17 のしきい値内）。削除なし。`builds/target` は既存共有targetへの増分ビルドのみ。
 
 ### 14.5 未達・未測定（完了扱いにしない）
 
-- モデルは依然どの製品経路からも実使用されていない（`pub mod l2` のみ、配線0）。本単位は「生成契約＋モデル内の通常機能/離脱解放」であり、VXLAN/WSTP 実配線・実対向VTEP・実NAT・実NIC・TUN/TAP は未実装/未測定。リリースバイナリに本コードはリンクされない（14.4）。
+- モデルは依然どの製品経路からも実使用されていない（`pub mod l2` のみ、配線0）。API（`add_segment_with`/`add_broadcast_segment`）は `src/l2.rs` の非testコードに存在する。第8単位では private `insert_segment` への内部整理を行った（挙動/API不変）。本単位は「生成契約＋モデル内の通常機能/離脱解放」であり、VXLAN/WSTP 実配線・実対向VTEP・実NAT・実NIC・TUN/TAP は未実装/未測定。リリースバイナリに本コードはリンクされない（14.4）。
 - TCP/UDP/Echo の**実コネクター**（TCP終端/UDPデータグラム/非特権Ping Socket）を経由した実通信、SSTP/PPP 実リンク、WSTP/SOCKS5 入口、VXLAN 実対向、負荷/スループット/メモリは未測定。IPv4/TCP/Echo パケットレベルの正常性は実コネクターの正常性を意味しない。
 - `route_ipv4` の実使用経路は依然存在しない（テストのみ）。U2 実コネクター統合は未着手・未測定。
 - 未知ユニキャストflooding・マルチキャスト配送・VNI別（VXLAN統合）学習/FDB期限・VNIスコープは引き続き未実装。FDB はセグメント単位で観測のみ。
@@ -640,10 +640,56 @@ review 8133539586 のCONTINUE指示（L2Network が既定の EthernetSwitch し�
 
 ### 14.7 証跡
 
-- `src/l2.rs`（`add_segment_with`/`add_broadcast_segment` と doc、`seg_mac` ヘルパ、fixture 2件）
+- `src/l2.rs`（`add_segment_with`/`add_broadcast_segment` と doc、`seg_mac` ヘルパ、fixture 2件、private `insert_segment`（第8単位））
 - `src/router.rs`（テストのみ: `u2_common_ipv4_representation_tcp_and_echo_round_trip` とヘルパ/フィールド束）
 - `docs/V0_2_0_U5_ACCEPTANCE_MATRIX.md`（新規: モデル/既存実コネクター/未実装/立証範囲の別列）
 - `docs/V0_2_0_U2_DATA_PLANE_BOUNDARY.md`（§14: U2第4単位）
 - `docs/V0_2_0_RELEASE_TRACKER.md`（U2/U4 行と内部L2行の更新）
-- ビルド: `/home/makoto/wstp-work/builds/target/x86_64-unknown-linux-musl/release/sstp-usernet`（14.4 の SHA・サイズ。製品コード不変のため 221b88b のビルドと同一）
+- ビルド: `/home/makoto/wstp-work/builds/target/x86_64-unknown-linux-musl/release/sstp-usernet`（14.4 の SHA・サイズ。第7単位は製品経路0/未参照で 221b88b と同一。第8単位の内部整理後は未再ビルド）
+- 秘密情報・認証情報・生ログ全文は含めていない。正式release/merge/tagは別途承認。
+
+## 15. 第8単位 (review 8135514056) — L2Network 挿入ヘルパ集約（製品コードの内部整理）
+
+### 15.1 スコープと設計判断
+- review 8135514056 の1項目目（L2モデルの生成API整理）に対応。`add_segment` と `add_segment_with` の重複した重複ID/`SEGMENT_CAP` 検査・挿入を、既存の生成処理へ集約できる場合だけ最小修正する。既定APIの意味を変えず、既定BC非配送・明示BC構成・通常離脱の既存fixtureを維持する。実ネットワーク配線/アクセス範囲変更はしない。実モデル未接続・未測定を明記。
+- 実装: private `L2Network::insert_segment(id, switch)` を追加し、`add_segment` は `EthernetSwitch::new()` を、`add_segment_with` は渡された switch を同じ helper に渡す。判定順序（重複ID→`SegmentAlreadyExists`、`SEGMENT_CAP`→`SegmentTableFull`、挿入なし）と戻り値は従来と同一。`add_broadcast_segment` は `add_segment_with` 経由のまま。公開APIのシグネチャ/doc契約は不変。
+- 追加fixtureなし。既存の l2 20 件（生成契約、既定非配送、明示BC、分離、FDB、離脱/セグメント除去、資源計数）を選択確認する。
+
+### 15.2 実装（src/l2.rs、製品コードの内部整理＋adapter lint 整理）
+- `src/l2.rs`: private helper のみ。`EthernetSwitch` の生成/選択、FDB観測、配送（`mac_owners`）、キュー計数、離脱処理のロジックは無改変。
+- `wstp/src/adapter.rs`: module-private `DrainReceiver` alias を追加し、`PipeStream::drained` と `new_with_drained` の `Option<Pin<Box<oneshot::Receiver<Result<(), String>>>>>` を置換。挙動不変、`type_complexity` 2件を解消。
+- 併せて `cargo fmt --all` による既存87ブロックの formatting-only cleanup を独立commit `9726c7e` として実施（16 wstp ファイル、ロジック無改変）。
+
+### 15.3 実測（実コマンド、env.sh 適用、host debug）
+- `rustfmt --edition 2021 --check src/l2.rs wstp/src/adapter.rs`: clean
+- `cargo fmt --all -- --check`: exit 0（fmt cleanup commit を含む）
+- `cargo clippy --locked -p sstp-usernet --lib --no-deps --tests`: exit 0（警告なし）
+- `cargo clippy --locked -p wstp-experimental --lib`: exit 0 だが default ビルドの既存2警告（`drop_signal` 未読/`subscribe_drop` 未使用）のみ。`type_complexity` は 0（alias で解消）。`--lib --tests` は pre-existing `fuzz_smoke` E0433 でコンパイル不能（review 範囲外・未修正）
+- `cargo test --locked -p sstp-usernet --lib l2_`: **20 passed / 0 failed**（0.00s）
+- `cargo test --locked -p sstp-usernet --lib`: **232 passed / 0 failed / 2 ignored**（11.90s）
+- `cargo test --locked --workspace --lib`: sstp-usernet **232/0/2**、wstp-experimental **36/0/0**（exit 0）
+- `cargo test --locked -p wstp-experimental --lib`: **32/0/0**；`--features engineio-client --lib`: **36/0/0**
+- `cargo test --locked -p wstp-experimental --test gateway_relay`: **7 passed / 0 failed**（33.26s）
+- 既存の通常終端fixture 4件（adapter 2、relay 1、engine_client model 1）を `--exact` で選択実行し、各 1/1 PASS（0.00s）
+- 容量: /home 空き 70G 級（AGENTS §17内）、削除なし、増分ビルドのみ
+- musl release ビルド: 未達項目（client-initiated clean EOF 等）があるため今回繰り返さない（未測定）。前回 837b1e8 の 13,049,232 B / SHA `caf00d06…` は本ラウンドの製品コード変更（非test L2 内部整理）前の値で、参照/DCE が外れれば SHA は変化する。
+
+### 15.4 未達・未測定（完了扱いにしない）
+- モデルは製品経路0（`pub mod l2` のみ、配線0）。実VXLAN/WSTP/実対向VTEP/実NAT/実NIC/TUN/TAP は未実装/未測定。
+- client-initiated transport clean EOF は引き続き NOT PASS / 実測（製品 pump 選択の所有者判断）。第8単位では新測定なし。既存fixtureの分類は `docs/results/R42/CLIENT_LIFECYCLE_NORMAL_TERMINATION.md` §6 を追加。
+- no-Yamux 64MiB 終端SHA不一致、Yamux分離、fuzz_smoke E0433、Soak INTERRUPTED は不変。
+- 24h Soak/実クラスタ/物理VTEP/Windows は未実施（別承認）。
+- clippy の `type_complexity` は解消したが、`wstp-experimental` default の既存2警告（未読フィールド/未使用メソッド）と `fuzz_smoke` E0433（test-only、範囲外）は不変。
+
+### 15.5 訂正（製品コードの扱い）
+- 第7単位の「製品コード変更なし＝テスト/docのみ」は不正確。`add_segment_with`/`add_broadcast_segment` は `src/l2.rs` の非testコードに追加された公開in-memory API（製品経路0）。musl release の SHA 同一は未参照/DCEによるもので、非testコード追加がない証明ではない。
+- 第8単位は製品コード（`src/l2.rs` の private helper）と `wstp/src/adapter.rs`（type alias）を含む。挙動/API/BC既定/離脱契約は不変。追加fixtureなし。musl release バイナリは未再ビルド（未測定）。
+
+### 15.6 証跡
+- `src/l2.rs`（private `insert_segment`、doc）
+- `wstp/src/adapter.rs`（private `DrainReceiver` alias）
+- `docs/results/R42/CLIENT_LIFECYCLE_NORMAL_TERMINATION.md`（§6 追加）
+- `docs/V0_2_0_U5_ACCEPTANCE_MATRIX.md`（§3 追加/訂正）
+- `docs/V0_2_0_RELEASE_TRACKER.md`（U4 行/内部L2 行）
+- `docs/RELEASE_PREP_20261228.md`（§7 既知制限/整合）
 - 秘密情報・認証情報・生ログ全文は含めていない。正式release/merge/tagは別途承認。

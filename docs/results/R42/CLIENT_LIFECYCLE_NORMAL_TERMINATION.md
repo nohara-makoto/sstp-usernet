@@ -161,3 +161,40 @@ is presented, not applied.
 - The fixture models the pump selection at unit level only; it does not by
   itself prove the real-transport client clean EOF (that requires the one
   re-measurement above, on owner approval).
+
+## 6. Client-origin normal termination: classification of existing evidence (review 8135514056)
+
+No new test and no new measurement were added this round. The review asks
+to distinguish the proof of "data received + normal EOF + task termination"
+for the already-implemented normal local termination paths, and to add a
+minimal normal test only for a gap that an existing small in-memory or
+owner-managed local loopback fixture can show. The only remaining gap is
+the client-initiated transport clean EOF, which is caused by the default
+receive pump's selection of `shutdown_notify` (the same notification `Drop`
+fires). Fixing it is the product pump-selection change that is an owner
+decision (ADAPTER_TERMINATION_CONTRACT.md §4); this review forbids changing
+the default termination design. A test of the current behavior would only
+assert the limitation, and a model test of the candidate already exists but
+does not prove the default wiring. Therefore the item stays as it was
+(NOT PASS / 実測 from the past transport measurements), not "unmeasured".
+
+Existing fixtures were re-run at the current HEAD as a selection check
+(1/1 each, 0.00s; not a repeat of the full suite):
+
+| Path / layer | Data received | Normal EOF | Task termination | Status | Evidence |
+| --- | --- | --- | --- | --- | --- |
+| adapter data plane (`PipeStream` pair) | pending write flushed and delivered; after a local write shutdown, queued reverse data is still delivered | `Ok(0)` only after both write sides end | pair/release covered by the adapter tests; no task object beyond the pumps | PASS / unit | `pipe_shutdown_flushes_pending_write_before_eof`, `half_closed_writer_still_receives_reverse_data_then_clean_eof` |
+| relay unit path (no-Yamux `RelayKind::Raw`) | ping/pong delivered in both directions | `dc_read`/`ba_read` EOF only after the respective data was consumed | relay task joins `Ok` within a finite deadline | PASS / unit | `relay_bidirectional_normal_data_receive_eof_task_join` |
+| transport server-initiated close (Polling and WebSocket) | echo exchange exact | client clean EOF (`Ok(0)`) after the server close_notify | echo task exits `CleanEof` and joins `Ok`; axum server task joins `Ok` | PASS / 実測 | `POLLING_SERVER_INITIATED_CLOSE_EVIDENCE.md`, `WEBSOCKET_SERVER_INITIATED_CLOSE_EVIDENCE.md` |
+| transport client-initiated close (client write shutdown first) | echo data may arrive before the client shutdown | not observed: client `ConnectionLost`, server `CleanEof` | server echo task `CleanEof`; client pump exits on the write shutdown | NOT PASS / 実測 | `POLLING_NORMAL_TERMINATION_EVIDENCE.md`, `WEBSOCKET_NORMAL_TERMINATION_EVIDENCE.md`, review 8119555882 |
+
+The `engine_client::tests::client_pump_lifecycle_normal_release_after_write_shutdown`
+fixture (passed, model-based) models the **candidate** pump selection
+(drop watch), not the default `shutdown_notify` selection, so it does not
+upgrade the client-initiated row above.
+
+Conclusion: the already-implemented normal local termination paths (adapter
+data plane, relay unit path, server-initiated transport close) are proven
+separately for data receipt, normal EOF, and task termination. The
+client-initiated transport clean EOF remains the single unachieved item and
+is a product design/owner decision, not a missing local fixture.

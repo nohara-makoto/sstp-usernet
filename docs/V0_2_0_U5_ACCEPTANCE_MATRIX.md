@@ -43,9 +43,11 @@ review 8133539586 の指示（U5 受入マトリクスはモデル/既存実コ�
 
 ## 3. 本単位で追加した立証（2026-12-28）
 
-- U4 第7単位: `src/l2.rs` の生成契約（`add_segment_with`/`add_broadcast_segment`）＋通常離脱/既定契約の fixture 2件。l2 20/20、lib 232/0/2、workspace lib 232/0/2 + wstp 36/0/0、clippy/fmt clean、musl release 13,049,232 B（SHA `caf00d06…`、製品コード不変のため 221b88b ビルドとビット同一）、`router_integration` 1/1。
+- U4 第7単位: `src/l2.rs` の生成契約（`add_segment_with`/`add_broadcast_segment`、**非testの公開in-memory API**、製品経路0）＋通常離脱/既定契約の fixture 2件。l2 20/20、lib 232/0/2、workspace lib 232/0/2 + wstp 36/0/0、clippy/fmt clean、musl release 13,049,232 B（SHA `caf00d06…`、製品経路0/未参照のDCEで 221b88b ビルドとビット同一。SHA同一は非testコード追加がない証明ではない）、`router_integration` 1/1。
+- U4 第8単位 (review 8135514056): `src/l2.rs` の `insert_segment` private helper への集約（公開API/挙動/BC既定非配送/離脱解放は不変、fixture追加なし）。l2 20/20、lib 232/0/2、workspace lib 232/0/2 + wstp 36/0/0、`gateway_relay` 7/0 (33.26s)、clippy --lib --tests clean（adapter の `type_complexity` 2件を type alias で解消）、workspace fmt clean。musl release ビルドは未達項目があるため今回繰り返さない（未測定）。
 - U2 第4単位: `src/router.rs` の TCP/Echo パケット表現 fixture 1件。`u2_` 4/4、lib 232/0/2、clippy/fmt clean。
-- いずれもテスト/doc のみで、製品コード（`src/*.rs` の非テストロジック）とリリースバイナリの挙動は変わらない（musl ビルド SHA が既存と同一であることで確認）。
+
+訂正: 第7/8単位の L2 生成契約/挿入ヘルパは `src/l2.rs` の非testコード（製品経路0）で、U2第4単位はテストのみ。musl ビルド SHA の同一/未変更は「参照・DCEによる」のであり、非testコード変更がない証明ではない。第8単位は製品コードの内部整理を含むため、参照/DCEが外れれば SHA は変化する（今回は musl release ビルド未実施）。
 
 ## 4. 未達の扱い
 
