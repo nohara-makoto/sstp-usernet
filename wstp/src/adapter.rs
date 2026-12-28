@@ -51,6 +51,11 @@ use tokio::sync::{mpsc, oneshot};
 pub const DEFAULT_QUEUE_CAPACITY: usize = 256;
 pub const DEFAULT_MAX_MESSAGE: usize = 64 * 1024;
 
+/// Completion receiver filled by the outbound pump when its queue has
+/// drained. Factored out to keep the nested pinned-oneshot type out of
+/// the `PipeStream` field and `new_with_drained` signatures.
+type DrainReceiver = Pin<Box<oneshot::Receiver<Result<(), String>>>>;
+
 /// One queued message on the read side.
 ///
 /// `Bounded` carries the Y2 budget permits; it must stay alive (not be
@@ -146,7 +151,7 @@ pub struct PipeStream {
     /// Filled by the outbound pump when its queue has drained and every
     /// frame has been emitted.  `poll_shutdown` waits for this so it does
     /// not report success while the pump still holds accepted frames.
-    drained: Option<Pin<Box<oneshot::Receiver<Result<(), String>>>>>,
+    drained: Option<DrainReceiver>,
     /// Session cancellation token (abnormal/parent drop).  Set by the server
     /// or client when the session is created; the relay/yamux driver selects
     /// on it so an abnormal Engine.IO/transport close terminates the session
@@ -176,7 +181,7 @@ impl PipeStream {
         rx: impl Into<Inbound>,
         tx: mpsc::Sender<Bytes>,
         max_message: usize,
-        drained: Option<Pin<Box<oneshot::Receiver<Result<(), String>>>>>,
+        drained: Option<DrainReceiver>,
     ) -> Self {
         Self {
             drop_signal: None,
