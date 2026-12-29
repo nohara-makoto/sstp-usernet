@@ -44,3 +44,44 @@ fixture（ローカルメモリ端末、外部I/Oなし、既存2端末 A=bridge
 - 入口は1接続単位。複数CONNECTの同時/独立、UDP ASSOCIATE、BIND/新規着信は対象外・未実装。
 - `relay_bidirectional`（half-close版ではない）を使用: 既存の half-close 版は先行EOFで上流writeを止めないため、メモリfixtureで正常終了しない（実測: 10sで未完了、40sでも `Err`）。CONNECTの双方向EOF伝播には通常版を選んだ。half-close厳密再現が必要な場合は別途判断。
 - 秘密/PEM/NTハッシュ/認証情報/生ログ全文は含まない。
+
+## 4. 設計の更新と unit34（review 8171712526 / 8172298798 対応）
+
+- **API差し替え**: 指摘（binding/principal の所有、複数CONNECT）に伴い、
+  `src/socks5_internal.rs` を `InternalSocks5Entry`（bridge Arc / 宣言済み
+  IPv4宛先 `allowed` / `LocalPrincipal` / `SessionBinding` / `EgressPolicy` /
+  タイムアウト / `RelayLimits` / active・peak フロー数）を1つ持つ owner ベース
+  コンポーネントに差し替え。`InternalSocks5Config` と
+  `handle_internal_connect` は削除。
+  - 同一 entry で複数 CONNECT を並行処理可（フローごとに独立した内部フローと relay）。
+  - principal 不一致は resolver 前に 0x02（fail closed）。binding の
+    reservation id/generation 不一致は resolver 経由で 0x02（fixture で確認）。
+  - `shutdown()` は entry を消費し、bridge Arc の唯一の所有者のときだけ
+    bridge を shutdown（登録/IPAM 解放は既存経路）。Clones が残れば Err。
+  - greeting で no-auth 非対応は 0xFF を返して close し、リクエストを読まない
+    （client front の既存契約と一致）。回帰テストを追加。
+- `wstp/src/socks5.rs`: `Socks5Target` に ATYP を追加、
+  `read_greeting` が `GreetingOutcome`（Selected/Rejected）を返すよう変更。
+  client front の応答コード/UDP ASSOCIATE 経路/正常系は不変。
+- unit33 の rejection ケースを 8 件に拡張（+7 greeting 拒否: 0xFF かつ CONNECT 未処理で close、+8 非対応 ATYP 0x08）。
+- unit34 追加（`unit34_internal_socks5_entry_multi_flow_and_owner_shutdown`）:
+  同一 entry で 2 本の CONNECT を同時実行 → 両方 0x00、peak 2、フロー間で
+  バイト独立。1 本の正常終了後も他方が新ペイロードで継続（shared reservation
+  生存）、active 2→1→0、entry.shutdown() で A/B の登録と IPAM 解放、B の
+  input/output/accept/echo が NormalExited。
+- 測定（コード commit `df4250d` / parser commit `77c3212`、branch
+  `fix/r41-abnormal-close-reconnect`、push済み）:
+  - `cargo test --locked -p sstp-usernet --lib`: 293 passed / 0 failed / 2 ignored
+    （perf bench。unit33/34 追加前は 290）
+  - `cargo test --locked -p wstp-experimental --test socks5_relay`: 4/4
+    （新規 rejection 回帰 + 既存 3）
+  - `cargo clippy --locked --all-targets -- -D warnings`: exit 0（trusted
+    constructor の引数数だけスコープ付き allow）
+  - `cargo fmt --all -- --check`: clean
+  - `cargo check --locked -p sstp-usernet --no-default-features`: exit 0
+- 設計・限界: entry は listener ではない（呼び出し側が accept 済みの stream を渡す）。
+  実 `serve` の `internal_resolver` 配線（None のまま）、実WSTP/PPP の
+  発行・寿命/bridge 所有契約は未実装。`LocalPrincipal`/`SessionBinding` は
+  信頼入力で、コンポーネントは発行も独立認可も主張しない（`docs/u3/U23_...md` 参照）。
+  待受/実OCI/UDP ASSOCIATE/実SSTP・PPP・WSTP・VXLAN/負荷/fuzz/musl 再ビルドは
+  未実施・PASSに含めない。既存の未解決項目は不変。

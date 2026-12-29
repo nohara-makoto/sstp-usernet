@@ -205,3 +205,52 @@ R41: 異常終了・再接続・リソース解放試験
 - Integration/real I/O (not implemented): existing `VxlanUplink::spawn`/`recv_loop` and `vxlan.rs::handle_frame` remain L3/ARP/ACL/flow/session boundaries; a future real path would be underlay RX -> peer/VNI/MAC checks -> `L2Lifecycle::receive_vxlans` -> egress `send_vxlans`/`send_ethernet`, TX via `Route::Vxlan`/`send_from_vpn` -> `receive_ethernet`/`send_*`. Unwired (real path 0); fixed peer/VNI/VTEP + real eth port IDs, multi-port local/gateway MAC policy, ARP learning/BC scope, flow ownership/cleanup, MTU/overhead, ACL/ingress compatibility still need decisions. No new privileges (non-privileged UDP only); real VTEP/NIC/TUN/connection is a separate unit. No L3 replacement, NAT fallback, unregistered-MAC acceptance/trust, ACL/auth/verification extension.
 - Not claimed/not measured: real VXLAN/VTEP/underlay UDP/ARP interop, real NIC/TUN/TAP, real NAT/SSTP/PPP, Phase 10b router/UDP integration, load/RSS/memory, fuzz/abnormal input, musl rebuild/static checks (PT_INTERP/DT_NEEDED). L2 lifecycle not on the product data path (real path 0); U4 not complete, not a real-connection PASS. Existing unresolved items unchanged (Yamux isolation, Soak INTERRUPTED, R41.2/R41.3-B, client-initiated clean EOF, no-Yamux 64MiB SHA mismatch, fuzz_smoke E0433, musl artifact not rechecked). 24h Soak/real cluster/physical VTEP/Windows/OCI require separate approval.
 - Evidence/commit: existing branch only, commit/push, no merge/tag/release/public change; no secrets/PEM/logs.
+
+## R42/R43 unit 17 (review 8172298798) — owner-based internal SOCKS5 CONNECT entry, unit34 multi-flow (df4250d / 77c3212)
+
+- `src/socks5_internal.rs`: the config-driven helper (`InternalSocks5Config` /
+  `handle_internal_connect`) was replaced by `InternalSocks5Entry`, one owner
+  holding the bridge `Arc`, the pre-declared IPv4 destination (`allowed`),
+  `LocalPrincipal`, `SessionBinding`, `EgressPolicy`, timeouts, `RelayLimits`
+  and active/peak flow counters. It serves multiple CONNECTs concurrently
+  (per-flow internal flow + relay), refuses principal mismatch before any flow
+  (0x02) and lets the existing `InternalFlowResolver` reject a binding
+  reservation/id mismatch (0x02). Resolution goes through the internal path
+  with no gateway argument, so there is no external/NAT fallback in the
+  component. `shutdown()` consumes the entry and shuts the bridge down only
+  when it is the last Arc owner, releasing registration/IPAM through the
+  existing bridge lifecycle (Err if clones remain).
+- `wstp/src/socks5.rs`: `Socks5Target` carries ATYP; `read_greeting` returns
+  `GreetingOutcome` so the client front keeps the original contract (0xFF +
+  clean close, request not read) while the internal entry can refuse before
+  reading. Client front response codes/UDP ASSOCIATE path unchanged.
+- Tests (in-memory, no sockets/TUN/VTEP/NIC/external I/O):
+  - unit33 now 8 cases: connect-failure 0x01 (no early 0x00), domain ATYP 0x02
+    (no resolution), UDP ASSOCIATE/BIND 0x07, binding mismatch 0x02,
+    policy deny 0x02, greeting rejection 0xFF + close without processing a
+    CONNECT, unsupported ATYP 0x08; then A normal release + IPAM release.
+  - unit34: same entry, two concurrent CONNECTs to the same pre-declared
+    destination -> both 0x00, peak 2, byte isolation; one flow ending normally
+    leaves the other working with a new payload (shared reservation alive),
+    counters 2->1->0; owner `shutdown()` releases A and B registrations/IPAM
+    and all B echo tasks exit normally.
+  - client-front regression `socks5_rejected_method_gets_0xff_and_closes`
+    (factory must not run, 0xFF, CONNECT not processed, close).
+- Measurements: `cargo test --locked -p sstp-usernet --lib` 293/0/2 (was 290);
+  `socks5_relay` 4/4; `cargo clippy --locked --all-targets -- -D warnings`
+  exit 0 (one scoped allow for the trusted constructor's argument count);
+  `cargo fmt --all -- --check` clean; `cargo check --locked -p sstp-usernet
+  --no-default-features` exit 0.
+- Docs: `docs/u3/U23_INTERNAL_SOCKS5_COMPONENT_OWNER.md`; evidence §4 appended
+  to `docs/results/R42/UNIT33_INTERNAL_SOCKS5_ENTRY_EVIDENCE.md`.
+- Not claimed/not measured: real `serve` wiring (`internal_resolver` remains
+  None), listener/product exposure, real WSTP/PPP principal/reservation
+  issuance and lifetime, real OCI/rootless run, UDP ASSOCIATE, real SSTP/PPP/
+  WSTP/VXLAN, load/RSS/memory, fuzz/abnormal input, musl rebuild/static checks.
+  A memory fixture with trusted parts is not a product PASS and is not an
+  authorization/PASS for the issuance contract. Existing unresolved items
+  unchanged (Yamux isolation, Soak INTERRUPTED, R41.2/R41.3-B, client-initiated
+  clean EOF, no-Yamux 64MiB SHA mismatch, fuzz_smoke E0433, musl artifact not
+  rechecked). No new privileges/sockets/dependencies/host settings/ACL/defaults.
+- Commit/push: existing branch only, commit/push, no merge/tag/release/public
+  change; no secrets/PEM/logs.
