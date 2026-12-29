@@ -11,12 +11,12 @@
 `InternalSocks5EntryOwner` now owns a `tokio::task::JoinSet` with a fixed task budget of `max_flows + 1`:
 
 - The extra slot is for one transient handshake/refusal per owner; it is bounded by construction (not a queue). It does not raise the data-flow cap.
-- The admission permit is held by the spawned task for its whole lifetime (handshake + relay), not just for the accept phase. At the data-flow cap, a new entry is refused with the existing `0x05` policy; a fourth spawn is refused by the owner budget with `EntrySpawnError::AtLimit` (unit36). The third concurrent handshake uses the extra slot.
+- The admission permit is not held during the pre-admission SOCKS5 greeting/request. After the greeting/request and the destination/principal checks, a slot is acquired and held through the internal connect + relay; it is dropped on every exit (refusal, resolver error, reply error, relay error, and normal completion). At the data-flow cap, a new CONNECT is refused with the existing `0x05` policy; a fourth spawn is refused by the owner budget with `EntrySpawnError::AtLimit` (unit36). The third concurrent handshake uses the extra slot. unit37 shares the same permit semantics across the fixed destination list (one shared cap, one task budget).
 - `spawn` reaps a completed task first, then checks the budget. This keeps `tracked_tasks` bounded after fast close/IO errors.
-- Stats: `spawned`, `completed`, `tracked_tasks`; on shutdown `tracked_at_shutdown`, `exited`, `panicked`, `timed_out_aborted`, plus `tracked_at_shutdown`/`spawned`. `all_clean` requires `exited == spawned` and a clean bridge, so a panic, timeout/abort, or task counted as `timed_out` is not reported clean.
-- Shutdown: `close()` → reap completed → join all tasks with a 5 s grace (`ENTRY_SHUTDOWN_GRACE`) → abort the remainder → bridge shutdown. Completed tasks are `exited`; cancelled/aborted tasks are `timed_out_aborted`; the report keeps the last `EntryShutdownReport` in `shutdown()`.
+- Stats: `spawned`, `completed`, `tracked_tasks`; on shutdown `tracked_at_shutdown`, `exited`, `panicked`, `timed_out_aborted`, plus `tracked_at_shutdown`/`spawned`. `TaskCounts::exited` is `completed_ok + io_errors + panicked + timed_out_aborted`. `all_clean` is resource-reclamation clean: `panicked == 0 && timed_out_aborted == 0 && exited == spawned && completed_ok + io_errors == exited && bridge.all_clean`. An I/O-error task counts as exited, so it does not make `all_clean` false (resource reclamation is clean), but it does make `all_ok` false. `all_ok` = `all_clean && io_errors == 0`, i.e. every spawned task returned `Ok` and the bridge is clean. Panic, abort, or timeout always makes both false.
+- Shutdown (`shutdown(self)`, exclusive and the shutdown authority): reap completed → join tracked tasks with a 5 s grace (`ENTRY_SHUTDOWN_GRACE`) → if anything remains, abort it and wait up to a separate 5 s abort-drain (`ENTRY_ABORT_DRAIN_GRACE`) before releasing the bridge. If the abort drain expires, return Err and do NOT release the bridge/reservation (fail closed). Only after tasks are joined/drained does it mark the shared closed flag and shut down the bridge (which releases the reservation/IPAM through the existing ownership). Completed tasks are `exited`; cancelled/aborted tasks are `timed_out_aborted`; I/O-error tasks remain `io_errors`, not `timed_out_aborted`. Because `shutdown` consumes the owner, it is not concurrently reachable with `spawn`; `close()` only refuses new spawns.
 - Fixed cap: the private constructor is `new_limited(bridge, max_flows)`; `with_max_flows` was removed. The cap is fixed at construction and shared by clones (removed the per-clone cap mutation noted in review 4). Public constructors use the same fixed cap.
-- `serve` remains serve-only in this unit; the entry does not listen and has no runtime wiring. The owner is the shutdown authority for its own entry; `serve` can still be called directly on a handle in existing tests, and closing the owner refuses new spawns.
+- `serve` remains serve-only in this unit; the entry does not listen and has no runtime wiring. The owner is the shutdown authority for its own entry. A single-entry handle is cloneable, but a clone's direct `serve` is not an owner-tracked task: it bypasses the owner's JoinSet/task budget and shutdown authority (it still enforces the fixed data-flow cap/admission, but is not counted by the owner). Do not pass a clone directly to a real listener or use it as the runtime accept path; use `InternalSocks5EntryOwner::spawn` for owner-tracked, shutdown-aware connections. Existing tests that call `entry.serve` directly are fixtures only.
 
 Tests (`src/tcp_bridge.rs`, `#[cfg(test)]`, `cfg(wstp)`):
 
@@ -41,6 +41,7 @@ Composition and limits:
 - The host loopback bind address is separate from the internal destination allow list; binding loopback does not authorize an internal destination, and an allow entry does not authorize the bind address.
 - `check-config` calls the same `ResolvedConfig::load` used by normal startup; it opens no sockets and does not create listeners. This is static validation only. It is not authorization: runtime serving must still enforce the existing internal route/ACL, the entry's own allow/max_flows/principal, and the PPP/auth/crypto/IPCP gate. The config section must never be treated as a complete authorization or as a substitute for the existing policy.
 - Existing configs without `[local_entry]` load and behave unchanged. `init` output is unchanged because the section is skipped while disabled.
+- `enabled = true` is static configuration validation only: it does not open a listener, wire a runtime accept path, or authorize issuance. With no real issuance boundary, an enabled config cannot establish a connection; its functional status remains NOT RUN.
 
 Real `check-config` fixture (temporary, `/home/makoto/.hermes/cache/scratch/le-check`; self-signed test cert 3650 days, SAN `localhost`, serverAuth EKU; dummy users file with an all-zero NT hash; no real credentials):
 
@@ -81,6 +82,16 @@ Not run/not measured: real listener/OCI, actual issuance, real SSTP/PPP/PPP→en
 
 ## 5. Remaining decisions
 
-1. Choose issuance option (a) or (b) (owner) before any listener/serve wiring.
+1. Choose issuance option (a) or (b) (owner) before any listener/serve wiring; §6 records the one-time existing-root check.
 2. After that, implement the issuance boundary and entry-specific gate with its own tests, then wire the listener only behind the existing authorization; keep the static config as configuration, not authorization.
 3. Re-run the crate suite and check-config fixture after any wiring change; do not weaken the `0x05` cap refusal or closed-owner spawn refusal.
+
+## 6. Entry-scoped issuance root-of-trust check (review 8195258326)
+
+One concrete check of the existing authorization path for real local_entry issuance option (a):
+
+- `LocalBinding` (`src/tcp_bridge.rs`) contains only `reservation_id`, `reservation_generation`, `owner`, `ip`, and `principal`. There is no WSTP session id, authz generation, or explicit entry-scope/entry-id field; WSTP identity is intentionally kept separate from the local reservation binding.
+- `ReservationBinding` has the same four reservation fields (id, generation, owner, ip) and is the immutable snapshot captured at bridge spawn.
+- `TcpRouterBridge::local_binding(principal)` issues the binding only when `principal == binding.owner` (the reservation owner); the caller must already legitimately hold that reservation (in the real path an authenticated, ready SSTP session). It does not authenticate, mint a reservation, or express a separate entry scope.
+- Therefore no existing root of trust currently binds a reservation to an explicit entry scope. Principal-string equality, PPP readiness, and the absence of same-name users are not an entry scope. Option (a) cannot be justified as-is without adding an entry-scoped issuance boundary (a new reservation/binding field or issuance gate); option (b) (a dedicated issuer + single-use capability token bound to principal/allow/max_flows/reservation) remains the design that makes the scope explicit.
+- Do not create an unconditional loopback authorization. The enabled `[local_entry]` config is check-config-only and does not function; the next decision is (a) with a new entry scope or (b), by the owner, before any listener/serve work.

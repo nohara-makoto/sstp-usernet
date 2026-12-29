@@ -42,13 +42,21 @@ R42 (relay/transport termination + release prep) 完了 → v0.2.0 共通ユー�
 - LOC-02 ローカル SOCKS5 → SSTP/PPP: **NOT RUN**（実SSTP/PPP配線なし。fixtureは内部TCP往復のみ）。
 - LOC-03 ローカル SOCKS5 → WSTP/TUN: **NOT RUN**。
 - LOC-04 ローカル SOCKS5 → 固定VXLAN対向先のIP端末: **NOT RUN**。
-- LOC-05 同一入口の複数CONNECT: **メモリfixture実装/確認**（review 8188701918 対応。`InternalSocks5MultiEntryOwner` で1予約/1 principal/1 binding/1共有上限に2宛先を束ね、並行2フロー・個別終了後の継続・3本目 0x05 拒否・正常回収を確認。単一宛先 API は保全。実listener/配線/実OCI/SSTP/PPP/外部ルート/負荷/異常/fuzzは未実施）。
-- LOC-06 UDP ASSOCIATE: **NOT RUN**（対象外。今回はCONNECTのみ、UDPは0x07で終了）。
+- LOC-05 同一入口の複数CONNECT: **メモリfixture実装/確認**（review 8188701918 対応。`InternalSocks5MultiEntryOwner` で1予約/1 principal/1 binding/1共有上限に2宛先を束ね、並行2フロー・個別終了後の継続・3本目 0x05 拒否・正常回収を確認。単一宛先 API は保全。review 8195258326 では固定リスト全体の重複を `HashSet` で検出（隣接限定の `windows(2)` を置換、commit 47b0939）し、非隣接duplicate（位置0/2）の拒否を `unit38_multi_duplicate_anywhere_rejected` で確認。有効リストの順序/判定契約は不変。実listener/配線/実OCI/SSTP/PPP/外部ルート/負荷/異常/fuzzは未実施）。
+- LOC-06 UDP ASSOCIATE: **メモリ内最小コンポーネント実装/確認**（unit38, commit 47b0939, report 8199672905）。`InternalUdpAssociation` は固定宛先UDPのメモリコンポーネント（app/endpointチャネル、pump、有限会計、shutdownでendpoint/reservationを異常pump終了時も解放）。登録前検証（gate/reservation/binding対応、VPNサブネット内の宛先、policy許可、非ゼロポート、失敗時に部分endpointを作らない）、round trip/release/independence、非隣接duplicate拒否、policy deny/binding不一致/外部宛先拒否（endpoint未作成）。`udp_internal` を wstp feature で export。実UDP listener/SOCKS5 UDP ASSOCIATE socket/実端末/VXLAN/外部OS UDP/NAT/GW/DNS fallback/実経路は NOT RUN のまま。CONNECTの0x07従来挙動は維持。
 - LOC-07 既存アクセス制御と方向の独立性: **一部**（既存 `EgressPolicy`/`SessionBinding` を再利用し、未許可/未割当/binding不一致は0x02でfail closed＝fixtureで確認。仮想GW公開・外部迂回なしの全体確認と既存front回帰は別途/未実施）。
 - LOC-08 正常停止と資源回収: **一部〜fixture**（join/abort→close→bridge の順で、in-flight の実終了（Ok/Err）を先に観測してから登録/IPAM を解放。unit37 の2宛先/共有上限/3本目拒否fixtureで通常終了→bridge shutdown→登録/IPAM 解放を確認。入口全体の実listener停止時回収は待受がないため未試験）。
 - LOC-09 OCI内実行: **NOT RUN**（実OCI/同一netns/port非公開/非特権実行の確認なし）。
 - 制約: 新規待受/ソケット/権限/ホスト設定/sysctl/FW/認証/暗号/ACL/既定値の変更なし。既存client frontの回帰を維持。PR #1/merge/tag/release/public化に非接触。実測前の NOT RUN を PASS として扱わない。
 - 証跡/コミット: 仕様 import/追跡行 `59de2bd`、コード `0bd8e83`、証跡 `93161ad`。push/HEAD==origin/worktree clean は実施後に確認。
+
+### R42 unit37 follow-up / unit38 (review 8195258326)
+
+- 対象: review 8195258326（report 8195209101 の CONTINUE）。unit38 は 47b0939 で実装済み・報告済み（8199672905）のため再実装せず、unit37 の小修正と文書/トラッカー更新を対象。
+- unit37 重複判定: 150bac8 の `allowed.windows(2)`（隣接のみ）を 47b0939 で `HashSet` による全リスト検出へ置換。`unit38_multi_duplicate_anywhere_rejected` が非隣接duplicate（位置0/2）を拒否し、一意リストの順序保持と有効リストの受理を確認。既存順序/判定契約は維持。
+- U36文書訂正: admission permit は事前greeting/request中は保持せず、destination/principal検証後にinternal connect+relayを通して保持（全終了経路でdrop）。shutdown は `shutdown(self)` で exclusive、join/abort/drain（5s normal + 別5s abort drain、drain期限切れはErrでbridge/reservation未解放）→closed→bridge の順。TaskTracker は `exited = completed_ok + io_errors + panicked + timed_out_aborted`、`all_clean` は資源回収（I/O errorはexitedだがall_okはfalse）、`all_ok` は `all_clean && io_errors == 0`。単一entryのclone/直接serveはownerのJoinSet/task予算/shutdown権限を迂回するため実listenerに直接渡さない契約を明記（fixtureのみ）。
+- 実local_entry発行(a): `LocalBinding`/`ReservationBinding` は reservation-only（id/generation/owner/ip）で、WSTP session/authz/entry scope を持たない。`local_binding(principal)` は principal==reservation owner のみで、既存のroot of trustは entry scope を表現しない。したがって(a)は新たなentry-scoped issuance boundaryが前提、(b)専用issuer+単発capability tokenがスコープを明示する設計。無条件loopback認可は作らない。`enabled` は check-config 静的検証のみで機能しない（NOT RUN）ことを明記。
+- 実測（review 8195258326）: `cargo test --locked -p sstp-usernet --lib unit3` 16/16 PASS ×3（unit35-38、293 filtered、8.62s/run）。`cargo clippy --locked -p sstp-usernet --lib --no-deps -- -D warnings` exit 0。`rustfmt --edition 2021 --check src/socks5_internal.rs src/tcp_bridge.rs` exit 0。`cargo test --locked -p wstp-experimental --test socks5_relay` 4/4、`--test gateway_relay` 7/7。`cargo check --locked --workspace --all-targets` exit 0（既存 unused_mut 警告のみ、本変更外）。レビュー指示どおり全テスト反復/fuzz_smoke/異常系/過大反復は未実施。新規依存/ソケット/権限/ホスト設定/sysctl/FW/認証/暗号/ACL/既定値の変更なし。実listener/実OCI/実SSTP/PPP/実UDP ASSOCIATE/実端末/VXLAN/外部/TUN/負荷/実サービスは未実施。PR #1/merge/tag/release/public化に非接触。
 
 ### U4 最新スナップショット (2026-12-29, unit29 / review 8170049012)
 
