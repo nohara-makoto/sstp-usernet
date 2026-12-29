@@ -74,6 +74,11 @@ pub mod socks5_internal;
 /// builder; no listener, no OS UDP socket, no external fallback).
 pub mod udp_internal;
 
+#[cfg(feature = "wstp")]
+/// U3 unit39: multi-association internal UDP owner (one reservation/registration,
+/// multiple fixed-destination associations demuxed by client-local UDP port).
+pub mod udp_owner;
+
 pub mod tcp_bridge;
 pub mod tcp_buffer;
 pub mod tcp_stack;

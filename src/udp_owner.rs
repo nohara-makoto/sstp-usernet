@@ -1,0 +1,666 @@
+//! U3 unit39: multi-association internal UDP owner (one reservation/registration).
+//!
+//! The existing [`crate::udp_internal::InternalUdpAssociation`] is one
+//! association per reservation/registration. This owner reuses the same
+//! trusted reservation/gate/binding/policy, the existing `Router`
+//! registration, and the existing IPv4/UDP packet builder to host several
+//! fixed-destination associations behind a single client endpoint:
+//!
+//! - one `Reservation`/`Registration`/IPAM allocation for the whole owner;
+//! - each association has a unique local (virtual source) port and one fixed
+//!   destination from the owner's allowed list;
+//! - inbound replies are demultiplexed by the client-local UDP port and
+//!   validated to come from that association's authorized destination
+//!   (address, port, and UDP checksum);
+//! - individual association shutdown removes only that association and leaves
+//!   the shared registration/IPAM and the other associations alive;
+//! - owner shutdown stops the inbound dispatcher, unregisters the endpoint,
+//!   and drops the reservation (releasing IPAM) only then.
+//!
+//! This remains a memory-only component: no listener, no SOCKS5 relay socket,
+//! no OS UDP socket, no TUN/VXLAN, no NAT/GW/DNS fallback, and no new
+//! authorization/issuance. The allowed destinations and the reservation/binding
+//! are caller-supplied trusted parts; the component does not mint them. It is
+//! UDP-only; a future common TCP/UDP owner can reuse the association/accounting
+//! boundary, but no TCP stack transplant is made here.
+//!
+//! The owner is finite: at most `MAX_UDP_ASSOCIATIONS` associations, bounded
+//! reply/inbound queues, and a maximum payload that keeps the built IPv4/UDP
+//! packet within the endpoint MRU (no u16 cast of an oversized length).
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use wstp_experimental::relay::EgressPolicy;
+
+use crate::ppp;
+use crate::router::{EntryKind, EntryMeta, Registration, Route, Router};
+use crate::session::{Reservation, SessionGate};
+use crate::tcp_bridge::LocalBinding;
+use crate::udp_internal::{build_udp_packet, MAX_UDP_PAYLOAD};
+
+/// Endpoint MRU for the owner's single client endpoint (same order as the
+/// one-association component: no IP fragmentation, small datagrams).
+const ENDPOINT_MRU: usize = crate::udp_internal::ENDPOINT_MRU;
+/// Bound capacity for the shared inbound queue and each association's reply queue.
+const QUEUE_CAP: usize = 64;
+/// Fixed upper bound on associations per owner (also the accepted constructor range).
+const MAX_ASSOCIATIONS: usize = 64;
+/// Bounded wait for the inbound dispatcher during owner shutdown before aborting it.
+const SHUTDOWN_JOIN: Duration = Duration::from_secs(2);
+
+/// Per-association counters. Communication success and drops are counted
+/// separately from resource lifecycle (association removal/registration
+/// release), which is reported by the shutdown handles.
+#[derive(Debug, Default)]
+pub struct UdpAssocStats {
+    sent_datagrams: AtomicU64,
+    replied_datagrams: AtomicU64,
+    dropped_datagrams: AtomicU64,
+}
+
+impl UdpAssocStats {
+    pub fn sent_datagrams(&self) -> u64 {
+        self.sent_datagrams.load(Ordering::SeqCst)
+    }
+    pub fn replied_datagrams(&self) -> u64 {
+        self.replied_datagrams.load(Ordering::SeqCst)
+    }
+    pub fn dropped_datagrams(&self) -> u64 {
+        self.dropped_datagrams.load(Ordering::SeqCst)
+    }
+    fn snapshot(&self) -> (u64, u64, u64) {
+        (
+            self.sent_datagrams.load(Ordering::SeqCst),
+            self.replied_datagrams.load(Ordering::SeqCst),
+            self.dropped_datagrams.load(Ordering::SeqCst),
+        )
+    }
+}
+
+/// Owner-wide counters. These include all associations, including ones removed
+/// individually, so shutdown totals are not missing prior activity.
+#[derive(Debug, Default)]
+pub struct UdpOwnerStats {
+    sent_datagrams: AtomicU64,
+    replied_datagrams: AtomicU64,
+    dropped_datagrams: AtomicU64,
+}
+
+impl UdpOwnerStats {
+    pub fn sent_datagrams(&self) -> u64 {
+        self.sent_datagrams.load(Ordering::SeqCst)
+    }
+    pub fn replied_datagrams(&self) -> u64 {
+        self.replied_datagrams.load(Ordering::SeqCst)
+    }
+    pub fn dropped_datagrams(&self) -> u64 {
+        self.dropped_datagrams.load(Ordering::SeqCst)
+    }
+    fn snapshot(&self) -> (u64, u64, u64) {
+        (
+            self.sent_datagrams.load(Ordering::SeqCst),
+            self.replied_datagrams.load(Ordering::SeqCst),
+            self.dropped_datagrams.load(Ordering::SeqCst),
+        )
+    }
+}
+
+/// Result of [`InternalUdpOwnerHandle::shutdown`] (one association).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpOwnerAssocShutdown {
+    pub local_port: u16,
+    /// True when this call removed the association from the owner.
+    pub removed: bool,
+    /// True when the owner itself has already shut down (nothing left to remove).
+    pub owner_closed: bool,
+    pub sent_datagrams: u64,
+    pub replied_datagrams: u64,
+    pub dropped_datagrams: u64,
+}
+
+/// Result of [`InternalUdpOwner::shutdown`] (the whole owner).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpOwnerShutdown {
+    /// Associations present when shutdown started, before the map is cleared.
+    pub associations_before: usize,
+    /// Associations removed from the owner during shutdown.
+    pub associations_removed: usize,
+    /// The inbound dispatcher exited before the bounded wait (normal path).
+    pub dispatcher_exited_normally: bool,
+    /// True only if the dispatcher missed the bounded wait and was aborted.
+    pub dispatcher_timed_out_aborted: bool,
+    /// The shared client endpoint registration was removed from the router.
+    pub endpoint_released: bool,
+    /// The reservation was dropped, releasing its IP/session id (IPAM authority).
+    pub reservation_released: bool,
+    pub sent_datagrams: u64,
+    pub replied_datagrams: u64,
+    pub dropped_datagrams: u64,
+}
+
+struct UdpAssoc {
+    allowed: SocketAddr,
+    dst_ip: Ipv4Addr,
+    reply_tx: mpsc::Sender<Vec<u8>>,
+    stats: UdpAssocStats,
+    active: AtomicBool,
+}
+
+struct UdpOwnerInner {
+    router: Arc<Router>,
+    sid: u64,
+    client_ip: Ipv4Addr,
+    allowed: Arc<[SocketAddr]>,
+    max_associations: usize,
+    associations: RwLock<HashMap<u16, Arc<UdpAssoc>>>,
+    closed: AtomicBool,
+    stats: UdpOwnerStats,
+}
+
+/// A trusted multi-association internal UDP endpoint: one reservation, one
+/// registration/IPAM allocation, and up to `max_associations` individual
+/// fixed-destination associations identified by a unique local UDP port.
+///
+/// This is a component, not a listener: the caller supplies the trusted
+/// reservation/gate/binding/policy and creates associations explicitly. It
+/// opens no new socket and has no external fallback.
+pub struct InternalUdpOwner {
+    inner: Arc<UdpOwnerInner>,
+    reservation: Option<Reservation>,
+    registration: Option<Registration>,
+    dispatcher: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for InternalUdpOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InternalUdpOwner")
+            .field("sid", &self.inner.sid)
+            .field("client_ip", &self.inner.client_ip)
+            .field("max_associations", &self.inner.max_associations)
+            .finish_non_exhaustive()
+    }
+}
+
+impl InternalUdpOwner {
+    /// Build and start the owner. Validates the reservation/gate/binding and
+    /// the fixed allowed-destination list before registering the single client
+    /// endpoint, so any failure leaves no partial registration/task.
+    ///
+    /// `allowed` is the fixed, duplicate-free list of IPv4:destination ports
+    /// this owner may use. `max_associations` is fixed at construction and
+    /// bounded by `MAX_ASSOCIATIONS`. Each [`Self::attach`] adds one
+    /// association with a unique local port and one allowed destination.
+    pub fn new(
+        router: Arc<Router>,
+        reservation: Reservation,
+        gate: SessionGate,
+        binding: LocalBinding,
+        policy: EgressPolicy,
+        allowed: Vec<SocketAddr>,
+        max_associations: usize,
+    ) -> Result<Self, String> {
+        validate_owner(
+            &router,
+            &reservation,
+            &gate,
+            &binding,
+            &policy,
+            &allowed,
+            max_associations,
+        )?;
+
+        let sid = reservation.session_id();
+        let client_ip = reservation.ip();
+        let owner = reservation.username().to_string();
+
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(QUEUE_CAP);
+        let registration = router
+            .register(
+                sid,
+                client_ip,
+                ENDPOINT_MRU,
+                ENDPOINT_MRU,
+                inbound_tx,
+                gate,
+                EntryMeta::new(EntryKind::UdpActive, owner),
+            )
+            .map_err(|e| format!("udp owner register: {e}"))?;
+
+        let inner = Arc::new(UdpOwnerInner {
+            router: Arc::clone(&router),
+            sid,
+            client_ip,
+            allowed: Arc::from(allowed),
+            max_associations,
+            associations: RwLock::new(HashMap::new()),
+            closed: AtomicBool::new(false),
+            stats: UdpOwnerStats::default(),
+        });
+        let dispatcher = tokio::spawn(udp_owner_dispatcher(Arc::clone(&inner), inbound_rx));
+
+        Ok(Self {
+            inner,
+            reservation: Some(reservation),
+            registration: Some(registration),
+            dispatcher: Some(dispatcher),
+        })
+    }
+
+    /// Add one association for `destination` (must be in the fixed allowed
+    /// list) with a unique non-zero local (virtual source) port. The local
+    /// port is the demultiplexing key for replies from that destination.
+    ///
+    /// Returns an error without creating an association when the owner is
+    /// closed, the destination is not allowed, the local port is zero/already
+    /// used, or the fixed association limit is reached.
+    pub fn attach(
+        &self,
+        destination: SocketAddr,
+        local_port: u16,
+    ) -> Result<InternalUdpOwnerHandle, String> {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err("udp owner closed".into());
+        }
+        if local_port == 0 {
+            return Err("udp association local port must be non-zero".into());
+        }
+        if !self.inner.allowed.contains(&destination) {
+            return Err("udp association destination is not in the fixed allowed list".into());
+        }
+
+        let (reply_tx, reply_rx) = mpsc::channel::<Vec<u8>>(QUEUE_CAP);
+        {
+            let mut map = self
+                .inner
+                .associations
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if map.len() >= self.inner.max_associations {
+                return Err("udp association limit reached".into());
+            }
+            if map.contains_key(&local_port) {
+                return Err("udp association local port already in use".into());
+            }
+            let assoc = Arc::new(UdpAssoc {
+                allowed: destination,
+                dst_ip: match destination.ip() {
+                    IpAddr::V4(v4) => v4,
+                    IpAddr::V6(_) => unreachable!("validated IPv4"),
+                },
+                reply_tx,
+                stats: UdpAssocStats::default(),
+                active: AtomicBool::new(true),
+            });
+            map.insert(local_port, assoc);
+        }
+
+        Ok(InternalUdpOwnerHandle {
+            inner: Arc::clone(&self.inner),
+            local_port,
+            reply_rx,
+            shut_down: false,
+        })
+    }
+
+    /// Number of currently active associations (observability; no I/O).
+    pub fn active_associations(&self) -> usize {
+        let map = self
+            .inner
+            .associations
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        map.len()
+    }
+
+    /// Owner-wide counters (all associations, including individually removed ones).
+    pub fn stats(&self) -> UdpOwnerStats {
+        self.inner.stats.snapshot().into()
+    }
+
+    /// Stop the owner: close new associations, remove all association state,
+    /// unregister the shared endpoint, drop the reservation (IPAM release),
+    /// then join/abort the inbound dispatcher within a bounded wait. The
+    /// endpoint/IPAM are released only here, never by individual association
+    /// shutdown. If the dispatcher misses the bounded wait it is aborted and
+    /// the report says so; the endpoint/IPAM are already released because the
+    /// component is shutdown-only and fail-closed on this path.
+    pub async fn shutdown(mut self) -> Result<UdpOwnerShutdown, String> {
+        self.inner.closed.store(true, Ordering::SeqCst);
+        let associations_before = self.active_associations();
+        let associations_removed = {
+            let mut map = self
+                .inner
+                .associations
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let n = map.len();
+            map.clear();
+            n
+        };
+
+        // Drop the registration first: this unregisters the endpoint and closes
+        // the shared inbound sender, so the dispatcher can observe EOF.
+        let endpoint_released = self.registration.take().is_some();
+        // Then release the reservation/IPAM.
+        let reservation_released = self.reservation.take().is_some();
+
+        let mut dispatcher_exited_normally = false;
+        let mut dispatcher_timed_out_aborted = false;
+        if let Some(mut dispatcher) = self.dispatcher.take() {
+            let stopped = tokio::select! {
+                _ = &mut dispatcher => true,
+                _ = tokio::time::sleep(SHUTDOWN_JOIN) => false,
+            };
+            if stopped {
+                dispatcher_exited_normally = true;
+            } else {
+                dispatcher.abort();
+                let _ = dispatcher.await;
+                dispatcher_timed_out_aborted = true;
+            }
+        }
+
+        let (sent, replied, dropped) = self.inner.stats.snapshot();
+        Ok(UdpOwnerShutdown {
+            associations_before,
+            associations_removed,
+            dispatcher_exited_normally,
+            dispatcher_timed_out_aborted,
+            endpoint_released,
+            reservation_released,
+            sent_datagrams: sent,
+            replied_datagrams: replied,
+            dropped_datagrams: dropped,
+        })
+    }
+}
+
+impl From<(u64, u64, u64)> for UdpOwnerStats {
+    fn from((sent, replied, dropped): (u64, u64, u64)) -> Self {
+        Self {
+            sent_datagrams: AtomicU64::new(sent),
+            replied_datagrams: AtomicU64::new(replied),
+            dropped_datagrams: AtomicU64::new(dropped),
+        }
+    }
+}
+
+/// Handle to one association owned by an [`InternalUdpOwner`].
+///
+/// The handle is the single ownership/termination handle for that association:
+/// [`Self::shutdown`] removes it from the owner without touching the shared
+/// reservation/registration or other associations. Dropping the handle without
+/// an explicit shutdown also removes it (best-effort resource cleanup).
+pub struct InternalUdpOwnerHandle {
+    inner: Arc<UdpOwnerInner>,
+    local_port: u16,
+    reply_rx: mpsc::Receiver<Vec<u8>>,
+    shut_down: bool,
+}
+
+impl InternalUdpOwnerHandle {
+    /// Send one payload to this association's fixed destination from the
+    /// owner's client IP/local port. Rejects payloads larger than
+    /// [`MAX_UDP_PAYLOAD`] before any queueing/builder cast. Returns an error
+    /// if the owner/association is closed or the association is gone.
+    pub async fn send(&self, payload: impl Into<Vec<u8>>) -> Result<(), String> {
+        let payload = payload.into();
+        if payload.len() > MAX_UDP_PAYLOAD {
+            return Err(format!(
+                "udp payload exceeds {MAX_UDP_PAYLOAD} bytes (endpoint MRU {ENDPOINT_MRU})"
+            ));
+        }
+        self.inner.send_association(self.local_port, &payload)
+    }
+
+    /// Per-association counters (sent/replied/dropped) for the last lookup;
+    /// zeros after the association has been removed.
+    pub fn stats(&self) -> (u64, u64, u64) {
+        let map = self
+            .inner
+            .associations
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        match map.get(&self.local_port) {
+            Some(assoc) => assoc.stats.snapshot(),
+            None => (0, 0, 0),
+        }
+    }
+
+    /// Receive one reply payload, or `None` when the association/owner is
+    /// closed or the reply channel ended.
+    pub async fn recv_reply(&mut self) -> Option<Vec<u8>> {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.reply_rx.recv().await
+    }
+
+    /// Remove this association from the owner only. The shared
+    /// reservation/registration/IPAM and other associations remain usable.
+    /// Returns the association counters and whether removal happened.
+    pub async fn shutdown(mut self) -> Result<UdpOwnerAssocShutdown, String> {
+        self.shut_down = true;
+        Ok(self.inner.remove_association(self.local_port))
+    }
+}
+
+impl Drop for InternalUdpOwnerHandle {
+    fn drop(&mut self) {
+        if !self.shut_down {
+            self.inner.remove_association(self.local_port);
+        }
+    }
+}
+
+impl UdpOwnerInner {
+    fn send_association(&self, local_port: u16, payload: &[u8]) -> Result<(), String> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err("udp owner closed".into());
+        }
+        let assoc = {
+            let map = self.associations.read().unwrap_or_else(|e| e.into_inner());
+            let Some(assoc) = map.get(&local_port) else {
+                return Err("udp association not found".into());
+            };
+            if !assoc.active.load(Ordering::SeqCst) {
+                return Err("udp association closed".into());
+            }
+            Arc::clone(assoc)
+        };
+
+        let packet = build_udp_packet(
+            self.client_ip,
+            local_port,
+            assoc.dst_ip,
+            assoc.allowed.port(),
+            payload,
+        );
+        match self.router.route_ipv4(self.sid, &packet) {
+            Route::Internal => {
+                self.stats.sent_datagrams.fetch_add(1, Ordering::SeqCst);
+                assoc.stats.sent_datagrams.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            Route::Dropped => {
+                self.stats.dropped_datagrams.fetch_add(1, Ordering::SeqCst);
+                assoc.stats.dropped_datagrams.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            Route::GatewayLocal { .. } | Route::Vxlan { .. } | Route::External { .. } => {
+                // Internal-only component: no NAT/GW/VXLAN/external fallback.
+                self.stats.dropped_datagrams.fetch_add(1, Ordering::SeqCst);
+                assoc.stats.dropped_datagrams.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+    }
+
+    fn remove_association(&self, local_port: u16) -> UdpOwnerAssocShutdown {
+        let assoc = {
+            let mut map = self.associations.write().unwrap_or_else(|e| e.into_inner());
+            map.remove(&local_port)
+        };
+        let owner_closed = self.closed.load(Ordering::SeqCst);
+        match assoc {
+            Some(assoc) => {
+                assoc.active.store(false, Ordering::SeqCst);
+                let (sent, replied, dropped) = assoc.stats.snapshot();
+                UdpOwnerAssocShutdown {
+                    local_port,
+                    removed: true,
+                    owner_closed,
+                    sent_datagrams: sent,
+                    replied_datagrams: replied,
+                    dropped_datagrams: dropped,
+                }
+            }
+            None => UdpOwnerAssocShutdown {
+                local_port,
+                removed: false,
+                owner_closed,
+                sent_datagrams: 0,
+                replied_datagrams: 0,
+                dropped_datagrams: 0,
+            },
+        }
+    }
+}
+
+async fn udp_owner_dispatcher(inner: Arc<UdpOwnerInner>, mut rx: mpsc::Receiver<Vec<u8>>) {
+    while let Some(frame) = rx.recv().await {
+        // The frame is a raw IPv4 packet delivered to the owner's single
+        // client endpoint. Demux by the destination (client-local) UDP port,
+        // then require the reply to come from that association's authorized
+        // destination with a valid UDP checksum.
+        let Some(ip_bytes) = ppp::split_ipv4(&frame).ok() else {
+            inner.stats.dropped_datagrams.fetch_add(1, Ordering::SeqCst);
+            continue;
+        };
+        let Ok(ip) = Ipv4Packet::new_checked(ip_bytes) else {
+            inner.stats.dropped_datagrams.fetch_add(1, Ordering::SeqCst);
+            continue;
+        };
+        if ip.next_header() != IpProtocol::Udp {
+            inner.stats.dropped_datagrams.fetch_add(1, Ordering::SeqCst);
+            continue;
+        }
+        let Ok(udp) = UdpPacket::new_checked(ip.payload()) else {
+            inner.stats.dropped_datagrams.fetch_add(1, Ordering::SeqCst);
+            continue;
+        };
+        let local_port = udp.dst_port();
+        let assoc = {
+            let map = inner.associations.read().unwrap_or_else(|e| e.into_inner());
+            map.get(&local_port).cloned()
+        };
+        let Some(assoc) = assoc else {
+            inner.stats.dropped_datagrams.fetch_add(1, Ordering::SeqCst);
+            continue;
+        };
+        if !assoc.active.load(Ordering::SeqCst) {
+            inner.stats.dropped_datagrams.fetch_add(1, Ordering::SeqCst);
+            continue;
+        }
+        let Some(payload) = parse_owner_reply(&frame, inner.client_ip, assoc.allowed, local_port)
+        else {
+            inner.stats.dropped_datagrams.fetch_add(1, Ordering::SeqCst);
+            continue;
+        };
+        if assoc.reply_tx.try_send(payload).is_ok() {
+            inner.stats.replied_datagrams.fetch_add(1, Ordering::SeqCst);
+            assoc.stats.replied_datagrams.fetch_add(1, Ordering::SeqCst);
+        } else {
+            inner.stats.dropped_datagrams.fetch_add(1, Ordering::SeqCst);
+            assoc.stats.dropped_datagrams.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Validate one reply frame as `expected -> client_ip:local_port` (IPv4/UDP,
+/// exact addresses/ports, valid UDP checksum) and return its payload.
+fn parse_owner_reply(
+    frame: &[u8],
+    client_ip: Ipv4Addr,
+    expected: SocketAddr,
+    local_port: u16,
+) -> Option<Vec<u8>> {
+    let ip_bytes = ppp::split_ipv4(frame).ok()?;
+    let ip = Ipv4Packet::new_checked(ip_bytes).ok()?;
+    if ip.next_header() != IpProtocol::Udp {
+        return None;
+    }
+    if ip.src_addr() != expected.ip() || ip.dst_addr() != client_ip {
+        return None;
+    }
+    let udp = UdpPacket::new_checked(ip.payload()).ok()?;
+    if udp.src_port() != expected.port() || udp.dst_port() != local_port {
+        return None;
+    }
+    let src: netstack_smoltcp::smoltcp::wire::IpAddress = ip.src_addr().into();
+    let dst: netstack_smoltcp::smoltcp::wire::IpAddress = ip.dst_addr().into();
+    if !udp.verify_checksum(&src, &dst) {
+        return None;
+    }
+    Some(udp.payload().to_vec())
+}
+
+fn validate_owner(
+    router: &Router,
+    reservation: &Reservation,
+    gate: &SessionGate,
+    binding: &LocalBinding,
+    policy: &EgressPolicy,
+    allowed: &[SocketAddr],
+    max_associations: usize,
+) -> Result<(), String> {
+    if !gate.tied_to_reservation(reservation) {
+        return Err("udp owner gate is not tied to the reservation".into());
+    }
+    if binding.reservation_id != reservation.session_id()
+        || binding.reservation_generation != reservation.generation()
+        || binding.owner != reservation.username()
+        || binding.ip != reservation.ip()
+        || binding.principal != reservation.username()
+    {
+        return Err("udp owner binding does not match the reservation".into());
+    }
+    if allowed.is_empty() {
+        return Err("udp owner requires at least one allowed destination".into());
+    }
+    if max_associations == 0 || max_associations > MAX_ASSOCIATIONS {
+        return Err(format!(
+            "udp owner max_associations must be in 1..={MAX_ASSOCIATIONS}"
+        ));
+    }
+
+    let mut seen = std::collections::HashSet::with_capacity(allowed.len());
+    for destination in allowed {
+        if !seen.insert(*destination) {
+            return Err("udp owner allowed list contains duplicates".into());
+        }
+        let IpAddr::V4(dst_ip) = destination.ip() else {
+            return Err("udp owner destinations must be IPv4".into());
+        };
+        if !router.is_in_subnet(dst_ip) || dst_ip == router.server_ip() {
+            return Err("udp owner destination must be a host inside the VPN subnet".into());
+        }
+        if dst_ip == reservation.ip() {
+            return Err("udp owner destination must not be the client itself".into());
+        }
+        if destination.port() == 0 {
+            return Err("udp owner destination port must be non-zero".into());
+        }
+        if !policy.is_allowed(destination.ip()) {
+            return Err("udp owner destination is not allowed by the current policy".into());
+        }
+    }
+    Ok(())
+}

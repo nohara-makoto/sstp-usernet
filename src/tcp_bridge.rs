@@ -767,7 +767,9 @@ mod tests {
         InternalSocks5MultiEntryOwner, LocalPrincipal,
     };
     #[cfg(feature = "wstp")]
-    use crate::udp_internal::InternalUdpAssociation;
+    use crate::udp_internal::{InternalUdpAssociation, MAX_UDP_PAYLOAD};
+    #[cfg(feature = "wstp")]
+    use crate::udp_owner::InternalUdpOwner;
     #[cfg(feature = "wstp")]
     use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -4133,6 +4135,194 @@ pool_end = "10.100.0.199"
             router.entry(b_sid),
             None,
             "B not registered by rejected attempts"
+        );
+    }
+
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit39_udp_owner_multi_association_release_and_owner_shutdown() {
+        let reg = test_registry();
+        let router = router();
+        let a = reg.reserve("u1", None).expect("reserve A");
+        let b = reg.reserve("u2", None).expect("reserve B");
+        let b_gen = b.generation();
+        let a_sid = a.session_id();
+        let a_ip = a.ip();
+        let a_gen = a.generation();
+        let b_sid = b.session_id();
+        let b_ip = b.ip();
+        assert_ne!(a_ip, b_ip, "client/peer IPs must differ");
+
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let gate_b = SessionGate::for_reservation(&b, true, true, true, true);
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let peer = spawn_udp_peer(Arc::clone(&router), b, gate_b, Arc::clone(&observed))
+            .await
+            .expect("udp peer");
+
+        let binding = LocalBinding {
+            reservation_id: a_sid,
+            reservation_generation: a_gen,
+            owner: "u1".to_string(),
+            ip: a_ip,
+            principal: "u1".to_string(),
+        };
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(b_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let b1 = SocketAddr::new(IpAddr::V4(b_ip), 12345);
+        let b2 = SocketAddr::new(IpAddr::V4(b_ip), 12346);
+        let owner = InternalUdpOwner::new(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            binding,
+            policy.clone(),
+            vec![b1, b2],
+            2,
+        )
+        .expect("udp owner");
+
+        let mut a1 = owner.attach(b1, 40000).expect("assoc1");
+        let mut a2 = owner.attach(b2, 40001).expect("assoc2");
+        assert_eq!(owner.active_associations(), 2, "two associations");
+
+        // Duplicate local port and unauthorized destination are rejected before
+        // any association is created; the fixed 2-association limit also holds.
+        assert!(
+            owner.attach(b1, 40000).is_err(),
+            "duplicate local port rejected"
+        );
+        assert!(
+            owner
+                .attach(
+                    SocketAddr::new(IpAddr::V4("8.8.8.8".parse().unwrap()), 53),
+                    40002,
+                )
+                .is_err(),
+            "unauthorized destination rejected"
+        );
+        assert!(
+            owner.attach(b1, 40002).is_err(),
+            "association limit reached"
+        );
+        assert_eq!(owner.active_associations(), 2, "no partial associations");
+
+        a1.send(b"u9-one").await.expect("send a1");
+        let r1 = timeout(Duration::from_secs(2), a1.recv_reply())
+            .await
+            .expect("deadline a1")
+            .expect("reply a1");
+        assert_eq!(r1, b"u9-one", "a1 echo intact");
+
+        a2.send(b"u9-two").await.expect("send a2");
+        let r2 = timeout(Duration::from_secs(2), a2.recv_reply())
+            .await
+            .expect("deadline a2")
+            .expect("reply a2");
+        assert_eq!(r2, b"u9-two", "a2 echo intact");
+
+        // The peer saw both associations with distinct source ports/destinations.
+        {
+            let observed = observed.lock().unwrap();
+            assert_eq!(observed.len(), 2, "peer saw two datagrams");
+            let one = observed
+                .iter()
+                .find(|o| o.src_port == 40000 && o.dst_port == 12345 && o.payload == b"u9-one")
+                .expect("assoc1 observation");
+            assert_eq!(one.src, a_ip, "assoc1 source virtual IP");
+            assert_eq!(one.dst, b_ip, "assoc1 destination");
+            let two = observed
+                .iter()
+                .find(|o| o.src_port == 40001 && o.dst_port == 12346 && o.payload == b"u9-two")
+                .expect("assoc2 observation");
+            assert_eq!(two.src, a_ip, "assoc2 source virtual IP");
+            assert_eq!(two.dst, b_ip, "assoc2 destination");
+        }
+
+        // Shared registration/IPAM stays alive while both associations exist.
+        assert!(router.entry(a_sid).is_some(), "A endpoint registered");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_ok(),
+            "A IPAM alive"
+        );
+
+        // Individual shutdown removes only assoc1; assoc2 and the shared IPAM
+        // remain usable.
+        let rep1 = a1.shutdown().await.expect("shutdown a1");
+        assert!(rep1.removed, "assoc1 removed");
+        assert!(!rep1.owner_closed, "owner still open");
+        assert_eq!(rep1.sent_datagrams, 1, "assoc1 sent");
+        assert_eq!(rep1.replied_datagrams, 1, "assoc1 replied");
+        assert_eq!(rep1.dropped_datagrams, 0, "assoc1 dropped");
+        assert_eq!(owner.active_associations(), 1, "assoc1 gone");
+
+        a2.send(b"u9-two-after")
+            .await
+            .expect("send a2 after a1 shutdown");
+        let r2b = timeout(Duration::from_secs(2), a2.recv_reply())
+            .await
+            .expect("deadline a2 after")
+            .expect("reply a2 after");
+        assert_eq!(r2b, b"u9-two-after", "assoc2 survives a1 shutdown");
+        assert!(router.entry(a_sid).is_some(), "A endpoint still registered");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_ok(),
+            "A IPAM still alive"
+        );
+
+        // Oversized payload is rejected before the builder/queue; no send count.
+        let sent_before = a2.stats().0;
+        assert!(
+            a2.send(vec![0u8; MAX_UDP_PAYLOAD + 1]).await.is_err(),
+            "oversized payload rejected"
+        );
+        assert_eq!(a2.stats().0, sent_before, "oversized send not counted");
+
+        // Owner shutdown releases the shared registration/IPAM only now.
+        let rep_owner = owner.shutdown().await.expect("owner shutdown");
+        assert_eq!(
+            rep_owner.associations_before, 1,
+            "one active at owner shutdown"
+        );
+        assert_eq!(rep_owner.associations_removed, 1, "assoc2 removed by owner");
+        assert!(
+            rep_owner.dispatcher_exited_normally,
+            "dispatcher normal exit"
+        );
+        assert!(
+            !rep_owner.dispatcher_timed_out_aborted,
+            "no dispatcher abort"
+        );
+        assert!(rep_owner.endpoint_released, "A endpoint released");
+        assert!(
+            rep_owner.reservation_released,
+            "A reservation/IPAM released"
+        );
+        assert_eq!(rep_owner.sent_datagrams, 3, "owner sent total");
+        assert_eq!(rep_owner.replied_datagrams, 3, "owner replied total");
+        assert_eq!(rep_owner.dropped_datagrams, 0, "owner dropped total");
+        assert_eq!(router.entry(a_sid), None, "A endpoint released");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
+            "A IPAM released"
+        );
+        assert!(
+            router.entry(b_sid).is_some(),
+            "B still registered after A owner shutdown"
+        );
+        assert!(
+            reg.deliver_if_current("u2", b_gen, Some(b_ip)).is_ok(),
+            "B IPAM still alive"
+        );
+
+        peer.shutdown().await;
+        assert_eq!(router.entry(b_sid), None, "B released after peer shutdown");
+        assert!(
+            reg.deliver_if_current("u2", b_gen, Some(b_ip)).is_err(),
+            "B IPAM released"
         );
     }
 }

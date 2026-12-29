@@ -41,7 +41,11 @@ use crate::tcp_bridge::LocalBinding;
 
 /// Endpoint MRU for the association's in-memory client endpoint (same order
 /// as the TCP bridge fixture: no IP fragmentation, small datagrams).
-const ENDPOINT_MRU: usize = 1400;
+pub(crate) const ENDPOINT_MRU: usize = 1400;
+/// Maximum UDP payload that keeps the built IPv4/UDP packet within the
+/// endpoint MRU (20-byte IPv4 header + 8-byte UDP header). Enforced before
+/// queueing/builder so the u16 length fields cannot receive an oversized value.
+pub(crate) const MAX_UDP_PAYLOAD: usize = ENDPOINT_MRU - 28;
 /// Bound channel capacity for the app/reply/endpoint pipes.
 const CHANNEL_CAP: usize = 64;
 /// Bounded wait for the pump task during shutdown before aborting it.
@@ -187,8 +191,14 @@ impl InternalUdpAssociation {
     /// association is shut down or the bounded app pipe is full (backpressure;
     /// the datagram is not silently dropped).
     pub async fn send(&self, payload: impl Into<Vec<u8>>) -> Result<(), String> {
+        let payload = payload.into();
+        if payload.len() > MAX_UDP_PAYLOAD {
+            return Err(format!(
+                "udp association payload exceeds {MAX_UDP_PAYLOAD} bytes (endpoint MRU {ENDPOINT_MRU})"
+            ));
+        }
         self.app_tx
-            .send(payload.into())
+            .send(payload)
             .await
             .map_err(|_| "udp association app pipe closed".to_string())
     }
