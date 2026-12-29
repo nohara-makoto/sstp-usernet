@@ -33,13 +33,23 @@ where
 
 pub const DEFAULT_MAX_FLOWS: usize = 256;
 
-/// Parsed SOCKS5 destination (RFC 1928 §4): address as sent by the client and
-/// port. The address keeps its textual form so the caller decides how to treat
-/// it (internal IPv4 vs. name resolution); no resolution happens here.
+/// Parsed SOCKS5 destination (RFC 1928 §4): ATYP, address as sent by the
+/// client and port. The ATYP is kept so callers can distinguish IPv4 from a
+/// domain name without re-parsing (no resolution happens here).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Socks5Target {
+    pub atyp: u8,
     pub addr: String,
     pub port: u16,
+}
+
+/// Result of the SOCKS5 greeting method selection. Distinguishes the accepted
+/// no-auth selection from the rejected-method close so callers keep the
+/// original termination contract (0xFF reply + clean close) without guessing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GreetingOutcome {
+    Selected,
+    Rejected,
 }
 
 /// Parsed SOCKS5 request command. `Unsupported`/`BadAddress` are returned as
@@ -58,7 +68,10 @@ pub enum Socks5Request {
 /// Read the greeting (VER=5, NMETHODS, METHODS) and reply 0x00 when the no-auth
 /// method is offered, else 0xFF. Framing/timeout errors are returned; a rejected
 /// method list is a clean reply, not an error.
-pub async fn read_greeting<S>(stream: &mut S, deadline: tokio::time::Instant) -> io::Result<()>
+pub async fn read_greeting<S>(
+    stream: &mut S,
+    deadline: tokio::time::Instant,
+) -> io::Result<GreetingOutcome>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -75,9 +88,10 @@ where
     read_exact_deadline(stream, &mut methods, deadline).await?;
     if !methods.contains(&0x00) {
         stream.write_all(&[5, 0xFF]).await?;
-        return Ok(());
+        return Ok(GreetingOutcome::Rejected);
     }
-    stream.write_all(&[5, 0x00]).await
+    stream.write_all(&[5, 0x00]).await?;
+    Ok(GreetingOutcome::Selected)
 }
 
 /// Read the request header (VER CMD RSV ATYP) and, for CONNECT/UDP ASSOCIATE,
@@ -107,6 +121,7 @@ where
             let mut b = [0u8; 4];
             read_exact_deadline(stream, &mut b, deadline).await?;
             Socks5Target {
+                atyp: 0x01,
                 addr: std::net::Ipv4Addr::from(b).to_string(),
                 port: 0,
             }
@@ -119,7 +134,11 @@ where
             read_exact_deadline(stream, &mut b, deadline).await?;
             let addr = String::from_utf8(b)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "domain utf8"))?;
-            Socks5Target { addr, port: 0 }
+            Socks5Target {
+                addr,
+                port: 0,
+                atyp: 0x03,
+            }
         }
         _ => return Ok(Socks5Request::BadAddress),
     };
@@ -225,7 +244,10 @@ where
 {
     // One overall deadline for the whole greeting+request phase.
     let handshake_deadline = tokio::time::Instant::now() + handshake_timeout;
-    read_greeting(&mut app, handshake_deadline).await?;
+    if read_greeting(&mut app, handshake_deadline).await? == GreetingOutcome::Rejected {
+        // 0xFF already sent; original contract: clean close, no request read.
+        return Ok(());
+    }
 
     let target = match read_request(&mut app, handshake_deadline).await? {
         Socks5Request::Unsupported(_) => {
