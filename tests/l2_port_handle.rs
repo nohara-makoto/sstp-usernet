@@ -1,7 +1,9 @@
 //! unit29: `ServerHandle` hands out exclusive in-process L2 port handles from
 //! the real run path; two consumers exchange byte-exact frames, release the
-//! ports, and other ports remain usable. No external I/O, sockets, TUN, VTEP
-//! or real NIC: the L2 data path is the existing in-memory runtime.
+//! ports, and other ports remain usable. The L2 data path is the existing
+//! in-memory runtime; the loopback TcpListener below is only the SSTP listen
+//! socket of the real run boundary (no client connections), not an L2 or
+//! external socket. No TUN/VTEP/real NIC/external I/O.
 //!
 //! Covers the review unit29 contract:
 //! - a taken port is exclusive (second take/lookups return `None`);

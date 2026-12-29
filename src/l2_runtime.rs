@@ -215,13 +215,13 @@ pub struct L2PortRelease {
 
 /// Best-effort release guard for an exclusive port handle.
 ///
-/// Dropping the handle without an awaited release asks the driver to detach
-/// the port so the port does not outlive the lease (the driver reclaims the
-/// ingress/egress channels and pending on detach). An explicit release marks
-/// the guard released and performs the awaited detach after reclaiming the
-/// handle's queued egress frames. The guard never fails the drop silently
-/// into a registered port: a failed send only means the driver is already
-/// gone, in which case there is nothing to detach.
+/// Dropping the handle without an awaited release best-effort asks the driver
+/// to detach the port so the port does not outlive the lease. The send is
+/// non-blocking: if the command queue is Full/Closed the detach is not sent,
+/// no error is surfaced, and the port may remain registered until the driver
+/// exits/owner drops; an explicit `L2PortHandle::release` (or runtime
+/// `close`) is the awaited path that guarantees reclaim. Dropping never
+/// fails or returns an error.
 #[derive(Debug)]
 struct ReleaseGuard {
     cmd: mpsc::Sender<Cmd>,

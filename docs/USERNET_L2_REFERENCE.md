@@ -2,7 +2,7 @@
 
 - 作成日: 2026-12-15
 - 状態: 将来構想の参考資料（実装承認ではない）
-- 対象: [AGENDA.md §10.1](../AGENDA.md#101-ユーザーモードvxlan)
+- 対象: [AGENDA.md §10.1](../AGENDA.md)
 - レビュー依頼: [REVIEW_USERNET_L2_VXLAN.md](REVIEW_USERNET_L2_VXLAN.md)
 - 現行設計の確認基点: 64b7a0dc0e5037c3f86609b34275b4ba1d3d6c32
 
