@@ -45,7 +45,7 @@ R42 (relay/transport termination + release prep) 完了 → v0.2.0 共通ユー�
 - LOC-08 正常停止と資源回収: **一部**（fixtureで通常終了→bridge shutdown→登録/IPAM解放を確認。入口全体の停止時回収は待受がないため未試験）。
 - LOC-09 OCI内実行: **NOT RUN**（実OCI/同一netns/port非公開/非特権実行の確認なし）。
 - 制約: 新規待受/ソケット/権限/ホスト設定/sysctl/FW/認証/暗号/ACL/既定値の変更なし。既存client frontの回帰を維持。PR #1/merge/tag/release/public化に非接触。実測前の NOT RUN を PASS として扱わない。
-- 証跡/コミット: 実装commit・evidence commit・push/HEAD==origin/worktree clean は実施後に記載。
+- 証跡/コミット: 仕様 import/追跡行 `59de2bd`、コード `0bd8e83`、証跡 `93161ad`。push/HEAD==origin/worktree clean は実施後に確認。
 
 ### U4 最新スナップショット (2026-12-29, unit29 / review 8170049012)
 
