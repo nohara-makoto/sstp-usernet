@@ -17,10 +17,10 @@
 - Fixed cap: the private constructor is `new_limited(bridge, max_flows)`; `with_max_flows` was removed. The cap is fixed at construction and shared by clones (removed the per-clone cap mutation noted in review 4). Public constructors use the same fixed cap.
 - `serve` remains serve-only in this unit; the entry does not listen and has no runtime wiring. The owner is the shutdown authority for its own entry; `serve` can still be called directly on a handle in existing tests, and closing the owner refuses new spawns.
 
-Tests (`src/socks5_internal.rs`, `#[cfg(test)]`):
+Tests (`src/tcp_bridge.rs`, `#[cfg(test)]`, `cfg(wstp)`):
 
-- `unit36_repeated_cycles_reap_and_fixed_budget`: 10 cycles; 2/3/4 spawns with max_flows=2; the third handshake is admitted, the fourth is `AtLimit`; `tracked_tasks` returns to 0 and `all_clean` holds after each cycle; repeated shutdown/recreate remains clean.
-- `unit36_shutdown_counts_completed_and_io_error_not_timeout`: a completed task is reaped (not counted `timed_out_aborted`), an I/O error is recorded as a completed exit, and the shutdown report/`all_clean` reflect the counts without a timeout.
+- `unit36_repeated_cycles_reap_and_fixed_budget`: 10 cycles; 2/3/4 spawns with max_flows=2; the third handshake is admitted, the fourth is `AtLimit`; `tracked_tasks` returns to 0 and `all_clean` holds after each cycle; after the final shutdown it asserts `router.entry(a_sid) == None` and `reg.deliver_if_current(...).is_err()` (IPAM release), plus B's three tasks `NormalExited`.
+- `unit36_shutdown_counts_completed_and_io_error_not_timeout`: both the completed-but-not-reaped case and the I/O-error case assert `spawned`/`exited`/`panicked`/`timed_out_aborted`/`tracked_at_shutdown`, `all_clean`, `router.entry(...) == None`, and IPAM release; the I/O-error task is counted `exited`, not `timed_out_aborted`.
 
 ## 2. Static `local_entry` config (implemented, check-config only)
 
