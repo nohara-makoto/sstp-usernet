@@ -27,6 +27,8 @@
 
 #[cfg(feature = "wstp")]
 use std::net::SocketAddr;
+#[cfg(feature = "wstp")]
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,7 +40,9 @@ use tokio::task::JoinHandle;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 #[cfg(feature = "wstp")]
-use wstp_experimental::relay::{relay_bidirectional, RelayLimits};
+use wstp_experimental::relay::{
+    relay_bidirectional, BoxedStream, InternalResolver, RelayLimits, ResolveFuture, ResolverContext,
+};
 
 use crate::ppp;
 use crate::router::{EntryKind, EntryMeta, Registration, Route, Router};
@@ -321,6 +325,176 @@ where
     relay_bidirectional(flow, peer, limits, metrics_conn).await
 }
 
+/// Thin adapter around an already-owned internal [`Flow`] so it can be boxed
+/// as the upstream side of the existing WSTP relay.
+///
+/// `Flow` is already `AsyncRead + AsyncWrite`; this adds only the object-safe
+/// `RelayStream` boundary and a non-secret `Debug` (flow id/epoch). It copies
+/// no payload, owns no queue and starts no relay loop: the flow's lifetime
+/// remains tied to the bridge that owns the reservation/registration.
+#[cfg(feature = "wstp")]
+struct InternalFlow {
+    flow: Flow,
+}
+
+#[cfg(feature = "wstp")]
+impl std::fmt::Debug for InternalFlow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InternalFlow")
+            .field("id", &self.flow.id)
+            .field("epoch", &self.flow.epoch)
+            .finish()
+    }
+}
+
+#[cfg(feature = "wstp")]
+impl tokio::io::AsyncRead for InternalFlow {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.flow).poll_read(cx, buf)
+    }
+}
+
+#[cfg(feature = "wstp")]
+impl tokio::io::AsyncWrite for InternalFlow {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.flow).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.flow).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.flow).poll_shutdown(cx)
+    }
+}
+
+/// Trusted internal resolver that returns a flow from an existing, legitimately
+/// reserved/registered [`TcpRouterBridge`] to one pre-declared internal IPv4
+/// destination/port.
+///
+/// This is the smallest adapter between the existing bridge-owned flows and
+/// [`connect_egress_with_internal`]/`relay_bidirectional`: it creates a fresh
+/// normal connection on the bridge's own stack per resolution (no cached flow,
+/// no new relay loop, copy queue, TCP stack or external socket) and fails
+/// closed for any other destination. The bridge is the trust boundary: only a
+/// component that legitimately owns it can construct this resolver. The
+/// resolver does not map principals/session ids by name and does not add
+/// authentication; the caller must already satisfy the existing auth/ACL and
+/// must pass a valid [`EgressPolicy`] unchanged. `Ok(None)`/external fallback
+/// is intentionally not produced: an unknown destination is `Err`.
+///
+/// Real `serve` wiring (`internal_resolver`) remains `None` for now; this is a
+/// reusable component plus its local memory fixture, not a product path.
+#[cfg(test)]
+type FlowObserver = Arc<std::sync::Mutex<Vec<(u64, u64)>>>;
+
+#[cfg(feature = "wstp")]
+pub struct InternalFlowResolver {
+    bridge: Arc<TcpRouterBridge>,
+    allowed: SocketAddr,
+    #[cfg(test)]
+    observed: Option<FlowObserver>,
+}
+
+#[cfg(feature = "wstp")]
+impl InternalFlowResolver {
+    pub fn new(bridge: Arc<TcpRouterBridge>, allowed: SocketAddr) -> Self {
+        Self {
+            bridge,
+            allowed,
+            #[cfg(test)]
+            observed: None,
+        }
+    }
+
+    /// Test-only: records each resolved `(flow id, epoch)` so a fixture can
+    /// prove that two connections used distinct flows on the same bridge/epoch.
+    #[cfg(test)]
+    pub fn with_observer(
+        bridge: Arc<TcpRouterBridge>,
+        allowed: SocketAddr,
+        observed: FlowObserver,
+    ) -> Self {
+        Self {
+            bridge,
+            allowed,
+            observed: Some(observed),
+        }
+    }
+}
+
+#[cfg(feature = "wstp")]
+impl InternalResolver for InternalFlowResolver {
+    fn resolve(&self, ctx: ResolverContext) -> ResolveFuture {
+        let bridge = Arc::clone(&self.bridge);
+        let allowed = self.allowed;
+        #[cfg(test)]
+        let observed = self.observed.clone();
+        let cancel = Arc::clone(&ctx.cancel);
+        let deadline = ctx.deadline;
+        let addr = ctx.addr;
+        let port = ctx.port;
+        Box::pin(async move {
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "resolver context cancelled",
+                ));
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "resolver context deadline exceeded",
+                ));
+            }
+            let target: std::net::IpAddr = addr.parse().map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "resolver context address is not an IP",
+                )
+            })?;
+            if target != allowed.ip() || port != allowed.port() {
+                // Pre-declared internal destination only. Fail closed; the
+                // caller must not fall back to external on Err.
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "internal destination is not pre-declared",
+                ));
+            }
+            let flow = bridge.connect_internal(allowed, deadline - now).await?;
+            #[cfg(test)]
+            if let Some(observed) = &observed {
+                observed
+                    .lock()
+                    .expect("flow observer mutex")
+                    .push((flow.id, flow.epoch));
+            }
+            let boxed: BoxedStream = Box::pin(InternalFlow { flow });
+            Ok(Some(boxed))
+        })
+    }
+}
+
 async fn join_task(handle: Option<JoinHandle<()>>) -> TaskOutcome {
     let Some(mut handle) = handle else {
         return TaskOutcome::NormalExited;
@@ -345,7 +519,10 @@ async fn join_task(handle: Option<JoinHandle<()>>) -> TaskOutcome {
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
+    #[cfg(feature = "wstp")]
+    use wstp_experimental::relay::{connect_egress_with_internal, EgressPolicy};
 
     use futures_util::{SinkExt, StreamExt};
     use netstack_smoltcp::StackBuilder;
@@ -416,6 +593,33 @@ pool_end = "10.100.0.199"
             }
         }
         Ok(read)
+    }
+
+    fn test_ctx(
+        addr: SocketAddr,
+        principal: &str,
+        session_id: u64,
+        authz_generation: u64,
+        timeout: Duration,
+    ) -> ResolverContext {
+        ResolverContext {
+            addr: addr.ip().to_string(),
+            port: addr.port(),
+            principal: principal.to_string(),
+            session_id,
+            authz_generation,
+            deadline: std::time::Instant::now() + timeout,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    async fn duplex_round_trip(d: &mut tokio::io::DuplexStream, payload: &[u8]) {
+        d.write_all(payload).await.expect("write through relay");
+        let mut echoed = vec![0u8; payload.len()];
+        read_exactly(d, &mut echoed)
+            .await
+            .expect("read through relay");
+        assert_eq!(echoed, payload, "relayed byte mismatch");
     }
 
     /// Passive netstack peer (B) registered with a reservation-derived sid/IP
@@ -949,6 +1153,181 @@ pool_end = "10.100.0.199"
             .expect("relay 2 task")
             .expect("relay 2 ok");
 
+        let report_a = endpoint_a.shutdown().await;
+        assert!(report_a.all_clean, "A shutdown not clean: {report_a:?}");
+        assert_eq!(router.entry(a_sid), None, "A registration not released");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
+            "A IPAM not released"
+        );
+
+        let report_b = peer_b.shutdown().await;
+        assert_eq!(report_b.input_task, TaskOutcome::NormalExited, "B input");
+        assert_eq!(report_b.output_task, TaskOutcome::NormalExited, "B output");
+        assert_eq!(report_b.accept_task, TaskOutcome::NormalExited, "B accept");
+        assert_eq!(
+            report_b.echo_tasks,
+            vec![TaskOutcome::NormalExited, TaskOutcome::NormalExited],
+            "B echo tasks"
+        );
+        assert_eq!(router.entry(b_sid), None, "B registration not released");
+        assert!(
+            reg.deliver_if_current("u2", b_gen, Some(b_ip)).is_err(),
+            "B IPAM not released"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "wstp")]
+    async fn unit31_internal_resolver_flow_to_relay_two_connections() {
+        let reg = test_registry();
+        let router = router();
+
+        let a = reg.reserve("u1", None).expect("reserve A");
+        let b = reg.reserve("u2", None).expect("reserve B");
+        let a_sid = a.session_id();
+        let a_ip = a.ip;
+        let a_gen = a.generation;
+        let b_sid = b.session_id();
+        let b_ip = b.ip;
+        let b_gen = b.generation;
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let gate_b = SessionGate::for_reservation(&b, true, true, true, true);
+
+        let peer_b = spawn_passive_peer(Arc::clone(&router), b, gate_b, 1400)
+            .await
+            .expect("passive B");
+        let endpoint_a = TcpRouterBridge::spawn(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            1400,
+            8,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("active A");
+        assert_eq!(
+            router.entry(a_sid).map(|(ip, _)| ip),
+            Some(a_ip),
+            "A not registered"
+        );
+        assert_eq!(
+            router.entry(b_sid).map(|(ip, _)| ip),
+            Some(b_ip),
+            "B not registered"
+        );
+
+        let dest = SocketAddr::new(IpAddr::V4(b_ip), 12345);
+        let endpoint_a = Arc::new(endpoint_a);
+        let observed = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
+        let resolver = Arc::new(InternalFlowResolver::with_observer(
+            Arc::clone(&endpoint_a),
+            dest,
+            Arc::clone(&observed),
+        ));
+        let conn_timeout = Duration::from_secs(5);
+        let sid = 0x5753545000000001u64;
+        let authz = 1u64;
+
+        let (mut local1, d1) = tokio::io::duplex(16 * 1024);
+        let (mut local2, d2) = tokio::io::duplex(16 * 1024);
+        let resolver1 = Arc::clone(&resolver);
+        let relay1 = tokio::spawn(async move {
+            let upstream = connect_egress_with_internal(
+                test_ctx(dest, "u1", sid, authz, conn_timeout),
+                &EgressPolicy::default(),
+                None,
+                Some(resolver1.as_ref()),
+                conn_timeout,
+            )
+            .await
+            .expect("resolver connection 1");
+            relay_bidirectional(d1, upstream, RelayLimits::disabled(), 0)
+                .await
+                .expect("relay 1");
+        });
+        let resolver2 = Arc::clone(&resolver);
+        let relay2 = tokio::spawn(async move {
+            let upstream = connect_egress_with_internal(
+                test_ctx(dest, "u1", sid + 1, authz, conn_timeout),
+                &EgressPolicy::default(),
+                None,
+                Some(resolver2.as_ref()),
+                conn_timeout,
+            )
+            .await
+            .expect("resolver connection 2");
+            relay_bidirectional(d2, upstream, RelayLimits::disabled(), 0)
+                .await
+                .expect("relay 2");
+        });
+
+        timeout(Duration::from_secs(20), async {
+            duplex_round_trip(&mut local1, b"UNIT31-PAIR-1").await;
+            duplex_round_trip(&mut local2, b"UNIT31-PAIR-2").await;
+        })
+        .await
+        .expect("initial round trips");
+
+        // Two distinct flows on the same bridge/epoch; the resolver must not
+        // cache or merge them. unit30 separately asserts direct flow ids.
+        {
+            let seen = observed.lock().unwrap();
+            assert_eq!(seen.len(), 2, "expected two resolved flows: {seen:?}");
+            assert_ne!(seen[0].0, seen[1].0, "flows must be distinct");
+            assert_eq!(seen[0].1, seen[1].1, "same stack epoch");
+        }
+
+        // Non-allowed destination is fail-closed: resolver Err, no external
+        // fallback (the resolver returns before any gateway/external connect).
+        let denied = connect_egress_with_internal(
+            test_ctx(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
+                "u1",
+                sid,
+                authz,
+                conn_timeout,
+            ),
+            &EgressPolicy::default(),
+            None,
+            Some(resolver.as_ref()),
+            conn_timeout,
+        )
+        .await;
+        assert!(denied.is_err(), "non-allowed destination must fail closed");
+
+        // One-sided termination on pair 1: client EOF, clean EOF on the client
+        // side, relay 1 exits, and pair 2 continues.
+        local1.shutdown().await.expect("half-close pair 1");
+        let mut eof = [0u8; 1];
+        let n = timeout(Duration::from_secs(10), local1.read(&mut eof))
+            .await
+            .expect("client EOF timeout")
+            .expect("client EOF read");
+        assert_eq!(
+            n, 0,
+            "client must observe clean EOF after one-sided termination"
+        );
+        timeout(Duration::from_secs(10), relay1)
+            .await
+            .expect("relay 1 did not finish")
+            .expect("relay 1 task");
+
+        duplex_round_trip(&mut local2, b"UNIT31-PAIR-2-AFTER").await;
+
+        // Final termination of pair 2, then endpoint cleanup.
+        local2.shutdown().await.expect("half-close pair 2");
+        timeout(Duration::from_secs(10), relay2)
+            .await
+            .expect("relay 2 did not finish")
+            .expect("relay 2 task");
+
+        drop(resolver);
+        let endpoint_a = match Arc::try_unwrap(endpoint_a) {
+            Ok(bridge) => bridge,
+            Err(_) => panic!("resolver Arc still held after relay joins"),
+        };
         let report_a = endpoint_a.shutdown().await;
         assert!(report_a.all_clean, "A shutdown not clean: {report_a:?}");
         assert_eq!(router.entry(a_sid), None, "A registration not released");
