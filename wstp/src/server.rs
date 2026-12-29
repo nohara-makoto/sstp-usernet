@@ -146,12 +146,18 @@ where
 
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _cancel_guard = ResolverCancelGuard(Arc::clone(&cancel));
+    // internal_resolver is intentionally still None: the real server has no
+    // reservation binding at this call site. Passing an unbound binding keeps
+    // the resolver fail-closed if a future wiring enables it; the external
+    // path is unaffected because no resolver is consulted.
     let ctx = crate::relay::ResolverContext {
         addr: addr.clone(),
         port,
         principal: username.to_string(),
         session_id: sid,
         authz_generation: snap2.generation,
+        policy: eff_policy.clone(),
+        binding: crate::relay::SessionBinding::unbound(),
         deadline: Instant::now() + Duration::from_secs(10),
         cancel: Arc::clone(&cancel),
     };

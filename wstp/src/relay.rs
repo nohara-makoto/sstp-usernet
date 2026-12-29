@@ -592,9 +592,11 @@ pub type BoxedStream = Pin<Box<dyn RelayStream>>;
 
 /// Context passed to an internal resolver (R2/R3/R5): authenticated
 /// principal, WSTP session id, authz generation (user snapshot/revocation
-/// generation), DNS name and port, absolute deadline, and cooperative cancel.
-/// The resolver must not serve a stale/revoked principal/session and must not
-/// fall back to external on Err.
+/// generation), DNS name and port, the already-approved effective egress
+/// policy, an explicit binding to the managed VPN reservation, absolute
+/// deadline, and cooperative cancel. The resolver must not serve a
+/// stale/revoked principal/session, must verify the policy/binding, and must
+/// not fall back to external on Err.
 #[derive(Debug, Clone)]
 pub struct ResolverContext {
     pub addr: String,
@@ -602,8 +604,63 @@ pub struct ResolverContext {
     pub principal: String,
     pub session_id: u64,
     pub authz_generation: u64,
+    /// Already-approved effective egress policy for this connection. The
+    /// internal resolver must reuse this exact policy; it must not construct
+    /// or widen one.
+    pub policy: EgressPolicy,
+    /// Explicit per-connection association with the managed VPN reservation
+    /// that owns the internal endpoint. The WSTP CONNECT sid is kept separate
+    /// from the IPAM reservation id/generation; see [`SessionBinding`].
+    pub binding: SessionBinding,
     pub deadline: Instant,
     pub cancel: Arc<AtomicBool>,
+}
+
+/// Explicit association between an authenticated WSTP connection and the
+/// managed VPN reservation that owns the internal endpoint.
+///
+/// The WSTP CONNECT id (`wstp_session_id`) is intentionally separate from the
+/// IPAM reservation id/generation (`reservation_id`,
+/// `reservation_generation`): one is a connection-scoped identifier, the
+/// other is the immutable reservation handle. `owner`/`ip` are the reservation
+/// owner/address captured at endpoint spawn; the live `Reservation` fields are
+/// mutable, so this snapshot is the authority for resolver binding. The
+/// binding is per connection: two connections sharing a bridge must each
+/// carry their own record rather than sharing one inferred identity.
+#[derive(Debug, Clone)]
+pub struct SessionBinding {
+    /// WSTP CONNECT session id this binding was issued for.
+    pub wstp_session_id: u64,
+    /// Authenticated WSTP principal/username.
+    pub principal: String,
+    /// User snapshot/revocation authz generation at connection time.
+    pub authz_generation: u64,
+    /// IPAM reservation id (immutable handle).
+    pub reservation_id: u64,
+    /// IPAM reservation generation.
+    pub reservation_generation: u64,
+    /// Reservation owner captured at endpoint spawn.
+    pub owner: String,
+    /// Reservation IP captured at endpoint spawn.
+    pub ip: Ipv4Addr,
+}
+
+impl SessionBinding {
+    /// Fail-closed placeholder for callers that have not obtained a real
+    /// reservation binding. A resolver rejects it; the external path does not
+    /// use it. The real WSTP server must construct this from the authenticated
+    /// session and the live reservation before enabling `internal_resolver`.
+    pub fn unbound() -> Self {
+        Self {
+            wstp_session_id: 0,
+            principal: String::new(),
+            authz_generation: 0,
+            reservation_id: 0,
+            reservation_generation: 0,
+            owner: String::new(),
+            ip: Ipv4Addr::UNSPECIFIED,
+        }
+    }
 }
 
 /// Future returned by [`InternalResolver`]. `Ok(Some(stream))` = internal

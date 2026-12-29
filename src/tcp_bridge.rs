@@ -81,6 +81,21 @@ pub struct ShutdownReport {
     pub all_clean: bool,
 }
 
+/// Immutable identity of the reservation a [`TcpRouterBridge`] owns, captured
+/// at spawn. `Reservation`'s public `username`/`ip` fields are mutable for
+/// API compatibility, so ownership decisions must not read them live. This
+/// snapshot (reservation id, IPAM generation, owner, IP) is the explicit
+/// association the internal resolver compares against the per-connection
+/// context; the WSTP CONNECT sid is kept separate from the IPAM id/generation.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+struct ReservationBinding {
+    reservation_id: u64,
+    generation: u64,
+    owner: String,
+    ip: std::net::Ipv4Addr,
+}
+
 /// Active TCP stack bound to one registered virtual endpoint.
 ///
 /// The stack is an ordinary client of the virtual network; the router performs
@@ -99,6 +114,8 @@ pub struct TcpRouterBridge {
     output_task: Option<JoinHandle<()>>,
     reservation: Option<Reservation>,
     closing_gate: Option<SessionGate>,
+    #[allow(dead_code)]
+    binding: ReservationBinding,
 }
 
 impl TcpRouterBridge {
@@ -130,6 +147,15 @@ impl TcpRouterBridge {
         let ip = reservation.ip;
         let owner = reservation.username.clone();
         let generation = reservation.generation;
+        // Immutable ownership snapshot for the internal resolver. The live
+        // Reservation's public username/ip may be mutated; this snapshot is
+        // what the resolver binds to.
+        let binding = ReservationBinding {
+            reservation_id: sid,
+            generation,
+            owner: owner.clone(),
+            ip,
+        };
         let ip_octets = ip.octets();
         let client_ip = IpAddress::v4(ip_octets[0], ip_octets[1], ip_octets[2], ip_octets[3]);
         let subnet = router.subnet_cidr();
@@ -180,6 +206,7 @@ impl TcpRouterBridge {
             output_task: None,
             reservation: Some(reservation),
             closing_gate: Some(gate),
+            binding,
         };
 
         let input_task = tokio::spawn(async move {
@@ -227,6 +254,15 @@ impl TcpRouterBridge {
     /// The shared active stack, for outbound application connections.
     pub fn stack(&self) -> &TcpStack {
         &self.stack
+    }
+
+    /// Immutable reservation identity captured at spawn (see
+    /// [`ReservationBinding`]). The internal resolver requires an explicit
+    /// per-connection association and does not infer ownership from the WSTP
+    /// CONNECT sid.
+    #[cfg(feature = "wstp")]
+    fn reservation_binding(&self) -> &ReservationBinding {
+        &self.binding
     }
 
     /// Open one normal connection from this endpoint's stack to `peer`.
@@ -396,15 +432,31 @@ impl tokio::io::AsyncWrite for InternalFlow {
 /// normal connection on the bridge's own stack per resolution (no cached flow,
 /// no new relay loop, copy queue, TCP stack or external socket) and fails
 /// closed for any other destination. The bridge is the trust boundary: only a
-/// component that legitimately owns it can construct this resolver. The
-/// resolver does not map principals/session ids by name and does not add
-/// authentication; the caller must already satisfy the existing auth/ACL and
-/// must pass a valid [`EgressPolicy`] unchanged. `Ok(None)`/external fallback
-/// is intentionally not produced: an unknown destination is `Err`.
+/// component that legitimately owns it can construct this resolver.
 ///
-/// Real `serve` wiring (`internal_resolver`) remains `None` for now; this is a
-/// reusable component plus its local memory fixture, not a product path.
+/// Before connecting, the resolver reuses the caller's already-approved
+/// [`EgressPolicy`] (`ctx.policy`) and the explicit per-connection
+/// [`SessionBinding`] (`ctx.binding`) and requires all of:
+/// - the target is the pre-declared IPv4/port (`allowed`);
+/// - the binding's reservation id/generation/owner/IP equal the bridge's
+///   immutable [`ReservationBinding`] captured at spawn (not the live mutable
+///   `Reservation` fields, and not the WSTP CONNECT sid);
+/// - the binding's WSTP sid/principal/authz generation equal the context's
+///   connection-time values;
+/// - `ctx.policy.is_allowed(target)` (the existing policy decision).
+///
+/// Any mismatch is `PermissionDenied` with no external fallback. The WSTP
+/// CONNECT id is never equated with the IPAM reservation id/generation, and
+/// two connections sharing a bridge each carry their own binding record.
+///
+/// `Ok(None)`/external fallback is intentionally not produced.
+///
+/// Real `serve` wiring (`internal_resolver`) remains `None` for now; the
+/// server passes an unbound binding so a resolver can never be fed a context
+/// it cannot authorize. This is a reusable component plus its local memory
+/// fixture, not a product path.
 #[cfg(test)]
+#[cfg(feature = "wstp")]
 type FlowObserver = Arc<std::sync::Mutex<Vec<(u64, u64)>>>;
 
 #[cfg(feature = "wstp")]
@@ -481,6 +533,34 @@ impl InternalResolver for InternalFlowResolver {
                     "internal destination is not pre-declared",
                 ));
             }
+            // Bind the per-connection policy/identity to this bridge's
+            // immutable reservation snapshot before opening any flow.
+            let bridge_binding = bridge.reservation_binding();
+            if ctx.binding.reservation_id != bridge_binding.reservation_id
+                || ctx.binding.reservation_generation != bridge_binding.generation
+                || ctx.binding.owner != bridge_binding.owner
+                || ctx.binding.ip != bridge_binding.ip
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "resolver binding does not match the bridge reservation",
+                ));
+            }
+            if ctx.binding.wstp_session_id != ctx.session_id
+                || ctx.binding.principal != ctx.principal
+                || ctx.binding.authz_generation != ctx.authz_generation
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "resolver identity does not match the connection binding",
+                ));
+            }
+            if !ctx.policy.is_allowed(target) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "effective egress policy does not allow the internal destination",
+                ));
+            }
             let flow = bridge.connect_internal(allowed, deadline - now).await?;
             #[cfg(test)]
             if let Some(observed) = &observed {
@@ -519,10 +599,13 @@ async fn join_task(handle: Option<JoinHandle<()>>) -> TaskOutcome {
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    #[cfg(feature = "wstp")]
     use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
     #[cfg(feature = "wstp")]
-    use wstp_experimental::relay::{connect_egress_with_internal, EgressPolicy};
+    use wstp_experimental::relay::{
+        connect_egress_with_internal, AllowList, EgressPolicy, SessionBinding,
+    };
 
     use futures_util::{SinkExt, StreamExt};
     use netstack_smoltcp::StackBuilder;
@@ -595,12 +678,15 @@ pool_end = "10.100.0.199"
         Ok(read)
     }
 
+    #[cfg(feature = "wstp")]
     fn test_ctx(
         addr: SocketAddr,
         principal: &str,
         session_id: u64,
         authz_generation: u64,
         timeout: Duration,
+        policy: &EgressPolicy,
+        binding: &SessionBinding,
     ) -> ResolverContext {
         ResolverContext {
             addr: addr.ip().to_string(),
@@ -608,11 +694,14 @@ pool_end = "10.100.0.199"
             principal: principal.to_string(),
             session_id,
             authz_generation,
+            policy: policy.clone(),
+            binding: binding.clone(),
             deadline: std::time::Instant::now() + timeout,
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
+    #[cfg(feature = "wstp")]
     async fn duplex_round_trip(d: &mut tokio::io::DuplexStream, payload: &[u8]) {
         d.write_all(payload).await.expect("write through relay");
         let mut echoed = vec![0u8; payload.len()];
@@ -1230,13 +1319,38 @@ pool_end = "10.100.0.199"
         let sid = 0x5753545000000001u64;
         let authz = 1u64;
 
+        // Test-only explicit /32 policy for the pre-declared internal peer.
+        // The old default allowed only global unicast and did not cover the
+        // private virtual LAN. The binding is per connection but points at
+        // the same bridge reservation.
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(b_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let binding_a = SessionBinding {
+            wstp_session_id: sid,
+            principal: "u1".to_string(),
+            authz_generation: authz,
+            reservation_id: a_sid,
+            reservation_generation: a_gen,
+            owner: "u1".to_string(),
+            ip: a_ip,
+        };
+        let binding_b = SessionBinding {
+            wstp_session_id: sid + 1,
+            ..binding_a.clone()
+        };
+
         let (mut local1, d1) = tokio::io::duplex(16 * 1024);
         let (mut local2, d2) = tokio::io::duplex(16 * 1024);
+        let policy1 = policy.clone();
+        let binding1 = binding_a.clone();
         let resolver1 = Arc::clone(&resolver);
         let relay1 = tokio::spawn(async move {
             let upstream = connect_egress_with_internal(
-                test_ctx(dest, "u1", sid, authz, conn_timeout),
-                &EgressPolicy::default(),
+                test_ctx(dest, "u1", sid, authz, conn_timeout, &policy1, &binding1),
+                &policy1,
                 None,
                 Some(resolver1.as_ref()),
                 conn_timeout,
@@ -1247,11 +1361,21 @@ pool_end = "10.100.0.199"
                 .await
                 .expect("relay 1");
         });
+        let policy2 = policy.clone();
+        let binding2 = binding_b.clone();
         let resolver2 = Arc::clone(&resolver);
         let relay2 = tokio::spawn(async move {
             let upstream = connect_egress_with_internal(
-                test_ctx(dest, "u1", sid + 1, authz, conn_timeout),
-                &EgressPolicy::default(),
+                test_ctx(
+                    dest,
+                    "u1",
+                    sid + 1,
+                    authz,
+                    conn_timeout,
+                    &policy2,
+                    &binding2,
+                ),
+                &policy2,
                 None,
                 Some(resolver2.as_ref()),
                 conn_timeout,
@@ -1288,8 +1412,10 @@ pool_end = "10.100.0.199"
                 sid,
                 authz,
                 conn_timeout,
+                &policy,
+                &binding_a,
             ),
-            &EgressPolicy::default(),
+            &policy,
             None,
             Some(resolver.as_ref()),
             conn_timeout,
@@ -1349,6 +1475,217 @@ pool_end = "10.100.0.199"
         assert!(
             reg.deliver_if_current("u2", b_gen, Some(b_ip)).is_err(),
             "B IPAM not released"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "wstp")]
+    async fn unit32_internal_resolver_policy_binding_rejects_mismatch() {
+        let reg = test_registry();
+        let router = router();
+
+        // Only the active bridge is needed: every unit32 case must fail in
+        // the resolver before opening a flow, so no passive peer is required.
+        let a = reg.reserve("u1", None).expect("reserve A");
+        let a_sid = a.session_id();
+        let a_ip = a.ip;
+        let a_gen = a.generation;
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let endpoint_a = TcpRouterBridge::spawn(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            1400,
+            8,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("active A");
+        let endpoint_a = Arc::new(endpoint_a);
+
+        let dest_ip = Ipv4Addr::new(10, 100, 0, 101);
+        let dest = SocketAddr::new(IpAddr::V4(dest_ip), 12345);
+        let observed = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
+        let resolver = Arc::new(InternalFlowResolver::with_observer(
+            Arc::clone(&endpoint_a),
+            dest,
+            Arc::clone(&observed),
+        ));
+        let conn_timeout = Duration::from_secs(2);
+        let sid = 0x5753545000000001u64;
+
+        let allow_policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(dest_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let deny_policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(dest_ip, 32)]),
+            deny_cidrs: vec![(dest_ip, 32)],
+            allow_public: false,
+        };
+        let binding = SessionBinding {
+            wstp_session_id: sid,
+            principal: "u1".to_string(),
+            authz_generation: 1,
+            reservation_id: a_sid,
+            reservation_generation: a_gen,
+            owner: "u1".to_string(),
+            ip: a_ip,
+        };
+
+        // Policy deny wins even with an otherwise matching binding.
+        assert!(
+            connect_egress_with_internal(
+                test_ctx(dest, "u1", sid, 1, conn_timeout, &deny_policy, &binding),
+                &deny_policy,
+                None,
+                Some(resolver.as_ref()),
+                conn_timeout,
+            )
+            .await
+            .is_err(),
+            "deny must reject before connect"
+        );
+
+        // Binding owner/reservation/WSTP sid/authz mismatches must all fail
+        // closed without opening a flow.
+        let mut wrong_owner = binding.clone();
+        wrong_owner.owner = "u2".to_string();
+        assert!(
+            connect_egress_with_internal(
+                test_ctx(
+                    dest,
+                    "u1",
+                    sid,
+                    1,
+                    conn_timeout,
+                    &allow_policy,
+                    &wrong_owner
+                ),
+                &allow_policy,
+                None,
+                Some(resolver.as_ref()),
+                conn_timeout,
+            )
+            .await
+            .is_err(),
+            "owner mismatch must reject"
+        );
+
+        let mut wrong_reservation = binding.clone();
+        wrong_reservation.reservation_id = a_sid + 1;
+        assert!(
+            connect_egress_with_internal(
+                test_ctx(
+                    dest,
+                    "u1",
+                    sid,
+                    1,
+                    conn_timeout,
+                    &allow_policy,
+                    &wrong_reservation
+                ),
+                &allow_policy,
+                None,
+                Some(resolver.as_ref()),
+                conn_timeout,
+            )
+            .await
+            .is_err(),
+            "reservation mismatch must reject"
+        );
+
+        let mut wrong_sid = binding.clone();
+        wrong_sid.wstp_session_id = sid + 1;
+        assert!(
+            connect_egress_with_internal(
+                test_ctx(
+                    dest,
+                    "u1",
+                    sid + 1,
+                    1,
+                    conn_timeout,
+                    &allow_policy,
+                    &wrong_sid
+                ),
+                &allow_policy,
+                None,
+                Some(resolver.as_ref()),
+                conn_timeout,
+            )
+            .await
+            .is_err(),
+            "WSTP sid mismatch must reject"
+        );
+
+        let mut wrong_authz = binding.clone();
+        wrong_authz.authz_generation = 2;
+        assert!(
+            connect_egress_with_internal(
+                test_ctx(
+                    dest,
+                    "u1",
+                    sid,
+                    2,
+                    conn_timeout,
+                    &allow_policy,
+                    &wrong_authz
+                ),
+                &allow_policy,
+                None,
+                Some(resolver.as_ref()),
+                conn_timeout,
+            )
+            .await
+            .is_err(),
+            "authz generation mismatch must reject"
+        );
+
+        // A policy that allows an unrelated global address must still not
+        // bypass the pre-declared destination check.
+        let public_policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(Ipv4Addr::new(8, 8, 8, 8), 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        assert!(
+            connect_egress_with_internal(
+                test_ctx(
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
+                    "u1",
+                    sid,
+                    1,
+                    conn_timeout,
+                    &public_policy,
+                    &binding,
+                ),
+                &public_policy,
+                None,
+                Some(resolver.as_ref()),
+                conn_timeout,
+            )
+            .await
+            .is_err(),
+            "non-pre-declared destination must reject"
+        );
+
+        assert!(
+            observed.lock().unwrap().is_empty(),
+            "no flow may be opened by any rejected binding/policy"
+        );
+
+        drop(resolver);
+        let endpoint_a = match Arc::try_unwrap(endpoint_a) {
+            Ok(bridge) => bridge,
+            Err(_) => panic!("resolver Arc still held after rejected attempts"),
+        };
+        let report_a = endpoint_a.shutdown().await;
+        assert!(report_a.all_clean, "A shutdown not clean: {report_a:?}");
+        assert_eq!(router.entry(a_sid), None, "A registration not released");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
+            "A IPAM not released"
         );
     }
 

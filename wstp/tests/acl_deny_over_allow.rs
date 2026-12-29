@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use wstp_experimental::relay::{
     connect_egress_with_internal, encode_udp_frame, handle_udp_stream_with_gateway, AllowList,
-    EgressPolicy, ResolverContext,
+    EgressPolicy, ResolverContext, SessionBinding,
 };
 
 fn v4(sa: SocketAddr) -> Ipv4Addr {
@@ -30,13 +30,17 @@ fn policy(target: Ipv4Addr, deny: bool) -> EgressPolicy {
     }
 }
 
-fn ctx(addr: IpAddr, port: u16) -> ResolverContext {
+fn ctx(addr: IpAddr, port: u16, policy: &EgressPolicy) -> ResolverContext {
     ResolverContext {
         addr: addr.to_string(),
         port,
         principal: "alice".into(),
         session_id: 1,
         authz_generation: 1,
+        policy: policy.clone(),
+        // No internal resolver in this test: the external path uses the
+        // separately passed policy. Unbound keeps a future resolver fail-closed.
+        binding: SessionBinding::unbound(),
         deadline: std::time::Instant::now() + Duration::from_secs(5),
         cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     }
@@ -50,7 +54,7 @@ async fn tcp_explicit_deny_over_allow_is_rejected() {
     // allow+deny overlap -> denied before connect
     let denied = policy(v4, true);
     let r = connect_egress_with_internal(
-        ctx(addr.ip(), addr.port()),
+        ctx(addr.ip(), addr.port(), &denied),
         &denied,
         None,
         None,
@@ -64,7 +68,7 @@ async fn tcp_explicit_deny_over_allow_is_rejected() {
     // allow-only -> connects and echoes
     let allow = policy(v4, false);
     let mut s = connect_egress_with_internal(
-        ctx(addr.ip(), addr.port()),
+        ctx(addr.ip(), addr.port(), &allow),
         &allow,
         None,
         None,
