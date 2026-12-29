@@ -1246,7 +1246,7 @@ async fn run_session(
     // reaping. The sleep is abortable, so the abort path reaps it promptly.
     #[cfg(feature = "fault-injection")]
     if let Ok(u) = std::env::var("SSTP_FAULT_SLOW_SESSION") {
-        if u == reservation.username {
+        if u == reservation.username() {
             tokio::time::sleep(Duration::from_secs(30)).await;
         }
     }
@@ -1255,7 +1255,7 @@ async fn run_session(
     #[cfg(feature = "fault-injection")]
     {
         if let Ok(u) = std::env::var("SSTP_FAULT_PANIC_USER") {
-            if u == reservation.username {
+            if u == reservation.username() {
                 panic!("fault-injection: panic for user {u}");
             }
         }
@@ -1264,8 +1264,8 @@ async fn run_session(
     // RAII purge: VXLAN return flows die with this session scope even on
     // panic/abort unwind (in addition to the explicit teardown purge).
     let _vxlan_guard = crate::vxlan::VxlanPurgeGuard::new(vxlan.clone(), sid);
-    let ip = reservation.ip;
-    let user = reservation.username.clone();
+    let ip = reservation.ip();
+    let user = reservation.username().to_string();
     // Diagnostics only (no secrets/payloads): session lifetime, received-frame
     // counter and last-receive time make an idle/keepalive disconnect diagnosable
     // without logging each data packet.
@@ -1284,7 +1284,7 @@ async fn run_session(
     // per-user fault switches so only this session is affected.
     #[cfg(feature = "fault-injection")]
     let fault = {
-        let user = reservation.username.as_str();
+        let user = reservation.username();
         let eq = |k: &str| std::env::var(k).ok().as_deref() == Some(user);
         crate::usernet::FaultFlags {
             kill_runner: eq("SSTP_FAULT_KILL_RUNNER"),
@@ -1987,7 +1987,7 @@ fn gate_for_reservation(
         .with_lcp_opened()
         .with_ipcp_opened()
         .with_unique_ip_reserved(reservation.alive_flag())
-        .with_reservation_identity(reservation.session_id(), reservation.generation)
+        .with_reservation_identity(reservation.session_id(), reservation.generation())
         .with_closing(closing)
 }
 
@@ -2223,7 +2223,7 @@ async fn ppp_negotiate(
     // ---- reserve IP (RAII) ----
     let fixed = fixed_ip;
     let reservation = reg.reserve(&username, fixed)?;
-    let assigned = reservation.ip;
+    let assigned = reservation.ip();
 
     // ---- IPCP: both-side Configure, finite retries, absolute deadline ----
     // Server Configure-Request carries only the server IP-Address; DNS is

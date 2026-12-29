@@ -58,13 +58,139 @@ impl LocalPrincipal {
     }
 }
 
+/// Bounded grace for one connection task during owner shutdown. Normal
+/// connections are joined; a task that misses this bound is aborted and the
+/// shutdown is reported as not clean (never silently successful).
+const ENTRY_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// Shared admission/closed state of an entry. All connection handles share it,
+/// so the owner can stop new acceptance and count active flows consistently.
+#[derive(Default)]
+struct EntryShared {
+    active: AtomicUsize,
+    peak: AtomicUsize,
+    closed: AtomicBool,
+}
+
+/// Outcome of [`InternalSocks5EntryOwner::shutdown`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryShutdownReport {
+    pub tasks: usize,
+    pub exited: usize,
+    pub panicked: usize,
+    pub timed_out_aborted: usize,
+    pub bridge: ShutdownReport,
+}
+
+impl EntryShutdownReport {
+    /// True only when every tracked task exited (normal or connection I/O
+    /// completion) without panic/timeout and the bridge shutdown was clean.
+    pub fn all_clean(&self) -> bool {
+        self.panicked == 0 && self.timed_out_aborted == 0 && self.bridge.all_clean
+    }
+}
+
 /// A trusted internal SOCKS5 CONNECT entry owner: reusable configuration plus
-/// the bridge/reservation it serves and the active/peak flow counters.
+/// the bridge/reservation it serves, the admission limit, and the connection
+/// tasks it tracks. The owner is the shutdown authority; [`InternalSocks5Entry`]
+/// remains the per-connection handle (cloneable, serve-only).
 ///
 /// One entry may serve many CONNECTs concurrently; each CONNECT gets its own
-/// internal flow and relay. Stopping the entry stops serving new connections
-/// and shuts the bridge down, which releases the reservation/IPAM through the
-/// existing bridge ownership (unit34: one shared reservation for all flows).
+/// internal flow and relay. Stopping the owner stops new acceptance, joins its
+/// tracked tasks within a bounded grace, then shuts the bridge down, which
+/// releases the reservation/IPAM through the existing bridge ownership.
+pub struct InternalSocks5EntryOwner {
+    entry: InternalSocks5Entry,
+    tasks: Vec<tokio::task::JoinHandle<io::Result<()>>>,
+}
+
+impl InternalSocks5EntryOwner {
+    pub fn new(entry: InternalSocks5Entry) -> Self {
+        Self {
+            entry,
+            tasks: Vec::new(),
+        }
+    }
+
+    /// Spawn one connection and track it in the owner. The owner retains the
+    /// task so `shutdown` can join it; new connections after `close`/`shutdown`
+    /// start are refused by the entry (no flow, no reply).
+    pub fn spawn<S>(&mut self, app: S)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let entry = self.entry.clone();
+        let handle = tokio::spawn(async move { entry.serve(app).await });
+        self.tasks.push(handle);
+    }
+
+    /// Stop new acceptance without joining/stopping tracked tasks yet.
+    pub fn close(&self) {
+        self.entry.close();
+    }
+
+    /// Currently open CONNECTs tracked by the owner (observability).
+    pub fn active_flows(&self) -> usize {
+        self.entry.active_flows()
+    }
+
+    /// Highest concurrent CONNECT count observed by the owner.
+    pub fn peak_flows(&self) -> usize {
+        self.entry.peak_flows()
+    }
+
+    /// Stop new acceptance, join all tracked tasks within
+    /// [`ENTRY_SHUTDOWN_GRACE`], then release the bridge/reservation/IPAM.
+    /// A task that misses the grace is aborted and counted, and the result is
+    /// not clean. Consumes the owner (it is the shutdown authority).
+    pub async fn shutdown(mut self) -> Result<EntryShutdownReport, String> {
+        self.entry.close();
+        let task_count = self.tasks.len();
+        let deadline = tokio::time::Instant::now() + ENTRY_SHUTDOWN_GRACE;
+        let mut exited = 0usize;
+        let mut panicked = 0usize;
+        let mut timed_out = 0usize;
+        let tasks = std::mem::take(&mut self.tasks);
+        let mut pending = tasks;
+        while let Some(mut handle) = pending.pop() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                handle.abort();
+                let _ = handle.await;
+                timed_out += 1;
+                continue;
+            }
+            match tokio::time::timeout(remaining, &mut handle).await {
+                Ok(Ok(Ok(()))) => exited += 1,
+                // A connection task ending with an I/O error is a normal task
+                // completion for shutdown accounting (the connection itself is
+                // closed); it is not a panic or an admission failure.
+                Ok(Ok(Err(_))) => exited += 1,
+                Ok(Err(_)) => panicked += 1,
+                Err(_) => {
+                    handle.abort();
+                    let _ = handle.await;
+                    timed_out += 1;
+                }
+            }
+        }
+        debug_assert_eq!(exited + panicked + timed_out, task_count);
+        let bridge = self.entry.shutdown().await?;
+        Ok(EntryShutdownReport {
+            tasks: task_count,
+            exited,
+            panicked,
+            timed_out_aborted: timed_out,
+            bridge,
+        })
+    }
+}
+
+/// A trusted internal SOCKS5 CONNECT connection handle.
+///
+/// Cloneable for per-connection serving; it is not the shutdown authority (use
+/// [`InternalSocks5EntryOwner`]). The handle shares admission/closed state with
+/// the owner, so closing the owner also stops new accepts on existing handles.
 #[derive(Clone)]
 pub struct InternalSocks5Entry {
     bridge: Arc<TcpRouterBridge>,
@@ -75,15 +201,18 @@ pub struct InternalSocks5Entry {
     handshake_timeout: Duration,
     connect_timeout: Duration,
     relay_limits: RelayLimits,
-    active_flows: Arc<AtomicUsize>,
-    peak_flows: Arc<AtomicUsize>,
+    /// Finite admission cap, never larger than the bridge/TcpStack cap.
+    max_flows: usize,
+    shared: Arc<EntryShared>,
 }
 
 impl InternalSocks5Entry {
     /// Build an entry. The constructor intentionally takes its trusted parts as
     /// explicit arguments (bridge, destination, principal, binding, policy,
     /// timeouts, limits) so every caller makes them visible; the clippy count
-    /// allow is scoped to this one trusted constructor only.
+    /// allow is scoped to this one trusted constructor only. The default
+    /// admission limit is the bridge's TcpStack max_flows (finite and already
+    /// enforced by the stack); use [`Self::with_max_flows`] for a smaller cap.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         bridge: Arc<TcpRouterBridge>,
@@ -95,6 +224,7 @@ impl InternalSocks5Entry {
         connect_timeout: Duration,
         relay_limits: RelayLimits,
     ) -> Self {
+        let max_flows = bridge.max_flows();
         Self {
             bridge,
             allowed,
@@ -104,21 +234,70 @@ impl InternalSocks5Entry {
             handshake_timeout,
             connect_timeout,
             relay_limits,
-            active_flows: Arc::new(AtomicUsize::new(0)),
-            peak_flows: Arc::new(AtomicUsize::new(0)),
+            max_flows,
+            shared: Arc::new(EntryShared::default()),
+        }
+    }
+
+    /// Set a smaller explicit admission cap (1..=bridge TcpStack cap).
+    /// The cap is checked before a CONNECT starts an internal flow.
+    pub fn with_max_flows(mut self, max_flows: usize) -> Self {
+        assert!(
+            max_flows > 0 && max_flows <= self.max_flows,
+            "entry max_flows must be in 1..=bridge max_flows"
+        );
+        self.max_flows = max_flows;
+        self
+    }
+
+    /// Stop accepting new CONNECTs. In-flight connection tasks are not killed
+    /// here; the owner shutdown joins them and then releases the bridge.
+    pub fn close(&self) {
+        self.shared.closed.store(true, Ordering::SeqCst);
+    }
+
+    fn try_acquire(&self) -> bool {
+        let mut current = self.shared.active.load(Ordering::SeqCst);
+        loop {
+            if self.shared.closed.load(Ordering::SeqCst) || current >= self.max_flows {
+                return false;
+            }
+            match self.shared.active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    self.shared.peak.fetch_max(current + 1, Ordering::SeqCst);
+                    return true;
+                }
+                Err(actual) => current = actual,
+            }
         }
     }
 
     /// Currently open CONNECTs on this entry (test/observability; no I/O).
     pub fn active_flows(&self) -> usize {
-        self.active_flows.load(Ordering::SeqCst)
+        self.shared.active.load(Ordering::SeqCst)
     }
 
     /// Highest concurrent CONNECT count observed (test/observability).
     pub fn peak_flows(&self) -> usize {
-        self.peak_flows.load(Ordering::SeqCst)
+        self.shared.peak.load(Ordering::SeqCst)
     }
+}
 
+/// Releases an admission slot on every exit path (including panic/unwind).
+struct FlowGuard<'a>(&'a InternalSocks5Entry);
+
+impl Drop for FlowGuard<'_> {
+    fn drop(&mut self) {
+        self.0.shared.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl InternalSocks5Entry {
     /// Serve one CONNECT on `app`. Success reply (0x00) is written only after
     /// the internal TCP connection is established; the existing bidirectional
     /// relay then runs with EOF propagated in both directions. Refusals reply
@@ -130,6 +309,10 @@ impl InternalSocks5Entry {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let mut app = app;
+        if self.shared.closed.load(Ordering::SeqCst) {
+            // Stopped: close without reading a request or opening a flow.
+            return Ok(());
+        }
         let deadline = tokio::time::Instant::now() + self.handshake_timeout;
         if read_greeting(&mut app, deadline).await? != GreetingOutcome::Selected {
             // 0xFF already sent; no request is read and no flow is opened.
@@ -166,9 +349,14 @@ impl InternalSocks5Entry {
             return Ok(());
         }
 
-        self.active_flows.fetch_add(1, Ordering::SeqCst);
-        self.peak_flows
-            .fetch_max(self.active_flows.load(Ordering::SeqCst), Ordering::SeqCst);
+        // Finite admission, checked before starting the internal connection. The
+        // CAS loop makes the cap hold under concurrent CONNECTs; on refusal the
+        // SOCKS5 reply is 0x05 (ruleset) and no flow is opened.
+        if !self.try_acquire() {
+            reply(&mut app, 0x05).await?;
+            return Ok(());
+        }
+        let _flow_guard = FlowGuard(self);
 
         // Internal-only call boundary: the dedicated local resolver
         // (`LocalResolver::resolve_local`) is consulted directly. It has no
@@ -188,17 +376,14 @@ impl InternalSocks5Entry {
         let upstream = match result {
             Ok(Some(stream)) => stream,
             Ok(None) => {
-                self.active_flows.fetch_sub(1, Ordering::SeqCst);
                 reply(&mut app, 0x02).await?;
                 return Ok(());
             }
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                self.active_flows.fetch_sub(1, Ordering::SeqCst);
                 reply(&mut app, 0x02).await?;
                 return Ok(());
             }
             Err(_) => {
-                self.active_flows.fetch_sub(1, Ordering::SeqCst);
                 reply(&mut app, 0x01).await?;
                 return Ok(());
             }
@@ -208,14 +393,19 @@ impl InternalSocks5Entry {
             Ok(()) => relay_bidirectional(app, upstream, self.relay_limits, 0).await,
             Err(e) => Err(e),
         };
-        self.active_flows.fetch_sub(1, Ordering::SeqCst);
+        // _flow_guard releases the admission slot on every return path.
         relayed
     }
 
     /// Stop serving and release the owned bridge/reservation/IPAM through the
-    /// existing bridge lifecycle. Consumes the entry; all served connections
-    /// must have been joined first (the caller owns their tasks).
-    pub async fn shutdown(self) -> Result<ShutdownReport, String> {
+    /// existing bridge lifecycle. Crate-internal low-level compatibility path:
+    /// consumes one entry handle and requires that no other entry clone/task
+    /// still holds the bridge (the caller has joined all connection tasks). The
+    /// owned shutdown authority is [`InternalSocks5EntryOwner`], which closes new
+    /// acceptance, joins tracked tasks, then releases the bridge; this does not
+    /// join tasks and is not the public shutdown entry point.
+    pub(crate) async fn shutdown(self) -> Result<ShutdownReport, String> {
+        self.close();
         let bridge = Arc::try_unwrap(self.bridge)
             .map_err(|_| "entry still has outstanding bridge Arc clones".to_string())?;
         Ok(bridge.shutdown().await)

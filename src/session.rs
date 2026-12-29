@@ -82,12 +82,13 @@ impl SessionGate {
     /// managed endpoint calls this before registering, so a gate cannot be
     /// swapped between reservations.
     pub(crate) fn tied_to_reservation(&self, reservation: &Reservation) -> bool {
-        self.reservation_id == Some(reservation.session_id())
-            && self.reservation_generation == Some(reservation.generation)
+        let identity = reservation.identity();
+        self.reservation_id == Some(identity.session_id())
+            && self.reservation_generation == Some(identity.generation())
             && self
                 .reservation_alive
                 .as_ref()
-                .is_some_and(|alive| Arc::ptr_eq(alive, &reservation.alive_flag()))
+                .is_some_and(|alive| Arc::ptr_eq(alive, &identity.alive_flag()))
     }
 
     /// Build a legitimate session gate for `reservation` from PPP conditions
@@ -109,7 +110,7 @@ impl SessionGate {
     ) -> Self {
         let mut gate = SessionGate::new()
             .with_unique_ip_reserved(reservation.alive_flag())
-            .with_reservation_identity(reservation.session_id(), reservation.generation);
+            .with_reservation_identity(reservation.session_id(), reservation.generation());
         if authenticated {
             gate = gate.with_authenticated();
         }
@@ -218,43 +219,98 @@ impl IpAllocator {
     }
 }
 
-/// A live reservation. Dropping releases the IP and session id and revokes the
-/// gate's forwarding permission.
-pub struct Reservation {
-    registry: Arc<SessionRegistry>,
-    id: u64,
+/// Immutable identity of a live reservation, captured once at issuance.
+///
+/// The owner/IP/generation come from the shared IPAM allocation and the same
+/// value is stored in the registry's live map, so the registry and IPAM are the
+/// single authority for ownership, address, generation and lifetime. The
+/// [`Reservation`] exposes this identity read-only and has no mutable public
+/// field that can rewrite it after issuance. `alive` is shared with the
+/// reservation and cleared by `Drop`/release.
+#[derive(Debug, Clone)]
+pub struct ReservationIdentity {
+    session_id: u64,
+    generation: u64,
+    owner: String,
+    ip: Ipv4Addr,
     alive: Arc<AtomicBool>,
-    /// Owner handle. Public for existing API compatibility; this build does
-    /// not prevent mutation of these two public fields, so ownership/security
-    /// decisions must keep using the immutable reservation handle (id,
-    /// generation and alive flag) rather than treating them as authoritative.
-    /// Recording this as an open ownership-contract gap; no API-breaking
-    /// change is made here.
-    pub username: String,
-    pub ip: Ipv4Addr,
-    pub generation: u64,
 }
 
-impl Reservation {
+impl ReservationIdentity {
     pub fn session_id(&self) -> u64 {
-        self.id
+        self.session_id
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+    pub fn ip(&self) -> Ipv4Addr {
+        self.ip
     }
     pub(crate) fn alive_flag(&self) -> Arc<AtomicBool> {
         self.alive.clone()
     }
 }
 
+impl PartialEq for ReservationIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.session_id == other.session_id
+            && self.generation == other.generation
+            && self.owner == other.owner
+            && self.ip == other.ip
+            && Arc::ptr_eq(&self.alive, &other.alive)
+    }
+}
+impl Eq for ReservationIdentity {}
+
+/// A live reservation. Dropping releases the IP and session id and revokes the
+/// gate's forwarding permission. The immutable identity is the ownership
+/// contract; the registry live map and IPAM remain authoritative.
+pub struct Reservation {
+    registry: Arc<SessionRegistry>,
+    identity: ReservationIdentity,
+}
+
+impl Reservation {
+    pub fn session_id(&self) -> u64 {
+        self.identity.session_id
+    }
+    /// The authenticated/issued account name. Read-only view of the identity
+    /// captured at issuance (not a mutable handle).
+    pub fn username(&self) -> &str {
+        &self.identity.owner
+    }
+    /// The virtual IPv4 owned by this reservation at issuance.
+    pub fn ip(&self) -> Ipv4Addr {
+        self.identity.ip
+    }
+    /// The IPAM generation captured at issuance. A reused address gets a new
+    /// generation; stale flows carrying the old generation must not be delivered.
+    pub fn generation(&self) -> u64 {
+        self.identity.generation
+    }
+    /// Immutable identity captured from the registry/IPAM at issuance.
+    pub fn identity(&self) -> ReservationIdentity {
+        self.identity.clone()
+    }
+    pub(crate) fn alive_flag(&self) -> Arc<AtomicBool> {
+        self.identity.alive_flag()
+    }
+}
+
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.alive.store(false, Ordering::SeqCst);
-        self.registry.release(self.id);
+        self.identity.alive.store(false, Ordering::SeqCst);
+        self.registry.release(self.identity.session_id);
     }
 }
 
 #[derive(Default)]
 struct RegistryInner {
     next_id: u64,
-    live: HashMap<u64, (String, Ipv4Addr)>,
+    live: HashMap<u64, ReservationIdentity>,
 }
 
 /// Atomically manages session ids and the live session→IP mapping. IP
@@ -288,19 +344,24 @@ impl SessionRegistry {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         // Ipam already rejects duplicate users, but install the id mapping under
         // the same short lock so a reservation handle is never inconsistent.
-        if g.live.values().any(|(u, _)| u == username) {
+        if g.live.values().any(|id| id.owner() == username) {
             return Err(format!("user '{username}' already connected"));
         }
         let id = g.next_id;
         g.next_id = g.next_id.checked_add(1).ok_or("session id overflow")?;
-        g.live.insert(id, (username.to_string(), allocation.ip));
+        // The immutable identity is built once here from the IPAM allocation and
+        // stored in the registry live map; it is not a copy of mutable fields.
+        let identity = ReservationIdentity {
+            session_id: id,
+            generation: allocation.generation,
+            owner: username.to_string(),
+            ip: allocation.ip,
+            alive: Arc::new(AtomicBool::new(true)),
+        };
+        g.live.insert(id, identity.clone());
         Ok(Reservation {
             registry: Arc::clone(self),
-            id,
-            alive: Arc::new(AtomicBool::new(true)),
-            username: username.to_string(),
-            ip: allocation.ip,
-            generation: allocation.generation,
+            identity,
         })
     }
 
@@ -309,14 +370,26 @@ impl SessionRegistry {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.live.remove(&id)
         };
-        if let Some((user, _ip)) = removed {
-            if let Err(e) = self.allocator.ipam().release(&user) {
+        if let Some(identity) = removed {
+            if let Err(e) = self.allocator.ipam().release(identity.owner()) {
                 // Invariant: a live reservation always has an IPAM session. If
                 // this ever fails, the IP is leaked rather than handed out
                 // twice; log loudly and keep the session unregistered.
-                tracing::error!(user = %user, error = %e, "IPAM release failed");
+                tracing::error!(user = %identity.owner(), error = %e, "IPAM release failed");
             }
         }
+    }
+
+    /// The registry's authoritative live identity for `id`, if still live.
+    /// This is the read-only view used to bind components; it must agree with
+    /// the IPAM allocation's owner/address/generation for that id.
+    pub fn live_identity(&self, id: u64) -> Option<ReservationIdentity> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .live
+            .get(&id)
+            .cloned()
     }
 
     /// Check that a flow still belongs to the current session generation and
@@ -389,7 +462,7 @@ nt_hash = "44ebba8d5312b8d611474411f56989ae"
         let reg = SessionRegistry::new(Arc::clone(&alloc));
         let a = reg.reserve("alice", None).unwrap();
         let b = reg.reserve("bob", None).unwrap();
-        assert_ne!(a.ip, b.ip);
+        assert_ne!(a.ip(), b.ip());
     }
 
     #[test]
@@ -449,10 +522,52 @@ ip = "10.100.0.100"
         let alloc = Arc::new(IpAllocator::new(&cfg, &users).unwrap());
         let reg = SessionRegistry::new(Arc::clone(&alloc));
         let a = reg.reserve("u1", None).unwrap();
-        let ip = a.ip;
+        let ip = a.ip();
         drop(a);
         let b = reg.reserve("u2", None).unwrap();
-        assert_eq!(b.ip, ip);
+        assert_eq!(b.ip(), ip);
+    }
+
+    #[test]
+    fn reservation_identity_is_registry_and_ipam_authority() {
+        let cfg = cfg("10.100.0.102");
+        let users = users("");
+        let alloc = Arc::new(IpAllocator::new(&cfg, &users).unwrap());
+        let reg = SessionRegistry::new(Arc::clone(&alloc));
+        let a = reg.reserve("u1", None).unwrap();
+        let sid = a.session_id();
+        let identity = a.identity();
+        let live = reg.live_identity(sid).expect("live identity");
+        assert_eq!(identity, live, "reservation identity must equal registry");
+        assert_eq!(identity.owner(), "u1");
+        assert_eq!(identity.ip(), a.ip());
+        assert_eq!(identity.generation(), a.generation());
+        assert!(identity.alive_flag().load(Ordering::SeqCst));
+        assert!(reg
+            .deliver_if_current("u1", identity.generation(), Some(identity.ip()))
+            .is_ok());
+    }
+
+    #[test]
+    fn reservation_identity_released_on_drop_and_reissue_new_generation() {
+        let cfg = cfg("10.100.0.102");
+        let users = users("");
+        let alloc = Arc::new(IpAllocator::new(&cfg, &users).unwrap());
+        let reg = SessionRegistry::new(Arc::clone(&alloc));
+        let a = reg.reserve("u1", None).unwrap();
+        let sid = a.session_id();
+        let identity = a.identity();
+        let ip = identity.ip();
+        let gen = identity.generation();
+        drop(a);
+        assert!(reg.live_identity(sid).is_none(), "registry must release id");
+        assert!(
+            !identity.alive_flag().load(Ordering::SeqCst),
+            "identity must be dead after release"
+        );
+        let b = reg.reserve("u2", None).unwrap();
+        assert_eq!(b.ip(), ip, "IP reuse allowed");
+        assert_ne!(b.generation(), gen, "reuse must get a new generation");
     }
 
     #[test]
@@ -462,21 +577,23 @@ ip = "10.100.0.100"
         let alloc = Arc::new(IpAllocator::new(&cfg, &users).unwrap());
         let reg = SessionRegistry::new(Arc::clone(&alloc));
         let a = reg.reserve("u1", None).unwrap();
-        let old_gen = a.generation;
-        let ip = a.ip;
+        let old_gen = a.generation();
+        let ip = a.ip();
         drop(a);
         let b = reg.reserve("u2", None).unwrap();
-        assert_eq!(b.ip, ip, "IP may be reused");
-        assert_ne!(b.generation, old_gen, "reuse must get a new generation");
+        assert_eq!(b.ip(), ip, "IP may be reused");
+        assert_ne!(b.generation(), old_gen, "reuse must get a new generation");
         assert!(
             reg.deliver_if_current("u2", old_gen, Some(ip)).is_err(),
             "old flow generation must be rejected"
         );
-        assert!(reg.deliver_if_current("u2", b.generation, Some(ip)).is_ok());
+        assert!(reg
+            .deliver_if_current("u2", b.generation(), Some(ip))
+            .is_ok());
         assert!(matches!(
             reg.deliver_if_current(
                 "u2",
-                b.generation,
+                b.generation(),
                 Some("10.100.0.103".parse::<Ipv4Addr>().unwrap())
             ),
             Err(IpamError::PeerMismatch)
@@ -500,9 +617,9 @@ nt_hash = "44ebba8d5312b8d611474411f56989ae"
         let carol = reg
             .reserve("carol", Some("10.100.0.100".parse::<Ipv4Addr>().unwrap()))
             .unwrap();
-        assert_eq!(carol.ip, "10.100.0.100".parse::<Ipv4Addr>().unwrap());
+        assert_eq!(carol.ip(), "10.100.0.100".parse::<Ipv4Addr>().unwrap());
         let bob = reg.reserve("bob", None).unwrap();
-        assert_eq!(bob.ip, "10.100.0.101".parse::<Ipv4Addr>().unwrap());
+        assert_eq!(bob.ip(), "10.100.0.101".parse::<Ipv4Addr>().unwrap());
         assert!(
             reg.reserve("bob", Some("10.100.0.100".parse::<Ipv4Addr>().unwrap()))
                 .is_err(),
@@ -565,7 +682,7 @@ nt_hash = "44ebba8d5312b8d611474411f56989ae"
             }));
         }
         let reservations: Vec<Reservation> = hs.into_iter().map(|h| h.join().unwrap()).collect();
-        let ips: BTreeSet<Ipv4Addr> = reservations.iter().map(|r| r.ip).collect();
+        let ips: BTreeSet<Ipv4Addr> = reservations.iter().map(|r| r.ip()).collect();
         assert_eq!(ips.len(), 3); // all distinct, no conflict (reservations alive)
     }
 

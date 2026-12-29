@@ -49,7 +49,7 @@ use wstp_experimental::relay::{
 
 use crate::ppp;
 use crate::router::{EntryKind, EntryMeta, Registration, Route, Router};
-use crate::session::{Reservation, SessionGate};
+use crate::session::{Reservation, ReservationIdentity, SessionGate};
 #[cfg(feature = "wstp")]
 use crate::tcp_buffer::Flow;
 use crate::tcp_stack::TcpStack;
@@ -85,18 +85,28 @@ pub struct ShutdownReport {
 }
 
 /// Immutable identity of the reservation a [`TcpRouterBridge`] owns, captured
-/// at spawn. `Reservation`'s public `username`/`ip` fields are mutable for
-/// API compatibility, so ownership decisions must not read them live. This
-/// snapshot (reservation id, IPAM generation, owner, IP) is the explicit
-/// association the internal resolver compares against the per-connection
-/// context; the WSTP CONNECT sid is kept separate from the IPAM id/generation.
-#[allow(dead_code)]
+/// at spawn from the reservation's registry/IPAM identity (not from mutable
+/// reservation fields). This is the association the internal resolver compares
+/// against the per-connection context; the WSTP CONNECT sid is kept separate
+/// from the IPAM id/generation.
+#[cfg_attr(not(feature = "wstp"), allow(dead_code))]
 #[derive(Debug, Clone)]
 struct ReservationBinding {
     reservation_id: u64,
     generation: u64,
     owner: String,
     ip: std::net::Ipv4Addr,
+}
+
+impl ReservationBinding {
+    fn from_identity(identity: &ReservationIdentity) -> Self {
+        Self {
+            reservation_id: identity.session_id(),
+            generation: identity.generation(),
+            owner: identity.owner().to_string(),
+            ip: identity.ip(),
+        }
+    }
 }
 
 /// Active TCP stack bound to one registered virtual endpoint.
@@ -117,8 +127,9 @@ pub struct TcpRouterBridge {
     output_task: Option<JoinHandle<()>>,
     reservation: Option<Reservation>,
     closing_gate: Option<SessionGate>,
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "wstp"), allow(dead_code))]
     binding: ReservationBinding,
+    max_flows: usize,
 }
 
 impl TcpRouterBridge {
@@ -147,18 +158,12 @@ impl TcpRouterBridge {
         }
 
         let sid = reservation.session_id();
-        let ip = reservation.ip;
-        let owner = reservation.username.clone();
-        let generation = reservation.generation;
-        // Immutable ownership snapshot for the internal resolver. The live
-        // Reservation's public username/ip may be mutated; this snapshot is
-        // what the resolver binds to.
-        let binding = ReservationBinding {
-            reservation_id: sid,
-            generation,
-            owner: owner.clone(),
-            ip,
-        };
+        let ip = reservation.ip();
+        let owner = reservation.username().to_string();
+        let generation = reservation.generation();
+        // Immutable ownership snapshot for the internal resolver, built from the
+        // reservation's registry/IPAM identity (not from mutable fields).
+        let binding = ReservationBinding::from_identity(&reservation.identity());
         let ip_octets = ip.octets();
         let client_ip = IpAddress::v4(ip_octets[0], ip_octets[1], ip_octets[2], ip_octets[3]);
         let subnet = router.subnet_cidr();
@@ -210,6 +215,7 @@ impl TcpRouterBridge {
             reservation: Some(reservation),
             closing_gate: Some(gate),
             binding,
+            max_flows,
         };
 
         let input_task = tokio::spawn(async move {
@@ -257,6 +263,36 @@ impl TcpRouterBridge {
     /// The shared active stack, for outbound application connections.
     pub fn stack(&self) -> &TcpStack {
         &self.stack
+    }
+
+    /// The bridge's flow cap. An internal entry built from this bridge uses it
+    /// as its default admission limit so the entry never exceeds the underlying
+    /// stack's finite capacity.
+    pub fn max_flows(&self) -> usize {
+        self.max_flows
+    }
+
+    /// Issue the trusted local binding for this bridge-owned reservation.
+    ///
+    /// This is the issuance boundary for the internal local entry: the principal
+    /// must equal the reservation owner captured from the registry/IPAM identity,
+    /// and the returned binding is derived from the bridge's immutable identity
+    /// (not a live mutable reservation field). The caller must already
+    /// legitimately hold this reservation; in the real path that is an
+    /// authenticated, ready SSTP session. This function does not authenticate,
+    /// mint a reservation, or fabricate PPP/Crypto Binding conditions.
+    #[cfg(feature = "wstp")]
+    pub fn local_binding(&self, principal: &str) -> Result<LocalBinding, String> {
+        if principal != self.binding.owner {
+            return Err(format!(
+                "local principal '{principal}' does not own reservation '{}'",
+                self.binding.owner
+            ));
+        }
+        Ok(LocalBinding::from_reservation_binding(
+            &self.binding,
+            principal,
+        ))
     }
 
     /// Immutable reservation identity captured at spawn (see
@@ -514,6 +550,25 @@ pub struct LocalBinding {
     pub principal: String,
 }
 
+#[cfg(feature = "wstp")]
+impl LocalBinding {
+    /// Build a local binding from a bridge's immutable reservation binding.
+    /// The caller must already be entitled to that reservation (see
+    /// [`TcpRouterBridge::local_binding`]).
+    fn from_reservation_binding(
+        binding: &ReservationBinding,
+        principal: impl Into<String>,
+    ) -> Self {
+        Self {
+            reservation_id: binding.reservation_id,
+            reservation_generation: binding.generation,
+            owner: binding.owner.clone(),
+            ip: binding.ip,
+            principal: principal.into(),
+        }
+    }
+}
+
 /// Context for the local-only resolver (no WSTP session/authz fields).
 #[cfg(feature = "wstp")]
 pub struct LocalResolverContext {
@@ -707,7 +762,7 @@ async fn join_task(handle: Option<JoinHandle<()>>) -> TaskOutcome {
 mod tests {
     use super::*;
     #[cfg(feature = "wstp")]
-    use crate::socks5_internal::{InternalSocks5Entry, LocalPrincipal};
+    use crate::socks5_internal::{InternalSocks5Entry, InternalSocks5EntryOwner, LocalPrincipal};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     #[cfg(feature = "wstp")]
     use std::sync::atomic::AtomicBool;
@@ -853,7 +908,16 @@ pool_end = "10.100.0.199"
         runner_result: RunnerOutcome,
     }
 
-    async fn echo_connection<S>(stream: S)
+    /// Fixture-only peer echo behavior. The delayed variant sends one bounded
+    /// reply after observing the client's EOF, then closes, so the unit35 test
+    /// can exercise one-way EOF -> peer reply -> client read EOF independently.
+    #[derive(Clone, Copy)]
+    enum PeerEchoMode {
+        Echo,
+        DelayedEchoAfterClientEof,
+    }
+
+    async fn echo_connection_mode<S>(stream: S, mode: PeerEchoMode)
     where
         S: AsyncReadExt + AsyncWriteExt + Unpin,
     {
@@ -861,7 +925,17 @@ pool_end = "10.100.0.199"
         let mut buf = [0u8; 4096];
         loop {
             match rd.read(&mut buf).await {
-                Ok(0) => break,
+                Ok(0) => {
+                    if matches!(mode, PeerEchoMode::DelayedEchoAfterClientEof)
+                        && wr.write_all(b"AFTER-CLIENT-EOF-FROM-PEER").await.is_err()
+                    {
+                        break;
+                    }
+                    // Dropping the split halves closes both directions; an
+                    // explicit write shutdown can block on a peer that has
+                    // already stopped reading the upstream, so avoid it here.
+                    break;
+                }
                 Ok(n) => {
                     if wr.write_all(&buf[..n]).await.is_err() {
                         break;
@@ -870,7 +944,6 @@ pool_end = "10.100.0.199"
                 Err(_) => break,
             }
         }
-        let _ = wr.shutdown().await;
     }
 
     async fn spawn_passive_peer(
@@ -879,8 +952,18 @@ pool_end = "10.100.0.199"
         gate: SessionGate,
         mtu: u16,
     ) -> Result<PassivePeer, String> {
+        spawn_passive_peer_mode(router, reservation, gate, mtu, PeerEchoMode::Echo).await
+    }
+
+    async fn spawn_passive_peer_mode(
+        router: Arc<Router>,
+        reservation: Reservation,
+        gate: SessionGate,
+        mtu: u16,
+        mode: PeerEchoMode,
+    ) -> Result<PassivePeer, String> {
         let sid = reservation.session_id();
-        let ip = reservation.ip;
+        let ip = reservation.ip();
         let (ppp_tx, ppp_rx) = mpsc::channel::<Vec<u8>>(64);
         let registration = router
             .register(
@@ -948,7 +1031,7 @@ pool_end = "10.100.0.199"
                         let Some((stream, _local, _remote)) = maybe else {
                             break;
                         };
-                        let echo = tokio::spawn(echo_connection(stream));
+                        let echo = tokio::spawn(echo_connection_mode(stream, mode));
                         echo_slot.lock().unwrap().push(echo);
                     }
                     _ = accept_notify.notified() => break,
@@ -1033,15 +1116,15 @@ pool_end = "10.100.0.199"
         // reservations from the same SessionRegistry/IPAM.
         let a = reg.reserve("u1", None).expect("reserve A");
         let b = reg.reserve("u2", None).expect("reserve B");
-        assert_eq!(a.ip, Ipv4Addr::new(10, 100, 0, 100));
-        assert_eq!(b.ip, Ipv4Addr::new(10, 100, 0, 101));
+        assert_eq!(a.ip(), Ipv4Addr::new(10, 100, 0, 100));
+        assert_eq!(b.ip(), Ipv4Addr::new(10, 100, 0, 101));
         // Copy the identity fields before the endpoints move the reservations.
         let a_sid = a.session_id();
-        let a_ip = a.ip;
-        let a_gen = a.generation;
+        let a_ip = a.ip();
+        let a_gen = a.generation();
         let b_sid = b.session_id();
-        let b_ip = b.ip;
-        let b_gen = b.generation;
+        let b_ip = b.ip();
+        let b_gen = b.generation();
         let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
         let gate_b = SessionGate::for_reservation(&b, true, true, true, true);
         assert!(gate_a.tied_to_reservation(&a));
@@ -1157,8 +1240,8 @@ pool_end = "10.100.0.199"
         // is rejected and the new one is current.
         let c = reg.reserve("u3", None).expect("reserve C");
         let c_sid = c.session_id();
-        let c_ip = c.ip;
-        let c_gen = c.generation;
+        let c_ip = c.ip();
+        let c_gen = c.generation();
         assert_eq!(c_ip, a_ip, "IP should be reused after A release");
         assert_ne!(c_gen, a_gen, "reuse must get a new generation");
         assert!(
@@ -1254,11 +1337,11 @@ pool_end = "10.100.0.199"
         let a = reg.reserve("u1", None).expect("reserve A");
         let b = reg.reserve("u2", None).expect("reserve B");
         let a_sid = a.session_id();
-        let a_ip = a.ip;
-        let a_gen = a.generation;
+        let a_ip = a.ip();
+        let a_gen = a.generation();
         let b_sid = b.session_id();
-        let b_ip = b.ip;
-        let b_gen = b.generation;
+        let b_ip = b.ip();
+        let b_gen = b.generation();
         let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
         let gate_b = SessionGate::for_reservation(&b, true, true, true, true);
 
@@ -1385,11 +1468,11 @@ pool_end = "10.100.0.199"
         let a = reg.reserve("u1", None).expect("reserve A");
         let b = reg.reserve("u2", None).expect("reserve B");
         let a_sid = a.session_id();
-        let a_ip = a.ip;
-        let a_gen = a.generation;
+        let a_ip = a.ip();
+        let a_gen = a.generation();
         let b_sid = b.session_id();
-        let b_ip = b.ip;
-        let b_gen = b.generation;
+        let b_ip = b.ip();
+        let b_gen = b.generation();
         let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
         let gate_b = SessionGate::for_reservation(&b, true, true, true, true);
 
@@ -1598,8 +1681,8 @@ pool_end = "10.100.0.199"
         // the resolver before opening a flow, so no passive peer is required.
         let a = reg.reserve("u1", None).expect("reserve A");
         let a_sid = a.session_id();
-        let a_ip = a.ip;
-        let a_gen = a.generation;
+        let a_ip = a.ip();
+        let a_gen = a.generation();
         let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
         let endpoint_a = TcpRouterBridge::spawn(
             Arc::clone(&router),
@@ -1806,11 +1889,11 @@ pool_end = "10.100.0.199"
         let a = reg.reserve("u1", None).expect("reserve A");
         let b = reg.reserve("u2", None).expect("reserve B");
         let a_sid = a.session_id();
-        let a_ip = a.ip;
-        let a_gen = a.generation;
+        let a_ip = a.ip();
+        let a_gen = a.generation();
         let b_sid = b.session_id();
-        let b_ip = b.ip;
-        let b_gen = b.generation;
+        let b_ip = b.ip();
+        let b_gen = b.generation();
         let gate_b = SessionGate::for_reservation(&b, true, true, true, true);
 
         // A's reservation with B's gate must be refused before any
@@ -1847,8 +1930,8 @@ pool_end = "10.100.0.199"
         let router = router();
         let a = reg.reserve("u1", None).expect("reserve A");
         let a_sid = a.session_id();
-        let a_ip = a.ip;
-        let a_gen = a.generation;
+        let a_ip = a.ip();
+        let a_gen = a.generation();
         let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
         let (dummy_tx, _dummy_rx) = mpsc::channel::<Vec<u8>>(4);
         let dummy = router
@@ -1890,8 +1973,8 @@ pool_end = "10.100.0.199"
         let router = router();
         let a = reg.reserve("u1", None).expect("reserve A");
         let a_sid = a.session_id();
-        let a_ip = a.ip;
-        let a_gen = a.generation;
+        let a_ip = a.ip();
+        let a_gen = a.generation();
         let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
         let endpoint = TcpRouterBridge::spawn(
             Arc::clone(&router),
@@ -1965,11 +2048,11 @@ pool_end = "10.100.0.199"
         let a = reg.reserve("u1", None).expect("reserve A (bridge owner)");
         let b = reg.reserve("u2", None).expect("reserve B (echo target)");
         let a_sid = a.session_id();
-        let a_ip = a.ip;
-        let a_gen = a.generation;
+        let a_ip = a.ip();
+        let a_gen = a.generation();
         let b_sid = b.session_id();
-        let b_ip = b.ip;
-        let b_gen = b.generation;
+        let b_ip = b.ip();
+        let b_gen = b.generation();
         let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
         let gate_b = SessionGate::for_reservation(&b, true, true, true, true);
 
@@ -2076,8 +2159,8 @@ pool_end = "10.100.0.199"
 
         let a = reg.reserve("u1", None).expect("reserve A");
         let a_sid = a.session_id();
-        let a_ip = a.ip;
-        let a_gen = a.generation;
+        let a_ip = a.ip();
+        let a_gen = a.generation();
         let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
         let bridge_a = TcpRouterBridge::spawn(
             Arc::clone(&router),
@@ -2322,11 +2405,11 @@ pool_end = "10.100.0.199"
         let a = reg.reserve("u1", None).expect("reserve A (bridge owner)");
         let b = reg.reserve("u2", None).expect("reserve B (echo target)");
         let a_sid = a.session_id();
-        let a_ip = a.ip;
-        let a_gen = a.generation;
+        let a_ip = a.ip();
+        let a_gen = a.generation();
         let b_sid = b.session_id();
-        let b_ip = b.ip;
-        let b_gen = b.generation;
+        let b_ip = b.ip();
+        let b_gen = b.generation();
         let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
         let gate_b = SessionGate::for_reservation(&b, true, true, true, true);
 
@@ -2455,6 +2538,301 @@ pool_end = "10.100.0.199"
         assert!(
             reg.deliver_if_current("u2", b_gen, Some(b_ip)).is_err(),
             "B IPAM not released"
+        );
+    }
+
+    #[cfg(feature = "wstp")]
+    async fn wait_entry_active(owner: &InternalSocks5EntryOwner, expected: usize) {
+        for _ in 0..300 {
+            if owner.active_flows() == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "active flows did not reach {expected} (got {})",
+            owner.active_flows()
+        );
+    }
+
+    /// unit35: finite entry admission is enforced before the internal connect,
+    /// the owner is the shutdown authority (join + bridge/reservation release),
+    /// new acceptance stops after close, and the local binding is issued from
+    /// the registry/IPAM identity (not a mutable reservation field).
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit35_entry_admission_owner_shutdown_and_identity_binding() {
+        let reg = test_registry();
+        let router = router();
+
+        let a = reg.reserve("u1", None).expect("reserve A (bridge owner)");
+        let b = reg.reserve("u2", None).expect("reserve B (echo target)");
+        let a_sid = a.session_id();
+        let a_ip = a.ip();
+        let a_gen = a.generation();
+        let b_sid = b.session_id();
+        let b_ip = b.ip();
+        let b_gen = b.generation();
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let gate_b = SessionGate::for_reservation(&b, true, true, true, true);
+
+        let peer_b = spawn_passive_peer(Arc::clone(&router), b, gate_b, 1400)
+            .await
+            .expect("passive B");
+        let bridge_a = TcpRouterBridge::spawn(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            1400,
+            8,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("active A");
+        let bridge_arc = Arc::new(bridge_a);
+
+        // Issuance boundary: the binding must be derived from the bridge's
+        // immutable reservation identity and the reservation owner. A foreign
+        // principal cannot issue one.
+        let binding = bridge_arc
+            .local_binding("u1")
+            .expect("local binding for reservation owner");
+        assert_eq!(binding.reservation_id, a_sid);
+        assert_eq!(binding.reservation_generation, a_gen);
+        assert_eq!(binding.owner, "u1");
+        assert_eq!(binding.ip, a_ip);
+        assert!(
+            bridge_arc.local_binding("u2").is_err(),
+            "foreign principal refused"
+        );
+        let live = reg.live_identity(a_sid).expect("live identity");
+        assert_eq!(binding.reservation_id, live.session_id());
+        assert_eq!(binding.reservation_generation, live.generation());
+        assert_eq!(binding.owner, live.owner());
+        assert_eq!(binding.ip, live.ip());
+
+        let dest = SocketAddr::new(IpAddr::V4(b_ip), 12345);
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(b_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let entry = InternalSocks5Entry::new(
+            Arc::clone(&bridge_arc),
+            dest,
+            LocalPrincipal::new("u1"),
+            binding,
+            policy,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            RelayLimits::disabled(),
+        )
+        .with_max_flows(2);
+        let mut owner = InternalSocks5EntryOwner::new(entry);
+        // The owner (and its tracked task clones) owns the bridge; the test's
+        // temporary handle must not keep an extra bridge Arc alive at shutdown.
+        drop(bridge_arc);
+
+        let (mut c1, s1) = tokio::io::duplex(16 * 1024);
+        let (mut c2, s2) = tokio::io::duplex(16 * 1024);
+        owner.spawn(s1);
+        owner.spawn(s2);
+
+        socks5_greet_no_auth(&mut c1).await;
+        socks5_greet_no_auth(&mut c2).await;
+
+        let r1 = socks5_connect_ipv4(&mut c1, b_ip, 12345).await;
+        let r2 = socks5_connect_ipv4(&mut c2, b_ip, 12345).await;
+        assert_eq!(r1[1], 0x00, "flow 1 CONNECT");
+        assert_eq!(r2[1], 0x00, "flow 2 CONNECT");
+        assert_eq!(owner.active_flows(), 2, "two admitted flows");
+        assert_eq!(owner.peak_flows(), 2, "peak after two flows");
+
+        // Third CONNECT while at the cap: refused with 0x05 before any flow.
+        let (mut c3, s3) = tokio::io::duplex(16 * 1024);
+        owner.spawn(s3);
+        socks5_greet_no_auth(&mut c3).await;
+        let r3 = socks5_connect_ipv4(&mut c3, b_ip, 12345).await;
+        assert_eq!(r3[1], 0x05, "admission over cap refused");
+        assert_eq!(owner.active_flows(), 2, "refused CONNECT adds no flow");
+        assert_eq!(owner.peak_flows(), 2, "refused CONNECT does not raise peak");
+
+        // Individual termination returns the slot; the cap is reused.
+        c1.shutdown().await.expect("flow 1 half-close");
+        wait_entry_active(&owner, 1).await;
+        let (mut c4, s4) = tokio::io::duplex(16 * 1024);
+        owner.spawn(s4);
+        socks5_greet_no_auth(&mut c4).await;
+        let r4 = socks5_connect_ipv4(&mut c4, b_ip, 12345).await;
+        assert_eq!(r4[1], 0x00, "slot reused after individual termination");
+        assert_eq!(owner.active_flows(), 2, "two active after reuse");
+        assert_eq!(owner.peak_flows(), 2, "peak remains max concurrency (2)");
+
+        // Close the remaining flows; all counters release before owner stop.
+        c2.shutdown().await.expect("flow 2 half-close");
+        c4.shutdown().await.expect("flow 4 half-close");
+        wait_entry_active(&owner, 0).await;
+        assert_eq!(owner.active_flows(), 0, "all admission slots released");
+
+        // Stop new acceptance: a new connection is closed without a reply.
+        owner.close();
+        let (mut c5, s5) = tokio::io::duplex(16 * 1024);
+        owner.spawn(s5);
+        c5.write_all(&[5, 1, 0])
+            .await
+            .expect("closed greeting write");
+        let mut reply = [0u8; 10];
+        let n = timeout(Duration::from_secs(2), c5.read(&mut reply))
+            .await
+            .expect("closed entry read")
+            .expect("closed entry read result");
+        assert_eq!(n, 0, "closed entry must not answer CONNECT");
+        drop(c5);
+
+        let report = owner.shutdown().await.expect("owner shutdown");
+        assert!(report.all_clean(), "owner shutdown not clean: {report:?}");
+        assert_eq!(report.exited, report.tasks, "all tracked tasks exited");
+        assert_eq!(report.panicked, 0, "no panicked tasks");
+        assert_eq!(report.timed_out_aborted, 0, "no aborted tasks");
+        assert_eq!(router.entry(a_sid), None, "A registration not released");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
+            "A IPAM not released"
+        );
+
+        let report_b = peer_b.shutdown().await;
+        assert_eq!(report_b.input_task, TaskOutcome::NormalExited, "B input");
+        assert_eq!(report_b.output_task, TaskOutcome::NormalExited, "B output");
+        assert_eq!(report_b.accept_task, TaskOutcome::NormalExited, "B accept");
+        assert_eq!(
+            report_b.echo_tasks,
+            vec![TaskOutcome::NormalExited; 3],
+            "B echo tasks after entry stop"
+        );
+        assert_eq!(router.entry(b_sid), None, "B registration not released");
+        assert!(
+            reg.deliver_if_current("u2", b_gen, Some(b_ip)).is_err(),
+            "B IPAM not released"
+        );
+    }
+
+    /// unit35: one-way client EOF -> peer post-EOF reply -> client read EOF
+    /// through the owned internal entry, then owner shutdown releases both
+    /// reservations/IPAMs.
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit35_one_way_eof_then_peer_reply() {
+        let reg = test_registry();
+        let router = router();
+
+        let a = reg.reserve("u1", None).expect("reserve A (entry owner)");
+        let c = reg
+            .reserve("u2", None)
+            .expect("reserve C (delayed echo target)");
+        let a_sid = a.session_id();
+        let a_ip = a.ip();
+        let a_gen = a.generation();
+        let c_sid = c.session_id();
+        let c_ip = c.ip();
+        let c_gen = c.generation();
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let gate_c = SessionGate::for_reservation(&c, true, true, true, true);
+
+        let peer_c = spawn_passive_peer_mode(
+            Arc::clone(&router),
+            c,
+            gate_c,
+            1400,
+            PeerEchoMode::DelayedEchoAfterClientEof,
+        )
+        .await
+        .expect("passive C");
+        let bridge_a = TcpRouterBridge::spawn(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            1400,
+            8,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("active A");
+        let bridge_arc = Arc::new(bridge_a);
+        let binding = bridge_arc.local_binding("u1").expect("binding");
+        let dest = SocketAddr::new(IpAddr::V4(c_ip), 12345);
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(c_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let entry = InternalSocks5Entry::new(
+            Arc::clone(&bridge_arc),
+            dest,
+            LocalPrincipal::new("u1"),
+            binding,
+            policy,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            RelayLimits::disabled(),
+        )
+        .with_max_flows(1);
+        let mut owner = InternalSocks5EntryOwner::new(entry);
+        drop(bridge_arc);
+
+        let (mut client, server) = tokio::io::duplex(16 * 1024);
+        owner.spawn(server);
+        socks5_greet_no_auth(&mut client).await;
+        let rep = socks5_connect_ipv4(&mut client, c_ip, 12345).await;
+        assert_eq!(rep[1], 0x00, "CONNECT to delayed echo peer");
+
+        let payload = b"before-client-EOF";
+        let reply = b"AFTER-CLIENT-EOF-FROM-PEER";
+        client.write_all(payload).await.expect("write payload");
+        client.shutdown().await.expect("client half-close");
+
+        let mut got = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            match timeout(Duration::from_secs(5), client.read(&mut buf)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => got.extend_from_slice(&buf[..n]),
+                Ok(Err(e)) => panic!("read after EOF: {e}"),
+                Err(_) => panic!("timeout waiting for peer post-EOF reply/EOF"),
+            }
+        }
+        let mut expected = Vec::new();
+        expected.extend_from_slice(payload);
+        expected.extend_from_slice(reply);
+        assert_eq!(
+            got, expected,
+            "expected echo, then peer post-EOF reply, then EOF"
+        );
+
+        drop(client);
+        let report = owner.shutdown().await.expect("owner shutdown");
+        assert!(report.all_clean(), "owner shutdown not clean: {report:?}");
+        assert_eq!(report.exited, report.tasks, "all tracked tasks exited");
+        assert_eq!(router.entry(a_sid), None, "A registration not released");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
+            "A IPAM not released"
+        );
+
+        // Let the peer echo task observe the released flow before teardown.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let report_c = peer_c.shutdown().await;
+        assert_eq!(report_c.input_task, TaskOutcome::NormalExited, "C input");
+        assert_eq!(report_c.output_task, TaskOutcome::NormalExited, "C output");
+        assert_eq!(report_c.accept_task, TaskOutcome::NormalExited, "C accept");
+        assert_eq!(
+            report_c.echo_tasks,
+            vec![TaskOutcome::NormalExited],
+            "C echo task"
+        );
+        assert_eq!(router.entry(c_sid), None, "C registration not released");
+        assert!(
+            reg.deliver_if_current("u2", c_gen, Some(c_ip)).is_err(),
+            "C IPAM not released"
         );
     }
 }
