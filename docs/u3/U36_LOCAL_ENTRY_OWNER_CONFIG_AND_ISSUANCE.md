@@ -1,0 +1,85 @@
+# U36 — Entry owner lifecycle, static `local_entry` config, and LocalBinding issuance design
+
+- Review: PR #2 comment `8183061204` (owner-based internal SOCKS5 CONNECT entry, unit34 multi-flow context).
+- Code commit: `15d039e` (`R42 unit36: bounded entry owner task accounting and static local_entry config`).
+- Scope: owner/task accounting and static config validation only. **No listener, no serve wiring, no real LocalBinding issuance.** No auth/ACL/encryption/default changes, no new dependencies, sockets, capabilities, or host settings.
+- This is a pre-release internal API change; the crate is private/unpublished with no stability promise (see `docs/V0_2_0_U1_IP_REUSE_LIFECYCLE.md` §1). In-tree callers are updated; no external users.
+
+## 1. Entry owner task accounting (implemented)
+
+`InternalSocks5EntryOwner` now owns a `tokio::task::JoinSet` with a fixed task budget of `max_flows + 1`:
+
+- The extra slot is for one transient handshake/refusal per owner; it is bounded by construction (not a queue). It does not raise the data-flow cap.
+- The admission permit is held by the spawned task for its whole lifetime (handshake + relay), not just for the accept phase. At the data-flow cap, a new entry is refused with the existing `0x05` policy; a fourth spawn is refused by the owner budget with `EntrySpawnError::AtLimit` (unit36). The third concurrent handshake uses the extra slot.
+- `spawn` reaps a completed task first, then checks the budget. This keeps `tracked_tasks` bounded after fast close/IO errors.
+- Stats: `spawned`, `completed`, `tracked_tasks`; on shutdown `tracked_at_shutdown`, `exited`, `panicked`, `timed_out_aborted`, plus `tracked_at_shutdown`/`spawned`. `all_clean` requires `exited == spawned` and a clean bridge, so a panic, timeout/abort, or task counted as `timed_out` is not reported clean.
+- Shutdown: `close()` → reap completed → join all tasks with a 5 s grace (`ENTRY_SHUTDOWN_GRACE`) → abort the remainder → bridge shutdown. Completed tasks are `exited`; cancelled/aborted tasks are `timed_out_aborted`; the report keeps the last `EntryShutdownReport` in `shutdown()`.
+- Fixed cap: the private constructor is `new_limited(bridge, max_flows)`; `with_max_flows` was removed. The cap is fixed at construction and shared by clones (removed the per-clone cap mutation noted in review 4). Public constructors use the same fixed cap.
+- `serve` remains serve-only in this unit; the entry does not listen and has no runtime wiring. The owner is the shutdown authority for its own entry; `serve` can still be called directly on a handle in existing tests, and closing the owner refuses new spawns.
+
+Tests (`src/socks5_internal.rs`, `#[cfg(test)]`):
+
+- `unit36_repeated_cycles_reap_and_fixed_budget`: 10 cycles; 2/3/4 spawns with max_flows=2; the third handshake is admitted, the fourth is `AtLimit`; `tracked_tasks` returns to 0 and `all_clean` holds after each cycle; repeated shutdown/recreate remains clean.
+- `unit36_shutdown_counts_completed_and_io_error_not_timeout`: a completed task is reaped (not counted `timed_out_aborted`), an I/O error is recorded as a completed exit, and the shutdown report/`all_clean` reflect the counts without a timeout.
+
+## 2. Static `local_entry` config (implemented, check-config only)
+
+`[local_entry]` (defaults disabled; an absent section changes nothing and is skipped in TOML output so `init`/existing configs keep their shape):
+
+| Field | Rule |
+| --- | --- |
+| `enabled` | bool, default false. `true` requires non-empty `allow` and a valid `principal`. |
+| `bind` | IPv4 loopback only, port 1024..=65535. `0.0.0.0`, wildcard, privileged, and ephemeral ports are rejected. |
+| `principal` | ASCII alphanumeric start, then ASCII alphanumeric/`_`/`-`, 1..=64. Shared with the CLI/user validation. |
+| `max_flows` | 1..=1024, fixed at construction. |
+| `allow` | Non-empty when enabled; each entry is an explicit IPv4 host + port inside the configured VPN subnet. |
+
+Composition and limits:
+
+- `allow` entries are inside the VPN subnet and exclude `server_ip`, the network/broadcast addresses (prefix < 31), and any `egress.deny_cidrs` target. The existing deny policy takes precedence; there is no 127/8-only design and no destination-only allowance.
+- The host loopback bind address is separate from the internal destination allow list; binding loopback does not authorize an internal destination, and an allow entry does not authorize the bind address.
+- `check-config` calls the same `ResolvedConfig::load` used by normal startup; it opens no sockets and does not create listeners. This is static validation only. It is not authorization: runtime serving must still enforce the existing internal route/ACL, the entry's own allow/max_flows/principal, and the PPP/auth/crypto/IPCP gate. The config section must never be treated as a complete authorization or as a substitute for the existing policy.
+- Existing configs without `[local_entry]` load and behave unchanged. `init` output is unchanged because the section is skipped while disabled.
+
+Real `check-config` fixture (temporary, `/home/makoto/.hermes/cache/scratch/le-check`; self-signed test cert 3650 days, SAN `localhost`, serverAuth EKU; dummy users file with an all-zero NT hash; no real credentials):
+
+- valid enabled `[local_entry]` with `127.0.0.1:8444`, `principal = "local-user"`, `max_flows = 8`, allow `10.100.0.20:12345` → exit 0 (`configuration OK`).
+- allow `8.8.8.8:12345` → exit 1, `local_entry.allow[0].ip 8.8.8.8 is not a host address inside the VPN subnet`.
+- `bind = "0.0.0.0:8444"` → exit 1, `local_entry.bind must be 127.0.0.1 (IPv4 loopback)`.
+- config with no `[local_entry]` → exit 0 (`configuration OK`).
+
+Unit coverage: `config::local_entry_tests` — valid enabled, absent section unchanged, and 11 invalid cases (wildcard/privileged/ephemeral bind, non-loopback, bad principal, max_flows 0/1025, external/loopback/network/broadcast/denied/server_ip allow, empty allow, enabled without allow/principal).
+
+## 3. LocalBinding issuance design (not implemented)
+
+Current boundary: `LocalPrincipal` is caller-supplied; an entry requires `binding.principal == principal`; the reservation comes from an already-authorized PPP-ready fixture/gate; `serve` has `internal_resolver = None`; no real listener exists. Loopback, a plain string, or `PPP true` alone are not authorization.
+
+Options, for an owner decision before any listener work:
+
+**(a) Existing authorized reservation + entry-specific gate.** Bind the entry to a reservation already authorized for this entry (e.g., a WSTP CONNECT sid/IP/owner), and add entry-specific issuance conditions (principal, allow list, max_flows, single entry scope) at that issuance boundary. Changes: reservation issuance/registry, session gate, entry construction, serve wiring. Lifetime = the reservation lifetime. Failure = refuse at issuance; no dynamic fallback and no new trust boundary if the existing authorization already covers the scope. This is smaller but depends on the existing authorization being able to express an entry-scoped reservation.
+
+**(b) Dedicated local principal issuer + capability token.** A separate issuer authorized for OCI/local entry mints a short-lived, single-use token bound to (principal, allow list, max_flows, reservation/IP if any); the entry verifies the token and issuance context. Changes: new issuer/token type, issuer trust/config/CLI, entry verification, revocation/lifetime. More code and a new trust boundary, but isolates issuance from the generic reservation path and makes the entry scope explicit.
+
+Recommendation: use (a) if the existing authorization can express the entry scope; otherwise (b) with an explicit owner decision. Do not enable the listener until one is chosen and implemented. No real OCI/loopback deployment, SSTP/PPP, or external target is tested in this unit.
+
+## 4. Test evidence (this round)
+
+- `cargo test -p sstp-usernet --lib unit36` × 3: PASS both tests each time (5.37s).
+- `cargo test -p sstp-usernet --lib unit35`: PASS 2.
+- `cargo test -p sstp-usernet --lib`: 301 passed, 0 failed, 2 ignored (full crate, includes unit36/unit35/unit31-34).
+- `cargo test -p wstp-experimental --test socks5_relay`: 4/4.
+- `cargo test -p wstp-experimental --test gateway_relay`: 7/7.
+- `cargo test -p sstp-usernet --test fuzz_smoke`: 7/7; `cargo test -p wstp-experimental --test fuzz_smoke`: 3/3.
+- `cargo clippy --locked -p sstp-usernet --lib --no-deps -- -D warnings`: exit 0.
+- `rustfmt --edition 2021 --check` on the four changed source files: exit 0.
+- `cargo check --locked --workspace --all-targets`: exit 0 (pre-existing `heartbeat_starvation` warning only).
+- `cargo check --locked -p sstp-usernet --no-default-features`: exit 0.
+- `check-config` fixture: valid enabled OK, external allow fail, wildcard/privileged/ephemeral bind fail, no-section OK (details in §2).
+
+Not run/not measured: real listener/OCI, actual issuance, real SSTP/PPP/PPP→entry wiring, external network, TUN/VTEP, load, abnormal/fuzz beyond the existing smoke targets, musl rebuild. No new dependencies, sockets, capabilities, host settings, or auth/ACL/encryption/default changes.
+
+## 5. Remaining decisions
+
+1. Choose issuance option (a) or (b) (owner) before any listener/serve wiring.
+2. After that, implement the issuance boundary and entry-specific gate with its own tests, then wire the listener only behind the existing authorization; keep the static config as configuration, not authorization.
+3. Re-run the crate suite and check-config fixture after any wiring change; do not weaken the `0x05` cap refusal or closed-owner spawn refusal.
