@@ -422,6 +422,21 @@ impl ServerHandle {
             let _ = (&mut h.0).await;
         }
     }
+
+    /// Hand out an exclusive in-process handle for one configured L2 port.
+    ///
+    /// Only available while the experimental internal `[l2_lifecycle]` is
+    /// enabled and the port is still in the runtime registry. The caller
+    /// owns the port lease until
+    /// [`crate::l2_runtime::L2PortHandle::release`] (detach + queue
+    /// reclamation); dropping the handle without a release sends a
+    /// best-effort detach. This is a trusted in-process boundary: it does
+    /// not expose registration/auth/ACL/VNI selection, creates no socket,
+    /// and performs no external I/O. `None` means disabled/unknown/already
+    /// taken.
+    pub fn l2_port(&mut self, vni: u32, port: u32) -> Option<crate::l2_runtime::L2PortHandle> {
+        self.l2.as_mut().and_then(|l2| l2.take_port(vni, port))
+    }
 }
 
 /// Build the WSTP users-mode runtime config from resolved config

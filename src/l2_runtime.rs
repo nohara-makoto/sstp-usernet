@@ -202,6 +202,47 @@ enum DriverEvent {
     Tick,
 }
 
+/// Result of a normal exclusive port release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct L2PortRelease {
+    /// Egress frames already queued on the handle and reclaimed/discarded by
+    /// [`L2PortHandle::release`] before the detach. The driver drains the
+    /// port's queued ingress frames before detaching, so frames sent through
+    /// the handle before release are processed first; after a successful
+    /// release the port is detached and no further delivery occurs.
+    pub egress_frames_reclaimed: usize,
+}
+
+/// Best-effort release guard for an exclusive port handle.
+///
+/// Dropping the handle without an awaited release asks the driver to detach
+/// the port so the port does not outlive the lease (the driver reclaims the
+/// ingress/egress channels and pending on detach). An explicit release marks
+/// the guard released and performs the awaited detach after reclaiming the
+/// handle's queued egress frames. The guard never fails the drop silently
+/// into a registered port: a failed send only means the driver is already
+/// gone, in which case there is nothing to detach.
+#[derive(Debug)]
+struct ReleaseGuard {
+    cmd: mpsc::Sender<Cmd>,
+    vni: u32,
+    port: u32,
+    released: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        if !self.released.load(std::sync::atomic::Ordering::Relaxed) {
+            let (ack, _rx) = oneshot::channel();
+            let _ = self.cmd.try_send(Cmd::Detach {
+                vni: self.vni,
+                port: self.port,
+                ack,
+            });
+        }
+    }
+}
+
 /// Device-side handle of an ordinary Ethernet port.
 #[derive(Debug)]
 pub struct EthPortHandle {
@@ -209,6 +250,8 @@ pub struct EthPortHandle {
     port: u32,
     ingress_tx: mpsc::Sender<Vec<u8>>,
     egress_rx: mpsc::Receiver<Vec<u8>>,
+    cmd: mpsc::Sender<Cmd>,
+    guard: ReleaseGuard,
 }
 
 impl EthPortHandle {
@@ -245,6 +288,43 @@ impl EthPortHandle {
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
         self.egress_rx.recv().await
     }
+    /// Normal release of the exclusive port lease.
+    ///
+    /// Reclaims and discards frames already queued on this handle (drain
+    /// with `recv`/`try_recv` first if they are needed), then asks the
+    /// driver to detach the port and awaits that detach, including the
+    /// driver's channel/pending reclamation. The handle is consumed: after
+    /// a successful release the port is detached, the runtime no longer
+    /// answers for it, and this handle cannot be reused. The driver drains
+    /// the port's queued ingress frames before detaching, so frames sent
+    /// through this handle before release are processed first; frames queued
+    /// on the handle's egress receiver are reclaimed and counted in
+    /// [`L2PortRelease`].
+    pub async fn release(mut self) -> Result<L2PortRelease, L2RuntimeError> {
+        let mut egress_frames_reclaimed = 0usize;
+        while self.egress_rx.try_recv().is_ok() {
+            egress_frames_reclaimed += 1;
+        }
+        self.guard
+            .released
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let (ack, rx) = oneshot::channel();
+        self.cmd
+            .send(Cmd::Detach {
+                vni: self.vni,
+                port: self.port,
+                ack,
+            })
+            .await
+            .map_err(|_| L2RuntimeError::Closed)?;
+        match rx.await {
+            Ok(Ok(())) => Ok(L2PortRelease {
+                egress_frames_reclaimed,
+            }),
+            Ok(Err(e)) => Err(L2RuntimeError::Bridge(e)),
+            Err(_) => Err(L2RuntimeError::Closed),
+        }
+    }
 }
 
 /// Device-side handle of a fixed managed VXLAN underlay port.
@@ -254,6 +334,8 @@ pub struct VxlansPortHandle {
     port: u32,
     ingress_tx: mpsc::Sender<Vec<u8>>,
     egress_rx: mpsc::Receiver<Vec<u8>>,
+    cmd: mpsc::Sender<Cmd>,
+    guard: ReleaseGuard,
 }
 
 impl VxlansPortHandle {
@@ -291,19 +373,106 @@ impl VxlansPortHandle {
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
         self.egress_rx.recv().await
     }
+    /// Normal release of the exclusive port lease; see
+    /// [`EthL2PortHandle::release`] for the queue-reclamation and detach
+    /// contract. The handle is consumed and the port is detached.
+    pub async fn release(mut self) -> Result<L2PortRelease, L2RuntimeError> {
+        let mut egress_frames_reclaimed = 0usize;
+        while self.egress_rx.try_recv().is_ok() {
+            egress_frames_reclaimed += 1;
+        }
+        self.guard
+            .released
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let (ack, rx) = oneshot::channel();
+        self.cmd
+            .send(Cmd::Detach {
+                vni: self.vni,
+                port: self.port,
+                ack,
+            })
+            .await
+            .map_err(|_| L2RuntimeError::Closed)?;
+        match rx.await {
+            Ok(Ok(())) => Ok(L2PortRelease {
+                egress_frames_reclaimed,
+            }),
+            Ok(Err(e)) => Err(L2RuntimeError::Bridge(e)),
+            Err(_) => Err(L2RuntimeError::Closed),
+        }
+    }
 }
 
+/// Exclusive in-process handle for one configured L2 port.
+///
+/// A handle is a lease: it is the only accessor for that port until it is
+/// released, and the runtime registry no longer answers for the port while
+/// the handle is held. Use [`L2PortHandle::release`] for the normal
+/// lifecycle (detach + queue reclamation); dropping the handle without a
+/// release sends a best-effort detach (see [`ReleaseGuard`]).
 #[derive(Debug)]
-enum PortHandle {
+pub enum L2PortHandle {
     Eth(EthPortHandle),
     Vxlans(VxlansPortHandle),
 }
 
-impl PortHandle {
-    fn role(&self) -> PortRole {
+impl L2PortHandle {
+    /// The fixed role of the port behind this handle.
+    pub fn role(&self) -> PortRole {
         match self {
-            PortHandle::Eth(_) => PortRole::Ethernet,
-            PortHandle::Vxlans(_) => PortRole::Vxlans,
+            L2PortHandle::Eth(_) => PortRole::Ethernet,
+            L2PortHandle::Vxlans(_) => PortRole::Vxlans,
+        }
+    }
+
+    /// The VNI of the port behind this handle.
+    pub fn vni(&self) -> u32 {
+        match self {
+            L2PortHandle::Eth(h) => h.vni(),
+            L2PortHandle::Vxlans(h) => h.vni(),
+        }
+    }
+
+    /// The port number of the port behind this handle.
+    pub fn port(&self) -> u32 {
+        match self {
+            L2PortHandle::Eth(h) => h.port(),
+            L2PortHandle::Vxlans(h) => h.port(),
+        }
+    }
+
+    /// Enqueue one frame, enforcing the port role's size contract (see the
+    /// variant's `try_send`).
+    pub fn try_send(&self, frame: Vec<u8>) -> Result<(), PortSendError> {
+        match self {
+            L2PortHandle::Eth(h) => h.try_send(frame),
+            L2PortHandle::Vxlans(h) => h.try_send(frame),
+        }
+    }
+
+    /// Take one egress frame if already available.
+    pub fn try_recv(&mut self) -> Option<Vec<u8>> {
+        match self {
+            L2PortHandle::Eth(h) => h.try_recv(),
+            L2PortHandle::Vxlans(h) => h.try_recv(),
+        }
+    }
+
+    /// Take one egress frame, awaiting when none is available.
+    pub async fn recv(&mut self) -> Option<Vec<u8>> {
+        match self {
+            L2PortHandle::Eth(h) => h.recv().await,
+            L2PortHandle::Vxlans(h) => h.recv().await,
+        }
+    }
+
+    /// Normal release: consumes the handle, detaches the port through the
+    /// driver, and reclaims the port's channels/pending. After this returns
+    /// the port is detached and no stale delivery can reach it.
+    pub async fn release(self) -> Result<L2PortRelease, L2RuntimeError> {
+        match self {
+            L2PortHandle::Eth(h) => h.release().await,
+            L2PortHandle::Vxlans(h) => h.release().await,
         }
     }
 }
@@ -325,7 +494,7 @@ pub struct L2RuntimeClose {
 /// port channels, and every registration/detach/close goes through that task
 /// so the owner is never shared by reference across tasks.
 pub struct L2Runtime {
-    handles: BTreeMap<(u32, u32), PortHandle>,
+    handles: BTreeMap<(u32, u32), L2PortHandle>,
     cmd: mpsc::Sender<Cmd>,
     driver: Option<JoinHandle<Option<L2LifecycleRelease>>>,
     stats: Arc<RuntimeStats>,
@@ -368,33 +537,46 @@ impl L2Runtime {
             }
         }
 
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>(16);
         let mut ingress: BTreeMap<(u32, u32), mpsc::Receiver<Vec<u8>>> = BTreeMap::new();
         let mut egress: BTreeMap<(u32, u32), mpsc::Sender<Vec<u8>>> = BTreeMap::new();
-        let mut handles: BTreeMap<(u32, u32), PortHandle> = BTreeMap::new();
+        let mut handles: BTreeMap<(u32, u32), L2PortHandle> = BTreeMap::new();
         for (key, role) in &roles {
             let (ingress_tx, ingress_rx) = mpsc::channel::<Vec<u8>>(INGRESS_CAP);
             let (egress_tx, egress_rx) = mpsc::channel::<Vec<u8>>(EGRESS_CAP);
             ingress.insert(*key, ingress_rx);
             egress.insert(*key, egress_tx);
             let handle = if *role == PortRole::Ethernet {
-                PortHandle::Eth(EthPortHandle {
+                L2PortHandle::Eth(EthPortHandle {
                     vni: key.0,
                     port: key.1,
                     ingress_tx,
                     egress_rx,
+                    cmd: cmd_tx.clone(),
+                    guard: ReleaseGuard {
+                        cmd: cmd_tx.clone(),
+                        vni: key.0,
+                        port: key.1,
+                        released: std::sync::atomic::AtomicBool::new(false),
+                    },
                 })
             } else {
-                PortHandle::Vxlans(VxlansPortHandle {
+                L2PortHandle::Vxlans(VxlansPortHandle {
                     vni: key.0,
                     port: key.1,
                     ingress_tx,
                     egress_rx,
+                    cmd: cmd_tx.clone(),
+                    guard: ReleaseGuard {
+                        cmd: cmd_tx.clone(),
+                        vni: key.0,
+                        port: key.1,
+                        released: std::sync::atomic::AtomicBool::new(false),
+                    },
                 })
             };
             handles.insert(*key, handle);
         }
-
-        let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>(16);
         let stats = Arc::new(RuntimeStats::default());
         let driver = tokio::spawn(driver_loop(
             owner,
@@ -416,34 +598,48 @@ impl L2Runtime {
 
     /// The fixed role of a configured port, if it exists.
     pub fn role(&self, vni: u32, port: u32) -> Option<PortRole> {
-        self.handles.get(&(vni, port)).map(PortHandle::role)
+        self.handles.get(&(vni, port)).map(L2PortHandle::role)
+    }
+
+    /// Take exclusive ownership of one configured port's handle out of the
+    /// runtime registry.
+    ///
+    /// The port is removed from the registry, so a second `take_port` for
+    /// the same key returns `None` and the runtime's `role`/handle lookups
+    /// stop answering for it; there is no second receiver for the port.
+    /// The returned handle is the only accessor until it is released with
+    /// [`L2PortHandle::release`] (detach + queue reclamation) or dropped
+    /// without a release, which sends a best-effort detach. Ports still in
+    /// the registry remain available to other callers.
+    pub fn take_port(&mut self, vni: u32, port: u32) -> Option<L2PortHandle> {
+        self.handles.remove(&(vni, port))
     }
 
     /// Immutable access to an Ethernet handle.
     pub fn eth(&self, vni: u32, port: u32) -> Option<&EthPortHandle> {
         match self.handles.get(&(vni, port)) {
-            Some(PortHandle::Eth(h)) => Some(h),
+            Some(L2PortHandle::Eth(h)) => Some(h),
             _ => None,
         }
     }
     /// Mutable access to an Ethernet handle (for `recv`/`try_recv`).
     pub fn eth_mut(&mut self, vni: u32, port: u32) -> Option<&mut EthPortHandle> {
         match self.handles.get_mut(&(vni, port)) {
-            Some(PortHandle::Eth(h)) => Some(h),
+            Some(L2PortHandle::Eth(h)) => Some(h),
             _ => None,
         }
     }
     /// Immutable access to a VXLAN handle.
     pub fn vxlans(&self, vni: u32, port: u32) -> Option<&VxlansPortHandle> {
         match self.handles.get(&(vni, port)) {
-            Some(PortHandle::Vxlans(h)) => Some(h),
+            Some(L2PortHandle::Vxlans(h)) => Some(h),
             _ => None,
         }
     }
     /// Mutable access to a VXLAN handle (for `recv`/`try_recv`).
     pub fn vxlans_mut(&mut self, vni: u32, port: u32) -> Option<&mut VxlansPortHandle> {
         match self.handles.get_mut(&(vni, port)) {
-            Some(PortHandle::Vxlans(h)) => Some(h),
+            Some(L2PortHandle::Vxlans(h)) => Some(h),
             _ => None,
         }
     }
@@ -452,8 +648,8 @@ impl L2Runtime {
     /// and draining without guessing the handle type).
     pub fn try_recv(&mut self, vni: u32, port: u32) -> Option<Vec<u8>> {
         match self.handles.get_mut(&(vni, port)) {
-            Some(PortHandle::Eth(h)) => h.try_recv(),
-            Some(PortHandle::Vxlans(h)) => h.try_recv(),
+            Some(L2PortHandle::Eth(h)) => h.try_recv(),
+            Some(L2PortHandle::Vxlans(h)) => h.try_recv(),
             None => None,
         }
     }
@@ -909,6 +1105,29 @@ async fn driver_loop(
                 let _ = ack.send(result);
             }
             DriverEvent::Cmd(Cmd::Detach { vni, port, ack }) => {
+                // Drain frames already queued on this port's ingress channel
+                // before detaching. A release sends the detach on the command
+                // channel, which the driver can poll before the data frames
+                // sent before it, so without this drain a reply sent just
+                // before release could be dropped by the detach.
+                while let Some(rx) = ingress.get_mut(&(vni, port)) {
+                    let frame = match rx.try_recv() {
+                        Ok(frame) => frame,
+                        Err(_) => break,
+                    };
+                    if let Some(lifecycle) = owner.lifecycle_mut() {
+                        forward(
+                            lifecycle,
+                            &mut egress,
+                            &mut pending,
+                            &mut pending_total,
+                            (vni, port),
+                            frame,
+                            &stats,
+                        );
+                        flush_pending(&mut egress, &mut pending, &mut pending_total);
+                    }
+                }
                 let result = match owner.lifecycle_mut() {
                     Some(lifecycle) => lifecycle.detach_port(vni, port),
                     None => Err(L2LifecycleError::Empty),
@@ -2386,7 +2605,181 @@ external_access = true
         );
 
         // No [l2_lifecycle] table: default disabled.
-        let owner = owner_from_config_toml(&CONFIG_HEADER).expect("disabled owner builds");
+        let owner = owner_from_config_toml(CONFIG_HEADER).expect("disabled owner builds");
         assert!(!owner.is_enabled(), "default disabled");
+    }
+
+    fn frame_a_to_c() -> Vec<u8> {
+        eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &PAYLOAD)
+    }
+
+    fn frame_c_to_a() -> Vec<u8> {
+        eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2)
+    }
+
+    #[tokio::test]
+    async fn l2_runtime_take_port_exclusive_two_consumers_and_release() {
+        let mut rt = runtime_from_config_toml(&config_toml_with_macs());
+
+        // Warm both VNIs through the registry (static MACs + live FDB).
+        let seed1 = eth_frame(BROADCAST, MAC_A, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 1)
+            .expect("h1")
+            .try_send(seed1.clone())
+            .expect("seed1");
+        assert_eq!(recv_eth(&mut rt, 100, 2).await, Some(seed1));
+        let warm1 = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 2)
+            .expect("h2")
+            .try_send(warm1.clone())
+            .expect("warm1");
+        assert_eq!(recv_eth(&mut rt, 100, 1).await, Some(warm1));
+
+        let seed2 = eth_frame(BROADCAST, MAC_D, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(200, 3)
+            .expect("h3")
+            .try_send(seed2.clone())
+            .expect("seed2");
+        assert_eq!(recv_eth(&mut rt, 200, 4).await, Some(seed2));
+        let warm2 = eth_frame(MAC_D, MAC_E, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(200, 4)
+            .expect("h4")
+            .try_send(warm2.clone())
+            .expect("warm2");
+        assert_eq!(recv_eth(&mut rt, 200, 3).await, Some(warm2));
+
+        // Exclusive handover: two normal ports to two separate in-process
+        // consumers (tasks). The registry no longer answers for either.
+        let h1 = rt.take_port(100, 1).expect("take port1");
+        let h2 = rt.take_port(100, 2).expect("take port2");
+        assert!(rt.take_port(100, 1).is_none(), "double take rejected");
+        assert!(rt.role(100, 1).is_none() && rt.role(100, 2).is_none());
+        assert!(rt.eth(100, 2).is_none(), "no second receiver");
+
+        let a = tokio::spawn(async move {
+            let mut h = h1;
+            let fwd = frame_a_to_c();
+            h.try_send(fwd.clone()).expect("A send");
+            let reply = tokio::time::timeout(Duration::from_secs(2), h.recv())
+                .await
+                .expect("A reply timeout")
+                .expect("A reply");
+            assert_eq!(reply, frame_c_to_a());
+            let release = h.release().await.expect("A release");
+            assert_eq!(release.egress_frames_reclaimed, 0);
+            release
+        });
+        let b = tokio::spawn(async move {
+            let mut h = h2;
+            let got = tokio::time::timeout(Duration::from_secs(2), h.recv())
+                .await
+                .expect("B recv timeout")
+                .expect("B frame");
+            assert_eq!(got, frame_a_to_c());
+            let reply = frame_c_to_a();
+            h.try_send(reply.clone()).expect("B send");
+            let release = h.release().await.expect("B release");
+            assert_eq!(release.egress_frames_reclaimed, 0);
+            release
+        });
+
+        let ra = a.await.expect("A task");
+        let rb = b.await.expect("B task");
+        assert_eq!(ra.egress_frames_reclaimed, 0);
+        assert_eq!(rb.egress_frames_reclaimed, 0);
+        assert!(rt.role(100, 1).is_none() && rt.role(100, 2).is_none());
+
+        // Multiple ports: VNI200 still works after VNI100 was released.
+        let mut h3 = rt.take_port(200, 3).expect("take port3");
+        let mut h4 = rt.take_port(200, 4).expect("take port4");
+        let seed2 = eth_frame(BROADCAST, MAC_D, ETHERTYPE_IPV4, &PAYLOAD_2);
+        h3.try_send(seed2.clone()).expect("seed2");
+        assert_eq!(h4.recv().await, Some(seed2));
+        let warm2 = eth_frame(MAC_D, MAC_E, ETHERTYPE_IPV4, &PAYLOAD_2);
+        h4.try_send(warm2.clone()).expect("warm2");
+        assert_eq!(h3.recv().await, Some(warm2));
+        let d2e = eth_frame(MAC_E, MAC_D, ETHERTYPE_IPV4, &PAYLOAD_2);
+        h3.try_send(d2e.clone()).expect("D->E");
+        assert_eq!(h4.recv().await, Some(d2e));
+        h3.release().await.expect("release port3");
+        h4.release().await.expect("release port4");
+        assert!(rt.role(200, 3).is_none() && rt.role(200, 4).is_none());
+
+        let close = rt.close().await;
+        assert!(close.joined, "driver joined normally");
+        let release = close.release.expect("reported release");
+        assert_eq!(release.links_removed, 2);
+        assert_eq!(release.segments_remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn l2_runtime_release_reclaims_queued_egress_and_keeps_other_ports() {
+        let mut rt = runtime_from_config_toml(&config_toml_with_macs());
+
+        // Warm 1->2 through the registry.
+        let seed = eth_frame(BROADCAST, MAC_A, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 1)
+            .expect("h1")
+            .try_send(seed.clone())
+            .expect("seed");
+        assert_eq!(recv_eth(&mut rt, 100, 2).await, Some(seed));
+        let warm = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 2)
+            .expect("h2")
+            .try_send(warm.clone())
+            .expect("warm");
+        assert_eq!(recv_eth(&mut rt, 100, 1).await, Some(warm));
+
+        let h1 = rt.take_port(100, 1).expect("take port1");
+        let h2 = rt.take_port(100, 2).expect("take port2");
+
+        // Flood h1 -> h2 without draining h2: the handle's egress queue and
+        // the driver pending must hold frames. try_send retries on the
+        // bounded ingress channel instead of dropping under test load.
+        for _ in 0..200 {
+            let f = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+            loop {
+                match h1.try_send(f.clone()) {
+                    Ok(()) => break,
+                    Err(PortSendError::Full(_)) => {
+                        tokio::time::sleep(Duration::from_millis(1)).await
+                    }
+                    Err(e) => panic!("send: {e:?}"),
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // Release the slow consumer: its queued egress is reclaimed and
+        // counted, the port is detached, and the release completes.
+        let release = h2.release().await.expect("release h2");
+        assert!(
+            release.egress_frames_reclaimed > 0,
+            "queued egress reclaimed: {}",
+            release.egress_frames_reclaimed
+        );
+        h1.release().await.expect("release h1");
+        assert!(rt.role(100, 1).is_none() && rt.role(100, 2).is_none());
+
+        // Other ports are unaffected: VNI200 still works.
+        let mut h3 = rt.take_port(200, 3).expect("take port3");
+        let mut h4 = rt.take_port(200, 4).expect("take port4");
+        let seed2 = eth_frame(BROADCAST, MAC_D, ETHERTYPE_IPV4, &PAYLOAD_2);
+        h3.try_send(seed2.clone()).expect("seed2");
+        assert_eq!(h4.recv().await, Some(seed2));
+        let warm2 = eth_frame(MAC_D, MAC_E, ETHERTYPE_IPV4, &PAYLOAD_2);
+        h4.try_send(warm2.clone()).expect("warm2");
+        assert_eq!(h3.recv().await, Some(warm2));
+        let d2e = eth_frame(MAC_E, MAC_D, ETHERTYPE_IPV4, &PAYLOAD_2);
+        h3.try_send(d2e.clone()).expect("D->E");
+        assert_eq!(h4.recv().await, Some(d2e));
+        h3.release().await.expect("release port3");
+        h4.release().await.expect("release port4");
+
+        let close = rt.close().await;
+        assert!(close.joined, "driver joined normally");
+        let release = close.release.expect("reported release");
+        assert_eq!(release.links_removed, 2);
+        assert_eq!(release.segments_remaining, 0);
     }
 }
