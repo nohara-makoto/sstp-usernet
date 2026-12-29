@@ -30,10 +30,11 @@
 //! ingress/egress channel buffers; it is a model bound, not a measured
 //! RSS value.
 //!
-//! FDB/segment time is not advanced by the runtime: the fixture virtual time
-//! ([`crate::l2::EthernetSwitch::advance_time`]) is not used here, and any
-//! runtime expiry would need an explicit monotonic clock, which this adapter
-//! does not add.
+//! FDB/segment time is advanced by the driver from a monotonic clock using
+//! the real elapsed integer seconds (sub-second carry kept, no double add)
+//! before forwarding, so expiry follows elapsed time rather than a fixed tick
+//! delta. Production uses the tokio monotonic clock; tests inject a small
+//! clock seam and never wait 60s.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -89,6 +90,7 @@ pub struct RuntimeStats {
     frames_out: AtomicU64,
     egress_dropped: AtomicU64,
     detaches: AtomicU64,
+    fdb_expired: AtomicU64,
 }
 
 impl RuntimeStats {
@@ -104,11 +106,21 @@ impl RuntimeStats {
     pub fn detaches(&self) -> u64 {
         self.detaches.load(Ordering::Relaxed)
     }
+    /// FDB entries the driver has expired through the real-elapsed clock.
+    pub fn fdb_expired(&self) -> u64 {
+        self.fdb_expired.load(Ordering::Relaxed)
+    }
 }
 
 #[derive(Debug)]
 enum Cmd {
     Register {
+        vni: u32,
+        port: u32,
+        mac: [u8; 6],
+        ack: oneshot::Sender<Result<(), L2LifecycleError>>,
+    },
+    AddTerminal {
         vni: u32,
         port: u32,
         mac: [u8; 6],
@@ -236,12 +248,28 @@ pub struct L2Runtime {
     stats: Arc<RuntimeStats>,
 }
 
+/// Monotonic clock source for FDB expiry. Production uses the tokio
+/// monotonic clock; tests inject a controllable clock so expiry is
+/// deterministic without a real 60s wait.
+type MonotonicClock = Arc<dyn Fn() -> tokio::time::Instant + Send + Sync>;
+
+fn system_clock() -> MonotonicClock {
+    Arc::new(tokio::time::Instant::now)
+}
+
 impl L2Runtime {
     /// Build the adapter from an enabled owner, spawning the single driver
     /// task. A disabled owner is rejected (`serve` builds no runtime at all
     /// when the spec is `None`); an invalid spec never reaches here because
     /// the owner constructor fails closed.
     pub fn new(owner: L2Owner) -> Result<Self, L2RuntimeError> {
+        Self::with_clock(owner, system_clock())
+    }
+
+    /// Build the adapter with an explicit monotonic clock (test seam). The
+    /// driver advances FDB time from this clock before forwarding; production
+    /// callers use [`L2Runtime::new`] and the tokio clock.
+    fn with_clock(owner: L2Owner, clock: MonotonicClock) -> Result<Self, L2RuntimeError> {
         if !owner.is_enabled() {
             return Err(L2RuntimeError::Closed);
         }
@@ -292,6 +320,7 @@ impl L2Runtime {
             BTreeMap::new(),
             cmd_rx,
             Arc::clone(&stats),
+            clock,
         ));
 
         Ok(Self {
@@ -346,8 +375,10 @@ impl L2Runtime {
         }
     }
 
-    /// Explicit terminal registration behind a configured port (the existing
-    /// one-MAC-per-port contract). Nothing is auto-registered.
+    /// Register the first terminal MAC behind a configured port (the existing
+    /// one-MAC registration contract). Additional allowed MACs use
+    /// [`L2Runtime::add_terminal`]; nothing is auto-registered and no MAC is
+    /// inferred from the config.
     pub async fn register_port(
         &self,
         vni: u32,
@@ -357,6 +388,31 @@ impl L2Runtime {
         let (ack, rx) = oneshot::channel();
         self.cmd
             .send(Cmd::Register {
+                vni,
+                port,
+                mac,
+                ack,
+            })
+            .await
+            .map_err(|_| L2RuntimeError::Closed)?;
+        rx.await
+            .map_err(|_| L2RuntimeError::Closed)?
+            .map_err(L2RuntimeError::Bridge)
+    }
+
+    /// Add another allowed terminal MAC behind an already registered port,
+    /// using the existing `L2Lifecycle::add_terminal`/bridge contract. The
+    /// port, role, owner, VNI and bounds are unchanged; an unregistered port
+    /// or duplicate/invalid MAC is rejected by the owner, never auto-allowed.
+    pub async fn add_terminal(
+        &self,
+        vni: u32,
+        port: u32,
+        mac: [u8; 6],
+    ) -> Result<(), L2RuntimeError> {
+        let (ack, rx) = oneshot::channel();
+        self.cmd
+            .send(Cmd::AddTerminal {
                 vni,
                 port,
                 mac,
@@ -613,6 +669,44 @@ fn forward(
     }
 }
 
+/// Advance every declared link's FDB by the integer seconds elapsed since the
+/// last call, keeping the sub-second remainder. The clock is monotonic and
+/// read once per iteration; a delayed/stopped driver catches up on the next
+/// event, and a zero-second delta is a no-op. Expired-entry counts are
+/// reported through the stats for tests/observability; a bridge error skips
+/// that VNI instead of falling back to another delivery path.
+fn advance_fdb_time(
+    owner: &mut L2Owner,
+    clock: &MonotonicClock,
+    last: &mut tokio::time::Instant,
+    carry_ns: &mut u64,
+    stats: &RuntimeStats,
+) {
+    let now = clock();
+    let elapsed = now.saturating_duration_since(*last);
+    *last = now;
+    let total_ns = u128::from(*carry_ns) + elapsed.as_nanos();
+    let whole = u64::try_from(total_ns / 1_000_000_000).unwrap_or(u64::MAX);
+    *carry_ns = u64::try_from(total_ns % 1_000_000_000).unwrap_or(0);
+    if whole == 0 {
+        return;
+    }
+    let mut expired = 0usize;
+    if let Some(lifecycle) = owner.lifecycle_mut() {
+        let vnis: Vec<u32> = lifecycle.link_specs().iter().map(|spec| spec.vni).collect();
+        for vni in vnis {
+            if let Ok(n) = lifecycle.advance(vni, whole) {
+                expired += n;
+            }
+        }
+    }
+    if expired > 0 {
+        stats
+            .fdb_expired
+            .fetch_add(expired as u64, Ordering::Relaxed);
+    }
+}
+
 async fn driver_loop(
     mut owner: L2Owner,
     mut ingress: BTreeMap<(u32, u32), mpsc::Receiver<Vec<u8>>>,
@@ -620,10 +714,15 @@ async fn driver_loop(
     mut pending: BTreeMap<(u32, u32), VecDeque<Vec<u8>>>,
     mut cmd: mpsc::Receiver<Cmd>,
     stats: Arc<RuntimeStats>,
+    clock: MonotonicClock,
 ) -> Option<L2LifecycleRelease> {
     // Total number of frames currently held in the pending egress buffers
     // (finite bound shared by all egress ports).
     let mut pending_total: usize = 0;
+    // Real-elapsed FDB clock: integer seconds plus a sub-second carry, so a
+    // delayed/stopped driver still catches up and time is never added twice.
+    let mut last_clock = clock();
+    let mut carry_ns: u64 = 0;
     // Round-robin cursor over the ingress keys (unit 25): frames are
     // served in cyclic key order, starting after the key of the last
     // served frame.
@@ -669,6 +768,11 @@ async fn driver_loop(
         })
         .await;
 
+        // Advance FDB time from real elapsed before any event/forward so a
+        // delayed tick or an idle gap is not lost and a frame is never
+        // forwarded with stale FDB state.
+        advance_fdb_time(&mut owner, &clock, &mut last_clock, &mut carry_ns, &stats);
+
         match event {
             DriverEvent::Frame(key, frame) => {
                 if let Some(lifecycle) = owner.lifecycle_mut() {
@@ -692,6 +796,18 @@ async fn driver_loop(
             }) => {
                 let result = match owner.lifecycle_mut() {
                     Some(lifecycle) => lifecycle.register_port(vni, port, mac),
+                    None => Err(L2LifecycleError::Empty),
+                };
+                let _ = ack.send(result);
+            }
+            DriverEvent::Cmd(Cmd::AddTerminal {
+                vni,
+                port,
+                mac,
+                ack,
+            }) => {
+                let result = match owner.lifecycle_mut() {
+                    Some(lifecycle) => lifecycle.add_terminal(vni, port, mac),
                     None => Err(L2LifecycleError::Empty),
                 };
                 let _ = ack.send(result);
@@ -746,6 +862,9 @@ mod tests {
     const MAC_B: Mac = [0x02, 0, 0, 0, 0, 0x02];
     const MAC_C: Mac = [0x02, 0, 0, 0, 0, 0x03];
     const MAC_D: Mac = [0x02, 0, 0, 0, 0, 0x04];
+    const MAC_E: Mac = [0x02, 0, 0, 0, 0, 0x05];
+    const MAC_F1: Mac = [0x02, 0, 0, 0, 0, 0x06];
+    const MAC_F2: Mac = [0x02, 0, 0, 0, 0, 0x07];
     const BROADCAST: Mac = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
 
     /// Fixed 46-byte payload; header + payload = 60 bytes (Ethernet II min).
@@ -827,6 +946,22 @@ role = "vxlans"
     /// construction) from a temporary config file; the file is removed with
     /// the process's temp dir and is not needed by the runtime afterwards.
     fn runtime_from_config() -> L2Runtime {
+        runtime_from_config_with_clock(system_clock())
+    }
+
+    /// Build with an injected monotonic clock (unit-26 test seam). The clock
+    /// is shared so a test can jump it past the FDB window without a real
+    /// 60s wait; production uses [`system_clock`].
+    fn manual_clock() -> (MonotonicClock, Arc<std::sync::Mutex<tokio::time::Instant>>) {
+        let now = Arc::new(std::sync::Mutex::new(tokio::time::Instant::now()));
+        let clock = {
+            let now = Arc::clone(&now);
+            Arc::new(move || *now.lock().expect("clock lock")) as MonotonicClock
+        };
+        (clock, now)
+    }
+
+    fn runtime_from_config_with_clock(clock: MonotonicClock) -> L2Runtime {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("sstp-l2rt-{}-{id}", std::process::id()));
@@ -838,7 +973,7 @@ role = "vxlans"
             .l2_lifecycle_spec
             .expect("explicit [l2_lifecycle] spec");
         let owner = crate::l2_lifecycle::owner_for_run(Some(spec)).expect("owner");
-        L2Runtime::new(owner).expect("runtime")
+        L2Runtime::with_clock(owner, clock).expect("runtime")
     }
 
     async fn recv_eth(rt: &mut L2Runtime, vni: u32, port: u32) -> Option<Vec<u8>> {
@@ -1397,5 +1532,320 @@ role = "vxlans"
             !pending.contains_key(&key),
             "empty pending queue is removed"
         );
+    }
+
+    // Unit 26 (review 8168027036): a configured port can carry multiple
+    // explicitly registered terminals (register_port first, add_terminal
+    // additional), one copy per port is delivered even when two MACs share a
+    // port, the VXLAN port follows the same contract, the other VNI stays
+    // independent, and detach/close release both terminals/FDB through the
+    // existing paths. No sockets/listeners/VTEP/TUN/external I/O.
+    #[tokio::test]
+    async fn l2_runtime_multi_mac_same_port_and_vxlans_port() {
+        let mut rt = runtime_from_config();
+        assert_eq!(rt.role(100, 1), Some(PortRole::Ethernet));
+        assert_eq!(rt.role(200, 4), Some(PortRole::Vxlans));
+
+        // VNI100: A and B share Ethernet port 1; C is on port 2.
+        rt.register_port(100, 1, MAC_A).await.expect("A");
+        rt.add_terminal(100, 1, MAC_B).await.expect("B");
+        rt.register_port(100, 2, MAC_C).await.expect("C");
+        // VNI200: E on Ethernet port 3; F1/F2 share the VXLAN port 4.
+        rt.register_port(200, 3, MAC_E).await.expect("E");
+        rt.register_port(200, 4, MAC_F1).await.expect("F1");
+        rt.add_terminal(200, 4, MAC_F2).await.expect("F2");
+
+        // Learn VNI100 with a broadcast seed, then one-copy deliveries.
+        // Port delivery requires a live FDB entry for the destination, so
+        // the broadcast (which learns A but not C) is followed by a C->A
+        // warm-up that delivers and learns C before the first A->C.
+        let seed = eth_frame(BROADCAST, MAC_A, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 1)
+            .expect("h1")
+            .try_send(seed.clone())
+            .expect("seed");
+        assert_eq!(recv_eth(&mut rt, 100, 2).await, Some(seed));
+        assert!(rt.try_recv(100, 1).is_none(), "no input loopback");
+
+        let warm = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 2)
+            .expect("h2")
+            .try_send(warm.clone())
+            .expect("warm");
+        assert_eq!(recv_eth(&mut rt, 100, 1).await, Some(warm));
+
+        let a2c = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        rt.eth(100, 1)
+            .expect("h1")
+            .try_send(a2c.clone())
+            .expect("a2c");
+        assert_eq!(recv_eth(&mut rt, 100, 2).await, Some(a2c));
+        let c2a = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 2)
+            .expect("h2")
+            .try_send(c2a.clone())
+            .expect("c2a");
+        assert_eq!(recv_eth(&mut rt, 100, 1).await, Some(c2a));
+        assert!(rt.try_recv(100, 1).is_none(), "one copy only for A");
+
+        let b2c = eth_frame(MAC_C, MAC_B, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 1)
+            .expect("h1")
+            .try_send(b2c.clone())
+            .expect("b2c");
+        assert_eq!(recv_eth(&mut rt, 100, 2).await, Some(b2c));
+        let c2b = eth_frame(MAC_B, MAC_C, ETHERTYPE_IPV4, &PAYLOAD);
+        rt.eth(100, 2)
+            .expect("h2")
+            .try_send(c2b.clone())
+            .expect("c2b");
+        assert_eq!(recv_eth(&mut rt, 100, 1).await, Some(c2b));
+        assert!(rt.try_recv(100, 1).is_none(), "one copy only for B");
+        assert!(rt.try_recv(100, 2).is_none(), "no extra copies");
+
+        // VNI200: F1->E is decapsulated to Ethernet port 3; E->F1 is
+        // re-encapsulated and delivered once to the shared VXLAN port 4.
+        let e_bc = eth_frame(BROADCAST, MAC_E, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(200, 3)
+            .expect("h3")
+            .try_send(e_bc.clone())
+            .expect("e bc");
+        let e_bc_outer = recv_vxlans(&mut rt, 200, 4).await.expect("vxlans bc");
+        let e_bc_parsed = parse_packet(&e_bc_outer, 200).expect("parse bc");
+        assert_eq!(inner_bytes(&e_bc_parsed), e_bc);
+
+        let f12e_outer = build_packet(200, MAC_F1, MAC_E, ETHERTYPE_IPV4, &PAYLOAD);
+        rt.vxlans(200, 4)
+            .expect("h4")
+            .try_send(f12e_outer)
+            .expect("f12e");
+        assert_eq!(
+            recv_eth(&mut rt, 200, 3).await,
+            Some(eth_frame(MAC_E, MAC_F1, ETHERTYPE_IPV4, &PAYLOAD))
+        );
+        let e2f1 = eth_frame(MAC_F1, MAC_E, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(200, 3).expect("h3").try_send(e2f1).expect("e2f1");
+        let e2f1_recv = recv_vxlans(&mut rt, 200, 4).await.expect("e->f1");
+        let e2f1_parsed = parse_packet(&e2f1_recv, 200).expect("parse e->f1");
+        assert_eq!(
+            inner_bytes(&e2f1_parsed),
+            eth_frame(MAC_F1, MAC_E, ETHERTYPE_IPV4, &PAYLOAD_2)
+        );
+        assert!(rt.try_recv(200, 4).is_none(), "one VXLAN copy only for F1");
+
+        let f22e_outer = build_packet(200, MAC_F2, MAC_E, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.vxlans(200, 4)
+            .expect("h4")
+            .try_send(f22e_outer)
+            .expect("f22e");
+        assert_eq!(
+            recv_eth(&mut rt, 200, 3).await,
+            Some(eth_frame(MAC_E, MAC_F2, ETHERTYPE_IPV4, &PAYLOAD_2))
+        );
+        let e2f2 = eth_frame(MAC_F2, MAC_E, ETHERTYPE_IPV4, &PAYLOAD);
+        rt.eth(200, 3).expect("h3").try_send(e2f2).expect("e2f2");
+        let e2f2_recv = recv_vxlans(&mut rt, 200, 4).await.expect("e->f2");
+        let e2f2_parsed = parse_packet(&e2f2_recv, 200).expect("parse e->f2");
+        assert_eq!(
+            inner_bytes(&e2f2_parsed),
+            eth_frame(MAC_F2, MAC_E, ETHERTYPE_IPV4, &PAYLOAD)
+        );
+        assert!(rt.try_recv(200, 4).is_none(), "one VXLAN copy only for F2");
+
+        // VNI independence: nothing leaked from VNI 100 into 200 or back.
+        assert!(rt.try_recv(200, 3).is_none());
+        assert!(rt.try_recv(200, 4).is_none());
+
+        // Detach the multi-terminal Ethernet port: both terminals/FDB/queue
+        // are released; the other VNI/port keeps working. Then close and
+        // verify full teardown through the existing paths.
+        rt.detach_port(100, 1).await.expect("detach 100/1");
+        assert!(rt.eth(100, 1).is_none(), "detached port handle gone");
+        assert_eq!(rt.stats().detaches(), 1);
+        let e_bc2 = eth_frame(BROADCAST, MAC_E, ETHERTYPE_IPV4, &PAYLOAD);
+        rt.eth(200, 3)
+            .expect("h3")
+            .try_send(e_bc2.clone())
+            .expect("e bc2");
+        let e_bc2_outer = recv_vxlans(&mut rt, 200, 4)
+            .await
+            .expect("vxlans after detach");
+        let e_bc2_parsed = parse_packet(&e_bc2_outer, 200).expect("parse bc2");
+        assert_eq!(inner_bytes(&e_bc2_parsed), e_bc2);
+
+        let closed = rt.close().await;
+        assert!(closed.joined, "driver joined normally");
+        let release = closed.release.expect("reported release");
+        assert_eq!(release.links_removed, 2);
+        assert_eq!(release.segments_remaining, 0);
+    }
+
+    // Unit 26 (review 8168027036): the runtime advances FDB from a monotonic
+    // clock (injected here) using real elapsed integer seconds with a
+    // sub-second carry, before forwarding; an expired destination is dropped
+    // and normal relearning restores one-copy delivery. Detach/close cleanup
+    // is included. The injected clock jumps 61s, so there is no real 60s
+    // wait and no external I/O.
+    #[tokio::test]
+    async fn l2_runtime_fdb_expiry_relearn_with_injected_clock() {
+        let (clock, now) = manual_clock();
+        let mut rt = runtime_from_config_with_clock(clock);
+        rt.register_port(100, 1, MAC_A).await.expect("A");
+        rt.add_terminal(100, 1, MAC_B).await.expect("B");
+        rt.register_port(100, 2, MAC_C).await.expect("C");
+
+        // Learn A/B on port 1 and C on port 2 before expiry. The broadcast
+        // learns A only; a C->A warm-up delivers and learns C first, since
+        // port delivery has no static fallback for an unlearned destination.
+        let seed = eth_frame(BROADCAST, MAC_A, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 1)
+            .expect("h1")
+            .try_send(seed.clone())
+            .expect("seed");
+        assert_eq!(recv_eth(&mut rt, 100, 2).await, Some(seed));
+        let warm = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 2)
+            .expect("h2")
+            .try_send(warm.clone())
+            .expect("warm");
+        assert_eq!(recv_eth(&mut rt, 100, 1).await, Some(warm));
+        let a2c = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        rt.eth(100, 1)
+            .expect("h1")
+            .try_send(a2c.clone())
+            .expect("a2c");
+        assert_eq!(recv_eth(&mut rt, 100, 2).await, Some(a2c));
+        let b2c = eth_frame(MAC_C, MAC_B, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 1)
+            .expect("h1")
+            .try_send(b2c.clone())
+            .expect("b2c");
+        assert_eq!(recv_eth(&mut rt, 100, 2).await, Some(b2c));
+
+        let before = rt.stats().fdb_expired();
+        // Jump the monotonic clock past the 60s FDB window. The driver picks
+        // up the real elapsed time (integer seconds + carry) on its next
+        // iteration, not a fixed tick delta.
+        {
+            let mut guard = now.lock().expect("clock lock");
+            *guard += Duration::from_secs(61);
+        }
+        // Probe an expired destination (C->A). The probe must not be
+        // delivered; it still relearns C as the source. The barrier frame
+        // from the same port is processed after it, so receiving the barrier
+        // first proves the probe was not queued/delivered.
+        let probe = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &PAYLOAD);
+        rt.eth(100, 2).expect("h2").try_send(probe).expect("probe");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while rt.stats().fdb_expired() == before && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            rt.stats().fdb_expired() > before,
+            "runtime did not advance FDB time"
+        );
+
+        let barrier = eth_frame(BROADCAST, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 2)
+            .expect("h2")
+            .try_send(barrier.clone())
+            .expect("barrier");
+        assert_eq!(
+            recv_eth(&mut rt, 100, 1).await,
+            Some(barrier),
+            "expired probe was delivered or reordered"
+        );
+        assert!(rt.try_recv(100, 1).is_none(), "extra probe copy");
+
+        // Normal relearning: A->C and B->C (C is relearned by the probe),
+        // then C->A/C->B are delivered once to port 1.
+        let a2c2 = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 1)
+            .expect("h1")
+            .try_send(a2c2.clone())
+            .expect("a2c2");
+        assert_eq!(recv_eth(&mut rt, 100, 2).await, Some(a2c2));
+        let b2c2 = eth_frame(MAC_C, MAC_B, ETHERTYPE_IPV4, &PAYLOAD);
+        rt.eth(100, 1)
+            .expect("h1")
+            .try_send(b2c2.clone())
+            .expect("b2c2");
+        assert_eq!(recv_eth(&mut rt, 100, 2).await, Some(b2c2));
+        let c2a2 = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 2)
+            .expect("h2")
+            .try_send(c2a2.clone())
+            .expect("c2a2");
+        assert_eq!(recv_eth(&mut rt, 100, 1).await, Some(c2a2));
+        assert!(rt.try_recv(100, 1).is_none(), "one C->A copy only");
+        let c2b2 = eth_frame(MAC_B, MAC_C, ETHERTYPE_IPV4, &PAYLOAD);
+        rt.eth(100, 2)
+            .expect("h2")
+            .try_send(c2b2.clone())
+            .expect("c2b2");
+        assert_eq!(recv_eth(&mut rt, 100, 1).await, Some(c2b2));
+        assert!(rt.try_recv(100, 1).is_none(), "one C->B copy only");
+
+        // Detach the multi-terminal port and close; the other VNI remains
+        // functional and teardown leaves no segment.
+        rt.detach_port(100, 1).await.expect("detach 100/1");
+        assert!(rt.eth(100, 1).is_none());
+        let closed = rt.close().await;
+        assert!(closed.joined, "driver joined normally");
+        let release = closed.release.expect("reported release");
+        assert_eq!(release.links_removed, 2);
+        assert_eq!(release.segments_remaining, 0);
+    }
+
+    // Unit 26 (review 8168027036): VXLAN port 4 carries two MACs (F1/F2);
+    // ingress unicast F1->E/F2->E reaches Ethernet port 3, and the reverse
+    // unicast E->F1/E->F2 is re-encapsulated once to port 4. Port delivery
+    // needs live FDB entries, so E is warmed with a broadcast first.
+    #[tokio::test]
+    async fn l2_runtime_vxlans_multi_mac_unicast() {
+        let mut rt = runtime_from_config();
+        rt.register_port(200, 3, MAC_E).await.unwrap();
+        rt.register_port(200, 4, MAC_F1).await.unwrap();
+        rt.add_terminal(200, 4, MAC_F2).await.unwrap();
+
+        let e_bc = eth_frame(BROADCAST, MAC_E, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(200, 3).unwrap().try_send(e_bc.clone()).unwrap();
+        assert_eq!(
+            recv_vxlans(&mut rt, 200, 4)
+                .await
+                .map(|f| parse_packet(&f, 200).map(|p| inner_bytes(&p)).unwrap()),
+            Some(e_bc)
+        );
+
+        let f12e = build_packet(200, MAC_F1, MAC_E, ETHERTYPE_IPV4, &PAYLOAD);
+        rt.vxlans(200, 4).unwrap().try_send(f12e).unwrap();
+        assert_eq!(
+            recv_eth(&mut rt, 200, 3).await,
+            Some(eth_frame(MAC_E, MAC_F1, ETHERTYPE_IPV4, &PAYLOAD))
+        );
+        let e2f1 = eth_frame(MAC_F1, MAC_E, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(200, 3).unwrap().try_send(e2f1).unwrap();
+        let e2f1_recv = recv_vxlans(&mut rt, 200, 4).await.expect("e->f1");
+        assert_eq!(
+            inner_bytes(&parse_packet(&e2f1_recv, 200).expect("parse e->f1")),
+            eth_frame(MAC_F1, MAC_E, ETHERTYPE_IPV4, &PAYLOAD_2)
+        );
+        assert!(rt.try_recv(200, 4).is_none(), "one VXLAN copy only for F1");
+
+        let f22e = build_packet(200, MAC_F2, MAC_E, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.vxlans(200, 4).unwrap().try_send(f22e).unwrap();
+        assert_eq!(
+            recv_eth(&mut rt, 200, 3).await,
+            Some(eth_frame(MAC_E, MAC_F2, ETHERTYPE_IPV4, &PAYLOAD_2))
+        );
+        let e2f2 = eth_frame(MAC_F2, MAC_E, ETHERTYPE_IPV4, &PAYLOAD);
+        rt.eth(200, 3).unwrap().try_send(e2f2).unwrap();
+        let e2f2_recv = recv_vxlans(&mut rt, 200, 4).await.expect("e->f2");
+        assert_eq!(
+            inner_bytes(&parse_packet(&e2f2_recv, 200).expect("parse e->f2")),
+            eth_frame(MAC_F2, MAC_E, ETHERTYPE_IPV4, &PAYLOAD)
+        );
+        assert!(rt.try_recv(200, 4).is_none(), "one VXLAN copy only for F2");
     }
 }
