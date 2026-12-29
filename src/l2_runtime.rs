@@ -1684,8 +1684,9 @@ role = "vxlans"
     // clock (injected here) using real elapsed integer seconds with a
     // sub-second carry, before forwarding; an expired destination is dropped
     // and normal relearning restores one-copy delivery. Detach/close cleanup
-    // is included. The injected clock jumps 61s, so there is no real 60s
-    // wait and no external I/O.
+    // is included. The injected clock advances in sub-second steps that
+    // sum past the 60s window, so there is no real 60s wait and no external
+    // I/O; the carry is checked explicitly.
     #[tokio::test]
     async fn l2_runtime_fdb_expiry_relearn_with_injected_clock() {
         let (clock, now) = manual_clock();
@@ -1723,13 +1724,43 @@ role = "vxlans"
         assert_eq!(recv_eth(&mut rt, 100, 2).await, Some(b2c));
 
         let before = rt.stats().fdb_expired();
-        // Jump the monotonic clock past the 60s FDB window. The driver picks
-        // up the real elapsed time (integer seconds + carry) on its next
-        // iteration, not a fixed tick delta.
+        // Carry/no-double-add: advance in sub-second steps whose sum
+        // (1.9 + 0.2 + 58.4 = 60.5s) crosses the 60s FDB window. A dropped
+        // carry would see only 59 whole seconds and not expire.
+        for (i, step) in [
+            Duration::from_millis(1900),
+            Duration::from_millis(200),
+            Duration::from_millis(58400),
+        ]
+        .into_iter()
+        .enumerate()
         {
-            let mut guard = now.lock().expect("clock lock");
-            *guard += Duration::from_secs(61);
+            {
+                let mut guard = now.lock().expect("clock lock");
+                *guard += step;
+            }
+            let barrier = eth_frame(BROADCAST, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+            rt.eth(100, 2)
+                .expect("h2")
+                .try_send(barrier.clone())
+                .expect("step barrier");
+            assert_eq!(
+                recv_eth(&mut rt, 100, 1).await,
+                Some(barrier),
+                "step {i} barrier"
+            );
+            if i < 2 {
+                assert_eq!(
+                    rt.stats().fdb_expired(),
+                    before,
+                    "early expiry before the 60s window (step {i})"
+                );
+            }
         }
+        assert!(
+            rt.stats().fdb_expired() > before,
+            "sub-second carry did not reach the 60s window"
+        );
         // Probe an expired destination (C->A). The probe must not be
         // delivered; it still relearns C as the source. The barrier frame
         // from the same port is processed after it, so receiving the barrier
