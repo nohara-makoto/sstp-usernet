@@ -21,14 +21,31 @@
 //! A slow device therefore applies backpressure to its own path and never
 //! stalls the shared owner or another VNI.
 //!
-//! Bounds (unit 25): the frame byte size is bounded by the l2 model frame
-//! bound ([`crate::l2::FRAME_CAP`]) and is enforced before a frame is
-//! queued in the model: an oversized frame is dropped (counted). The
-//! theoretical payload upper bound is (max configured ports * 128 + 256)
-//! frames times `FRAME_CAP` bytes, separating the existing per-port FIFO
-//! (the pending queue) from frames temporarily held in the per-port
-//! ingress/egress channel buffers; it is a model bound, not a measured
-//! RSS value.
+//! Bounds (unit 27, corrected from the unit 25 statement): the normal frame
+//! size contract is per role and is enforced at both queue entries before
+//! anything is buffered.
+//! - Ethernet port: a plain Ethernet frame (header included), max
+//!   `FRAME_CAP` (16 KiB).
+//! - VXLAN port: the RFC 7348 outer frame (`VXLAN_LEN`-byte VXLAN header +
+//!   inner Ethernet), max `FRAME_CAP + VXLAN_LEN` (16392); the decapsulated
+//!   inner frame is then at most `FRAME_CAP`.
+//! The handle `try_send` rejects an oversized frame before it enters the
+//! bounded ingress channel as a distinct `PortSendError::Oversized` (never
+//! reported as `Full`/`Closed`), and the driver re-checks the ingress role
+//! cap before the model queue and the egress role cap before the device
+//! egress channel/shared pending. Out-of-contract frames are dropped and
+//! counted, never queued.
+//!
+//! Queue length limits are frame counts, not bytes: one ingress channel of
+//! `INGRESS_CAP`=64 per port, one egress channel of `EGRESS_CAP`=64 per
+//! port, and a shared pending buffer of `PENDING_CAP`=256 frames across all
+//! egress ports. Worst-case runtime-held frames are therefore
+//! `sum_ports(INGRESS_CAP + EGRESS_CAP) + PENDING_CAP`, and the byte bound
+//! is `sum_ports(128 * cap(role(port))) + 256 * max_cap`, where
+//! `max_cap = FRAME_CAP + VXLAN_LEN`. This counts only runtime-owned
+//! channels/pending; it excludes frames temporarily held inside the l2
+//! bridge/inboxes, transient allocations, and any Vec capacity/allocator
+//! overhead, and is not a measured RSS value.
 //!
 //! FDB/segment time is advanced by the driver from a monotonic clock using
 //! the real elapsed integer seconds (sub-second carry kept, no double add)
@@ -58,9 +75,49 @@ const INGRESS_CAP: usize = 64;
 /// Capacity of one device egress channel (bounded backpressure).
 const EGRESS_CAP: usize = 64;
 /// How often the driver flushes pending egress buffers when the device
-/// channel was full but has since drained, so a slow device cannot stall a
-/// frame indefinitely (50 ms bound).
+/// egress channel was full but has since drained, so a slow device cannot
+/// stall a frame indefinitely (50 ms bound).
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Normal frame size contract for one port role, applied at both queue
+/// entries. Ethernet carries a plain Ethernet frame (header included) and is
+/// bounded by the l2 model's `FRAME_CAP`; the VXLAN role carries the RFC 7348
+/// outer frame (`VXLAN_LEN`-byte VXLAN header + inner Ethernet), so its bound
+/// is the inner bound plus the existing encapsulation header size. The
+/// decapsulated inner frame is then at most `FRAME_CAP`.
+fn frame_cap(role: PortRole) -> usize {
+    match role {
+        PortRole::Ethernet => crate::l2::FRAME_CAP,
+        PortRole::Vxlans => crate::l2::FRAME_CAP + crate::vxlan::VXLAN_LEN,
+    }
+}
+
+/// Result of enqueueing one frame on a device port handle.
+///
+/// `Full` and `Closed` keep the frame unchanged and mean exactly the bounded
+/// ingress channel being full or the driver being closed; an oversized frame
+/// is a distinct `Oversized` error and is never enqueued or reported as
+/// either.
+#[derive(Debug)]
+pub enum PortSendError {
+    /// The frame is longer than the normal frame bound for the port's role.
+    /// `len` is the actual length and `cap` the role's bound; nothing was
+    /// queued.
+    Oversized { len: usize, cap: usize },
+    /// The bounded ingress channel is full; the frame is returned unchanged.
+    Full(Vec<u8>),
+    /// The driver/channel is closed; the frame is returned unchanged.
+    Closed(Vec<u8>),
+}
+
+impl PortSendError {
+    fn from_try_send(err: mpsc::error::TrySendError<Vec<u8>>) -> Self {
+        match err {
+            mpsc::error::TrySendError::Full(frame) => PortSendError::Full(frame),
+            mpsc::error::TrySendError::Closed(frame) => PortSendError::Closed(frame),
+        }
+    }
+}
 
 /// Adapter errors. The bridge error is preserved for configuration/invariant
 /// failures; a closed driver means the runtime was shut down or dropped.
@@ -164,11 +221,21 @@ impl EthPortHandle {
     pub fn role(&self) -> PortRole {
         PortRole::Ethernet
     }
-    /// Enqueue one plain Ethernet frame for this port (bounded; `Full` means
-    /// the runtime pending buffer is also full — apply backpressure at the
-    /// caller instead of blocking).
-    pub fn try_send(&self, frame: Vec<u8>) -> Result<(), mpsc::error::TrySendError<Vec<u8>>> {
-        self.ingress_tx.try_send(frame)
+    /// Enqueue one plain Ethernet frame for this port. The role's normal size
+    /// contract is enforced before enqueueing: an oversized frame is returned
+    /// as [`PortSendError::Oversized`] and not queued; `Full`/`Closed` return
+    /// the frame unchanged.
+    pub fn try_send(&self, frame: Vec<u8>) -> Result<(), PortSendError> {
+        let cap = frame_cap(PortRole::Ethernet);
+        if frame.len() > cap {
+            return Err(PortSendError::Oversized {
+                len: frame.len(),
+                cap,
+            });
+        }
+        self.ingress_tx
+            .try_send(frame)
+            .map_err(PortSendError::from_try_send)
     }
     /// Take one egress frame, if already available (non-blocking).
     pub fn try_recv(&mut self) -> Option<Vec<u8>> {
@@ -199,12 +266,28 @@ impl VxlansPortHandle {
     pub fn role(&self) -> PortRole {
         PortRole::Vxlans
     }
-    pub fn try_send(&self, frame: Vec<u8>) -> Result<(), mpsc::error::TrySendError<Vec<u8>>> {
-        self.ingress_tx.try_send(frame)
+    /// Enqueue one RFC 7348 outer frame for this port. The role's normal size
+    /// contract (inner `FRAME_CAP` plus the existing `VXLAN_LEN`-byte header)
+    /// is enforced before enqueueing: an oversized frame is returned as
+    /// [`PortSendError::Oversized`] and not queued; `Full`/`Closed` return
+    /// the frame unchanged.
+    pub fn try_send(&self, frame: Vec<u8>) -> Result<(), PortSendError> {
+        let cap = frame_cap(PortRole::Vxlans);
+        if frame.len() > cap {
+            return Err(PortSendError::Oversized {
+                len: frame.len(),
+                cap,
+            });
+        }
+        self.ingress_tx
+            .try_send(frame)
+            .map_err(PortSendError::from_try_send)
     }
+    /// Take one egress frame, if already available (non-blocking).
     pub fn try_recv(&mut self) -> Option<Vec<u8>> {
         self.egress_rx.try_recv().ok()
     }
+    /// Take one egress frame, awaiting when none is available.
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
         self.egress_rx.recv().await
     }
@@ -611,13 +694,11 @@ fn forward(
     frame: Vec<u8>,
     stats: &RuntimeStats,
 ) {
-    // Frame size contract (unit 25): the existing l2 model frame bound is
-    // applied before the frame is queued in the model. An oversized
-    // frame is dropped (counted) and never reaches the model queues.
-    if frame.len() > crate::l2::FRAME_CAP {
-        stats.egress_dropped.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
+    // Frame size contract (unit 27): the per-role bound is enforced before
+    // the frame is queued in the model. The handle already rejects an
+    // oversized frame before enqueueing; this keeps the driver's model-queue
+    // boundary fail-closed. An oversized frame is dropped (counted) and
+    // never reaches the model queues.
     let (vni, port) = key;
     let role = match lifecycle.role(vni, port) {
         Some(role) => role,
@@ -626,6 +707,10 @@ fn forward(
             return;
         }
     };
+    if frame.len() > frame_cap(role) {
+        stats.egress_dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     let link_in = match role {
         PortRole::Ethernet => lifecycle.receive_ethernet(vni, port, &frame),
         PortRole::Vxlans => lifecycle.receive_vxlans(vni, port, &frame),
@@ -651,6 +736,17 @@ fn forward(
         };
         match sent {
             Ok(Some(bytes)) => {
+                // Egress/pending contract (unit 27): the device egress
+                // channel and the shared pending only receive frames within
+                // their destination role's bound. The bridge output follows
+                // from the ingress contract, but this fail-closed check
+                // keeps an out-of-contract frame out of the queues instead
+                // of delivering it to the device.
+                let out_cap = frame_cap(out_role);
+                if bytes.len() > out_cap {
+                    stats.egress_dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 stats.frames_out.fetch_add(1, Ordering::Relaxed);
                 push_egress(
                     egress,
@@ -1425,11 +1521,14 @@ role = "vxlans"
                         sent = true;
                         break;
                     }
-                    Err(mpsc::error::TrySendError::Full(_)) => {
+                    Err(PortSendError::Full(_)) => {
                         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                     }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                    Err(PortSendError::Closed(_)) => {
                         panic!("ingress channel closed while filling");
+                    }
+                    Err(PortSendError::Oversized { .. }) => {
+                        panic!("normal-size frame rejected as oversized");
                     }
                 }
             }
@@ -1878,5 +1977,158 @@ role = "vxlans"
             eth_frame(MAC_F2, MAC_E, ETHERTYPE_IPV4, &PAYLOAD)
         );
         assert!(rt.try_recv(200, 4).is_none(), "one VXLAN copy only for F2");
+    }
+
+    // Unit 27 (review 8169239646): the per-role frame size contract is
+    // enforced at the bounded ingress and at the egress/pending. Ethernet
+    // max = FRAME_CAP (plain frame including header); VXLAN max =
+    // FRAME_CAP + VXLAN_LEN (outer frame with the existing header), whose
+    // inner frame is then <= FRAME_CAP. Normal small and maximum frames
+    // round-trip Ethernet<->VXLAN byte exactly (outer length included) and
+    // keep FIFO; oversized frames are rejected as Oversized (not
+    // Full/Closed) and never queued. Close releases both links.
+    // Test-only/in-memory, no external I/O.
+    #[tokio::test]
+    async fn l2_runtime_frame_size_contract_and_round_trip() {
+        let mut rt = runtime_from_config();
+        rt.register_port(200, 3, MAC_C).await.expect("C");
+        rt.register_port(200, 4, MAC_D).await.expect("D");
+
+        // Learn C on port 3 (broadcast from port 3) and D on port 4
+        // (D->C warm-up), so ordinary unicast works both ways. The driver
+        // round-robins ingress keys, so one frame is sent and drained before
+        // the next.
+        let warm_c = eth_frame(BROADCAST, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(200, 3)
+            .expect("h3")
+            .try_send(warm_c.clone())
+            .expect("warm C");
+        let warm_outer = recv_vxlans(&mut rt, 200, 4).await.expect("warm C");
+        assert_eq!(
+            inner_bytes(&parse_packet(&warm_outer, 200).expect("parse warm C")),
+            warm_c
+        );
+
+        let warm_dc = build_packet(200, MAC_D, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.vxlans(200, 4)
+            .expect("h4")
+            .try_send(warm_dc)
+            .expect("warm D->C");
+        assert_eq!(
+            recv_eth(&mut rt, 200, 3).await,
+            Some(eth_frame(MAC_C, MAC_D, ETHERTYPE_IPV4, &PAYLOAD_2))
+        );
+
+        // C->D: small, maximum (inner 16384 / outer 16392), small again.
+        let small = eth_frame(MAC_D, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(200, 3)
+            .expect("h3")
+            .try_send(small.clone())
+            .expect("small C->D");
+        let outer_small = recv_vxlans(&mut rt, 200, 4).await.expect("small C->D");
+        assert_eq!(outer_small.len(), 8 + 14 + PAYLOAD_2.len());
+        assert_eq!(
+            inner_bytes(&parse_packet(&outer_small, 200).expect("parse small C->D")),
+            small
+        );
+
+        let max_payload_len = crate::l2::FRAME_CAP - 14;
+        let mut max_payload = vec![0x5A; max_payload_len];
+        max_payload[0] = 0x11;
+        *max_payload.last_mut().expect("last payload byte") = 0x22;
+        let max_inner = eth_frame(MAC_D, MAC_C, ETHERTYPE_IPV4, &max_payload);
+        assert_eq!(max_inner.len(), crate::l2::FRAME_CAP);
+        rt.eth(200, 3)
+            .expect("h3")
+            .try_send(max_inner.clone())
+            .expect("max C->D");
+        let outer_max = recv_vxlans(&mut rt, 200, 4).await.expect("max C->D");
+        assert_eq!(
+            outer_max.len(),
+            crate::l2::FRAME_CAP + crate::vxlan::VXLAN_LEN
+        );
+        assert_eq!(
+            inner_bytes(&parse_packet(&outer_max, 200).expect("parse max C->D")),
+            max_inner
+        );
+
+        let small2 = eth_frame(MAC_D, MAC_C, ETHERTYPE_IPV4, &PAYLOAD);
+        rt.eth(200, 3)
+            .expect("h3")
+            .try_send(small2.clone())
+            .expect("small2 C->D");
+        let outer_small2 = recv_vxlans(&mut rt, 200, 4).await.expect("small2 C->D");
+        assert_eq!(
+            inner_bytes(&parse_packet(&outer_small2, 200).expect("parse small2 C->D")),
+            small2
+        );
+        assert!(rt.try_recv(200, 4).is_none(), "one VXLAN copy only");
+
+        // D->C: small, maximum, small again, checked on the Ethernet port.
+        let small_back_inner = eth_frame(MAC_C, MAC_D, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.vxlans(200, 4)
+            .expect("h4")
+            .try_send(build_packet(200, MAC_D, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2))
+            .expect("small D->C");
+        assert_eq!(recv_eth(&mut rt, 200, 3).await, Some(small_back_inner));
+
+        let max_back_inner = eth_frame(MAC_C, MAC_D, ETHERTYPE_IPV4, &max_payload);
+        let max_back = build_packet(200, MAC_D, MAC_C, ETHERTYPE_IPV4, &max_payload);
+        assert_eq!(
+            max_back.len(),
+            crate::l2::FRAME_CAP + crate::vxlan::VXLAN_LEN
+        );
+        rt.vxlans(200, 4)
+            .expect("h4")
+            .try_send(max_back)
+            .expect("max D->C");
+        let eth_max_back = recv_eth(&mut rt, 200, 3).await.expect("max D->C");
+        assert_eq!(eth_max_back.len(), crate::l2::FRAME_CAP);
+        assert_eq!(eth_max_back, max_back_inner);
+
+        let small_back2_inner = eth_frame(MAC_C, MAC_D, ETHERTYPE_IPV4, &PAYLOAD);
+        rt.vxlans(200, 4)
+            .expect("h4")
+            .try_send(build_packet(200, MAC_D, MAC_C, ETHERTYPE_IPV4, &PAYLOAD))
+            .expect("small2 D->C");
+        assert_eq!(recv_eth(&mut rt, 200, 3).await, Some(small_back2_inner));
+
+        // Oversized frames are rejected by the handle before enqueueing as
+        // Oversized (not Full/Closed) and are not queued: the next normal
+        // frame is the only one delivered.
+        let oversized_eth = vec![0u8; crate::l2::FRAME_CAP + 1];
+        match rt.eth(200, 3).expect("h3").try_send(oversized_eth) {
+            Err(PortSendError::Oversized { len, cap }) => {
+                assert_eq!(len, crate::l2::FRAME_CAP + 1);
+                assert_eq!(cap, crate::l2::FRAME_CAP);
+            }
+            other => panic!("expected Oversized Ethernet, got {other:?}"),
+        }
+        let oversized_vx = vec![0u8; crate::l2::FRAME_CAP + crate::vxlan::VXLAN_LEN + 1];
+        match rt.vxlans(200, 4).expect("h4").try_send(oversized_vx) {
+            Err(PortSendError::Oversized { len, cap }) => {
+                assert_eq!(len, crate::l2::FRAME_CAP + crate::vxlan::VXLAN_LEN + 1);
+                assert_eq!(cap, crate::l2::FRAME_CAP + crate::vxlan::VXLAN_LEN);
+            }
+            other => panic!("expected Oversized VXLAN, got {other:?}"),
+        }
+        let after = eth_frame(MAC_D, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(200, 3)
+            .expect("h3")
+            .try_send(after.clone())
+            .expect("after");
+        let after_outer = recv_vxlans(&mut rt, 200, 4).await.expect("after");
+        assert_eq!(
+            inner_bytes(&parse_packet(&after_outer, 200).expect("parse after")),
+            after,
+            "oversized frame was not queued"
+        );
+
+        // Normal close releases both links.
+        let close = rt.close().await;
+        assert!(close.joined, "driver joined normally");
+        let release = close.release.expect("reported release");
+        assert_eq!(release.links_removed, 2);
+        assert_eq!(release.segments_remaining, 0);
     }
 }
