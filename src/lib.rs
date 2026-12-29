@@ -64,6 +64,11 @@ pub mod router;
 /// External destination ACL (Phase 4b, AGENTS.md §7.1).
 pub mod acl;
 
+#[cfg(feature = "wstp")]
+/// U3 unit33: trusted internal SOCKS5 CONNECT entry (post-auth, component only:
+/// no listener, no new socket, no external fallback).
+pub mod socks5_internal;
+
 pub mod tcp_bridge;
 pub mod tcp_buffer;
 pub mod tcp_stack;

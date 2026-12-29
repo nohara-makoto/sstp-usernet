@@ -33,6 +33,106 @@ where
 
 pub const DEFAULT_MAX_FLOWS: usize = 256;
 
+/// Parsed SOCKS5 destination (RFC 1928 §4): address as sent by the client and
+/// port. The address keeps its textual form so the caller decides how to treat
+/// it (internal IPv4 vs. name resolution); no resolution happens here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Socks5Target {
+    pub addr: String,
+    pub port: u16,
+}
+
+/// Parsed SOCKS5 request command. `Unsupported`/`BadAddress` are returned as
+/// values (not errors) so the caller can send the matching reply and keep the
+/// connection open for the close; malformed framing still returns `Err`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Socks5Request {
+    Connect(Socks5Target),
+    UdpAssociate(Socks5Target),
+    /// CMD other than CONNECT (0x01) / UDP ASSOCIATE (0x03).
+    Unsupported(u8),
+    /// ATYP other than IPv4 (0x01) / domain name (0x03).
+    BadAddress,
+}
+
+/// Read the greeting (VER=5, NMETHODS, METHODS) and reply 0x00 when the no-auth
+/// method is offered, else 0xFF. Framing/timeout errors are returned; a rejected
+/// method list is a clean reply, not an error.
+pub async fn read_greeting<S>(stream: &mut S, deadline: tokio::time::Instant) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut head = [0u8; 2];
+    read_exact_deadline(stream, &mut head, deadline).await?;
+    if head[0] != 5 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not socks5"));
+    }
+    let nmethods = head[1] as usize;
+    if nmethods == 0 || nmethods > 255 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad nmethods"));
+    }
+    let mut methods = vec![0u8; nmethods];
+    read_exact_deadline(stream, &mut methods, deadline).await?;
+    if !methods.contains(&0x00) {
+        stream.write_all(&[5, 0xFF]).await?;
+        return Ok(());
+    }
+    stream.write_all(&[5, 0x00]).await
+}
+
+/// Read the request header (VER CMD RSV ATYP) and, for CONNECT/UDP ASSOCIATE,
+/// the address/port. Returns `Unsupported`/`BadAddress` for non-CONNECT
+/// commands and unsupported ATYP so the caller can reply 0x07/0x08. Bad VER/RSV
+/// and framing/timeout errors are returned.
+pub async fn read_request<S>(
+    stream: &mut S,
+    deadline: tokio::time::Instant,
+) -> io::Result<Socks5Request>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut req = [0u8; 4];
+    read_exact_deadline(stream, &mut req, deadline).await?;
+    if req[0] != 5 || req[2] != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad request"));
+    }
+    let cmd = req[1];
+    if cmd != 0x01 && cmd != 0x03 {
+        // Only CONNECT (0x01) and UDP ASSOCIATE (0x03).
+        return Ok(Socks5Request::Unsupported(cmd));
+    }
+    let target = match req[3] {
+        0x01 => {
+            // IPv4
+            let mut b = [0u8; 4];
+            read_exact_deadline(stream, &mut b, deadline).await?;
+            Socks5Target {
+                addr: std::net::Ipv4Addr::from(b).to_string(),
+                port: 0,
+            }
+        }
+        0x03 => {
+            // Domain name
+            let mut lb = [0u8; 1];
+            read_exact_deadline(stream, &mut lb, deadline).await?;
+            let mut b = vec![0u8; lb[0] as usize];
+            read_exact_deadline(stream, &mut b, deadline).await?;
+            let addr = String::from_utf8(b)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "domain utf8"))?;
+            Socks5Target { addr, port: 0 }
+        }
+        _ => return Ok(Socks5Request::BadAddress),
+    };
+    let mut pb = [0u8; 2];
+    read_exact_deadline(stream, &mut pb, deadline).await?;
+    let mut target = target;
+    target.port = u16::from_be_bytes(pb);
+    Ok(match cmd {
+        0x01 => Socks5Request::Connect(target),
+        _ => Socks5Request::UdpAssociate(target),
+    })
+}
+
 /// Credit-relay configuration for the client front, when the optional
 /// `relay-credits` feature is enabled. `()` when the feature is off so the
 /// legacy code paths compile unchanged.
@@ -125,64 +225,25 @@ where
 {
     // One overall deadline for the whole greeting+request phase.
     let handshake_deadline = tokio::time::Instant::now() + handshake_timeout;
-    // Greeting: VER=5, NMETHODS, METHODS...
-    let mut head = [0u8; 2];
-    read_exact_deadline(&mut app, &mut head, handshake_deadline).await?;
-    if head[0] != 5 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "not socks5"));
-    }
-    let nmethods = head[1] as usize;
-    if nmethods == 0 || nmethods > 255 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad nmethods"));
-    }
-    let mut methods = vec![0u8; nmethods];
-    read_exact_deadline(&mut app, &mut methods, handshake_deadline).await?;
-    if !methods.contains(&0x00) {
-        app.write_all(&[5, 0xFF]).await?;
-        return Ok(());
-    }
-    app.write_all(&[5, 0x00]).await?;
+    read_greeting(&mut app, handshake_deadline).await?;
 
-    // Request: VER CMD RSV ATYP ...
-    let mut req = [0u8; 4];
-    read_exact_deadline(&mut app, &mut req, handshake_deadline).await?;
-    if req[0] != 5 || req[2] != 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad request"));
-    }
-    let cmd = req[1];
-    if cmd != 0x01 && cmd != 0x03 {
-        // Only CONNECT (0x01) and UDP ASSOCIATE (0x03).
-        reply(&mut app, 0x07).await?;
-        return Ok(());
-    }
-    let addr: String = match req[3] {
-        0x01 => {
-            // IPv4
-            let mut b = [0u8; 4];
-            read_exact_deadline(&mut app, &mut b, handshake_deadline).await?;
-            std::net::Ipv4Addr::from(b).to_string()
+    let target = match read_request(&mut app, handshake_deadline).await? {
+        Socks5Request::Unsupported(_) => {
+            // Only CONNECT (0x01) and UDP ASSOCIATE (0x03).
+            reply(&mut app, 0x07).await?;
+            return Ok(());
         }
-        0x03 => {
-            // Domain name
-            let mut lb = [0u8; 1];
-            read_exact_deadline(&mut app, &mut lb, handshake_deadline).await?;
-            let mut b = vec![0u8; lb[0] as usize];
-            read_exact_deadline(&mut app, &mut b, handshake_deadline).await?;
-            String::from_utf8(b)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "domain utf8"))?
-        }
-        _ => {
+        Socks5Request::BadAddress => {
             reply(&mut app, 0x08).await?;
             return Ok(());
         }
+        Socks5Request::UdpAssociate(_) => {
+            return handle_udp_associate(app, factory, handshake_timeout, credit).await;
+        }
+        Socks5Request::Connect(target) => target,
     };
-    let mut pb = [0u8; 2];
-    read_exact_deadline(&mut app, &mut pb, handshake_deadline).await?;
-    let port = u16::from_be_bytes(pb);
-
-    if cmd == 0x03 {
-        return handle_udp_associate(app, factory, handshake_timeout, credit).await;
-    }
+    let addr = target.addr;
+    let port = target.port;
 
     // R35 PoC: Yamux direct integration (one stream per CONNECT, no credit prelude).
     #[cfg(feature = "yamux-poc")]
@@ -306,16 +367,22 @@ where
     }
 }
 
-async fn reply(app: &mut TcpStream, code: u8) -> io::Result<()> {
+pub async fn reply<S>(stream: &mut S, code: u8) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
     // VER REP RSV ATYP BND.ADDR BND.PORT (0.0.0.0:0)
-    app.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await
+    stream.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await
 }
 
-async fn read_exact_deadline(
-    stream: &mut TcpStream,
+pub(crate) async fn read_exact_deadline<S>(
+    stream: &mut S,
     buf: &mut [u8],
     deadline: tokio::time::Instant,
-) -> io::Result<()> {
+) -> io::Result<()>
+where
+    S: AsyncRead + Unpin,
+{
     match tokio::time::timeout_at(deadline, stream.read_exact(buf)).await {
         Ok(r) => r.map(|_| ()),
         Err(_) => Err(io::Error::new(

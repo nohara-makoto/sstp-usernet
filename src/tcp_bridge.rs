@@ -598,6 +598,8 @@ async fn join_task(handle: Option<JoinHandle<()>>) -> TaskOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "wstp")]
+    use crate::socks5_internal::{handle_internal_connect, InternalSocks5Config};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     #[cfg(feature = "wstp")]
     use std::sync::atomic::AtomicBool;
@@ -1803,6 +1805,328 @@ pool_end = "10.100.0.199"
         assert!(
             reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
             "Drop must release the reservation/IPAM"
+        );
+    }
+
+    // --- U3 unit33: trusted internal SOCKS5 CONNECT entry (memory fixtures) ---
+
+    #[cfg(feature = "wstp")]
+    async fn socks5_greet_no_auth(client: &mut tokio::io::DuplexStream) {
+        client.write_all(&[5, 1, 0]).await.expect("socks5 greeting");
+        let mut rep = [0u8; 2];
+        read_exactly(client, &mut rep)
+            .await
+            .expect("socks5 greeting reply");
+        assert_eq!(rep, [5, 0], "no-auth method must be selected");
+    }
+
+    /// IPv4 CONNECT with a raw ATYP/address/port; returns the 10-byte reply.
+    #[cfg(feature = "wstp")]
+    async fn socks5_connect_raw(
+        client: &mut tokio::io::DuplexStream,
+        atyp: u8,
+        addr: &[u8],
+        port: u16,
+    ) -> [u8; 10] {
+        let mut req = vec![5u8, 1, 0, atyp];
+        req.extend_from_slice(addr);
+        req.extend_from_slice(&port.to_be_bytes());
+        client.write_all(&req).await.expect("socks5 CONNECT write");
+        let mut rep = [0u8; 10];
+        read_exactly(client, &mut rep)
+            .await
+            .expect("socks5 CONNECT reply");
+        rep
+    }
+
+    #[cfg(feature = "wstp")]
+    async fn socks5_connect_ipv4(
+        client: &mut tokio::io::DuplexStream,
+        ip: Ipv4Addr,
+        port: u16,
+    ) -> [u8; 10] {
+        socks5_connect_raw(client, 0x01, &ip.octets(), port).await
+    }
+
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit33_internal_socks5_connect_roundtrip_and_release() {
+        let reg = test_registry();
+        let router = router();
+
+        let a = reg.reserve("u1", None).expect("reserve A (bridge owner)");
+        let b = reg.reserve("u2", None).expect("reserve B (echo target)");
+        let a_sid = a.session_id();
+        let a_ip = a.ip;
+        let a_gen = a.generation;
+        let b_sid = b.session_id();
+        let b_ip = b.ip;
+        let b_gen = b.generation;
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let gate_b = SessionGate::for_reservation(&b, true, true, true, true);
+
+        let peer_b = spawn_passive_peer(Arc::clone(&router), b, gate_b, 1400)
+            .await
+            .expect("passive B");
+        let endpoint_a = TcpRouterBridge::spawn(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            1400,
+            8,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("active A");
+        let endpoint_a = Arc::new(endpoint_a);
+
+        let dest = SocketAddr::new(IpAddr::V4(b_ip), 12345);
+        // Test-only explicit /32 policy for the pre-declared internal peer.
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(b_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let binding = SessionBinding {
+            wstp_session_id: 0x5753545000000003u64,
+            principal: "u1".to_string(),
+            authz_generation: 1,
+            reservation_id: a_sid,
+            reservation_generation: a_gen,
+            owner: "u1".to_string(),
+            ip: a_ip,
+        };
+        let config = InternalSocks5Config {
+            bridge: Arc::clone(&endpoint_a),
+            allowed: dest,
+            binding,
+            policy,
+            handshake_timeout: Duration::from_secs(5),
+            connect_timeout: Duration::from_secs(5),
+            relay_limits: RelayLimits::disabled(),
+        };
+
+        let (mut client, server) = tokio::io::duplex(16 * 1024);
+        let entry = tokio::spawn(async move { handle_internal_connect(server, config).await });
+
+        socks5_greet_no_auth(&mut client).await;
+        let rep = socks5_connect_ipv4(&mut client, b_ip, 12345).await;
+        assert_eq!(rep[0], 5, "reply VER");
+        assert_eq!(rep[1], 0x00, "CONNECT must succeed after internal connect");
+        assert_eq!(rep[2], 0, "reply RSV");
+        assert_eq!(rep[3], 1, "reply BND.ATYP IPv4");
+
+        let payload = b"UNIT33-SOCKS5-ROUNDTRIP";
+        client.write_all(payload).await.expect("write payload");
+        let mut echoed = vec![0u8; payload.len()];
+        read_exactly(&mut client, &mut echoed)
+            .await
+            .expect("read echo");
+        assert_eq!(echoed, payload, "relayed byte mismatch");
+
+        // Normal termination: client half-close, entry exits cleanly, then the
+        // bridge/registration/IPAM are released.
+        client.shutdown().await.expect("client half-close");
+        let report = timeout(Duration::from_secs(10), entry)
+            .await
+            .expect("entry did not finish")
+            .expect("entry task");
+        assert!(report.is_ok(), "entry must exit cleanly");
+
+        let bridge = match Arc::try_unwrap(endpoint_a) {
+            Ok(bridge) => bridge,
+            Err(_) => panic!("bridge Arc still held after join"),
+        };
+        let report_a = bridge.shutdown().await;
+        assert!(report_a.all_clean, "A shutdown not clean: {report_a:?}");
+        assert_eq!(router.entry(a_sid), None, "A registration not released");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
+            "A IPAM not released"
+        );
+
+        let report_b = peer_b.shutdown().await;
+        assert_eq!(report_b.input_task, TaskOutcome::NormalExited, "B input");
+        assert_eq!(report_b.output_task, TaskOutcome::NormalExited, "B output");
+        assert_eq!(report_b.accept_task, TaskOutcome::NormalExited, "B accept");
+        assert_eq!(
+            report_b.echo_tasks,
+            vec![TaskOutcome::NormalExited],
+            "B echo task"
+        );
+        assert_eq!(router.entry(b_sid), None, "B registration not released");
+        assert!(
+            reg.deliver_if_current("u2", b_gen, Some(b_ip)).is_err(),
+            "B IPAM not released"
+        );
+    }
+
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit33_internal_socks5_rejects_undeclared_udp_and_bad_binding() {
+        let reg = test_registry();
+        let router = router();
+
+        let a = reg.reserve("u1", None).expect("reserve A");
+        let a_sid = a.session_id();
+        let a_ip = a.ip;
+        let a_gen = a.generation;
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let endpoint_a = TcpRouterBridge::spawn(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            1400,
+            8,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("active A");
+        let endpoint_a = Arc::new(endpoint_a);
+
+        // Nothing listens on 12399: an allowed address/port that fails to
+        // connect, so a success reply must never be produced.
+        let b_ip = Ipv4Addr::new(10, 100, 0, 101);
+        let allowed = SocketAddr::new(IpAddr::V4(b_ip), 12399);
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(b_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let binding = SessionBinding {
+            wstp_session_id: 0x5753545000000004u64,
+            principal: "u1".to_string(),
+            authz_generation: 1,
+            reservation_id: a_sid,
+            reservation_generation: a_gen,
+            owner: "u1".to_string(),
+            ip: a_ip,
+        };
+        let base = InternalSocks5Config {
+            bridge: Arc::clone(&endpoint_a),
+            allowed,
+            binding,
+            policy,
+            handshake_timeout: Duration::from_secs(5),
+            connect_timeout: Duration::from_secs(2),
+            relay_limits: RelayLimits::disabled(),
+        };
+
+        // 1) allowed address/port, internal connect fails -> 0x01 (no early 0x00).
+        {
+            let (mut client, server) = tokio::io::duplex(4 * 1024);
+            let cfg = base.clone();
+            let entry = tokio::spawn(async move { handle_internal_connect(server, cfg).await });
+            socks5_greet_no_auth(&mut client).await;
+            let rep = socks5_connect_ipv4(&mut client, b_ip, 12399).await;
+            assert_ne!(rep[1], 0x00, "no success without an internal connection");
+            assert_eq!(rep[1], 0x01, "internal connect failure must be 0x01");
+            client.shutdown().await.ok();
+            let _ = timeout(Duration::from_secs(10), entry).await;
+        }
+
+        // 2) domain ATYP is not resolved/reachable at this entry -> 0x02.
+        {
+            let (mut client, server) = tokio::io::duplex(4 * 1024);
+            let cfg = base.clone();
+            let entry = tokio::spawn(async move { handle_internal_connect(server, cfg).await });
+            socks5_greet_no_auth(&mut client).await;
+            let name = b"internal.example";
+            let mut addr = Vec::new();
+            addr.push(name.len() as u8);
+            addr.extend_from_slice(name);
+            let rep = socks5_connect_raw(&mut client, 0x03, &addr, 12399).await;
+            assert_eq!(rep[1], 0x02, "domain target must not be resolved");
+            client.shutdown().await.ok();
+            let _ = timeout(Duration::from_secs(10), entry).await;
+        }
+
+        // 3) UDP ASSOCIATE is not part of this unit -> 0x07.
+        {
+            let (mut client, server) = tokio::io::duplex(4 * 1024);
+            let cfg = base.clone();
+            let entry = tokio::spawn(async move { handle_internal_connect(server, cfg).await });
+            socks5_greet_no_auth(&mut client).await;
+            let mut req = vec![5u8, 0x03, 0, 0x01];
+            req.extend_from_slice(&b_ip.octets());
+            req.extend_from_slice(&12399u16.to_be_bytes());
+            client.write_all(&req).await.expect("UDP ASSOCIATE write");
+            let mut rep = [0u8; 10];
+            read_exactly(&mut client, &mut rep)
+                .await
+                .expect("UDP ASSOCIATE reply");
+            assert_eq!(rep[1], 0x07, "UDP ASSOCIATE must be 0x07");
+            client.shutdown().await.ok();
+            let _ = timeout(Duration::from_secs(10), entry).await;
+        }
+
+        // 4) unsupported CMD (BIND 0x02) -> 0x07.
+        {
+            let (mut client, server) = tokio::io::duplex(4 * 1024);
+            let cfg = base.clone();
+            let entry = tokio::spawn(async move { handle_internal_connect(server, cfg).await });
+            socks5_greet_no_auth(&mut client).await;
+            let mut req = vec![5u8, 0x02, 0, 0x01];
+            req.extend_from_slice(&b_ip.octets());
+            req.extend_from_slice(&12399u16.to_be_bytes());
+            client.write_all(&req).await.expect("BIND write");
+            let mut rep = [0u8; 10];
+            read_exactly(&mut client, &mut rep)
+                .await
+                .expect("BIND reply");
+            assert_eq!(rep[1], 0x07, "unsupported CMD must be 0x07");
+            client.shutdown().await.ok();
+            let _ = timeout(Duration::from_secs(10), entry).await;
+        }
+
+        // 5) binding mismatch (reservation id) -> 0x02 before any flow.
+        let mut wrong_binding = base.binding.clone();
+        wrong_binding.reservation_id = a_sid + 1;
+        {
+            let (mut client, server) = tokio::io::duplex(4 * 1024);
+            let cfg = InternalSocks5Config {
+                binding: wrong_binding,
+                ..base.clone()
+            };
+            let entry = tokio::spawn(async move { handle_internal_connect(server, cfg).await });
+            socks5_greet_no_auth(&mut client).await;
+            let rep = socks5_connect_ipv4(&mut client, b_ip, 12399).await;
+            assert_eq!(rep[1], 0x02, "binding mismatch must be 0x02");
+            client.shutdown().await.ok();
+            let _ = timeout(Duration::from_secs(10), entry).await;
+        }
+
+        // 6) policy deny wins -> 0x02 before any flow.
+        let deny_policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(b_ip, 32)]),
+            deny_cidrs: vec![(b_ip, 32)],
+            allow_public: false,
+        };
+        {
+            let (mut client, server) = tokio::io::duplex(4 * 1024);
+            let cfg = InternalSocks5Config {
+                policy: deny_policy,
+                ..base.clone()
+            };
+            let entry = tokio::spawn(async move { handle_internal_connect(server, cfg).await });
+            socks5_greet_no_auth(&mut client).await;
+            let rep = socks5_connect_ipv4(&mut client, b_ip, 12399).await;
+            assert_eq!(rep[1], 0x02, "policy deny must be 0x02");
+            client.shutdown().await.ok();
+            let _ = timeout(Duration::from_secs(10), entry).await;
+        }
+
+        drop(base);
+        let bridge = match Arc::try_unwrap(endpoint_a) {
+            Ok(bridge) => bridge,
+            Err(_) => panic!("bridge Arc still held after joins"),
+        };
+        let report_a = bridge.shutdown().await;
+        assert!(report_a.all_clean, "A shutdown not clean: {report_a:?}");
+        assert_eq!(router.entry(a_sid), None, "A registration not released");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
+            "A IPAM not released"
         );
     }
 }
