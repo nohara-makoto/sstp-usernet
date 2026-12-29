@@ -2,7 +2,7 @@
 
 - Review: PR #2 comment `8183061204` (owner-based internal SOCKS5 CONNECT entry, unit34 multi-flow context).
 - Code commit: `15d039e` (`R42 unit36: bounded entry owner task accounting and static local_entry config`).
-- Doc commits: `2ca7bc7`, `c138835` (final HEAD `c138835`).
+- Doc commits: `2ca7bc7`, `c138835`, `d894528` (final HEAD `d894528`).
 - Scope: owner/task accounting and static config validation only. **No listener, no serve wiring, no real LocalBinding issuance.** No auth/ACL/encryption/default changes, no new dependencies, sockets, capabilities, or host settings.
 - This is a pre-release internal API change; the crate is private/unpublished with no stability promise (see `docs/V0_2_0_U1_IP_REUSE_LIFECYCLE.md` §1). In-tree callers are updated; no external users.
 
