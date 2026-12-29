@@ -31,15 +31,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
-use wstp_experimental::relay::{
-    relay_bidirectional, EgressPolicy, InternalResolver, RelayLimits, ResolverContext,
-    SessionBinding,
-};
+use wstp_experimental::relay::{relay_bidirectional, EgressPolicy, RelayLimits};
 use wstp_experimental::socks5::{
     read_greeting, read_request, reply, GreetingOutcome, Socks5Request,
 };
 
-use crate::tcp_bridge::{InternalFlowResolver, ShutdownReport, TcpRouterBridge};
+use crate::tcp_bridge::{
+    InternalFlowResolver, LocalBinding, LocalResolver, LocalResolverContext, ShutdownReport,
+    TcpRouterBridge,
+};
 
 /// Caller-supplied local principal for a trusted entry. The component does not
 /// authenticate or mint it; it must equal the binding's principal for the
@@ -70,7 +70,7 @@ pub struct InternalSocks5Entry {
     bridge: Arc<TcpRouterBridge>,
     allowed: SocketAddr,
     principal: LocalPrincipal,
-    binding: SessionBinding,
+    binding: LocalBinding,
     policy: EgressPolicy,
     handshake_timeout: Duration,
     connect_timeout: Duration,
@@ -89,7 +89,7 @@ impl InternalSocks5Entry {
         bridge: Arc<TcpRouterBridge>,
         allowed: SocketAddr,
         principal: LocalPrincipal,
-        binding: SessionBinding,
+        binding: LocalBinding,
         policy: EgressPolicy,
         handshake_timeout: Duration,
         connect_timeout: Duration,
@@ -170,22 +170,20 @@ impl InternalSocks5Entry {
         self.peak_flows
             .fetch_max(self.active_flows.load(Ordering::SeqCst), Ordering::SeqCst);
 
-        // Internal-only call boundary: the resolver is consulted directly, so a
-        // Ok(None) (not internal) terminates here; there is no gateway argument
-        // and therefore no external/NAT fallback path in this component.
-        let ctx = ResolverContext {
+        // Internal-only call boundary: the dedicated local resolver
+        // (`LocalResolver::resolve_local`) is consulted directly. It has no
+        // gateway/external argument and never returns Ok(None) with a fallback,
+        // so a non-internal/unassigned destination terminates here.
+        let ctx = LocalResolverContext {
             addr: self.allowed.ip().to_string(),
             port: self.allowed.port(),
-            principal: self.binding.principal.clone(),
-            session_id: self.binding.wstp_session_id,
-            authz_generation: self.binding.authz_generation,
-            policy: self.policy.clone(),
             binding: self.binding.clone(),
+            policy: self.policy.clone(),
             deadline: std::time::Instant::now() + self.connect_timeout,
             cancel: Arc::new(AtomicBool::new(false)),
         };
         let resolver = InternalFlowResolver::new(Arc::clone(&self.bridge), self.allowed);
-        let result = resolver.resolve(ctx).await;
+        let result = resolver.resolve_local(ctx).await;
 
         let upstream = match result {
             Ok(Some(stream)) => stream,

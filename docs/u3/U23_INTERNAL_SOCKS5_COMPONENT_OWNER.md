@@ -7,7 +7,7 @@ listener, no new socket, no real WSTP/PPP issuance.
 
 Related: `docs/V0_2_0_U21_OWNED_ACTIVE_ENDPOINT_LIFECYCLE.md`,
 `docs/V0_2_0_U22_ADDRESS_PLAN_AND_RESOLVER_LIFETIME.md`,
-`docs/v0.2/OCI_LOCAL_SOCKS5.md` (CONNECT component, pin
+`docs/OCI_LOCAL_SOCKS5.md` (CONNECT component, pin
 `87590c3c7ee01b6759df81a6ddb8093be25b9866`).
 
 ## 1. What exists
@@ -19,8 +19,10 @@ Related: `docs/V0_2_0_U21_OWNED_ACTIVE_ENDPOINT_LIFECYCLE.md`,
   - the `Arc<TcpRouterBridge>` it may serve,
   - the pre-declared IPv4 destination (`allowed`: address+port),
   - the `LocalPrincipal` it must match,
-  - the `SessionBinding` (reservation id/generation, principal, session id,
-    authz generation, owner, ip) whose reservation the bridge owns,
+  - the `LocalBinding` (reservation id/generation, owner, ip, principal) whose
+    reservation the bridge owns. This is reservation-only: it carries no WSTP
+    session id and no WSTP authz generation, and the entry does not fabricate
+    them;
   - the `EgressPolicy` used for the internal decision,
   - handshake/connect timeouts and `RelayLimits`,
   - `active_flows` / `peak_flows` counters.
@@ -32,10 +34,12 @@ Related: `docs/V0_2_0_U21_OWNED_ACTIVE_ENDPOINT_LIFECYCLE.md`,
      equal `allowed` proceeds (no DNS, no alternate destination); UDP ASSOCIATE
      and other CMD -> 0x07, unsupported ATYP -> 0x08, wrong destination or
      principal mismatch -> 0x02;
-  3. build a `ResolverContext` (addr/port/principal/session/authz/policy/
-     binding/deadline/cancel) and call the existing `InternalFlowResolver`
-     through the `InternalResolver` trait with `gateway: None` (the component
-     has no gateway argument, so no external/NAT path exists);
+  3. build a `LocalResolverContext` (addr/port/local binding/policy/deadline/
+     cancel) and call the dedicated internal-only resolver
+     (`LocalResolver::resolve_local` on the existing `InternalFlowResolver`),
+     which has no gateway/external argument and never falls through to the
+     external path; `Ok(None)`/`Err` terminates with 0x02 (or 0x01 on internal
+     failure) after releasing the flow counter;
   4. on `Ok(Some(stream))` reply 0x00 and run the existing
      `relay_bidirectional`; on `Ok(None)`/PermissionDenied -> 0x02, other error
      -> 0x01, always releasing the flow counter;
@@ -56,12 +60,12 @@ plus the matching reservation binding.
 
 The component does **not** mint WSTP sessions, PPP readiness, or reservation
 ownership, and it does not claim independent authorization. `LocalPrincipal`
-and `SessionBinding` are trusted inputs; the component only checks that they
-agree with each other. The real contract (local principal -> reservation
-issuance/lifetime, bridge ownership at connection setup, authz generation
-change) is still to be implemented and wired in `serve`; a memory fixture shows
-correct operation with the trusted parts. Until that exists, this must not be
-exposed as a product listener.
+and `LocalBinding` are trusted inputs; the component only checks that they
+agree with each other and with the bridge's reservation snapshot. The real
+contract (local principal -> reservation issuance/lifetime, bridge ownership
+at connection setup, authz generation change) is still to be implemented and
+wired in `serve`; a memory fixture shows correct operation with the trusted
+parts. Until that exists, this must not be exposed as a product listener.
 
 ## 3. Tests (all in-memory, no sockets/TUN/VTEP/NIC/external I/O)
 
@@ -104,7 +108,41 @@ Code commit `df4250d`, parser commit `77c3212` (branch
 - `cargo fmt --all -- --check`: clean.
 - `cargo check --locked -p sstp-usernet --no-default-features`: exit 0.
 
-## 5. Non-goals / not measured
+## 5. Review round (dot-review 8173952830 / report 8173927246) addendum
+
+- Implemented the CONTINUE's required changes: the entry now holds a
+  `LocalBinding` (reservation-only: id/generation/owner/ip/principal, no WSTP
+  session id/authz) instead of the WSTP `SessionBinding`, and calls the
+  dedicated internal-only `LocalResolver::resolve_local` path (no gateway
+  argument, no external fallback; the general `connect_egress_with_internal`
+  is not used by this entry). The WSTP `InternalResolver` path is unchanged
+  and still checks the WSTP session id/authz generation.
+- Fixture bindings are built from the actual reservations (no fabricated
+  WSTP sid/PPP flags); the rejection cases still cover reservation id
+  mismatch, policy deny, undeclared/domain/UDP/BIND/unsupported ATYP, greeting
+  rejection (0xFF + close) and connect failure (0x01, never 0x00 first).
+- Docs: moved the canonical supplement to `docs/OCI_LOCAL_SOCKS5.md` (byte
+  identical content, parent link resolved from docs/), added the back-link in
+  `docs/V0_2_0_USERNET_INTEGRATION.md`, corrected the tracker LOC-07 line to
+  distinguish the measured client-front regressions (3/3, now 4/4) from the
+  not-run real-path items, and appended this addendum. Past evidence was not
+  rewritten.
+- Measurements (code commit after this addendum): lib 293/0/2 (2 ignored perf
+  bench), `socks5_relay` 4/4, `cargo clippy --locked --all-targets -- -D
+  warnings` exit 0 (two scoped allows: the trusted constructor's argument
+  count and the internal-only helper's), `cargo fmt --all -- --check` clean,
+  `cargo check --locked -p sstp-usernet --no-default-features` exit 0.
+- Not claimed/not measured: real `serve` wiring (`internal_resolver` remains
+  None), listener/product exposure, real WSTP/PPP principal/reservation
+  issuance and lifetime, real OCI/rootless run, UDP ASSOCIATE, real SSTP/PPP/
+  WSTP/VXLAN, load/RSS/memory, fuzz/abnormal input, musl rebuild/static
+  checks. A memory fixture with trusted parts is not a product PASS and not an
+  authorization/PASS for the issuance contract. Existing unresolved items
+  unchanged (Yamux isolation, Soak INTERRUPTED, R41.2/R41.3-B, client-initiated
+  clean EOF, no-Yamux 64MiB SHA mismatch, fuzz_smoke E0433, musl artifact not
+  rechecked). No new privileges/sockets/dependencies/host settings/ACL/defaults.
+
+## 6. Non-goals / not measured
 
 - Real `serve` wiring (`internal_resolver` remains `None`), real listener, real
   WSTP/PPP/SSTP/VXLAN/UDP ASSOCIATE, real OCI/rootless run, load/RSS/memory,

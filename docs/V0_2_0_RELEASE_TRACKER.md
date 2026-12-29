@@ -34,7 +34,7 @@ R42 (relay/transport termination + release prep) 完了 → v0.2.0 共通ユー�
 
 ### U3 LOC-01〜09 追跡（unit33 / review 8172298798）
 
-- 追加仕様: `docs/v0.2/OCI_LOCAL_SOCKS5.md`（pin 87590c3c7ee01b6759df81a6ddb8093be25b9866 の docs/V0_2_0_OCI_LOCAL_SOCKS5.md をバイト一致で取り込み、sha256 a8db4467739e2822f3b7e5d96d4e00b4ff0ebec769eba185891f28b4cbc6da0b／59行。原文・pin・旧実績は変更せず）。親仕様: [V0_2_0_USERNET_INTEGRATION.md](V0_2_0_USERNET_INTEGRATION.md)。LOC-01〜09 は実測前 NOT RUN（unit33 はメモリ内の通常 post-auth CONNECT 部品＋fixture まで。待受・実OCI・実経路は未実施）。
+- 追加仕様: `docs/OCI_LOCAL_SOCKS5.md`（pin 87590c3c7ee01b6759df81a6ddb8093be25b9866 の docs/V0_2_0_OCI_LOCAL_SOCKS5.md をバイト一致で取り込み、sha256 a8db4467739e2822f3b7e5d96d4e00b4ff0ebec769eba185891f28b4cbc6da0b／59行。原文・pin・旧実績は変更せず、2026-12-29 に docs/ 直下の正本へ移動し親仕様から相互参照。LOC-01〜09 は実測前 NOT RUN（unit33/34 はメモリ内の通常 post-auth CONNECT 部品＋複数フロー/owner 停止まで。待受・実OCI・実経路は未実施）。LOC-07 の「front 回帰未実施」は実測 3/3（現 4/4）と区別して訂正。
 - LOC-01 既定無効・明示有効・非特権・loopback限定: **NOT RUN**（待受/設定未実装。入口部品は listen しない）。
 - LOC-02 ローカル SOCKS5 → SSTP/PPP: **NOT RUN**（実SSTP/PPP配線なし。fixtureは内部TCP往復のみ）。
 - LOC-03 ローカル SOCKS5 → WSTP/TUN: **NOT RUN**。

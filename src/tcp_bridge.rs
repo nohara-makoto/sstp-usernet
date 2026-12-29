@@ -29,6 +29,8 @@
 use std::net::SocketAddr;
 #[cfg(feature = "wstp")]
 use std::pin::Pin;
+#[cfg(feature = "wstp")]
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,7 +43,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 #[cfg(feature = "wstp")]
 use wstp_experimental::relay::{
-    relay_bidirectional, BoxedStream, InternalResolver, RelayLimits, ResolveFuture, ResolverContext,
+    relay_bidirectional, BoxedStream, EgressPolicy, InternalResolver, RelayLimits, ResolveFuture,
+    ResolverContext,
 };
 
 use crate::ppp;
@@ -494,85 +497,190 @@ impl InternalFlowResolver {
     }
 }
 
+/// Reservation-only identity for the trusted local internal entry.
+///
+/// Deliberately has no WSTP session id and no WSTP authz generation: the local
+/// entry is issued from an existing IPAM reservation (owner = issuer,
+/// ip/reservation generation = address/lifetime handle) plus the authenticated
+/// local principal. WSTP-specific identity stays with the WSTP binding and is
+/// not fabricated for the local entry.
+#[cfg(feature = "wstp")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalBinding {
+    pub reservation_id: u64,
+    pub reservation_generation: u64,
+    pub owner: String,
+    pub ip: std::net::Ipv4Addr,
+    pub principal: String,
+}
+
+/// Context for the local-only resolver (no WSTP session/authz fields).
+#[cfg(feature = "wstp")]
+pub struct LocalResolverContext {
+    pub addr: String,
+    pub port: u16,
+    pub binding: LocalBinding,
+    pub policy: EgressPolicy,
+    pub deadline: std::time::Instant,
+    pub cancel: Arc<AtomicBool>,
+}
+
+/// Internal-only resolution hook. Callers treat `Ok(None)` and `Err` as
+/// "not served / denied" and stop; this path has no external fallback.
+#[cfg(feature = "wstp")]
+pub trait LocalResolver: Send + Sync {
+    fn resolve_local(&self, ctx: LocalResolverContext) -> ResolveFuture;
+}
+
 #[cfg(feature = "wstp")]
 impl InternalResolver for InternalFlowResolver {
     fn resolve(&self, ctx: ResolverContext) -> ResolveFuture {
         let bridge = Arc::clone(&self.bridge);
         let allowed = self.allowed;
-        #[cfg(test)]
-        let observed = self.observed.clone();
+        let local = LocalBinding {
+            reservation_id: ctx.binding.reservation_id,
+            reservation_generation: ctx.binding.reservation_generation,
+            owner: ctx.binding.owner.clone(),
+            ip: ctx.binding.ip,
+            principal: ctx.binding.principal.clone(),
+        };
+        let wstp_identity = ctx.binding.wstp_session_id == ctx.session_id
+            && ctx.binding.principal == ctx.principal
+            && ctx.binding.authz_generation == ctx.authz_generation;
         let cancel = Arc::clone(&ctx.cancel);
         let deadline = ctx.deadline;
+        let policy = ctx.policy.clone();
+        let addr = ctx.addr;
+        let port = ctx.port;
+        #[cfg(test)]
+        let observed = self.observed.clone();
+        Box::pin(async move {
+            if !wstp_identity {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "resolver WSTP identity does not match the connection binding",
+                ));
+            }
+            let outcome = connect_internal_checked(
+                &bridge, allowed, &addr, port, &local, &policy, deadline, &cancel,
+            )
+            .await;
+            match outcome {
+                Ok(Some((boxed, observed_flow))) => {
+                    #[cfg(test)]
+                    if let Some(observed) = &observed {
+                        if let Some((flow_id, flow_epoch)) = observed_flow {
+                            observed
+                                .lock()
+                                .expect("flow observer mutex")
+                                .push((flow_id, flow_epoch));
+                        }
+                    }
+                    #[cfg(not(test))]
+                    let _ = observed_flow;
+                    Ok(Some(boxed))
+                }
+                Ok(other) => Ok(other.map(|(boxed, _)| boxed)),
+                Err(e) => Err(e),
+            }
+        })
+    }
+}
+
+#[cfg(feature = "wstp")]
+impl LocalResolver for InternalFlowResolver {
+    fn resolve_local(&self, ctx: LocalResolverContext) -> ResolveFuture {
+        let bridge = Arc::clone(&self.bridge);
+        let allowed = self.allowed;
+        let cancel = Arc::clone(&ctx.cancel);
+        let deadline = ctx.deadline;
+        let policy = ctx.policy.clone();
+        let binding = ctx.binding;
         let addr = ctx.addr;
         let port = ctx.port;
         Box::pin(async move {
-            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionAborted,
-                    "resolver context cancelled",
-                ));
-            }
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "resolver context deadline exceeded",
-                ));
-            }
-            let target: std::net::IpAddr = addr.parse().map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "resolver context address is not an IP",
-                )
-            })?;
-            if target != allowed.ip() || port != allowed.port() {
-                // Pre-declared internal destination only. Fail closed; the
-                // caller must not fall back to external on Err.
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "internal destination is not pre-declared",
-                ));
-            }
-            // Bind the per-connection policy/identity to this bridge's
-            // immutable reservation snapshot before opening any flow.
-            let bridge_binding = bridge.reservation_binding();
-            if ctx.binding.reservation_id != bridge_binding.reservation_id
-                || ctx.binding.reservation_generation != bridge_binding.generation
-                || ctx.binding.owner != bridge_binding.owner
-                || ctx.binding.ip != bridge_binding.ip
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "resolver binding does not match the bridge reservation",
-                ));
-            }
-            if ctx.binding.wstp_session_id != ctx.session_id
-                || ctx.binding.principal != ctx.principal
-                || ctx.binding.authz_generation != ctx.authz_generation
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "resolver identity does not match the connection binding",
-                ));
-            }
-            if !ctx.policy.is_allowed(target) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "effective egress policy does not allow the internal destination",
-                ));
-            }
-            let flow = bridge.connect_internal(allowed, deadline - now).await?;
-            #[cfg(test)]
-            if let Some(observed) = &observed {
-                observed
-                    .lock()
-                    .expect("flow observer mutex")
-                    .push((flow.id, flow.epoch));
-            }
-            let boxed: BoxedStream = Box::pin(InternalFlow { flow });
-            Ok(Some(boxed))
+            connect_internal_checked(
+                &bridge, allowed, &addr, port, &binding, &policy, deadline, &cancel,
+            )
+            .await
+            .map(|outcome| outcome.map(|(stream, _)| stream))
         })
     }
+}
+
+/// Internal-only connect shared by the WSTP binding path and the local entry.
+///
+/// There is no gateway/external argument here: the destination must equal the
+/// pre-declared internal address, the local binding must equal this bridge's
+/// immutable reservation snapshot, and the caller's policy must allow it.
+/// `Ok(None)` is never produced; callers stop on `Ok(None)`/`Err` without an
+/// external fallback.
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "wstp")]
+async fn connect_internal_checked(
+    bridge: &Arc<TcpRouterBridge>,
+    allowed: SocketAddr,
+    addr: &str,
+    port: u16,
+    binding: &LocalBinding,
+    policy: &EgressPolicy,
+    deadline: std::time::Instant,
+    cancel: &Arc<AtomicBool>,
+) -> std::io::Result<Option<(BoxedStream, Option<(u64, u64)>)>> {
+    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "resolver context cancelled",
+        ));
+    }
+    let now = std::time::Instant::now();
+    if now >= deadline {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "resolver context deadline exceeded",
+        ));
+    }
+    let target: std::net::IpAddr = addr.parse().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "resolver context address is not an IP",
+        )
+    })?;
+    if target != allowed.ip() || port != allowed.port() {
+        // Pre-declared internal destination only. Fail closed; the caller must
+        // not fall back to external on Err.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "internal destination is not pre-declared",
+        ));
+    }
+    // Bind the per-connection policy/identity to this bridge's immutable
+    // reservation snapshot before opening any flow.
+    let bridge_binding = bridge.reservation_binding();
+    if binding.reservation_id != bridge_binding.reservation_id
+        || binding.reservation_generation != bridge_binding.generation
+        || binding.owner != bridge_binding.owner
+        || binding.ip != bridge_binding.ip
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "resolver binding does not match the bridge reservation",
+        ));
+    }
+    if !policy.is_allowed(target) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "effective egress policy does not allow the internal destination",
+        ));
+    }
+    let flow = bridge.connect_internal(allowed, deadline - now).await?;
+    let observed = if cfg!(test) {
+        Some((flow.id, flow.epoch))
+    } else {
+        None
+    };
+    let boxed: BoxedStream = Box::pin(InternalFlow { flow });
+    Ok(Some((boxed, observed)))
 }
 
 async fn join_task(handle: Option<JoinHandle<()>>) -> TaskOutcome {
@@ -1886,10 +1994,8 @@ pool_end = "10.100.0.199"
             deny_cidrs: Vec::new(),
             allow_public: false,
         };
-        let binding = SessionBinding {
-            wstp_session_id: 0x5753545000000003u64,
+        let binding = LocalBinding {
             principal: "u1".to_string(),
-            authz_generation: 1,
             reservation_id: a_sid,
             reservation_generation: a_gen,
             owner: "u1".to_string(),
@@ -1994,10 +2100,8 @@ pool_end = "10.100.0.199"
             deny_cidrs: Vec::new(),
             allow_public: false,
         };
-        let binding = SessionBinding {
-            wstp_session_id: 0x5753545000000004u64,
+        let binding = LocalBinding {
             principal: "u1".to_string(),
-            authz_generation: 1,
             reservation_id: a_sid,
             reservation_generation: a_gen,
             owner: "u1".to_string(),
@@ -2246,10 +2350,8 @@ pool_end = "10.100.0.199"
             deny_cidrs: Vec::new(),
             allow_public: false,
         };
-        let binding = SessionBinding {
-            wstp_session_id: 0x5753545000000005u64,
+        let binding = LocalBinding {
             principal: "u1".to_string(),
-            authz_generation: 1,
             reservation_id: a_sid,
             reservation_generation: a_gen,
             owner: "u1".to_string(),

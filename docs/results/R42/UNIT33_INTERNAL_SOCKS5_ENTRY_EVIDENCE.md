@@ -1,7 +1,7 @@
 # R42 unit33: trusted internal SOCKS5 CONNECT entry (review 8172298798)
 
 - Review: dot-review:v1 `8172298798` (report `8172275024`, unit32 accepted, unit33 requested)
-- 範囲: unit33 only. 承認済み追加仕様 `docs/v0.2/OCI_LOCAL_SOCKS5.md`（pin `87590c3c7ee01b6759df81a6ddb8093be25b9866` の docs/V0_2_0_OCI_LOCAL_SOCKS5.md をバイト一致で取り込み、sha256 a8db4467739e2822f3b7e5d96d4e00b4ff0ebec769eba185891f28b4cbc6da0b / 59行）のCONNECT部品まで。待受・実OCI・UDP ASSOCIATE・実SSTP/PPP/WSTP/VXLAN配線は未実施（LOC-01/02/03/04/05/06/09 NOT RUN、LOC-07/08 は一部）。
+- 範囲: unit33 only. 承認済み追加仕様 `docs/OCI_LOCAL_SOCKS5.md`（pin `87590c3c7ee01b6759df81a6ddb8093be25b9866` の docs/V0_2_0_OCI_LOCAL_SOCKS5.md をバイト一致で取り込み、sha256 a8db4467739e2822f3b7e5d96d4e00b4ff0ebec769eba185891f28b4cbc6da0b / 59行）のCONNECT部品まで。待受・実OCI・UDP ASSOCIATE・実SSTP/PPP/WSTP/VXLAN配線は未実施（LOC-01/02/03/04/05/06/09 NOT RUN、LOC-07/08 は一部）。
 - 開始: worktree `/home/makoto/wstp-work/repo-r41`、branch `fix/r41-abnormal-close-reconnect`、HEAD `b9f7dac`（unit32 完了・push済み・clean）。コード commit `0bd8e83`。doc commit は実施後。
 - 使用モデル: upstage/solar-mini-4-5:free（無料モデルのみ）。
 - 外部接続/実NIC/TUN/VTEP/実NAT/実SSTP/PPP/負荷/実OCIは新規なし。新規依存/ソケット/権限/ホスト設定/sysctl/FW/認証/暗号/ACL/既定値の変更なし。PR #1/merge/tag/release/public化に非接触。
