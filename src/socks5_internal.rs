@@ -813,7 +813,11 @@ impl InternalSocks5MultiEntryOwner {
         if allowed.iter().any(|addr| addr.ip().is_ipv6()) {
             return Err("multi-destination owner supports explicit IPv4 destinations only".into());
         }
-        if allowed.windows(2).any(|pair| pair[0] == pair[1]) {
+        // Detect duplicates anywhere in the fixed list, not only adjacent
+        // entries, while preserving the caller's order (the serve path looks
+        // up by exact address, so order does not change the accepted set).
+        let mut seen = std::collections::HashSet::with_capacity(allowed.len());
+        if allowed.iter().any(|addr| !seen.insert(*addr)) {
             return Err("multi-destination owner allowed list contains duplicates".into());
         }
         if max_flows == 0 || max_flows > bridge.max_flows() {

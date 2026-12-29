@@ -69,6 +69,11 @@ pub mod acl;
 /// no listener, no new socket, no external fallback).
 pub mod socks5_internal;
 
+#[cfg(feature = "wstp")]
+/// U3 unit38: internal UDP ASSOCIATE memory component (existing Router/packet
+/// builder; no listener, no OS UDP socket, no external fallback).
+pub mod udp_internal;
+
 pub mod tcp_bridge;
 pub mod tcp_buffer;
 pub mod tcp_stack;

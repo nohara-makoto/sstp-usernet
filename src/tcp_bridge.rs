@@ -766,6 +766,10 @@ mod tests {
         EntrySpawnError, InternalSocks5Entry, InternalSocks5EntryOwner,
         InternalSocks5MultiEntryOwner, LocalPrincipal,
     };
+    #[cfg(feature = "wstp")]
+    use crate::udp_internal::InternalUdpAssociation;
+    #[cfg(feature = "wstp")]
+    use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::pin::Pin;
     #[cfg(feature = "wstp")]
@@ -3702,6 +3706,433 @@ pool_end = "10.100.0.199"
             report_b2.accept_task,
             TaskOutcome::NormalExited,
             "B2 accept"
+        );
+    }
+
+    #[cfg(feature = "wstp")]
+    #[derive(Clone, Debug)]
+    struct UdpObserved {
+        src: Ipv4Addr,
+        src_port: u16,
+        dst: Ipv4Addr,
+        dst_port: u16,
+        payload: Vec<u8>,
+    }
+
+    #[cfg(feature = "wstp")]
+    struct UdpPeer {
+        reservation: Reservation,
+        registration: Registration,
+        input_task: Option<JoinHandle<()>>,
+    }
+
+    #[cfg(feature = "wstp")]
+    impl UdpPeer {
+        async fn shutdown(mut self) {
+            if let Some(task) = self.input_task.take() {
+                task.abort();
+                let _ = task.await;
+            }
+            drop(self.registration);
+            drop(self.reservation);
+        }
+    }
+
+    #[cfg(feature = "wstp")]
+    async fn spawn_udp_peer(
+        router: Arc<Router>,
+        reservation: Reservation,
+        gate: SessionGate,
+        observed: Arc<Mutex<Vec<UdpObserved>>>,
+    ) -> Result<UdpPeer, String> {
+        let sid = reservation.session_id();
+        let ip = reservation.ip();
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+        let registration = router
+            .register(
+                sid,
+                ip,
+                1400,
+                1400,
+                tx,
+                gate.clone(),
+                EntryMeta::new(EntryKind::UdpActive, "udp-peer"),
+            )
+            .map_err(|e| format!("udp peer register: {e}"))?;
+        let observed_task = Arc::clone(&observed);
+        let input_task = tokio::spawn(async move {
+            let mut rx = rx;
+            let observed = observed_task;
+            while let Some(frame) = rx.recv().await {
+                let ip_bytes = match crate::ppp::split_ipv4(&frame) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let ip = match Ipv4Packet::new_checked(ip_bytes) {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                };
+                if ip.next_header() != IpProtocol::Udp {
+                    continue;
+                }
+                let udp = match UdpPacket::new_checked(ip.payload()) {
+                    Ok(u) => u,
+                    Err(_) => continue,
+                };
+                observed.lock().unwrap().push(UdpObserved {
+                    src: ip.src_addr(),
+                    src_port: udp.src_port(),
+                    dst: ip.dst_addr(),
+                    dst_port: udp.dst_port(),
+                    payload: udp.payload().to_vec(),
+                });
+                // Echo: swap endpoints, same payload (no external socket).
+                let reply = crate::udp_internal::build_udp_packet(
+                    ip.dst_addr(),
+                    udp.dst_port(),
+                    ip.src_addr(),
+                    udp.src_port(),
+                    udp.payload(),
+                );
+                let _ = router.route_ipv4(sid, &reply);
+            }
+        });
+        Ok(UdpPeer {
+            reservation,
+            registration,
+            input_task: Some(input_task),
+        })
+    }
+
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit38_udp_association_roundtrip_release_and_independence() {
+        let reg = test_registry();
+        let router = router();
+        let a = reg.reserve("u1", None).expect("reserve A");
+        let b = reg.reserve("u2", None).expect("reserve B");
+        let b_gen = b.generation();
+        let a_sid = a.session_id();
+        let a_ip = a.ip();
+        let a_gen = a.generation();
+        let b_sid = b.session_id();
+        let b_ip = b.ip();
+        assert_ne!(a_ip, b_ip, "client/peer IPs must differ");
+
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let gate_b = SessionGate::for_reservation(&b, true, true, true, true);
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let peer = spawn_udp_peer(Arc::clone(&router), b, gate_b, Arc::clone(&observed))
+            .await
+            .expect("udp peer");
+
+        let binding = LocalBinding {
+            reservation_id: a_sid,
+            reservation_generation: a_gen,
+            owner: "u1".to_string(),
+            ip: a_ip,
+            principal: "u1".to_string(),
+        };
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(b_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let mut assoc = InternalUdpAssociation::spawn(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            binding,
+            policy.clone(),
+            SocketAddr::new(IpAddr::V4(b_ip), 12345),
+            40000,
+        )
+        .expect("udp association");
+
+        assoc.send(b"u6-hello").await.expect("send");
+        let reply = timeout(Duration::from_secs(2), assoc.recv_reply())
+            .await
+            .expect("deadline: no reply")
+            .expect("reply");
+        assert_eq!(reply, b"u6-hello", "echo payload intact");
+        assert_eq!(assoc.stats().sent_datagrams(), 1, "one sent");
+        assert_eq!(assoc.stats().replied_datagrams(), 1, "one replied");
+        assert_eq!(assoc.stats().dropped_datagrams(), 0, "none dropped");
+
+        // The peer observed the exact virtual IP/source port/destination/payload.
+        {
+            let observed = observed.lock().unwrap();
+            assert_eq!(observed.len(), 1, "peer saw one datagram");
+            assert_eq!(observed[0].src, a_ip, "source virtual IP");
+            assert_eq!(observed[0].src_port, 40000, "source port");
+            assert_eq!(observed[0].dst, b_ip, "destination virtual IP");
+            assert_eq!(observed[0].dst_port, 12345, "destination port");
+            assert_eq!(observed[0].payload, b"u6-hello", "payload intact");
+        }
+
+        let report = assoc.shutdown().await.expect("shutdown");
+        assert!(report.endpoint_released, "endpoint released");
+        assert!(report.reservation_released, "reservation released");
+        assert_eq!(report.sent_datagrams, 1, "report sent");
+        assert_eq!(report.replied_datagrams, 1, "report replied");
+        assert_eq!(router.entry(a_sid), None, "A endpoint released");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
+            "A IPAM released"
+        );
+        // B (the peer) is still registered and its reservation is alive.
+        assert!(router.entry(b_sid).is_some(), "B still registered");
+        assert!(
+            reg.deliver_if_current("u2", b_gen, Some(b_ip)).is_ok(),
+            "B IPAM alive"
+        );
+
+        // Independence: a new association with a new client still works after
+        // the first one's normal shutdown, and B remains usable.
+        let c = reg.reserve("u3", None).expect("reserve C");
+        let c_sid = c.session_id();
+        let c_ip = c.ip();
+        let c_gen = c.generation();
+        let gate_c = SessionGate::for_reservation(&c, true, true, true, true);
+        let binding_c = LocalBinding {
+            reservation_id: c_sid,
+            reservation_generation: c_gen,
+            owner: "u3".to_string(),
+            ip: c_ip,
+            principal: "u3".to_string(),
+        };
+        let mut assoc2 = InternalUdpAssociation::spawn(
+            Arc::clone(&router),
+            c,
+            gate_c,
+            binding_c,
+            policy.clone(),
+            SocketAddr::new(IpAddr::V4(b_ip), 12345),
+            40001,
+        )
+        .expect("second association");
+        assoc2.send(b"u6-second").await.expect("send 2");
+        let reply2 = timeout(Duration::from_secs(2), assoc2.recv_reply())
+            .await
+            .expect("deadline: no reply 2")
+            .expect("reply 2");
+        assert_eq!(reply2, b"u6-second", "second echo");
+        assert!(
+            router.entry(b_sid).is_some(),
+            "B still registered for assoc2"
+        );
+
+        let report2 = assoc2.shutdown().await.expect("shutdown 2");
+        assert!(report2.endpoint_released && report2.reservation_released);
+        assert_eq!(router.entry(c_sid), None, "C endpoint released");
+        assert!(
+            reg.deliver_if_current("u3", c_gen, Some(c_ip)).is_err(),
+            "C IPAM released"
+        );
+        assert!(
+            router.entry(b_sid).is_some(),
+            "B still registered after C shutdown"
+        );
+
+        peer.shutdown().await;
+        assert_eq!(router.entry(b_sid), None, "B released after peer shutdown");
+        assert!(
+            reg.deliver_if_current("u2", b_gen, Some(b_ip)).is_err(),
+            "B IPAM released"
+        );
+    }
+
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit38_multi_duplicate_anywhere_rejected() {
+        let reg = test_registry();
+        let router = router();
+
+        // Unique non-adjacent list is accepted (constructor keeps the caller's
+        // order; the serve path resolves by exact address).
+        let a = reg.reserve("u1", None).expect("reserve A1");
+        let b1 = reg.reserve("u2", None).expect("reserve B1");
+        let b2 = reg.reserve("u3", None).expect("reserve B2");
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let bridge = TcpRouterBridge::spawn(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            1400,
+            8,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("active A1");
+        let binding = bridge.local_binding("u1").expect("binding");
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(b1.ip(), 32), (b2.ip(), 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let b1_addr = SocketAddr::new(IpAddr::V4(b1.ip()), 12345);
+        let b2_addr = SocketAddr::new(IpAddr::V4(b2.ip()), 12345);
+        let owner = InternalSocks5MultiEntryOwner::new(
+            Arc::new(bridge),
+            vec![b1_addr, b2_addr],
+            LocalPrincipal::new("u1"),
+            binding,
+            policy.clone(),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            RelayLimits::disabled(),
+            2,
+        )
+        .expect("unique list accepted");
+        drop(owner);
+
+        // Non-adjacent duplicate (positions 0 and 2) must be rejected; the old
+        // windows(2) check missed it.
+        let a2 = reg.reserve("u4", None).expect("reserve A2");
+        let gate_a2 = SessionGate::for_reservation(&a2, true, true, true, true);
+        let bridge2 = TcpRouterBridge::spawn(
+            Arc::clone(&router),
+            a2,
+            gate_a2,
+            1400,
+            8,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("active A2");
+        let binding2 = bridge2.local_binding("u4").expect("binding 2");
+        let dup = vec![b1_addr, b2_addr, b1_addr];
+        assert!(
+            InternalSocks5MultiEntryOwner::new(
+                Arc::new(bridge2),
+                dup,
+                LocalPrincipal::new("u4"),
+                binding2,
+                policy,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                RelayLimits::disabled(),
+                2,
+            )
+            .is_err(),
+            "non-adjacent duplicate rejected"
+        );
+    }
+
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit38_udp_association_rejects_untrusted_inputs() {
+        let reg = test_registry();
+        let router = router();
+        let b = reg.reserve("u2", None).expect("reserve B");
+        let b_sid = b.session_id();
+        let b_gen = b.generation();
+        let b_ip = b.ip();
+        let allowed = SocketAddr::new(IpAddr::V4(b_ip), 12345);
+        let allow_b = EgressPolicy {
+            allow: AllowList::Explicit(vec![(b_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+
+        // 1) destination not allowed by the current policy -> Err, no endpoint.
+        let a = reg.reserve("u1", None).expect("reserve A1");
+        let a_sid = a.session_id();
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let binding = LocalBinding {
+            reservation_id: a_sid,
+            reservation_generation: a.generation(),
+            owner: "u1".to_string(),
+            ip: a.ip(),
+            principal: "u1".to_string(),
+        };
+        let deny = EgressPolicy {
+            allow: AllowList::Explicit(vec![("10.100.0.200".parse::<Ipv4Addr>().unwrap(), 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let err = InternalUdpAssociation::spawn(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            binding,
+            deny,
+            allowed,
+            40000,
+        )
+        .unwrap_err();
+        assert!(err.contains("not allowed"), "policy deny: {err}");
+        assert_eq!(router.entry(a_sid), None, "no endpoint on policy deny");
+
+        // 2) binding not tied to the reservation/gate -> Err, no endpoint.
+        let a2 = reg.reserve("u3", None).expect("reserve A2");
+        let a2_sid = a2.session_id();
+        let gate_a2 = SessionGate::for_reservation(&a2, true, true, true, true);
+        let wrong_binding = LocalBinding {
+            reservation_id: a2_sid + 1,
+            reservation_generation: a2.generation(),
+            owner: "u3".to_string(),
+            ip: a2.ip(),
+            principal: "u3".to_string(),
+        };
+        let err = InternalUdpAssociation::spawn(
+            Arc::clone(&router),
+            a2,
+            gate_a2,
+            wrong_binding,
+            allow_b,
+            allowed,
+            40001,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("binding does not match"),
+            "binding mismatch: {err}"
+        );
+        assert_eq!(
+            router.entry(a2_sid),
+            None,
+            "no endpoint on binding mismatch"
+        );
+
+        // 3) destination outside the VPN subnet -> Err, no endpoint.
+        let a3 = reg.reserve("u4", None).expect("reserve A3");
+        let a3_sid = a3.session_id();
+        let gate_a3 = SessionGate::for_reservation(&a3, true, true, true, true);
+        let binding3 = LocalBinding {
+            reservation_id: a3_sid,
+            reservation_generation: a3.generation(),
+            owner: "u4".to_string(),
+            ip: a3.ip(),
+            principal: "u4".to_string(),
+        };
+        let external_policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![("8.8.8.8".parse::<Ipv4Addr>().unwrap(), 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let err = InternalUdpAssociation::spawn(
+            Arc::clone(&router),
+            a3,
+            gate_a3,
+            binding3,
+            external_policy,
+            SocketAddr::new(IpAddr::V4("8.8.8.8".parse().unwrap()), 53),
+            40002,
+        )
+        .unwrap_err();
+        assert!(err.contains("inside the VPN subnet"), "external dst: {err}");
+        assert_eq!(router.entry(a3_sid), None, "no endpoint on external dst");
+
+        // B remains untouched by the rejected attempts.
+        assert!(
+            reg.deliver_if_current("u2", b_gen, Some(b_ip)).is_ok(),
+            "B IPAM alive"
+        );
+        assert_eq!(
+            router.entry(b_sid),
+            None,
+            "B not registered by rejected attempts"
         );
     }
 }

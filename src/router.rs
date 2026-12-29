@@ -142,6 +142,9 @@ pub enum EntryKind {
     /// A shared active `TcpStack` bound to a registered endpoint (U3 unit 20,
     /// internal-only bridge).
     TcpActive,
+    /// A managed active UDP ASSOCIATE endpoint (U3 unit38 memory component;
+    /// no listener/socket in this unit).
+    UdpActive,
 }
 
 /// Registration metadata naming the entry type and the owning account.
