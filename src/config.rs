@@ -4,7 +4,7 @@
 //! errors. Relative paths are resolved against the config file's directory.
 
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,14 @@ pub struct Config {
     /// is the L3 uplink and never fills this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l2_lifecycle: Option<L2LifecycleCfg>,
+    /// Experimental/internal SOCKS5 CONNECT entry (AGENTS.md §15.3 LOC-01).
+    /// Absent or `enabled = false` = no listener/socket/runtime change
+    /// (default). Static validation only; `serve` does not wire this entry
+    /// until a separate local issuance/authorization contract exists.
+    /// Skipped from TOML output while disabled, so generated/existing configs
+    /// keep their exact shape.
+    #[serde(default, skip_serializing_if = "is_disabled_local_entry")]
+    pub local_entry: LocalEntryCfg,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -668,6 +676,178 @@ fn default_max_configure() -> u8 {
     10
 }
 
+fn default_local_entry_bind() -> String {
+    "127.0.0.1:8444".into()
+}
+
+fn default_local_entry_max_flows() -> usize {
+    64
+}
+
+fn is_disabled_local_entry(c: &LocalEntryCfg) -> bool {
+    !c.enabled
+}
+
+/// `[local_entry]` raw configuration (LOC-01). Disabled by default; a
+/// present-but-invalid table is a config error (fail closed, no fallback).
+/// The bind is the prospective listener address (validation only: this build
+/// does not open it). `allow` entries are explicit internal IPv4:port
+/// destinations in the VPN subnet, never host loopback and never a wildcard.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalEntryCfg {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_local_entry_bind")]
+    pub bind: String,
+    /// Local principal name (ASCII user-name rules). This string is not an
+    /// authorization by itself; see the issuance design note.
+    #[serde(default)]
+    pub principal: String,
+    #[serde(default = "default_local_entry_max_flows")]
+    pub max_flows: usize,
+    #[serde(default)]
+    pub allow: Vec<LocalEntryAllow>,
+}
+
+impl Default for LocalEntryCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: default_local_entry_bind(),
+            principal: String::new(),
+            max_flows: default_local_entry_max_flows(),
+            allow: Vec::new(),
+        }
+    }
+}
+
+/// One explicit internal destination for the prospective local entry.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalEntryAllow {
+    pub ip: Ipv4Addr,
+    pub port: u16,
+}
+
+/// Resolved `[local_entry]` (present only when enabled and valid).
+#[derive(Debug, Clone)]
+pub struct ResolvedLocalEntry {
+    pub bind: SocketAddr,
+    pub principal: String,
+    pub max_flows: usize,
+    pub allow: Vec<(Ipv4Addr, u16)>,
+}
+
+fn validate_local_principal(principal: &str, field: &str) -> Result<(), String> {
+    let bytes = principal.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return Err(format!("{field} must be 1..=64 bytes"));
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(format!("{field} must start with an ASCII letter or digit"));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+    {
+        return Err(format!(
+            "{field} may contain only ASCII letters, digits, '_' and '-'"
+        ));
+    }
+    Ok(())
+}
+
+fn is_internal_host(ip: Ipv4Addr, network: Ipv4Addr, prefix: u8) -> bool {
+    let (lo, hi) = cidr_range(network, prefix);
+    let v = u32::from(ip);
+    if !(lo..=hi).contains(&v) {
+        return false;
+    }
+    // Exclude network/broadcast for classic prefixes; /31 and /32 have no
+    // broadcast address.
+    if prefix < 31 && (v == lo || v == hi) {
+        return false;
+    }
+    true
+}
+
+fn resolve_local_entry(
+    raw: &Config,
+    subnet: Ipv4Addr,
+    subnet_prefix: u8,
+    server_ip: Ipv4Addr,
+) -> Result<Option<ResolvedLocalEntry>, String> {
+    let c = &raw.local_entry;
+    let bind: SocketAddr = c
+        .bind
+        .parse()
+        .map_err(|_| format!("local_entry.bind invalid socket address '{}'", c.bind))?;
+    let IpAddr::V4(bind_ip) = bind.ip() else {
+        return Err("local_entry.bind must be an IPv4 loopback address".into());
+    };
+    if !bind_ip.is_loopback() {
+        return Err("local_entry.bind must be 127.0.0.1 (IPv4 loopback)".into());
+    }
+    if bind.port() < 1024 {
+        return Err("local_entry.bind port must be non-privileged 1024..=65535".into());
+    }
+    if c.max_flows == 0 || c.max_flows > 1024 {
+        return Err("local_entry.max_flows must be 1..=1024".into());
+    }
+    if !c.principal.is_empty() {
+        validate_local_principal(&c.principal, "local_entry.principal")?;
+    }
+    if c.enabled && c.principal.is_empty() {
+        return Err("local_entry.principal is required when local_entry.enabled = true".into());
+    }
+
+    let mut allow = Vec::with_capacity(c.allow.len());
+    for (index, entry) in c.allow.iter().enumerate() {
+        let field = format!("local_entry.allow[{index}]");
+        if entry.port == 0 {
+            return Err(format!("{field}.port must be 1..=65535"));
+        }
+        if !is_internal_host(entry.ip, subnet, subnet_prefix) {
+            return Err(format!(
+                "{field}.ip {} is not a host address inside the VPN subnet {subnet}/{subnet_prefix}",
+                entry.ip
+            ));
+        }
+        if entry.ip == server_ip {
+            return Err(format!(
+                "{field}.ip must not be the virtual server IP {server_ip}"
+            ));
+        }
+        for denied in &raw.egress.deny_cidrs {
+            let (net, prefix) = parse_cidr_str(denied, "egress.deny_cidrs")?;
+            if in_cidr(entry.ip, (net, prefix)) {
+                return Err(format!(
+                    "{field}.ip {} is denied by egress.deny_cidrs ({denied})",
+                    entry.ip
+                ));
+            }
+        }
+        allow.push((entry.ip, entry.port));
+    }
+    if c.enabled && allow.is_empty() {
+        return Err(
+            "local_entry.allow must contain at least one explicit internal IPv4:port when enabled"
+                .into(),
+        );
+    }
+    Ok(if c.enabled {
+        Some(ResolvedLocalEntry {
+            bind,
+            principal: c.principal.clone(),
+            max_flows: c.max_flows,
+            allow,
+        })
+    } else {
+        None
+    })
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -714,6 +894,10 @@ pub struct ResolvedConfig {
     pub saslauthd: Option<ResolvedSaslauthd>,
     /// Present only when network.vxlan is enabled (Phase 10).
     pub vxlan: Option<ResolvedVxlan>,
+    /// Resolved [local_entry] when enabled; None when absent/disabled.
+    /// Static configuration only: no listener/socket is opened by `serve`
+    /// until a separate issuance/authorization contract is wired.
+    pub local_entry: Option<ResolvedLocalEntry>,
     /// Internal explicit L2 lifecycle managed spec (unit 16/23): built from
     /// the experimental `[l2_lifecycle]` TOML table, or `None` when absent
     /// (default disabled). `[network.vxlan]` (L3) never sets it. Internal/test
@@ -990,6 +1174,7 @@ impl ResolvedConfig {
         // Experimental/internal memory-only L2 lifecycle (§15.3): explicit
         // table only; absent stays disabled. Never derived from the L3 uplink.
         let l2_lifecycle_spec = resolve_l2_lifecycle(&raw)?;
+        let local_entry = resolve_local_entry(&raw, subnet, subnet_prefix, server_ip)?;
 
         if raw.network.mru < 576 || raw.network.mru > 4095 {
             return Err("network.mru must be 576..=4095 (SSTP 12-bit length limit)".into());
@@ -1100,6 +1285,7 @@ impl ResolvedConfig {
             max_parallel_hashes,
             saslauthd,
             vxlan,
+            local_entry,
             server_enabled,
             wstp,
             super_crazy: false,
@@ -1478,6 +1664,104 @@ max_tcp_per_client = 128
         let r = ResolvedConfig::load(&p).unwrap();
         assert_eq!(r.listen.to_string(), "127.0.0.1:8443");
         assert_eq!(r.pool_start, Ipv4Addr::new(10, 100, 0, 100));
+    }
+
+    #[test]
+    fn local_entry_disabled_by_default_and_valid_enabled() {
+        // Absent section => disabled; the old config resolves unchanged.
+        let r = ResolvedConfig::load(&write_tmp("le-default", GOOD)).unwrap();
+        assert!(r.local_entry.is_none());
+
+        let enabled = GOOD.replace(
+            "[limits]",
+            "[local_entry]\nenabled = true\nbind = \"127.0.0.1:8444\"\nprincipal = \"local-user\"\nmax_flows = 8\n[[local_entry.allow]]\nip = \"10.100.0.20\"\nport = 12345\n\n[limits]",
+        );
+        let r = ResolvedConfig::load(&write_tmp("le-enabled", &enabled)).unwrap();
+        let le = r.local_entry.expect("resolved local entry");
+        assert_eq!(le.bind.to_string(), "127.0.0.1:8444");
+        assert_eq!(le.principal, "local-user");
+        assert_eq!(le.max_flows, 8);
+        assert_eq!(le.allow, vec!((Ipv4Addr::new(10, 100, 0, 20), 12345)));
+    }
+
+    #[test]
+    fn local_entry_invalid_rejected() {
+        let le = |bind: &str, principal: &str, max_flows: &str, allow: &str| {
+            format!(
+                "[local_entry]\nenabled = true\nbind = \"{bind}\"\nprincipal = \"{principal}\"\nmax_flows = {max_flows}\n{allow}\n\n[limits]"
+            )
+        };
+        let one_allow = "[[local_entry.allow]]\nip = \"10.100.0.20\"\nport = 12345\n";
+        let cases: Vec<(&str, String)> = vec![
+            (
+                "wildcard bind",
+                le("0.0.0.0:8444", "local-user", "8", one_allow),
+            ),
+            (
+                "privileged bind port",
+                le("127.0.0.1:80", "local-user", "8", one_allow),
+            ),
+            (
+                "ephemeral bind port",
+                le("127.0.0.1:0", "local-user", "8", one_allow),
+            ),
+            ("missing allow", le("127.0.0.1:8444", "local-user", "8", "")),
+            (
+                "external allow",
+                le(
+                    "127.0.0.1:8444",
+                    "local-user",
+                    "8",
+                    "[[local_entry.allow]]\nip = \"8.8.8.8\"\nport = 53\n",
+                ),
+            ),
+            (
+                "broadcast allow",
+                le(
+                    "127.0.0.1:8444",
+                    "local-user",
+                    "8",
+                    "[[local_entry.allow]]\nip = \"10.100.0.255\"\nport = 12345\n",
+                ),
+            ),
+            (
+                "server ip allow",
+                le(
+                    "127.0.0.1:8444",
+                    "local-user",
+                    "8",
+                    "[[local_entry.allow]]\nip = \"10.100.0.1\"\nport = 12345\n",
+                ),
+            ),
+            (
+                "bad principal",
+                le("127.0.0.1:8444", "-bad", "8", one_allow),
+            ),
+            (
+                "zero max_flows",
+                le("127.0.0.1:8444", "local-user", "0", one_allow),
+            ),
+            (
+                "huge max_flows",
+                le("127.0.0.1:8444", "local-user", "1025", one_allow),
+            ),
+        ];
+        for (name, body) in cases {
+            let body = GOOD.replace("[limits]", &body);
+            assert!(
+                ResolvedConfig::load(&write_tmp("le-bad", &body)).is_err(),
+                "{name} should be rejected"
+            );
+        }
+        // Deny precedence: an otherwise valid allow covered by egress.deny_cidrs.
+        let denied = GOOD.replace(
+            "[limits]",
+            "[local_entry]\nenabled = true\nbind = \"127.0.0.1:8444\"\nprincipal = \"local-user\"\nmax_flows = 8\n[[local_entry.allow]]\nip = \"10.100.0.20\"\nport = 12345\n\n[egress]\nallow_public = true\nallow_cidrs = []\ndeny_cidrs = [\"10.100.0.20/32\"]\n\n[limits]",
+        );
+        assert!(
+            ResolvedConfig::load(&write_tmp("le-denied", &denied)).is_err(),
+            "denied allow should be rejected"
+        );
     }
 
     #[test]

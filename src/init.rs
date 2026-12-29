@@ -235,6 +235,9 @@ fn build_config(opts: &InitOptions, mode: AuthMode) -> Config {
         // Experimental/internal `[l2_lifecycle]` stays disabled in `init`
         // output; the generated config is unchanged apart from the absent key.
         l2_lifecycle: None,
+        // `[local_entry]` stays disabled (and is skipped when serializing),
+        // so `init` output is unchanged.
+        local_entry: crate::config::LocalEntryCfg::default(),
     }
 }
 

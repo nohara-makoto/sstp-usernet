@@ -762,7 +762,9 @@ async fn join_task(handle: Option<JoinHandle<()>>) -> TaskOutcome {
 mod tests {
     use super::*;
     #[cfg(feature = "wstp")]
-    use crate::socks5_internal::{InternalSocks5Entry, InternalSocks5EntryOwner, LocalPrincipal};
+    use crate::socks5_internal::{
+        EntrySpawnError, InternalSocks5Entry, InternalSocks5EntryOwner, LocalPrincipal,
+    };
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     #[cfg(feature = "wstp")]
     use std::sync::atomic::AtomicBool;
@@ -2617,7 +2619,7 @@ pool_end = "10.100.0.199"
             deny_cidrs: Vec::new(),
             allow_public: false,
         };
-        let entry = InternalSocks5Entry::new(
+        let entry = InternalSocks5Entry::new_limited(
             Arc::clone(&bridge_arc),
             dest,
             LocalPrincipal::new("u1"),
@@ -2626,8 +2628,9 @@ pool_end = "10.100.0.199"
             Duration::from_secs(5),
             Duration::from_secs(5),
             RelayLimits::disabled(),
-        )
-        .with_max_flows(2);
+            2,
+        );
+        let entry_closed = entry.clone();
         let mut owner = InternalSocks5EntryOwner::new(entry);
         // The owner (and its tracked task clones) owns the bridge; the test's
         // temporary handle must not keep an extra bridge Arc alive at shutdown.
@@ -2635,8 +2638,8 @@ pool_end = "10.100.0.199"
 
         let (mut c1, s1) = tokio::io::duplex(16 * 1024);
         let (mut c2, s2) = tokio::io::duplex(16 * 1024);
-        owner.spawn(s1);
-        owner.spawn(s2);
+        owner.spawn(s1).expect("spawn flow 1");
+        owner.spawn(s2).expect("spawn flow 2");
 
         socks5_greet_no_auth(&mut c1).await;
         socks5_greet_no_auth(&mut c2).await;
@@ -2650,7 +2653,9 @@ pool_end = "10.100.0.199"
 
         // Third CONNECT while at the cap: refused with 0x05 before any flow.
         let (mut c3, s3) = tokio::io::duplex(16 * 1024);
-        owner.spawn(s3);
+        // The fixed task budget is max_flows + 1, so this in-flight handshake
+        // is still tracked; it is refused at admission with 0x05.
+        owner.spawn(s3).expect("spawn over-cap handshake");
         socks5_greet_no_auth(&mut c3).await;
         let r3 = socks5_connect_ipv4(&mut c3, b_ip, 12345).await;
         assert_eq!(r3[1], 0x05, "admission over cap refused");
@@ -2661,7 +2666,7 @@ pool_end = "10.100.0.199"
         c1.shutdown().await.expect("flow 1 half-close");
         wait_entry_active(&owner, 1).await;
         let (mut c4, s4) = tokio::io::duplex(16 * 1024);
-        owner.spawn(s4);
+        owner.spawn(s4).expect("spawn slot-reuse flow");
         socks5_greet_no_auth(&mut c4).await;
         let r4 = socks5_connect_ipv4(&mut c4, b_ip, 12345).await;
         assert_eq!(r4[1], 0x00, "slot reused after individual termination");
@@ -2676,11 +2681,17 @@ pool_end = "10.100.0.199"
 
         // Stop new acceptance: a new connection is closed without a reply.
         owner.close();
+        // Refused spawn: the application stream is dropped without a task.
+        {
+            let (_c_refused, s_refused) = tokio::io::duplex(16 * 1024);
+            assert!(
+                matches!(owner.spawn(s_refused), Err(EntrySpawnError::Closed)),
+                "closed owner must refuse to spawn a task"
+            );
+        }
+        // The entry itself still closes a standalone connection without a reply.
         let (mut c5, s5) = tokio::io::duplex(16 * 1024);
-        owner.spawn(s5);
-        c5.write_all(&[5, 1, 0])
-            .await
-            .expect("closed greeting write");
+        let closed_task = tokio::spawn(async move { entry_closed.serve(s5).await });
         let mut reply = [0u8; 10];
         let n = timeout(Duration::from_secs(2), c5.read(&mut reply))
             .await
@@ -2688,10 +2699,18 @@ pool_end = "10.100.0.199"
             .expect("closed entry read result");
         assert_eq!(n, 0, "closed entry must not answer CONNECT");
         drop(c5);
+        closed_task
+            .await
+            .expect("closed entry task")
+            .expect("closed entry io");
 
         let report = owner.shutdown().await.expect("owner shutdown");
         assert!(report.all_clean(), "owner shutdown not clean: {report:?}");
-        assert_eq!(report.exited, report.tasks, "all tracked tasks exited");
+        assert_eq!(report.exited, report.spawned, "all spawned tasks exited");
+        assert_eq!(
+            report.tracked_at_shutdown, 0,
+            "tasks outstanding at shutdown"
+        );
         assert_eq!(report.panicked, 0, "no panicked tasks");
         assert_eq!(report.timed_out_aborted, 0, "no aborted tasks");
         assert_eq!(router.entry(a_sid), None, "A registration not released");
@@ -2765,7 +2784,7 @@ pool_end = "10.100.0.199"
             deny_cidrs: Vec::new(),
             allow_public: false,
         };
-        let entry = InternalSocks5Entry::new(
+        let entry = InternalSocks5Entry::new_limited(
             Arc::clone(&bridge_arc),
             dest,
             LocalPrincipal::new("u1"),
@@ -2774,13 +2793,13 @@ pool_end = "10.100.0.199"
             Duration::from_secs(5),
             Duration::from_secs(5),
             RelayLimits::disabled(),
-        )
-        .with_max_flows(1);
+            1,
+        );
         let mut owner = InternalSocks5EntryOwner::new(entry);
         drop(bridge_arc);
 
         let (mut client, server) = tokio::io::duplex(16 * 1024);
-        owner.spawn(server);
+        owner.spawn(server).expect("spawn echo entry");
         socks5_greet_no_auth(&mut client).await;
         let rep = socks5_connect_ipv4(&mut client, c_ip, 12345).await;
         assert_eq!(rep[1], 0x00, "CONNECT to delayed echo peer");
@@ -2811,7 +2830,11 @@ pool_end = "10.100.0.199"
         drop(client);
         let report = owner.shutdown().await.expect("owner shutdown");
         assert!(report.all_clean(), "owner shutdown not clean: {report:?}");
-        assert_eq!(report.exited, report.tasks, "all tracked tasks exited");
+        assert_eq!(report.exited, report.spawned, "all spawned tasks exited");
+        assert_eq!(
+            report.tracked_at_shutdown, 0,
+            "tasks outstanding at shutdown"
+        );
         assert_eq!(router.entry(a_sid), None, "A registration not released");
         assert!(
             reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
@@ -2834,5 +2857,332 @@ pool_end = "10.100.0.199"
             reg.deliver_if_current("u2", c_gen, Some(c_ip)).is_err(),
             "C IPAM not released"
         );
+    }
+
+    #[cfg(feature = "wstp")]
+    async fn wait_owner_idle(owner: &mut InternalSocks5EntryOwner) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            owner.reap_completed();
+            if owner.active_flows() == 0 && owner.tracked_tasks() == 0 {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "owner did not drain"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    #[cfg(feature = "wstp")]
+    async fn wait_owner_tracked(owner: &mut InternalSocks5EntryOwner, expected: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            owner.reap_completed();
+            if owner.tracked_tasks() == expected {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "tracked tasks did not reach {expected} (got {})",
+                owner.tracked_tasks()
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    #[cfg(feature = "wstp")]
+    async fn wait_active_zero(owner: &InternalSocks5EntryOwner) {
+        for _ in 0..300 {
+            if owner.active_flows() == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "active flows did not reach 0 (got {})",
+            owner.active_flows()
+        );
+    }
+
+    /// unit36: repeated connect/terminate cycles reap completed tasks, and the
+    /// owner stays inside a fixed task budget (max_flows + 1) before admission.
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit36_repeated_cycles_reap_and_fixed_budget() {
+        let reg = test_registry();
+        let router = router();
+        let a = reg.reserve("u1", None).expect("reserve A (entry owner)");
+        let b = reg.reserve("u2", None).expect("reserve B (echo target)");
+        let a_sid = a.session_id();
+        let a_ip = a.ip();
+        let a_gen = a.generation();
+        let b_ip = b.ip();
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let gate_b = SessionGate::for_reservation(&b, true, true, true, true);
+
+        let peer_b = spawn_passive_peer(Arc::clone(&router), b, gate_b, 1400)
+            .await
+            .expect("passive B");
+        let bridge_a = TcpRouterBridge::spawn(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            1400,
+            8,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("active A");
+        let bridge_arc = Arc::new(bridge_a);
+        let binding = bridge_arc.local_binding("u1").expect("binding");
+        let dest = SocketAddr::new(IpAddr::V4(b_ip), 12345);
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(b_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let entry = InternalSocks5Entry::new_limited(
+            Arc::clone(&bridge_arc),
+            dest,
+            LocalPrincipal::new("u1"),
+            binding,
+            policy,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            RelayLimits::disabled(),
+            2,
+        );
+        let mut owner = InternalSocks5EntryOwner::new(entry);
+        drop(bridge_arc);
+
+        // Ten sequential cycles: each completes and is reaped before the next,
+        // so tracking does not accumulate.
+        for i in 0..10 {
+            let (mut client, server) = tokio::io::duplex(16 * 1024);
+            owner.spawn(server).expect("spawn cycle");
+            socks5_greet_no_auth(&mut client).await;
+            let rep = socks5_connect_ipv4(&mut client, b_ip, 12345).await;
+            assert_eq!(rep[1], 0x00, "cycle {i} CONNECT");
+            let payload = format!("cycle-{i}").into_bytes();
+            client.write_all(&payload).await.expect("write payload");
+            let mut got = vec![0u8; payload.len()];
+            client.read_exact(&mut got).await.expect("read echo");
+            assert_eq!(got, payload, "cycle {i} echo");
+            client.shutdown().await.expect("half-close");
+            wait_owner_idle(&mut owner).await;
+            assert_eq!(owner.spawned_tasks(), i + 1, "cycle {i} spawned");
+            assert_eq!(owner.completed_tasks(), i + 1, "cycle {i} completed");
+            assert_eq!(owner.tracked_tasks(), 0, "cycle {i} reaped");
+        }
+
+        // Fixed budget before admission: two admitted flows + one in-flight
+        // handshake = max_flows + 1; a fourth spawn is refused, not accumulated.
+        let (mut c1, s1) = tokio::io::duplex(16 * 1024);
+        owner.spawn(s1).expect("spawn budget flow 1");
+        socks5_greet_no_auth(&mut c1).await;
+        assert_eq!(
+            socks5_connect_ipv4(&mut c1, b_ip, 12345).await[1],
+            0x00,
+            "budget flow 1"
+        );
+        let (mut c2, s2) = tokio::io::duplex(16 * 1024);
+        owner.spawn(s2).expect("spawn budget flow 2");
+        socks5_greet_no_auth(&mut c2).await;
+        assert_eq!(
+            socks5_connect_ipv4(&mut c2, b_ip, 12345).await[1],
+            0x00,
+            "budget flow 2"
+        );
+        assert_eq!(owner.active_flows(), 2, "two budget flows");
+
+        let (mut c3, s3) = tokio::io::duplex(16 * 1024);
+        owner.spawn(s3).expect("spawn in-flight handshake slot");
+        c3.write_all(&[5, 1, 0]).await.expect("handshake greeting");
+        assert_eq!(owner.tracked_tasks(), 3, "max_flows + 1 tasks tracked");
+        let (_c4_refused, s4_refused) = tokio::io::duplex(16 * 1024);
+        assert!(
+            matches!(owner.spawn(s4_refused), Err(EntrySpawnError::AtLimit)),
+            "fourth task must be refused by the fixed budget"
+        );
+        drop(c3);
+        wait_owner_tracked(&mut owner, 2).await;
+        assert_eq!(owner.spawned_tasks(), 13, "refused spawn not counted");
+        assert_eq!(owner.completed_tasks(), 11, "handshake task exited");
+
+        c1.shutdown().await.expect("flow 1 half-close");
+        c2.shutdown().await.expect("flow 2 half-close");
+        wait_owner_idle(&mut owner).await;
+        let report = owner.shutdown().await.expect("owner shutdown");
+        assert!(report.all_clean(), "owner shutdown not clean: {report:?}");
+        assert_eq!(report.spawned, 13, "all spawned tasks counted");
+        assert_eq!(report.exited, 13, "all exited");
+        assert_eq!(report.panicked, 0, "no panicked tasks");
+        assert_eq!(report.timed_out_aborted, 0, "no aborted tasks");
+        assert_eq!(report.tracked_at_shutdown, 0, "no tasks outstanding");
+        assert_eq!(router.entry(a_sid), None, "A registration not released");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
+            "A IPAM not released"
+        );
+        let report_b = peer_b.shutdown().await;
+        assert_eq!(report_b.input_task, TaskOutcome::NormalExited, "B input");
+        assert_eq!(report_b.output_task, TaskOutcome::NormalExited, "B output");
+        assert_eq!(report_b.accept_task, TaskOutcome::NormalExited, "B accept");
+    }
+
+    /// unit36: shutdown counts a completed task (not reaped) as exited, and an
+    /// I/O-error task as exited, never as a panic or a timeout.
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit36_shutdown_counts_completed_and_io_error_not_timeout() {
+        // Case 1: completed but deliberately not reaped before shutdown.
+        let reg = test_registry();
+        let router = router();
+        let a = reg.reserve("u1", None).expect("reserve A");
+        let b = reg.reserve("u2", None).expect("reserve B");
+        let a_sid = a.session_id();
+        let a_ip = a.ip();
+        let a_gen = a.generation();
+        let b_ip = b.ip();
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let gate_b = SessionGate::for_reservation(&b, true, true, true, true);
+        let peer_b = spawn_passive_peer(Arc::clone(&router), b, gate_b, 1400)
+            .await
+            .expect("passive B");
+        let bridge_a = TcpRouterBridge::spawn(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            1400,
+            8,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("active A");
+        let bridge_arc = Arc::new(bridge_a);
+        let binding = bridge_arc.local_binding("u1").expect("binding");
+        let dest = SocketAddr::new(IpAddr::V4(b_ip), 12345);
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(b_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let entry = InternalSocks5Entry::new_limited(
+            Arc::clone(&bridge_arc),
+            dest,
+            LocalPrincipal::new("u1"),
+            binding,
+            policy,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            RelayLimits::disabled(),
+            1,
+        );
+        let mut owner = InternalSocks5EntryOwner::new(entry);
+        drop(bridge_arc);
+
+        let (mut client, server) = tokio::io::duplex(16 * 1024);
+        owner.spawn(server).expect("spawn completed cycle");
+        socks5_greet_no_auth(&mut client).await;
+        assert_eq!(
+            socks5_connect_ipv4(&mut client, b_ip, 12345).await[1],
+            0x00,
+            "completed cycle CONNECT"
+        );
+        client.write_all(b"done").await.expect("write");
+        let mut got = [0u8; 4];
+        client.read_exact(&mut got).await.expect("read echo");
+        assert_eq!(&got, b"done");
+        client.shutdown().await.expect("half-close");
+        wait_active_zero(&owner).await;
+        assert_eq!(
+            owner.tracked_tasks(),
+            1,
+            "completed task still tracked before explicit reap"
+        );
+
+        let report = owner.shutdown().await.expect("owner shutdown");
+        assert_eq!(report.spawned, 1, "one spawned task");
+        assert_eq!(report.exited, 1, "completed task counted exited");
+        assert_eq!(report.panicked, 0, "not a panic");
+        assert_eq!(report.timed_out_aborted, 0, "not a timeout");
+        assert_eq!(report.tracked_at_shutdown, 0, "shutdown reaped it first");
+        assert!(report.all_clean(), "owner shutdown not clean: {report:?}");
+        assert_eq!(router.entry(a_sid), None, "A registration not released");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
+            "A IPAM not released"
+        );
+        let report_b = peer_b.shutdown().await;
+        assert_eq!(report_b.input_task, TaskOutcome::NormalExited, "B input");
+
+        // Case 2: a task whose application stream errors immediately.
+        let reg2 = test_registry();
+        let router2 = crate::tcp_bridge::tests::router();
+        let a2 = reg2.reserve("u3", None).expect("reserve A2");
+        let b2 = reg2.reserve("u4", None).expect("reserve B2");
+        let a2_sid = a2.session_id();
+        let a2_ip = a2.ip();
+        let a2_gen = a2.generation();
+        let b2_ip = b2.ip();
+        let gate_a2 = SessionGate::for_reservation(&a2, true, true, true, true);
+        let gate_b2 = SessionGate::for_reservation(&b2, true, true, true, true);
+        let peer_b2 = spawn_passive_peer(Arc::clone(&router2), b2, gate_b2, 1400)
+            .await
+            .expect("passive B2");
+        let bridge_a2 = TcpRouterBridge::spawn(
+            Arc::clone(&router2),
+            a2,
+            gate_a2,
+            1400,
+            8,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("active A2");
+        let bridge_arc2 = Arc::new(bridge_a2);
+        let binding2 = bridge_arc2.local_binding("u3").expect("binding2");
+        let dest2 = SocketAddr::new(IpAddr::V4(b2_ip), 12345);
+        let policy2 = EgressPolicy {
+            allow: AllowList::Explicit(vec![(b2_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let entry2 = InternalSocks5Entry::new_limited(
+            Arc::clone(&bridge_arc2),
+            dest2,
+            LocalPrincipal::new("u3"),
+            binding2,
+            policy2,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            RelayLimits::disabled(),
+            1,
+        );
+        let mut owner2 = InternalSocks5EntryOwner::new(entry2);
+        drop(bridge_arc2);
+
+        let (_client2, server2) = tokio::io::duplex(16 * 1024);
+        drop(_client2);
+        owner2.spawn(server2).expect("spawn io-error task");
+        wait_active_zero(&owner2).await;
+        let report2 = owner2.shutdown().await.expect("owner2 shutdown");
+        assert_eq!(report2.spawned, 1, "one spawned task");
+        assert_eq!(report2.exited, 1, "I/O-error task counted exited");
+        assert_eq!(report2.panicked, 0, "not a panic");
+        assert_eq!(report2.timed_out_aborted, 0, "not a timeout");
+        assert!(
+            report2.all_clean(),
+            "owner2 shutdown not clean: {report2:?}"
+        );
+        assert_eq!(router2.entry(a2_sid), None, "A2 registration not released");
+        assert!(
+            reg2.deliver_if_current("u3", a2_gen, Some(a2_ip)).is_err(),
+            "A2 IPAM not released"
+        );
+        let report_b2 = peer_b2.shutdown().await;
+        assert_eq!(report_b2.input_task, TaskOutcome::NormalExited, "B2 input");
     }
 }
