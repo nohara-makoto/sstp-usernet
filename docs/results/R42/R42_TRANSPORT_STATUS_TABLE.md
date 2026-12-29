@@ -24,10 +24,27 @@ Purpose: concise current-status table for the R42 normal data-exchange contrast 
 
 ## Known unachieved items (not PASS)
 
-- no-Yamux 64MiB (`t64`/`t_recon`/`ws64`): full bytes received but terminal SHA mismatch (match:false, first_mismatch=0) — NOT PASS / UNVERIFIED.
+- no-Yamux 64MiB old runs (`t64`/`t_recon`/`ws64`, cb68b2e): INVALID for the
+  normal relay path. They used the serve echo + SOCKS5 front contract
+  (echo-mode target, no close) and their terminal data already shows a
+  first-byte content mismatch (match:false, first_mismatch=0), so they are
+  not evidence of a normal-relay defect and are not PASS. The controlled
+  64MiB comparison with payload p1 and the closing-contract target
+  (`EVIDENCE_64M_NOYAMUX_COMPARISON.md`) shows direct and polling preserve
+  the full SHA-256; WS resets at 64MiB with no terminal record. The
+  no-Yamux polling EOF non-propagation is a separate close-propagation
+  observation within that comparison, not a retroactive change to the old
+  runs.
 - actual polling transport: the normal termination contract (both client stream and server-side echo handler task clean EOF) does not hold (client=ConnectionLost, server=CleanEof) — NOT PASS / 実測. With the fixture correction (server-side close_notify now sent and verified emitted), the cause is localized to the client adapter's write-shutdown semantics: `PipeStream::poll_shutdown` fires the same shutdown notification as Drop and the default-build client inbound pump exits on it, so the client's own write shutdown terminates its receive path before the server close_notify can arrive (docs/results/R42/POLLING_NORMAL_TERMINATION_EVIDENCE.md, review 8119555882 section).
 - actual WebSocket transport: same observation and same localization as the polling transport (shared client adapter path) — NOT PASS / 実測 (docs/results/R42/WEBSOCKET_NORMAL_TERMINATION_EVIDENCE.md, review 8119555882 section).
-- Yamux connection isolation defect (iso7/9/10) — FAIL/BLOCKED, recorded in docs/results/R42/yamux/ISOLATION_DEFECT.md (separate from this table).
+- Yamux connection isolation defect (iso7/9/10) — FAIL/BLOCKED, recorded in
+  docs/results/R42/yamux/ISOLATION_DEFECT.md and
+  docs/results/R42/yamux/ISOLATION_TIMING_ANALYSIS.md (separate from this
+  table). The existing logs show a teardown-latency/stall pattern in iso7/9
+  and an invalid iso10 (all connections ended before the 2s kill); a
+  controlled per-case fixture has not been run in this round. The layer is
+  not narrowed; the 150s re-test in BASELINE.md completed all connections,
+  so permanent blocking is not established.
 - R43 large-scale repetition — not run (deferred).
 
 ## Unit-level observation of the localized cause (review 8119989752)
