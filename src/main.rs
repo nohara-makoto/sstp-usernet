@@ -359,6 +359,13 @@ fn check_config(path: &Path) -> Result<(), String> {
     let cfg = sstp_usernet::config::ResolvedConfig::load(path)?;
     let users = sstp_usernet::users::UsersFile::load(&cfg.users_file)?;
     users.validate(&cfg)?;
+    // Build and release the optional L2 owner through the same path as
+    // serve (memory-only, no socket) so explicit MAC ownership/cap failures
+    // are reported before startup; a failure is a config error.
+    if let Some(spec) = cfg.l2_lifecycle_spec() {
+        let mut owner = sstp_usernet::l2_lifecycle::owner_for_run(Some(spec.clone()))?;
+        let _ = owner.close();
+    }
     // Verify the TLS certificate/key pair (no socket is opened).
     // In WSTP-only mode ([server] enabled=false) no SSTP TLS material
     // is required or loaded.

@@ -437,11 +437,20 @@ pub struct L2LinkCfg {
 }
 
 /// One port of an L2 link and its fixed role.
+///
+/// `macs` are the administrator-explicit initial terminal MACs (multiple
+/// allowed, in order). The first is registered with `register_port` and the
+/// rest with `add_terminal` when the runtime owner is built; absent/empty
+/// means the port is not registered and not delivered (existing behavior).
+/// These static registrations are distinct from dynamic FDB learning; MACs
+/// are never inferred or auto-registered from ingress.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct L2PortCfg {
     pub port: u32,
     pub role: L2PortRole,
+    #[serde(default)]
+    pub macs: Vec<String>,
 }
 
 /// Fixed port role of an internal L2 link.
@@ -475,6 +484,7 @@ fn resolve_l2_lifecycle(
     };
     let mut links: Vec<crate::vxlan_link::VniLinkSpec> = Vec::with_capacity(cfg.links.len());
     let mut roles: BTreeMap<u32, BTreeMap<u32, crate::vxlan_link::PortRole>> = BTreeMap::new();
+    let mut terminals: BTreeMap<(u32, u32), Vec<[u8; 6]>> = BTreeMap::new();
     for link in &cfg.links {
         if link.vni == 0 || link.vni > 0x00FF_FFFF {
             return Err(format!(
@@ -508,6 +518,17 @@ fn resolve_l2_lifecycle(
                     link.vni, port.port
                 ));
             }
+            if !port.macs.is_empty() {
+                let mut parsed = Vec::with_capacity(port.macs.len());
+                for (index, mac) in port.macs.iter().enumerate() {
+                    let field = format!(
+                        "l2_lifecycle vni {} port {} macs[{}]",
+                        link.vni, port.port, index
+                    );
+                    parsed.push(parse_mac(mac, &field)?);
+                }
+                terminals.insert((link.vni, port.port), parsed);
+            }
         }
         links.push(crate::vxlan_link::VniLinkSpec {
             vni: link.vni,
@@ -519,7 +540,7 @@ fn resolve_l2_lifecycle(
     // The bridge validates duplicate VNIs/segments/ports, the two-or-more
     // port rule, PORT_CAP and the exact role coverage; surface its error as
     // a config error without building an owner.
-    let spec = crate::l2_lifecycle::L2LifecycleSpec::new(links, roles)
+    let spec = crate::l2_lifecycle::L2LifecycleSpec::new_with_terminals(links, roles, terminals)
         .map_err(|e| format!("l2_lifecycle: {e}"))?;
     Ok(Some(spec))
 }
@@ -705,6 +726,17 @@ pub struct ResolvedConfig {
     /// Super Crazy mode acknowledgement (CLI flag; see serve.rs).
     /// Set only from the command line, never from config files.
     pub super_crazy: bool,
+}
+
+impl ResolvedConfig {
+    /// The resolved explicit L2 lifecycle spec, if enabled.
+    ///
+    /// `check-config` builds and closes the same owner path as `serve`
+    /// (memory-only, no socket) so explicit MAC ownership/cap failures are
+    /// reported before startup; `serve` clones it for the runtime.
+    pub fn l2_lifecycle_spec(&self) -> Option<&crate::l2_lifecycle::L2LifecycleSpec> {
+        self.l2_lifecycle_spec.as_ref()
+    }
 }
 
 fn resolve_wstp(raw: &Config, base_dir: &Path) -> Result<Option<ResolvedWstp>, String> {

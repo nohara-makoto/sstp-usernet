@@ -1057,13 +1057,36 @@ role = "vxlans"
         (clock, now)
     }
 
-    fn runtime_from_config_with_clock(clock: MonotonicClock) -> L2Runtime {
+    fn write_test_config(toml: &str) -> std::path::PathBuf {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("sstp-l2rt-{}-{id}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let path = dir.join("config.toml");
-        std::fs::write(&path, config_toml()).expect("write config");
+        std::fs::write(&path, toml).expect("write config");
+        path
+    }
+
+    fn owner_from_config_toml(toml: &str) -> Result<crate::l2_lifecycle::L2Owner, String> {
+        let path = write_test_config(toml);
+        let resolved = ResolvedConfig::load(&path).expect("config resolves");
+        crate::l2_lifecycle::owner_for_run(resolved.l2_lifecycle_spec)
+    }
+
+    fn runtime_from_config_toml(toml: &str) -> L2Runtime {
+        let path = write_test_config(toml);
+        let resolved = ResolvedConfig::load(&path).expect("config resolves");
+        let spec = resolved
+            .l2_lifecycle_spec
+            .expect("explicit [l2_lifecycle] spec");
+        let owner = crate::l2_lifecycle::owner_for_run(Some(spec)).expect("owner");
+        // The real serve path (no injected clock): same owner creation and
+        // runtime construction as `serve::run_on_managed`.
+        L2Runtime::new(owner).expect("runtime")
+    }
+
+    fn runtime_from_config_with_clock(clock: MonotonicClock) -> L2Runtime {
+        let path = write_test_config(&config_toml());
         let resolved = ResolvedConfig::load(&path).expect("config resolves");
         let spec = resolved
             .l2_lifecycle_spec
@@ -2130,5 +2153,240 @@ role = "vxlans"
         let release = close.release.expect("reported release");
         assert_eq!(release.links_removed, 2);
         assert_eq!(release.segments_remaining, 0);
+    }
+
+    // Unit 28 (review 8169637488): the real ResolvedConfig::load ->
+    // owner_for_run (the same path serve uses) -> runtime registers explicit
+    // per-port MACs (first register_port, rest add_terminal) with no manual
+    // fixture registration. Two MACs on port 1 and one on port 2 round-trip
+    // byte-exactly; VNI 200 is isolated; close/join releases both links.
+    const CONFIG_HEADER: &str = r#"
+[server]
+listen = "127.0.0.1:8443"
+max_clients = 4
+
+[tls]
+cert_file = "fullchain.pem"
+key_file = "privkey.pem"
+server_name = "localhost"
+
+[auth]
+users_file = "users.toml"
+
+[network]
+subnet = "10.100.0.0/24"
+server_ip = "10.100.0.1"
+pool_start = "10.100.0.100"
+pool_end = "10.100.0.199"
+external_access = true
+
+"#;
+
+    fn config_toml_with_macs() -> String {
+        format!(
+            "{CONFIG_HEADER}[l2_lifecycle]\n\
+             [[l2_lifecycle.links]]\n\
+             vni = 100\n\
+             segment = 100\n\
+             [[l2_lifecycle.links.ports]]\n\
+             port = 1\n\
+             role = \"ethernet\"\n\
+             macs = [\"02:00:00:00:00:01\", \"02:00:00:00:00:02\"]\n\
+             [[l2_lifecycle.links.ports]]\n\
+             port = 2\n\
+             role = \"ethernet\"\n\
+             macs = [\"02:00:00:00:00:03\"]\n\
+             \n\
+             [[l2_lifecycle.links]]\n\
+             vni = 200\n\
+             segment = 200\n\
+             [[l2_lifecycle.links.ports]]\n\
+             port = 3\n\
+             role = \"ethernet\"\n\
+             macs = [\"02:00:00:00:00:04\"]\n\
+             [[l2_lifecycle.links.ports]]\n\
+             port = 4\n\
+             role = \"ethernet\"\n\
+             macs = [\"02:00:00:00:00:05\"]\n"
+        )
+    }
+
+    fn config_toml_one_port_without_macs() -> String {
+        format!(
+            "{CONFIG_HEADER}[l2_lifecycle]\n\
+             [[l2_lifecycle.links]]\n\
+             vni = 100\n\
+             segment = 100\n\
+             [[l2_lifecycle.links.ports]]\n\
+             port = 1\n\
+             role = \"ethernet\"\n\
+             macs = [\"02:00:00:00:00:01\"]\n\
+             [[l2_lifecycle.links.ports]]\n\
+             port = 2\n\
+             role = \"ethernet\"\n\
+             \n\
+             [[l2_lifecycle.links]]\n\
+             vni = 200\n\
+             segment = 200\n\
+             [[l2_lifecycle.links.ports]]\n\
+             port = 3\n\
+             role = \"ethernet\"\n\
+             macs = [\"02:00:00:00:00:04\"]\n\
+             [[l2_lifecycle.links.ports]]\n\
+             port = 4\n\
+             role = \"ethernet\"\n\
+             macs = [\"02:00:00:00:00:05\"]\n"
+        )
+    }
+
+    fn config_toml_duplicate_mac() -> String {
+        format!(
+            "{CONFIG_HEADER}[l2_lifecycle]\n\
+             [[l2_lifecycle.links]]\n\
+             vni = 100\n\
+             segment = 100\n\
+             [[l2_lifecycle.links.ports]]\n\
+             port = 1\n\
+             role = \"ethernet\"\n\
+             macs = [\"02:00:00:00:00:01\"]\n\
+             [[l2_lifecycle.links.ports]]\n\
+             port = 2\n\
+             role = \"ethernet\"\n\
+             macs = [\"02:00:00:00:00:01\"]\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn l2_runtime_config_initial_registers_terminals() {
+        let mut rt = runtime_from_config_toml(&config_toml_with_macs());
+
+        // Static explicit terminals make A/B (port 1) -> C (port 2) and the
+        // reverse work. Like unit26, port delivery still requires a live FDB
+        // entry, so seed/learn first; the terminal registration itself is
+        // automatic (no manual fixture registration).
+        let seed = eth_frame(BROADCAST, MAC_A, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 1)
+            .expect("h1")
+            .try_send(seed.clone())
+            .expect("seed");
+        assert_eq!(recv_eth(&mut rt, 100, 2).await, Some(seed));
+
+        let warm = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 2)
+            .expect("h2")
+            .try_send(warm.clone())
+            .expect("warm");
+        assert_eq!(recv_eth(&mut rt, 100, 1).await, Some(warm));
+
+        let a2c = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        rt.eth(100, 1)
+            .expect("h1")
+            .try_send(a2c.clone())
+            .expect("A->C");
+        assert_eq!(recv_eth(&mut rt, 100, 2).await, Some(a2c));
+
+        let b2c = eth_frame(MAC_C, MAC_B, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 1)
+            .expect("h1")
+            .try_send(b2c.clone())
+            .expect("B->C");
+        assert_eq!(recv_eth(&mut rt, 100, 2).await, Some(b2c));
+
+        let c2a = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 2)
+            .expect("h2")
+            .try_send(c2a.clone())
+            .expect("C->A");
+        assert_eq!(recv_eth(&mut rt, 100, 1).await, Some(c2a));
+        assert!(rt.try_recv(100, 1).is_none(), "one C->A copy only");
+
+        // VNI 200 isolation: D/E exchange works and leaks nothing into VNI 100.
+        // Same live-FDB warm-up requirement as unit26 before delivery.
+        let seed200 = eth_frame(BROADCAST, MAC_D, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(200, 3)
+            .expect("h3")
+            .try_send(seed200.clone())
+            .expect("seed200");
+        assert_eq!(recv_eth(&mut rt, 200, 4).await, Some(seed200));
+
+        let warm200 = eth_frame(MAC_D, MAC_E, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(200, 4)
+            .expect("h4")
+            .try_send(warm200.clone())
+            .expect("warm200");
+        assert_eq!(recv_eth(&mut rt, 200, 3).await, Some(warm200));
+
+        let d2e = eth_frame(MAC_E, MAC_D, ETHERTYPE_IPV4, &PAYLOAD);
+        rt.eth(200, 3)
+            .expect("h3")
+            .try_send(d2e.clone())
+            .expect("D->E");
+        assert_eq!(recv_eth(&mut rt, 200, 4).await, Some(d2e));
+        assert!(rt.try_recv(100, 1).is_none(), "no VNI 100 leak");
+        assert!(rt.try_recv(100, 2).is_none(), "no VNI 100 leak");
+
+        // Normal close/join and full release.
+        let close = rt.close().await;
+        assert!(close.joined, "driver joined normally");
+        let release = close.release.expect("reported release");
+        assert_eq!(release.links_removed, 2);
+        assert_eq!(release.segments_remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn l2_runtime_config_port_without_macs_is_not_delivered() {
+        let mut rt = runtime_from_config_toml(&config_toml_one_port_without_macs());
+
+        // A port with no explicit MACs stays unregistered: A->port2 is not
+        // delivered, while the other VNI with explicit MACs still works.
+        let a2p2 = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        rt.eth(100, 1)
+            .expect("h1")
+            .try_send(a2p2)
+            .expect("A->port2");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            rt.try_recv(100, 2).is_none(),
+            "unregistered port must not deliver"
+        );
+
+        // VNI 200 needs the same live-FDB warm-up as unit26 before delivery.
+        let seed200 = eth_frame(BROADCAST, MAC_D, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(200, 3)
+            .expect("h3")
+            .try_send(seed200.clone())
+            .expect("seed200");
+        assert_eq!(recv_eth(&mut rt, 200, 4).await, Some(seed200));
+
+        let warm200 = eth_frame(MAC_D, MAC_E, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(200, 4)
+            .expect("h4")
+            .try_send(warm200.clone())
+            .expect("warm200");
+        assert_eq!(recv_eth(&mut rt, 200, 3).await, Some(warm200));
+
+        let d2e = eth_frame(MAC_E, MAC_D, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(200, 3)
+            .expect("h3")
+            .try_send(d2e.clone())
+            .expect("D->E");
+        assert_eq!(recv_eth(&mut rt, 200, 4).await, Some(d2e));
+
+        let close = rt.close().await;
+        assert!(close.joined, "driver joined normally");
+    }
+
+    #[test]
+    fn l2_config_initial_registration_fail_closed_and_default_disabled() {
+        // Duplicate terminal MAC on the same VNI/segment: owner creation must
+        // fail (no partial owner/serving).
+        assert!(
+            owner_from_config_toml(&config_toml_duplicate_mac()).is_err(),
+            "duplicate MAC registration must fail closed"
+        );
+
+        // No [l2_lifecycle] table: default disabled.
+        let owner = owner_from_config_toml(&CONFIG_HEADER).expect("disabled owner builds");
+        assert!(!owner.is_enabled(), "default disabled");
     }
 }

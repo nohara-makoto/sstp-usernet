@@ -1093,3 +1093,31 @@ review 8133539586 のCONTINUE指示（L2Network が既定の EthernetSwitch し�
 - 実測（env.sh、toolchain 1.100.1、host debug、最終commit）: 新test 3/3 PASS（連続3回）、`cargo test --locked -p sstp-usernet --lib` → 282 passed / 0 failed / 2 ignored（11.92s）、`clippy --lib --no-deps -D warnings` exit 0、`rustfmt --edition 2021 --check src/l2_runtime.rs` clean。実行回数は新test 3回、full lib 1回、clippy 1回、fmt 1回。
 - 未達/非主張: 実Ethernet/VXLAN/VTEP/実NIC/実I/O配線（runtimeはメモリ内のみ）、実時間FDB期限、複数MAC/実端末接続、負荷/RSS/FD、異常入力/fuzz、full workspace/triple/musl再ビルド/静的検査は未実施/未測定。U4完了や実接続PASSではない。unit26の未達（実時間FDBの壁時計動作等）は不変。既存のstanding NOT PASSは不変。
 - 証跡: 本commit（unit27、review 8169239646）、push済み、HEAD==origin、worktree clean（実施後に更新）。
+
+### 28 設定からowner生成時の明示許可端末MAC（unit 28, review 8169637488）
+
+- 範囲: `src/config.rs`（`L2PortCfg.macs: Vec<String>`（default空）、`resolve_l2_lifecycle` で各MACを既存 `parse_mac` で検証し `(vni, port) -> Vec<Mac>` を構築して `L2LifecycleSpec::new_with_terminals` に渡す、`ResolvedConfig::l2_lifecycle_spec()` getter）、`src/l2_lifecycle.rs`（`terminals` フィールド、`new_with_terminals` でlink表に無いVNI/portを `UnknownTerminalPort` で拒否、`L2Owner::new` が登録順に最初のMACを `register_port`、残りを `add_terminal`、失敗はpartial lifecycleをdropしてErr（fail closed））、`src/main.rs`（check-config が同じowner経路をbuild/closeし、登録不能をTLS/起動前に報告）、`src/l2_runtime.rs`（3 fixture）、docs。新規依存/ソケット/VTEP/TUN/ルーター/NAT/外部I/Oなし。既存のL3 VXLAN設定/認証/ACL/VNI/デフォルトは無変更。
+- 設定例（TOML、`[l2_lifecycle]` は実験的・明示opt-in）:
+```toml
+[[l2_lifecycle.links]]
+vni = 100
+segment = 100
+[[l2_lifecycle.links.ports]]
+port = 1
+role = "ethernet"
+macs = ["02:00:00:00:00:01", "02:00:00:00:00:02"]
+[[l2_lifecycle.links.ports]]
+port = 2
+role = "ethernet"
+macs = ["02:00:00:00:00:03"]
+```
+`macs` は管理者が明示した許可端末MAC（複数可、順序あり）。最初の1つが `register_port`、残りが `add_terminal`。`macs` なし/空は従来どおり未登録・非配送、`[l2_lifecycle]` 全体が無ければ従来どおり無効。MACの自動推測や受信元からの無条件登録はしない。
+- 登録とFDB学習の区別: 明示MACはowner生成時の静的初期登録（端末/ポートの所有権・上限は既存ブリッジの検査）。配送は既存のlive FDBエントリを必要とする（unit26の規則）ため、明示登録だけでは学習済みでない宛先へは届かない。fixtureはseed/warm-upで通常に学習してからframeを往復させ（手動register/add_terminalは呼ばない）、明示MACと動的FDB学習は別物のまま。
+- 整合/フェイルクローズ: 端末のVNI/portがlink表に無ければspec構築で `UnknownTerminalPort`。MAC形式/非ユニキャスト/所有重複/PORT_CAP等は既存の `register_port`/`add_terminal` が拒否し、`L2Owner::new` はErr（partial lifecycleをdrop、部分稼働なし）。`check-config` は同じowner経路をbuild/close（メモリ内、ソケットなし）して `L2 link table rejected: L2(MacAlreadyInUse)` / exit 1 をTLS検証より前に返す。`serve` はruntime/accept前に同じownerをbuildし、ErrならacceptせずErr（listenerは呼び出し元でdrop）。実測: 重複MAC configで `check-config: l2 lifecycle: L2 link table rejected: L2(MacAlreadyInUse)` exit 1、正常MAC configで `configuration OK` exit 0（一時scratchの自己署名CA/サーバー証明書、ダミーusers）。
+- fixture（`src/l2_runtime.rs`、test-only/メモリ内/固定フレーム/外部I/Oなし）:
+  1. `l2_runtime_config_initial_registers_terminals`: 実 `ResolvedConfig::load` → `owner_for_run`（serveと同じ）→ `L2Runtime::new`。VNI100 port1 A/B（2 MAC）、port2 C、VNI200 port3 D/port4 E。seed/warm-upでFDB学習後、A→C、B→C、C→Aがバイト一致・1コピー、VNI200 D/E交換とVNI100への漏れなし、close/joinでlinks_removed=2/segments_remaining=0。手動登録なし。
+  2. `l2_runtime_config_port_without_macs_is_not_delivered`: VNI100 port2にmacsなし（未登録）でA→port2が500ms後も配送されない、VNI200 D/Eは明示MACでseed/warm-up後バイト一致、close/join。
+  3. `l2_config_initial_registration_fail_closed_and_default_disabled`: 同一VNI/segmentでport1/port2に同じMAC→owner build Err、`[l2_lifecycle]` なしのconfigはowner無効（既定無効）。
+- 実測: 新3 fixture は選択実行3回連続で runtime 2/2 と fail-closed 1/1 PASS。`cargo test --locked -p sstp-usernet --lib` → 285/0/2（2 ignored perf bench、11.95s）。`cargo clippy --locked -p sstp-usernet --lib --no-deps -- -D warnings` exit 0、`cargo fmt --all -- --check` clean、`cargo build --locked` 成功（debug）。実行回数は正確に: 新test 3回×（2+1）、full lib 1回、clippy 1回、fmt 1回、build 1回、check-config 2回（重複/正常）。full workspace/triple/musl再ビルド/静的検査/異常系/fuzz/負荷/RSS/FD/実I/Oは未実施/未測定。
+- 未達/非主張: 実Ethernet/VXLAN/VTEP/実NIC/実I/O配線（runtimeはメモリ内のみ）、実時間FDB期限の壁時計、複数MACの実端末接続、負荷/RSS/FD、異常入力/fuzz、musl再ビルド/静的検査（PT_INTERP/DT_NEEDED）は未実施/未測定。U4完了や実接続PASSではない。`L2Owner`/`[l2_lifecycle]` は実験的内部構成で、製品データ経路（router/usernet）に未配線のまま（実経路0）。既存のstanding NOT PASS（Yamux分離、Soak INTERRUPTED、R41.2/R41.3-B、client-initiated clean EOF、no-Yamux 64MiB SHA不一致、fuzz_smoke E0433、musl成果物の再確認なし）は不変。24h Soak/実クラスタ/物理VTEP/Windows/OCIは別承認。
+- 証跡: 本commit（unit28、review 8169637488）、push済み、HEAD==origin、worktree clean（実施後に確認）。変更: `src/config.rs`、`src/l2_lifecycle.rs`、`src/main.rs`、`src/l2_runtime.rs`、`docs/V0_2_0_U4_INTERNAL_L2.md`（本節）。秘密鍵/パスワード/NTハッシュ/認証情報/トークン/PEM内容/生ログ全文は含まない（CLI実測の証明書はscratchの一時テスト用、repo外）。merge/tag/release/public化なし。既存branchへのcommit/pushのみ。

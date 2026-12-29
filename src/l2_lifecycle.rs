@@ -28,6 +28,11 @@ use crate::vxlan_link::{BridgeError, LinkBoundary, LinkIn, PortRole, VniLinkBrid
 pub struct L2LifecycleSpec {
     links: Vec<VniLinkSpec>,
     roles: BTreeMap<u32, BTreeMap<u32, PortRole>>,
+    /// Explicit administrator-allowed terminal MACs per (VNI, port), in
+    /// configuration order. Empty for a port means it is not registered and
+    /// not delivered (existing behavior). These are static initial
+    /// registrations, distinct from dynamic FDB learning.
+    terminals: BTreeMap<(u32, u32), Vec<crate::l2::Mac>>,
 }
 
 impl L2LifecycleSpec {
@@ -39,6 +44,23 @@ impl L2LifecycleSpec {
     pub fn new(
         links: Vec<VniLinkSpec>,
         roles: BTreeMap<u32, BTreeMap<u32, PortRole>>,
+    ) -> Result<Self, L2LifecycleError> {
+        Self::new_with_terminals(links, roles, BTreeMap::new())
+    }
+
+    /// Build and validate the explicit link/port-role table plus explicit
+    /// initial terminal MACs per port.
+    ///
+    /// Rejects the same conditions as [`L2LifecycleSpec::new`], plus a
+    /// terminal for a VNI/port that is not in the link table. MAC validity,
+    /// ownership/uniqueness and the port cap are enforced by the existing
+    /// bridge registration when the owner is built (fail closed); the spec
+    /// only checks table references so a config error is reported before any
+    /// owner exists.
+    pub fn new_with_terminals(
+        links: Vec<VniLinkSpec>,
+        roles: BTreeMap<u32, BTreeMap<u32, PortRole>>,
+        terminals: BTreeMap<(u32, u32), Vec<crate::l2::Mac>>,
     ) -> Result<Self, L2LifecycleError> {
         if links.is_empty() {
             return Err(L2LifecycleError::Empty);
@@ -61,11 +83,33 @@ impl L2LifecycleSpec {
         if roles.keys().any(|vni| !link_vnis.contains(vni)) {
             return Err(L2LifecycleError::SurplusVni);
         }
+        // Every terminal must name a declared VNI/port; reject at build time
+        // (no owner/partial registration) instead of failing later.
+        for (vni, port) in terminals.keys() {
+            let known = links
+                .iter()
+                .find(|spec| spec.vni == *vni)
+                .map(|spec| spec.link_ports.contains(port))
+                .unwrap_or(false);
+            if !known {
+                return Err(L2LifecycleError::UnknownTerminalPort);
+            }
+        }
         // Validate the bridge table (duplicate VNI/segment/port, caps) before
         // the owner is constructed; the temporary bridge is dropped.
         let bridge = VniLinkBridge::new(&links).map_err(L2LifecycleError::Bridge)?;
         drop(bridge);
-        Ok(Self { links, roles })
+        Ok(Self {
+            links,
+            roles,
+            terminals,
+        })
+    }
+
+    /// The explicit initial terminal MACs per (VNI, port), in config order.
+    /// Empty for a port means it is not registered and not delivered.
+    pub fn terminals(&self) -> &BTreeMap<(u32, u32), Vec<crate::l2::Mac>> {
+        &self.terminals
     }
 
     /// The explicit links, in table order.
@@ -85,6 +129,9 @@ pub enum L2LifecycleError {
     /// The role table contains a VNI with no link entry (surplus), which the
     /// owner would retain forever.
     SurplusVni,
+    /// A terminal MAC entry references a VNI/port that is not in the link
+    /// table; rejected when the spec is built so no partial owner exists.
+    UnknownTerminalPort,
     /// The VNI is not in the explicit link table.
     UnknownVni,
     /// The bridge rejected the link table (duplicate VNI/segment/port, too
@@ -101,6 +148,9 @@ impl fmt::Display for L2LifecycleError {
             }
             L2LifecycleError::SurplusVni => {
                 f.write_str("L2 lifecycle role table contains a VNI with no link entry")
+            }
+            L2LifecycleError::UnknownTerminalPort => {
+                f.write_str("L2 lifecycle terminal references an unknown VNI/port")
             }
             L2LifecycleError::Bridge(e) => write!(f, "L2 link table rejected: {e:?}"),
             L2LifecycleError::UnknownVni => {
@@ -341,11 +391,25 @@ pub struct L2Owner {
 
 impl L2Owner {
     pub fn new(spec: Option<L2LifecycleSpec>) -> Result<Self, L2LifecycleError> {
+        let Some(spec) = spec else {
+            return Ok(Self { lifecycle: None });
+        };
+        let terminals = spec.terminals().clone();
+        let mut lifecycle = L2Lifecycle::new(spec)?;
+        for ((vni, port), macs) in &terminals {
+            for (index, mac) in macs.iter().enumerate() {
+                let result = if index == 0 {
+                    lifecycle.register_port(*vni, *port, *mac)
+                } else {
+                    lifecycle.add_terminal(*vni, *port, *mac)
+                };
+                // Fail closed: drop the partial lifecycle (no sockets) and
+                // surface the configuration error.
+                result?;
+            }
+        }
         Ok(Self {
-            lifecycle: match spec {
-                Some(spec) => Some(L2Lifecycle::new(spec)?),
-                None => None,
-            },
+            lifecycle: Some(lifecycle),
         })
     }
 
@@ -704,6 +768,7 @@ underlay_mtu = 1500
         let invalid = L2LifecycleSpec {
             links: vec![link_dup1, link_dup2],
             roles,
+            terminals: BTreeMap::new(),
         };
         assert!(L2Owner::new(Some(invalid)).is_err());
         assert!(!L2Owner::new(None).expect("disabled").is_enabled());
