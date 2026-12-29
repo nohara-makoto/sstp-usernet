@@ -599,7 +599,7 @@ async fn join_task(handle: Option<JoinHandle<()>>) -> TaskOutcome {
 mod tests {
     use super::*;
     #[cfg(feature = "wstp")]
-    use crate::socks5_internal::{handle_internal_connect, InternalSocks5Config};
+    use crate::socks5_internal::{InternalSocks5Entry, LocalPrincipal};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     #[cfg(feature = "wstp")]
     use std::sync::atomic::AtomicBool;
@@ -1868,7 +1868,7 @@ pool_end = "10.100.0.199"
         let peer_b = spawn_passive_peer(Arc::clone(&router), b, gate_b, 1400)
             .await
             .expect("passive B");
-        let endpoint_a = TcpRouterBridge::spawn(
+        let bridge_a = TcpRouterBridge::spawn(
             Arc::clone(&router),
             a,
             gate_a,
@@ -1878,7 +1878,6 @@ pool_end = "10.100.0.199"
         )
         .await
         .expect("active A");
-        let endpoint_a = Arc::new(endpoint_a);
 
         let dest = SocketAddr::new(IpAddr::V4(b_ip), 12345);
         // Test-only explicit /32 policy for the pre-declared internal peer.
@@ -1896,18 +1895,22 @@ pool_end = "10.100.0.199"
             owner: "u1".to_string(),
             ip: a_ip,
         };
-        let config = InternalSocks5Config {
-            bridge: Arc::clone(&endpoint_a),
-            allowed: dest,
+        let entry = InternalSocks5Entry::new(
+            Arc::new(bridge_a),
+            dest,
+            LocalPrincipal::new("u1"),
             binding,
             policy,
-            handshake_timeout: Duration::from_secs(5),
-            connect_timeout: Duration::from_secs(5),
-            relay_limits: RelayLimits::disabled(),
-        };
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            RelayLimits::disabled(),
+        );
 
         let (mut client, server) = tokio::io::duplex(16 * 1024);
-        let entry = tokio::spawn(async move { handle_internal_connect(server, config).await });
+        let entry_task = tokio::spawn({
+            let entry = entry.clone();
+            async move { entry.serve(server).await }
+        });
 
         socks5_greet_no_auth(&mut client).await;
         let rep = socks5_connect_ipv4(&mut client, b_ip, 12345).await;
@@ -1927,17 +1930,15 @@ pool_end = "10.100.0.199"
         // Normal termination: client half-close, entry exits cleanly, then the
         // bridge/registration/IPAM are released.
         client.shutdown().await.expect("client half-close");
-        let report = timeout(Duration::from_secs(10), entry)
+        let report = timeout(Duration::from_secs(10), entry_task)
             .await
             .expect("entry did not finish")
             .expect("entry task");
         assert!(report.is_ok(), "entry must exit cleanly");
+        assert_eq!(entry.active_flows(), 0, "flow counter must be released");
+        assert_eq!(entry.peak_flows(), 1, "peak flow count");
 
-        let bridge = match Arc::try_unwrap(endpoint_a) {
-            Ok(bridge) => bridge,
-            Err(_) => panic!("bridge Arc still held after join"),
-        };
-        let report_a = bridge.shutdown().await;
+        let report_a = entry.shutdown().await.expect("entry shutdown");
         assert!(report_a.all_clean, "A shutdown not clean: {report_a:?}");
         assert_eq!(router.entry(a_sid), None, "A registration not released");
         assert!(
@@ -1972,7 +1973,7 @@ pool_end = "10.100.0.199"
         let a_ip = a.ip;
         let a_gen = a.generation;
         let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
-        let endpoint_a = TcpRouterBridge::spawn(
+        let bridge_a = TcpRouterBridge::spawn(
             Arc::clone(&router),
             a,
             gate_a,
@@ -1982,7 +1983,7 @@ pool_end = "10.100.0.199"
         )
         .await
         .expect("active A");
-        let endpoint_a = Arc::new(endpoint_a);
+        let bridge_arc = Arc::new(bridge_a);
 
         // Nothing listens on 12399: an allowed address/port that fails to
         // connect, so a success reply must never be produced.
@@ -2002,34 +2003,46 @@ pool_end = "10.100.0.199"
             owner: "u1".to_string(),
             ip: a_ip,
         };
-        let base = InternalSocks5Config {
-            bridge: Arc::clone(&endpoint_a),
-            allowed,
-            binding,
-            policy,
-            handshake_timeout: Duration::from_secs(5),
-            connect_timeout: Duration::from_secs(2),
-            relay_limits: RelayLimits::disabled(),
-        };
-
         // 1) allowed address/port, internal connect fails -> 0x01 (no early 0x00).
         {
             let (mut client, server) = tokio::io::duplex(4 * 1024);
-            let cfg = base.clone();
-            let entry = tokio::spawn(async move { handle_internal_connect(server, cfg).await });
+            let entry = InternalSocks5Entry::new(
+                Arc::clone(&bridge_arc),
+                allowed,
+                LocalPrincipal::new("u1"),
+                binding.clone(),
+                policy.clone(),
+                Duration::from_secs(5),
+                Duration::from_secs(2),
+                RelayLimits::disabled(),
+            );
+            let serve = tokio::spawn({
+                let entry = entry.clone();
+                async move { entry.serve(server).await }
+            });
             socks5_greet_no_auth(&mut client).await;
             let rep = socks5_connect_ipv4(&mut client, b_ip, 12399).await;
             assert_ne!(rep[1], 0x00, "no success without an internal connection");
             assert_eq!(rep[1], 0x01, "internal connect failure must be 0x01");
+            assert_eq!(entry.active_flows(), 0, "refused flow must not be counted");
             client.shutdown().await.ok();
-            let _ = timeout(Duration::from_secs(10), entry).await;
+            let _ = timeout(Duration::from_secs(10), serve).await;
         }
 
         // 2) domain ATYP is not resolved/reachable at this entry -> 0x02.
         {
             let (mut client, server) = tokio::io::duplex(4 * 1024);
-            let cfg = base.clone();
-            let entry = tokio::spawn(async move { handle_internal_connect(server, cfg).await });
+            let entry = InternalSocks5Entry::new(
+                Arc::clone(&bridge_arc),
+                allowed,
+                LocalPrincipal::new("u1"),
+                binding.clone(),
+                policy.clone(),
+                Duration::from_secs(5),
+                Duration::from_secs(2),
+                RelayLimits::disabled(),
+            );
+            let serve = tokio::spawn(async move { entry.serve(server).await });
             socks5_greet_no_auth(&mut client).await;
             let name = b"internal.example";
             let mut addr = Vec::new();
@@ -2038,14 +2051,23 @@ pool_end = "10.100.0.199"
             let rep = socks5_connect_raw(&mut client, 0x03, &addr, 12399).await;
             assert_eq!(rep[1], 0x02, "domain target must not be resolved");
             client.shutdown().await.ok();
-            let _ = timeout(Duration::from_secs(10), entry).await;
+            let _ = timeout(Duration::from_secs(10), serve).await;
         }
 
         // 3) UDP ASSOCIATE is not part of this unit -> 0x07.
         {
             let (mut client, server) = tokio::io::duplex(4 * 1024);
-            let cfg = base.clone();
-            let entry = tokio::spawn(async move { handle_internal_connect(server, cfg).await });
+            let entry = InternalSocks5Entry::new(
+                Arc::clone(&bridge_arc),
+                allowed,
+                LocalPrincipal::new("u1"),
+                binding.clone(),
+                policy.clone(),
+                Duration::from_secs(5),
+                Duration::from_secs(2),
+                RelayLimits::disabled(),
+            );
+            let serve = tokio::spawn(async move { entry.serve(server).await });
             socks5_greet_no_auth(&mut client).await;
             let mut req = vec![5u8, 0x03, 0, 0x01];
             req.extend_from_slice(&b_ip.octets());
@@ -2057,14 +2079,23 @@ pool_end = "10.100.0.199"
                 .expect("UDP ASSOCIATE reply");
             assert_eq!(rep[1], 0x07, "UDP ASSOCIATE must be 0x07");
             client.shutdown().await.ok();
-            let _ = timeout(Duration::from_secs(10), entry).await;
+            let _ = timeout(Duration::from_secs(10), serve).await;
         }
 
         // 4) unsupported CMD (BIND 0x02) -> 0x07.
         {
             let (mut client, server) = tokio::io::duplex(4 * 1024);
-            let cfg = base.clone();
-            let entry = tokio::spawn(async move { handle_internal_connect(server, cfg).await });
+            let entry = InternalSocks5Entry::new(
+                Arc::clone(&bridge_arc),
+                allowed,
+                LocalPrincipal::new("u1"),
+                binding.clone(),
+                policy.clone(),
+                Duration::from_secs(5),
+                Duration::from_secs(2),
+                RelayLimits::disabled(),
+            );
+            let serve = tokio::spawn(async move { entry.serve(server).await });
             socks5_greet_no_auth(&mut client).await;
             let mut req = vec![5u8, 0x02, 0, 0x01];
             req.extend_from_slice(&b_ip.octets());
@@ -2076,24 +2107,30 @@ pool_end = "10.100.0.199"
                 .expect("BIND reply");
             assert_eq!(rep[1], 0x07, "unsupported CMD must be 0x07");
             client.shutdown().await.ok();
-            let _ = timeout(Duration::from_secs(10), entry).await;
+            let _ = timeout(Duration::from_secs(10), serve).await;
         }
 
         // 5) binding mismatch (reservation id) -> 0x02 before any flow.
-        let mut wrong_binding = base.binding.clone();
+        let mut wrong_binding = binding.clone();
         wrong_binding.reservation_id = a_sid + 1;
         {
             let (mut client, server) = tokio::io::duplex(4 * 1024);
-            let cfg = InternalSocks5Config {
-                binding: wrong_binding,
-                ..base.clone()
-            };
-            let entry = tokio::spawn(async move { handle_internal_connect(server, cfg).await });
+            let entry = InternalSocks5Entry::new(
+                Arc::clone(&bridge_arc),
+                allowed,
+                LocalPrincipal::new("u1"),
+                wrong_binding,
+                policy.clone(),
+                Duration::from_secs(5),
+                Duration::from_secs(2),
+                RelayLimits::disabled(),
+            );
+            let serve = tokio::spawn(async move { entry.serve(server).await });
             socks5_greet_no_auth(&mut client).await;
             let rep = socks5_connect_ipv4(&mut client, b_ip, 12399).await;
             assert_eq!(rep[1], 0x02, "binding mismatch must be 0x02");
             client.shutdown().await.ok();
-            let _ = timeout(Duration::from_secs(10), entry).await;
+            let _ = timeout(Duration::from_secs(10), serve).await;
         }
 
         // 6) policy deny wins -> 0x02 before any flow.
@@ -2104,22 +2141,64 @@ pool_end = "10.100.0.199"
         };
         {
             let (mut client, server) = tokio::io::duplex(4 * 1024);
-            let cfg = InternalSocks5Config {
-                policy: deny_policy,
-                ..base.clone()
-            };
-            let entry = tokio::spawn(async move { handle_internal_connect(server, cfg).await });
+            let entry = InternalSocks5Entry::new(
+                Arc::clone(&bridge_arc),
+                allowed,
+                LocalPrincipal::new("u1"),
+                binding.clone(),
+                deny_policy,
+                Duration::from_secs(5),
+                Duration::from_secs(2),
+                RelayLimits::disabled(),
+            );
+            let serve = tokio::spawn(async move { entry.serve(server).await });
             socks5_greet_no_auth(&mut client).await;
             let rep = socks5_connect_ipv4(&mut client, b_ip, 12399).await;
             assert_eq!(rep[1], 0x02, "policy deny must be 0x02");
             client.shutdown().await.ok();
-            let _ = timeout(Duration::from_secs(10), entry).await;
+            let _ = timeout(Duration::from_secs(10), serve).await;
         }
 
-        drop(base);
-        let bridge = match Arc::try_unwrap(endpoint_a) {
+        // 7) no no-auth method -> 0xFF and close; the CONNECT is not processed.
+        {
+            let (mut client, server) = tokio::io::duplex(4 * 1024);
+            let entry = InternalSocks5Entry::new(
+                Arc::clone(&bridge_arc),
+                allowed,
+                LocalPrincipal::new("u1"),
+                binding.clone(),
+                policy.clone(),
+                Duration::from_secs(5),
+                Duration::from_secs(2),
+                RelayLimits::disabled(),
+            );
+            let serve = tokio::spawn(async move { entry.serve(server).await });
+            client
+                .write_all(&[5, 1, 0x02])
+                .await
+                .expect("greeting write");
+            let mut rep = [0u8; 2];
+            read_exactly(&mut client, &mut rep)
+                .await
+                .expect("greeting reply");
+            assert_eq!(rep, [5, 0xFF], "rejected method must get 0xFF");
+            // The entry must close without reading/answering a CONNECT.
+            let mut req = vec![5u8, 1, 0, 0x01];
+            req.extend_from_slice(&b_ip.octets());
+            req.extend_from_slice(&12399u16.to_be_bytes());
+            client.write_all(&req).await.ok();
+            let mut tail = [0u8; 1];
+            let n = timeout(Duration::from_secs(5), client.read(&mut tail))
+                .await
+                .expect("close timeout")
+                .expect("close read");
+            assert_eq!(n, 0, "entry must close after rejecting the method");
+            let _ = timeout(Duration::from_secs(10), serve).await;
+        }
+
+        let bridge = match Arc::try_unwrap(bridge_arc) {
             Ok(bridge) => bridge,
-            Err(_) => panic!("bridge Arc still held after joins"),
+            Err(_) => panic!("bridge Arc still held after case joins"),
         };
         let report_a = bridge.shutdown().await;
         assert!(report_a.all_clean, "A shutdown not clean: {report_a:?}");
@@ -2127,6 +2206,153 @@ pool_end = "10.100.0.199"
         assert!(
             reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
             "A IPAM not released"
+        );
+    }
+
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit34_internal_socks5_entry_multi_flow_and_owner_shutdown() {
+        let reg = test_registry();
+        let router = router();
+
+        let a = reg.reserve("u1", None).expect("reserve A (bridge owner)");
+        let b = reg.reserve("u2", None).expect("reserve B (echo target)");
+        let a_sid = a.session_id();
+        let a_ip = a.ip;
+        let a_gen = a.generation;
+        let b_sid = b.session_id();
+        let b_ip = b.ip;
+        let b_gen = b.generation;
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let gate_b = SessionGate::for_reservation(&b, true, true, true, true);
+
+        let peer_b = spawn_passive_peer(Arc::clone(&router), b, gate_b, 1400)
+            .await
+            .expect("passive B");
+        let bridge_a = TcpRouterBridge::spawn(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            1400,
+            8,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("active A");
+
+        let dest = SocketAddr::new(IpAddr::V4(b_ip), 12345);
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(b_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let binding = SessionBinding {
+            wstp_session_id: 0x5753545000000005u64,
+            principal: "u1".to_string(),
+            authz_generation: 1,
+            reservation_id: a_sid,
+            reservation_generation: a_gen,
+            owner: "u1".to_string(),
+            ip: a_ip,
+        };
+        let entry = InternalSocks5Entry::new(
+            Arc::new(bridge_a),
+            dest,
+            LocalPrincipal::new("u1"),
+            binding,
+            policy,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            RelayLimits::disabled(),
+        );
+
+        // Two CONNECTs through the same entry/owner, concurrently, to the same
+        // pre-declared internal destination: distinct flows, one shared entry.
+        let (mut c1, s1) = tokio::io::duplex(16 * 1024);
+        let (mut c2, s2) = tokio::io::duplex(16 * 1024);
+        let t1 = tokio::spawn({
+            let entry = entry.clone();
+            async move { entry.serve(s1).await }
+        });
+        let t2 = tokio::spawn({
+            let entry = entry.clone();
+            async move { entry.serve(s2).await }
+        });
+
+        socks5_greet_no_auth(&mut c1).await;
+        socks5_greet_no_auth(&mut c2).await;
+        let r1 = socks5_connect_ipv4(&mut c1, b_ip, 12345).await;
+        let r2 = socks5_connect_ipv4(&mut c2, b_ip, 12345).await;
+        assert_eq!(r1[1], 0x00, "flow 1 CONNECT");
+        assert_eq!(r2[1], 0x00, "flow 2 CONNECT");
+        assert_eq!(entry.active_flows(), 2, "two concurrent flows");
+        assert_eq!(entry.peak_flows(), 2, "peak flow count");
+
+        let p1 = b"UNIT34-FLOW-ONE";
+        let p2 = b"UNIT34-FLOW-TWO-DIFFERENT";
+        c1.write_all(p1).await.expect("write flow 1");
+        let mut e1 = vec![0u8; p1.len()];
+        read_exactly(&mut c1, &mut e1).await.expect("read flow 1");
+        assert_eq!(e1, p1, "flow 1 byte mismatch");
+        c2.write_all(p2).await.expect("write flow 2");
+        let mut e2 = vec![0u8; p2.len()];
+        read_exactly(&mut c2, &mut e2).await.expect("read flow 2");
+        assert_eq!(e2, p2, "flow 2 byte mismatch");
+
+        // One flow ends normally; the other continues with a new payload and the
+        // shared reservation stays alive.
+        c1.shutdown().await.expect("flow 1 half-close");
+        let r1 = timeout(Duration::from_secs(10), t1)
+            .await
+            .expect("flow 1 entry did not finish")
+            .expect("flow 1 entry task");
+        assert!(r1.is_ok(), "flow 1 must exit cleanly");
+        assert_eq!(entry.active_flows(), 1, "shared reservation keeps flow 2");
+        let p1b = b"AFTER-FLOW-ONE-END";
+        c2.write_all(p1b).await.expect("write flow 2 after");
+        let mut eb = vec![0u8; p1b.len()];
+        read_exactly(&mut c2, &mut eb)
+            .await
+            .expect("read flow 2 after");
+        assert_eq!(eb, p1b, "remaining flow must continue");
+
+        // Second flow ends; both joined, counters released, reservation alive
+        // until the entry owner stops.
+        c2.shutdown().await.expect("flow 2 half-close");
+        let r2 = timeout(Duration::from_secs(10), t2)
+            .await
+            .expect("flow 2 entry did not finish")
+            .expect("flow 2 entry task");
+        assert!(r2.is_ok(), "flow 2 must exit cleanly");
+        assert_eq!(entry.active_flows(), 0, "all flow counters released");
+        assert_eq!(entry.peak_flows(), 2, "peak flow count after both end");
+        assert!(
+            router.entry(a_sid).is_some(),
+            "shared reservation must remain while the entry is alive"
+        );
+
+        // Entry owner stop releases the shared reservation/IPAM and the peer.
+        let report = entry.shutdown().await.expect("entry shutdown");
+        assert!(report.all_clean, "entry shutdown not clean: {report:?}");
+        assert_eq!(router.entry(a_sid), None, "A registration not released");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
+            "A IPAM not released"
+        );
+
+        let report_b = peer_b.shutdown().await;
+        assert_eq!(report_b.input_task, TaskOutcome::NormalExited, "B input");
+        assert_eq!(report_b.output_task, TaskOutcome::NormalExited, "B output");
+        assert_eq!(report_b.accept_task, TaskOutcome::NormalExited, "B accept");
+        assert_eq!(
+            report_b.echo_tasks,
+            vec![TaskOutcome::NormalExited, TaskOutcome::NormalExited],
+            "B echo tasks"
+        );
+        assert_eq!(router.entry(b_sid), None, "B registration not released");
+        assert!(
+            reg.deliver_if_current("u2", b_gen, Some(b_ip)).is_err(),
+            "B IPAM not released"
         );
     }
 }

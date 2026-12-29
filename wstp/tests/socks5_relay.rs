@@ -307,3 +307,41 @@ async fn abrupt_app_disconnect_reclaims_relay() {
     }
     assert_eq!(got, b"second-flow");
 }
+
+#[tokio::test]
+async fn socks5_rejected_method_gets_0xff_and_closes() {
+    // The factory must never run: a rejected greeting must not open a flow.
+    let factory = || async {
+        Err::<wstp_experimental::adapter::PipeStream, std::io::Error>(std::io::Error::other(
+            "factory must not be called for a rejected method",
+        ))
+    };
+    let socks_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let probe = TcpListener::bind(socks_addr).await.unwrap();
+    let socks_listen = probe.local_addr().unwrap();
+    drop(probe);
+    tokio::spawn(run_socks5(
+        socks_listen,
+        Arc::new(factory),
+        Duration::from_secs(10),
+    ));
+
+    let mut app = connect_retry(socks_listen).await;
+    // Offer only username/password (0x02): no no-auth method.
+    app.write_all(&[5, 1, 0x02]).await.unwrap();
+    let mut g = [0u8; 2];
+    app.read_exact(&mut g).await.unwrap();
+    assert_eq!(g, [5, 0xFF], "rejected method must get 0xFF");
+
+    // The connection must close without processing a CONNECT (no 0x00/0x02).
+    let mut req = vec![5, 1, 0, 1];
+    req.extend_from_slice(&[10, 0, 0, 1]);
+    req.extend_from_slice(&12345u16.to_be_bytes());
+    app.write_all(&req).await.unwrap();
+    let mut tail = [0u8; 1];
+    let n = tokio::time::timeout(Duration::from_secs(5), app.read(&mut tail))
+        .await
+        .expect("close timeout")
+        .expect("close read");
+    assert_eq!(n, 0, "server must close after rejecting the method");
+}
