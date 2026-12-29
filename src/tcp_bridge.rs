@@ -25,6 +25,8 @@
 //! RAII order in reverse (tasks stopped, registration released, reservation
 //! dropped last). See docs/u3/U21_OWNED_ACTIVE_ENDPOINT_LIFECYCLE.md.
 
+#[cfg(feature = "wstp")]
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,9 +34,17 @@ use netstack_smoltcp::smoltcp::wire::IpAddress;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 
+#[cfg(feature = "wstp")]
+use tokio::io::{AsyncRead, AsyncWrite};
+
+#[cfg(feature = "wstp")]
+use wstp_experimental::relay::{relay_bidirectional, RelayLimits};
+
 use crate::ppp;
 use crate::router::{EntryKind, EntryMeta, Registration, Route, Router};
 use crate::session::{Reservation, SessionGate};
+#[cfg(feature = "wstp")]
+use crate::tcp_buffer::Flow;
 use crate::tcp_stack::TcpStack;
 
 /// Bounded grace for one task/stack during a graceful shutdown.
@@ -215,6 +225,24 @@ impl TcpRouterBridge {
         &self.stack
     }
 
+    /// Open one normal connection from this endpoint's stack to `peer`.
+    ///
+    /// The returned flow is owned by this bridge's reservation, gate and
+    /// registration; no new socket, policy, default route or authorization
+    /// path is introduced. Hand it to [`relay_owned_flow`] to pass the
+    /// already-owned flow to the existing WSTP relay.
+    #[cfg(feature = "wstp")]
+    pub async fn connect_internal(
+        &self,
+        peer: SocketAddr,
+        timeout: Duration,
+    ) -> std::io::Result<Flow> {
+        self.stack()
+            .connect(peer, timeout)
+            .await
+            .map_err(|e| std::io::Error::other(format!("internal TCP connect: {e}")))
+    }
+
     /// Gracefully release the endpoint.
     ///
     /// Order: close the shared gate (no new deliveries) -> release the
@@ -270,6 +298,27 @@ impl Drop for TcpRouterBridge {
         self.stack.abort_sync();
         self.reservation = None;
     }
+}
+
+/// Hand an already-owned internal flow to the existing WSTP relay.
+///
+/// Minimal adapter: `Flow` already implements `AsyncRead + AsyncWrite`, so
+/// this adds no copy, queue, TCP stack or relay loop. The flow is consumed
+/// and closed when the relay returns. `peer` is any owned full-duplex stream
+/// (in-product, the other endpoint's flow/stream; in tests, a memory duplex).
+/// The relay is the existing shared implementation; this boundary only moves
+/// the already-owned flow into it.
+#[cfg(feature = "wstp")]
+pub async fn relay_owned_flow<P>(
+    flow: Flow,
+    peer: P,
+    limits: RelayLimits,
+    metrics_conn: u64,
+) -> std::io::Result<()>
+where
+    P: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    relay_bidirectional(flow, peer, limits, metrics_conn).await
 }
 
 async fn join_task(handle: Option<JoinHandle<()>>) -> TaskOutcome {
@@ -785,6 +834,137 @@ pool_end = "10.100.0.199"
             ),
             "B external runner result must be recorded: {:?}",
             report_b.runner_result
+        );
+        assert_eq!(router.entry(b_sid), None, "B registration not released");
+        assert!(
+            reg.deliver_if_current("u2", b_gen, Some(b_ip)).is_err(),
+            "B IPAM not released"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "wstp")]
+    async fn unit30_two_connections_same_stack_relayed_roundtrip_and_half_close_independent() {
+        let reg = test_registry();
+        let router = router();
+
+        let a = reg.reserve("u1", None).expect("reserve A");
+        let b = reg.reserve("u2", None).expect("reserve B");
+        let a_sid = a.session_id();
+        let a_ip = a.ip;
+        let a_gen = a.generation;
+        let b_sid = b.session_id();
+        let b_ip = b.ip;
+        let b_gen = b.generation;
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let gate_b = SessionGate::for_reservation(&b, true, true, true, true);
+
+        let peer_b = spawn_passive_peer(Arc::clone(&router), b, gate_b, 1400)
+            .await
+            .expect("passive B");
+        let endpoint_a = TcpRouterBridge::spawn(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            1400,
+            8,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("active A");
+        assert_eq!(
+            router.entry(a_sid).map(|(ip, _)| ip),
+            Some(a_ip),
+            "A not registered"
+        );
+        assert_eq!(
+            router.entry(b_sid).map(|(ip, _)| ip),
+            Some(b_ip),
+            "B not registered"
+        );
+
+        let dest = SocketAddr::new(IpAddr::V4(b_ip), 12345);
+
+        async fn round_trip(d: &mut tokio::io::DuplexStream, payload: &[u8]) {
+            d.write_all(payload).await.expect("write through relay");
+            let mut echoed = vec![0u8; payload.len()];
+            read_exactly(d, &mut echoed)
+                .await
+                .expect("read through relay");
+            assert_eq!(echoed, payload, "relayed byte mismatch");
+        }
+
+        // Two separate normal connections from the same reservation/stack.
+        let flow1 = endpoint_a
+            .connect_internal(dest, Duration::from_secs(5))
+            .await
+            .expect("A connection 1");
+        let flow2 = endpoint_a
+            .connect_internal(dest, Duration::from_secs(5))
+            .await
+            .expect("A connection 2");
+        assert_ne!(flow1.id, flow2.id, "connections must be distinct flows");
+        assert_eq!(flow1.epoch, flow2.epoch, "same stack epoch");
+
+        // Relay each already-owned flow to an independent local memory duplex.
+        // The passive peer B echoes on the far side of each flow, so the
+        // round trip exercises the real internal path and the existing relay.
+        let (mut d1_local, d1_relay) = tokio::io::duplex(16 * 1024);
+        let (mut d2_local, d2_relay) = tokio::io::duplex(16 * 1024);
+        let relay1 = tokio::spawn(relay_owned_flow(
+            flow1,
+            d1_relay,
+            RelayLimits::disabled(),
+            0,
+        ));
+        let relay2 = tokio::spawn(relay_owned_flow(
+            flow2,
+            d2_relay,
+            RelayLimits::disabled(),
+            0,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            round_trip(&mut d1_local, b"UNIT30-PAIR-1").await;
+            round_trip(&mut d2_local, b"UNIT30-PAIR-2").await;
+        })
+        .await
+        .expect("initial round trips");
+
+        // One normal half-close/EOF on pair 1 must not disturb pair 2.
+        d1_local.shutdown().await.expect("half-close pair 1");
+        tokio::time::timeout(Duration::from_secs(10), relay1)
+            .await
+            .expect("relay 1 did not finish")
+            .expect("relay 1 task")
+            .expect("relay 1 ok");
+
+        round_trip(&mut d2_local, b"UNIT30-PAIR-2-AFTER").await;
+
+        // Final termination of both connections, then endpoint cleanup.
+        d2_local.shutdown().await.expect("half-close pair 2");
+        tokio::time::timeout(Duration::from_secs(10), relay2)
+            .await
+            .expect("relay 2 did not finish")
+            .expect("relay 2 task")
+            .expect("relay 2 ok");
+
+        let report_a = endpoint_a.shutdown().await;
+        assert!(report_a.all_clean, "A shutdown not clean: {report_a:?}");
+        assert_eq!(router.entry(a_sid), None, "A registration not released");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
+            "A IPAM not released"
+        );
+
+        let report_b = peer_b.shutdown().await;
+        assert_eq!(report_b.input_task, TaskOutcome::NormalExited, "B input");
+        assert_eq!(report_b.output_task, TaskOutcome::NormalExited, "B output");
+        assert_eq!(report_b.accept_task, TaskOutcome::NormalExited, "B accept");
+        assert_eq!(
+            report_b.echo_tasks,
+            vec![TaskOutcome::NormalExited, TaskOutcome::NormalExited],
+            "B echo tasks"
         );
         assert_eq!(router.entry(b_sid), None, "B registration not released");
         assert!(
