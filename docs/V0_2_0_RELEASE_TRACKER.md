@@ -32,6 +32,21 @@ R42 (relay/transport termination + release prep) 完了 → v0.2.0 共通ユー�
 - 証跡: `docs/results/R42/UNIT31_INTERNAL_RESOLVER_EVIDENCE.md`（unit31）と `docs/results/R42/UNIT32_INTERNAL_RESOLVER_BINDING_EVIDENCE.md`（unit32）。コード commit `1ff65e1`、doc commit は実施後。push/HEAD==origin/worktree cleanは実施後に確認。
 - U3 SOCKS5方向メモ（次期独立作業の前提、調査のみで実装しない）: OCI内アプリ→SOCKS5入口→共通仮想IPv4ルーター→SSTP/WSTP/IP端末およびL2/VXLAN側IP端末、の方向。SOCKS5はTCP/UDPの出入口でL2フレーム直接入力ではない（CONNECTはTCP、UDP ASSOCIATEはUDP）。既定無効・明示設定・コンテナ内localhost想定。既存認可・非特権・仮想IP所有の扱い、same pod/network namespaceの意味、CONNECTとUDP ASSOCIATEの違いを短く明記する。`wstp/src/socks5.rs` の既存loopback front/connect/UDP関連処理と共有Router/TcpRouterBridgeの接続境界を参照し、次は通常内部呼出境界としての入口部品を実装できるよう既存プロトコルparser等の再利用候補を特定する（調査のみでU3完了ではない）。待受有効化・新規socket・権限/アクセス範囲変更は今回しない。
 
+### U3 LOC-01〜09 追跡（unit33 / review 8172298798）
+
+- 追加仕様: `docs/v0.2/OCI_LOCAL_SOCKS5.md`（pin 87590c3c7ee01b6759df81a6ddb8093be25b9866 の docs/V0_2_0_OCI_LOCAL_SOCKS5.md をバイト一致で取り込み、sha256 a8db4467739e2822f3b7e5d96d4e00b4ff0ebec769eba185891f28b4cbc6da0b／59行。原文・pin・旧実績は変更せず）。親仕様: [V0_2_0_USERNET_INTEGRATION.md](V0_2_0_USERNET_INTEGRATION.md)。LOC-01〜09 は実測前 NOT RUN（unit33 はメモリ内の通常 post-auth CONNECT 部品＋fixture まで。待受・実OCI・実経路は未実施）。
+- LOC-01 既定無効・明示有効・非特権・loopback限定: **NOT RUN**（待受/設定未実装。入口部品は listen しない）。
+- LOC-02 ローカル SOCKS5 → SSTP/PPP: **NOT RUN**（実SSTP/PPP配線なし。fixtureは内部TCP往復のみ）。
+- LOC-03 ローカル SOCKS5 → WSTP/TUN: **NOT RUN**。
+- LOC-04 ローカル SOCKS5 → 固定VXLAN対向先のIP端末: **NOT RUN**。
+- LOC-05 同一入口の複数CONNECT: **NOT RUN**（部品は1接続単位。複数同時/独立は未試験）。
+- LOC-06 UDP ASSOCIATE: **NOT RUN**（対象外。今回はCONNECTのみ、UDPは0x07で終了）。
+- LOC-07 既存アクセス制御と方向の独立性: **一部**（既存 `EgressPolicy`/`SessionBinding` を再利用し、未許可/未割当/binding不一致は0x02でfail closed＝fixtureで確認。仮想GW公開・外部迂回なしの全体確認と既存front回帰は別途/未実施）。
+- LOC-08 正常停止と資源回収: **一部**（fixtureで通常終了→bridge shutdown→登録/IPAM解放を確認。入口全体の停止時回収は待受がないため未試験）。
+- LOC-09 OCI内実行: **NOT RUN**（実OCI/同一netns/port非公開/非特権実行の確認なし）。
+- 制約: 新規待受/ソケット/権限/ホスト設定/sysctl/FW/認証/暗号/ACL/既定値の変更なし。既存client frontの回帰を維持。PR #1/merge/tag/release/public化に非接触。実測前の NOT RUN を PASS として扱わない。
+- 証跡/コミット: 実装commit・evidence commit・push/HEAD==origin/worktree clean は実施後に記載。
+
 ### U4 最新スナップショット (2026-12-29, unit29 / review 8170049012)
 
 - unit29: `ServerHandle::l2_port` で実run境界から排他的な in-process port handle を渡し、`L2PortHandle::release` で detach + キュー回収。`L2Runtime::take_port` はレジストリから外し二重takeを拒否。ドライバの Detach は detach 前に対象portの ingress キューを drain（release の Detach がコマンドチャネル経由でデータフレームより先に poll され、直前の reply が落ちる問題を修正）。
