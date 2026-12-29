@@ -2226,6 +2226,8 @@ mod tests {
             principal: "alice".to_string(),
             session_id: 42,
             authz_generation: 7,
+            policy: EgressPolicy::default(),
+            binding: SessionBinding::unbound(),
             deadline,
             cancel,
         }
