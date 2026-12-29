@@ -763,12 +763,15 @@ mod tests {
     use super::*;
     #[cfg(feature = "wstp")]
     use crate::socks5_internal::{
-        EntrySpawnError, InternalSocks5Entry, InternalSocks5EntryOwner, LocalPrincipal,
+        EntrySpawnError, InternalSocks5Entry, InternalSocks5EntryOwner,
+        InternalSocks5MultiEntryOwner, LocalPrincipal,
     };
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::pin::Pin;
     #[cfg(feature = "wstp")]
     use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
+    use std::task::{Context, Poll};
     #[cfg(feature = "wstp")]
     use wstp_experimental::relay::{
         connect_egress_with_internal, AllowList, EgressPolicy, SessionBinding,
@@ -783,6 +786,60 @@ mod tests {
     use crate::config::ResolvedConfig;
     use crate::session::{IpAllocator, SessionRegistry};
     use crate::users::UsersFile;
+
+    /// A test-only stream whose first read or write returns a real I/O error,
+    /// so an owner task can produce `Ok(Err(_))` without relying on peer EOF
+    /// (which is a clean half-close and is intentionally treated as normal).
+    struct ErrOnFirstOp {
+        inner: tokio::io::DuplexStream,
+        failed: bool,
+    }
+
+    impl AsyncRead for ErrOnFirstOp {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            if !this.failed {
+                this.failed = true;
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "injected read error",
+                )));
+            }
+            Pin::new(&mut this.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for ErrOnFirstOp {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let this = self.get_mut();
+            if !this.failed {
+                this.failed = true;
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "injected write error",
+                )));
+            }
+            Pin::new(&mut this.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            Pin::new(&mut this.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            Pin::new(&mut this.inner).poll_shutdown(cx)
+        }
+    }
 
     fn router() -> Arc<Router> {
         Router::new(
@@ -2860,7 +2917,40 @@ pool_end = "10.100.0.199"
     }
 
     #[cfg(feature = "wstp")]
-    async fn wait_owner_idle(owner: &mut InternalSocks5EntryOwner) {
+    trait OwnerState {
+        fn reap_completed(&mut self);
+        fn active_flows(&self) -> usize;
+        fn tracked_tasks(&self) -> usize;
+    }
+
+    #[cfg(feature = "wstp")]
+    impl OwnerState for InternalSocks5EntryOwner {
+        fn reap_completed(&mut self) {
+            InternalSocks5EntryOwner::reap_completed(self);
+        }
+        fn active_flows(&self) -> usize {
+            InternalSocks5EntryOwner::active_flows(self)
+        }
+        fn tracked_tasks(&self) -> usize {
+            InternalSocks5EntryOwner::tracked_tasks(self)
+        }
+    }
+
+    #[cfg(feature = "wstp")]
+    impl OwnerState for InternalSocks5MultiEntryOwner {
+        fn reap_completed(&mut self) {
+            InternalSocks5MultiEntryOwner::reap_completed(self);
+        }
+        fn active_flows(&self) -> usize {
+            InternalSocks5MultiEntryOwner::active_flows(self)
+        }
+        fn tracked_tasks(&self) -> usize {
+            InternalSocks5MultiEntryOwner::tracked_tasks(self)
+        }
+    }
+
+    #[cfg(feature = "wstp")]
+    async fn wait_owner_idle<O: OwnerState>(owner: &mut O) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
             owner.reap_completed();
@@ -2876,7 +2966,7 @@ pool_end = "10.100.0.199"
     }
 
     #[cfg(feature = "wstp")]
-    async fn wait_owner_tracked(owner: &mut InternalSocks5EntryOwner, expected: usize) {
+    async fn wait_owner_tracked<O: OwnerState>(owner: &mut O, expected: usize) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
             owner.reap_completed();
@@ -2893,17 +2983,14 @@ pool_end = "10.100.0.199"
     }
 
     #[cfg(feature = "wstp")]
-    async fn wait_active_zero(owner: &InternalSocks5EntryOwner) {
+    async fn wait_active_zero<O: OwnerState>(owner: &O) {
         for _ in 0..300 {
             if owner.active_flows() == 0 {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!(
-            "active flows did not reach 0 (got {})",
-            owner.active_flows()
-        );
+        panic!("active flows did not reach 0");
     }
 
     /// unit36: repeated connect/terminate cycles reap completed tasks, and the
@@ -3021,6 +3108,19 @@ pool_end = "10.100.0.199"
         assert_eq!(report.panicked, 0, "no panicked tasks");
         assert_eq!(report.timed_out_aborted, 0, "no aborted tasks");
         assert_eq!(report.tracked_at_shutdown, 0, "no tasks outstanding");
+        // Ten normal cycles + two admitted budget flows complete normally
+        // (12). The intentionally dropped in-flight handshake (c3) is an I/O
+        // error, not a normal completion; resource reclamation is still clean.
+        assert_eq!(report.completed_ok, 12, "normal completions");
+        assert_eq!(report.io_errors, 1, "dropped in-flight handshake");
+        assert_eq!(report.exited, 13, "all spawned tasks exited");
+        assert_eq!(report.panicked, 0, "no panicked tasks");
+        assert_eq!(report.timed_out_aborted, 0, "no aborted tasks");
+        assert_eq!(report.tracked_at_shutdown, 0, "no tasks outstanding");
+        assert!(
+            !report.all_ok(),
+            "one I/O error is not communication success: {report:?}"
+        );
         assert_eq!(router.entry(a_sid), None, "A registration not released");
         assert!(
             reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
@@ -3166,16 +3266,28 @@ pool_end = "10.100.0.199"
 
         let (_client2, server2) = tokio::io::duplex(16 * 1024);
         drop(_client2);
-        owner2.spawn(server2).expect("spawn io-error task");
+        owner2
+            .spawn(ErrOnFirstOp {
+                inner: server2,
+                failed: false,
+            })
+            .expect("spawn injected-io-error task");
+
         wait_active_zero(&owner2).await;
         let report2 = owner2.shutdown().await.expect("owner2 shutdown");
         assert_eq!(report2.spawned, 1, "one spawned task");
         assert_eq!(report2.exited, 1, "I/O-error task counted exited");
+        assert_eq!(report2.completed_ok, 0, "no normal completions");
+        assert_eq!(report2.io_errors, 1, "I/O error counted separately");
         assert_eq!(report2.panicked, 0, "not a panic");
         assert_eq!(report2.timed_out_aborted, 0, "not a timeout");
         assert!(
             report2.all_clean(),
-            "owner2 shutdown not clean: {report2:?}"
+            "owner2 resource reclamation not clean: {report2:?}"
+        );
+        assert!(
+            !report2.all_ok(),
+            "I/O error must not be reported as communication success"
         );
         assert_eq!(router2.entry(a2_sid), None, "A2 registration not released");
         assert!(
@@ -3184,5 +3296,412 @@ pool_end = "10.100.0.199"
         );
         let report_b2 = peer_b2.shutdown().await;
         assert_eq!(report_b2.input_task, TaskOutcome::NormalExited, "B2 input");
+    }
+
+    /// unit37: one owner/reservation/principal/binding and one shared cap serve
+    /// two concurrent flows to a fixed destination; a third CONNECT is refused
+    /// with 0x05 (no per-destination budget), and closing one flow leaves the
+    /// other independent. Normal shutdown reclaims the bridge/reservation/IPAM.
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit37_multi_destination_shared_cap_refusal_and_independence() {
+        let reg = test_registry();
+        let router = router();
+        let a = reg.reserve("u1", None).expect("reserve A");
+        let b = reg.reserve("u2", None).expect("reserve B");
+        let a_sid = a.session_id();
+        let a_ip = a.ip();
+        let a_gen = a.generation();
+        let b_ip = b.ip();
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let gate_b = SessionGate::for_reservation(&b, true, true, true, true);
+        let peer = spawn_passive_peer(Arc::clone(&router), b, gate_b, 1400)
+            .await
+            .expect("passive B");
+        let bridge_a = TcpRouterBridge::spawn(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            1400,
+            8,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("active A");
+        let bridge_arc = Arc::new(bridge_a);
+        let binding = bridge_arc.local_binding("u1").expect("binding");
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(b_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let mut owner = InternalSocks5MultiEntryOwner::new(
+            Arc::clone(&bridge_arc),
+            vec![SocketAddr::new(IpAddr::V4(b_ip), 12345)],
+            LocalPrincipal::new("u1"),
+            binding,
+            policy,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            RelayLimits::disabled(),
+            2,
+        )
+        .expect("multi owner");
+        drop(bridge_arc);
+
+        // Two concurrent flows share the fixed cap; a third is refused 0x05
+        // rather than getting a per-destination budget.
+        let (mut c1, s1) = tokio::io::duplex(16 * 1024);
+        let (mut c2, s2) = tokio::io::duplex(16 * 1024);
+        owner.spawn(s1).expect("spawn flow 1");
+        owner.spawn(s2).expect("spawn flow 2");
+        socks5_greet_no_auth(&mut c1).await;
+        socks5_greet_no_auth(&mut c2).await;
+        assert_eq!(
+            socks5_connect_ipv4(&mut c1, b_ip, 12345).await[1],
+            0x00,
+            "flow 1 CONNECT"
+        );
+        assert_eq!(
+            socks5_connect_ipv4(&mut c2, b_ip, 12345).await[1],
+            0x00,
+            "flow 2 CONNECT"
+        );
+        assert_eq!(owner.active_flows(), 2, "two shared-cap flows");
+        assert_eq!(owner.peak_flows(), 2, "peak shared cap");
+
+        let p1 = b"one".to_vec();
+        let p2 = b"two".to_vec();
+        c1.write_all(&p1).await.expect("write 1");
+        c2.write_all(&p2).await.expect("write 2");
+        let mut got1 = [0u8; 3];
+        let mut got2 = [0u8; 3];
+        c1.read_exact(&mut got1).await.expect("read echo 1");
+        c2.read_exact(&mut got2).await.expect("read echo 2");
+        assert_eq!(&got1, &p1[..], "flow 1 echo");
+        assert_eq!(&got2, &p2[..], "flow 2 echo");
+
+        let (mut c3, s3) = tokio::io::duplex(16 * 1024);
+        owner.spawn(s3).expect("spawn over-cap flow");
+        socks5_greet_no_auth(&mut c3).await;
+        assert_eq!(
+            socks5_connect_ipv4(&mut c3, b_ip, 12345).await[1],
+            0x05,
+            "third flow refused by shared cap"
+        );
+        drop(c3);
+        wait_owner_tracked(&mut owner, 2).await;
+        assert_eq!(owner.active_flows(), 2, "cap refusal did not open a flow");
+
+        // Close flow 1; flow 2 must continue independently.
+        c1.shutdown().await.expect("half-close 1");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if owner.active_flows() == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "flow 2 did not remain active"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(owner.active_flows(), 1, "flow 2 still active");
+        let p3 = b"three";
+        c2.write_all(p3).await.expect("write 3 after flow 1 close");
+        let mut got3 = [0u8; 5];
+        c2.read_exact(&mut got3).await.expect("read echo 3");
+        assert_eq!(&got3, p3, "flow 2 continues after flow 1 close");
+
+        c2.shutdown().await.expect("half-close 2");
+        wait_owner_idle(&mut owner).await;
+        let report = owner.shutdown().await.expect("shutdown");
+        assert_eq!(report.spawned, 3, "two flows + one over-cap task");
+        assert_eq!(report.completed_ok, 3, "all tasks completed normally");
+        assert_eq!(report.io_errors, 0, "no I/O errors");
+        assert_eq!(report.exited, 3, "all exited");
+        assert!(report.all_ok(), "all ok");
+        assert_eq!(router.entry(a_sid), None, "A released");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
+            "A IPAM released"
+        );
+        let peer_report = peer.shutdown().await;
+        assert_eq!(peer_report.input_task, TaskOutcome::NormalExited, "input");
+    }
+
+    /// unit37: two concurrent CONNECTs to two distinct destinations (b1/b2) with
+    /// one owner/reservation/principal/binding and one shared cap. Each flow is
+    /// independent; closing one leaves the other active, and normal shutdown
+    /// reclaims the bridge/reservation/IPAM.
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit37_multi_destination_concurrent_two_destinations() {
+        let reg = test_registry();
+        let router = router();
+        let a = reg.reserve("u1", None).expect("reserve A (bridge owner)");
+        let b1 = reg.reserve("u2", None).expect("reserve B1");
+        let b2 = reg.reserve("u3", None).expect("reserve B2");
+        let a_sid = a.session_id();
+        let a_ip = a.ip();
+        let a_gen = a.generation();
+        let b1_ip = b1.ip();
+        let b2_ip = b2.ip();
+        assert_ne!(b1_ip, b2_ip, "peer IPs must differ");
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let gate_b1 = SessionGate::for_reservation(&b1, true, true, true, true);
+        let gate_b2 = SessionGate::for_reservation(&b2, true, true, true, true);
+        let peer1 = spawn_passive_peer(Arc::clone(&router), b1, gate_b1, 1400)
+            .await
+            .expect("passive B1");
+        let peer2 = spawn_passive_peer(Arc::clone(&router), b2, gate_b2, 1400)
+            .await
+            .expect("passive B2");
+        let bridge_a = TcpRouterBridge::spawn(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            1400,
+            8,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("active A");
+        let bridge_arc = Arc::new(bridge_a);
+        let binding = bridge_arc.local_binding("u1").expect("binding");
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(b1_ip, 32), (b2_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let mut owner = InternalSocks5MultiEntryOwner::new(
+            Arc::clone(&bridge_arc),
+            vec![
+                SocketAddr::new(IpAddr::V4(b1_ip), 12345),
+                SocketAddr::new(IpAddr::V4(b2_ip), 12345),
+            ],
+            LocalPrincipal::new("u1"),
+            binding,
+            policy,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            RelayLimits::disabled(),
+            2,
+        )
+        .expect("multi owner");
+        drop(bridge_arc);
+
+        let (mut c1, s1) = tokio::io::duplex(16 * 1024);
+        let (mut c2, s2) = tokio::io::duplex(16 * 1024);
+        owner.spawn(s1).expect("spawn flow 1");
+        owner.spawn(s2).expect("spawn flow 2");
+        socks5_greet_no_auth(&mut c1).await;
+        socks5_greet_no_auth(&mut c2).await;
+        assert_eq!(
+            socks5_connect_ipv4(&mut c1, b1_ip, 12345).await[1],
+            0x00,
+            "flow 1 to B1"
+        );
+        assert_eq!(
+            socks5_connect_ipv4(&mut c2, b2_ip, 12345).await[1],
+            0x00,
+            "flow 2 to B2"
+        );
+        assert_eq!(owner.active_flows(), 2, "two concurrent destinations");
+        assert_eq!(owner.peak_flows(), 2, "peak shared cap");
+
+        let p1 = b"one".to_vec();
+        let p2 = b"two".to_vec();
+        c1.write_all(&p1).await.expect("write 1");
+        c2.write_all(&p2).await.expect("write 2");
+        let mut got1 = [0u8; 3];
+        let mut got2 = [0u8; 3];
+        c1.read_exact(&mut got1).await.expect("read echo 1");
+        c2.read_exact(&mut got2).await.expect("read echo 2");
+        assert_eq!(&got1, &p1[..], "flow 1 echo");
+        assert_eq!(&got2, &p2[..], "flow 2 echo");
+
+        // Close flow 1; flow 2 to the other destination must continue.
+        c1.shutdown().await.expect("half-close 1");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if owner.active_flows() == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "flow 2 did not remain active"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(owner.active_flows(), 1, "flow 2 still active");
+        let p3 = b"three";
+        c2.write_all(p3).await.expect("write 3 after flow 1 close");
+        let mut got3 = [0u8; 5];
+        c2.read_exact(&mut got3).await.expect("read echo 3");
+        assert_eq!(&got3, p3, "flow 2 continues after flow 1 close");
+
+        c2.shutdown().await.expect("half-close 2");
+        wait_owner_idle(&mut owner).await;
+        let report = owner.shutdown().await.expect("shutdown");
+        assert!(report.all_clean(), "owner shutdown not clean: {report:?}");
+        assert_eq!(report.spawned, 2, "two flows");
+        assert_eq!(report.exited, 2, "both exited");
+        assert_eq!(report.completed_ok, 2, "both completed normally");
+        assert_eq!(report.io_errors, 0, "no I/O errors");
+        assert_eq!(report.panicked, 0, "no panics");
+        assert_eq!(report.timed_out_aborted, 0, "no aborts");
+        assert_eq!(report.tracked_at_shutdown, 0, "no tasks outstanding");
+        assert!(report.all_ok(), "owner shutdown not all-ok: {report:?}");
+        assert_eq!(router.entry(a_sid), None, "A released");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
+            "A IPAM released"
+        );
+        let r1 = peer1.shutdown().await;
+        let r2 = peer2.shutdown().await;
+        assert_eq!(r1.input_task, TaskOutcome::NormalExited, "B1 input");
+        assert_eq!(r2.input_task, TaskOutcome::NormalExited, "B2 input");
+    }
+
+    /// unit37: sequential CONNECTs to two explicit destinations (b1 then b2) with
+    /// one owner/reservation/principal/binding and one shared cap. Each flow gets
+    /// its own task/connection/relay; closing one does not disturb the next, and
+    /// normal shutdown reclaims the bridge/reservation/IPAM.
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit37_multi_destination_sequential_two_destinations() {
+        let reg = test_registry();
+        let router = router();
+
+        let a = reg.reserve("u1", None).expect("reserve A (bridge owner)");
+        let b1 = reg.reserve("u2", None).expect("reserve B1");
+        let b2 = reg.reserve("u3", None).expect("reserve B2");
+        let a_sid = a.session_id();
+        let a_ip = a.ip();
+        let a_gen = a.generation();
+        let b1_ip = b1.ip();
+        let b2_ip = b2.ip();
+        assert_ne!(b1_ip, b2_ip, "peer IPs must differ");
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let gate_b1 = SessionGate::for_reservation(&b1, true, true, true, true);
+        let gate_b2 = SessionGate::for_reservation(&b2, true, true, true, true);
+
+        let peer1 = spawn_passive_peer(Arc::clone(&router), b1, gate_b1, 1400)
+            .await
+            .expect("passive B1");
+        let peer2 = spawn_passive_peer(Arc::clone(&router), b2, gate_b2, 1400)
+            .await
+            .expect("passive B2");
+        let bridge_a = TcpRouterBridge::spawn(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            1400,
+            8,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("active A");
+        let bridge_arc = Arc::new(bridge_a);
+        let binding = bridge_arc.local_binding("u1").expect("binding");
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(b1_ip, 32), (b2_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let mut owner = InternalSocks5MultiEntryOwner::new(
+            Arc::clone(&bridge_arc),
+            vec![
+                SocketAddr::new(IpAddr::V4(b1_ip), 12345),
+                SocketAddr::new(IpAddr::V4(b2_ip), 12345),
+            ],
+            LocalPrincipal::new("u1"),
+            binding,
+            policy,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            RelayLimits::disabled(),
+            2,
+        )
+        .expect("multi-destination owner");
+        drop(bridge_arc);
+
+        // Sequential flows: each closes before the next starts.
+        let (mut c1, s1) = tokio::io::duplex(16 * 1024);
+        owner.spawn(s1).expect("spawn flow 1 dest1");
+        socks5_greet_no_auth(&mut c1).await;
+        assert_eq!(
+            socks5_connect_ipv4(&mut c1, b1_ip, 12345).await[1],
+            0x00,
+            "flow 1 dest1"
+        );
+        let p1 = b"one".to_vec();
+        c1.write_all(&p1).await.expect("write p1");
+        let mut got1 = [0u8; 3];
+        c1.read_exact(&mut got1).await.expect("read p1 echo");
+        assert_eq!(&got1, &p1[..], "flow 1 independent data");
+        c1.shutdown().await.expect("flow 1 half-close");
+        wait_owner_idle(&mut owner).await;
+        assert_eq!(owner.active_flows(), 0, "flow 1 released");
+
+        let (mut c2, s2) = tokio::io::duplex(16 * 1024);
+        owner.spawn(s2).expect("spawn flow 2 dest2");
+        socks5_greet_no_auth(&mut c2).await;
+        assert_eq!(
+            socks5_connect_ipv4(&mut c2, b2_ip, 12345).await[1],
+            0x00,
+            "flow 2 dest2"
+        );
+        let p2 = b"two".to_vec();
+        c2.write_all(&p2).await.expect("write p2");
+        let mut got2 = [0u8; 3];
+        c2.read_exact(&mut got2).await.expect("read p2 echo");
+        assert_eq!(&got2, &p2[..], "flow 2 after flow 1 close");
+        c2.shutdown().await.expect("flow 2 half-close");
+        wait_owner_idle(&mut owner).await;
+        let report = owner.shutdown().await.expect("multi owner shutdown");
+        assert_eq!(report.spawned, 2, "two sequential flows");
+        assert_eq!(report.completed_ok, 2, "all tasks completed normally");
+        assert_eq!(report.io_errors, 0, "no I/O errors");
+        assert_eq!(report.panicked, 0, "no panics");
+        assert_eq!(report.timed_out_aborted, 0, "no aborts");
+        assert_eq!(report.exited, 2, "all exited");
+        assert_eq!(report.tracked_at_shutdown, 0, "nothing outstanding");
+        assert!(
+            report.all_clean(),
+            "resource reclamation not clean: {report:?}"
+        );
+        assert!(report.all_ok(), "communication not all-ok: {report:?}");
+        assert_eq!(router.entry(a_sid), None, "A registration not released");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
+            "A IPAM not released"
+        );
+
+        let report_b1 = peer1.shutdown().await;
+        assert_eq!(report_b1.input_task, TaskOutcome::NormalExited, "B1 input");
+        assert_eq!(
+            report_b1.output_task,
+            TaskOutcome::NormalExited,
+            "B1 output"
+        );
+        assert_eq!(
+            report_b1.accept_task,
+            TaskOutcome::NormalExited,
+            "B1 accept"
+        );
+        let report_b2 = peer2.shutdown().await;
+        assert_eq!(report_b2.input_task, TaskOutcome::NormalExited, "B2 input");
+        assert_eq!(
+            report_b2.output_task,
+            TaskOutcome::NormalExited,
+            "B2 output"
+        );
+        assert_eq!(
+            report_b2.accept_task,
+            TaskOutcome::NormalExited,
+            "B2 accept"
+        );
     }
 }

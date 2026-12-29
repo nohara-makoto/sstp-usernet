@@ -1,4 +1,4 @@
-//! U3 unit33/34: trusted internal SOCKS5 CONNECT entry (post-auth, component only).
+//! U3 unit33/34/37: trusted internal SOCKS5 CONNECT entry (post-auth, component only).
 //!
 //! Not a listener: it operates on one already-accepted application stream and
 //! must only be invoked after the caller has authorized the local principal and
@@ -9,12 +9,12 @@
 //!
 //! Flow: read the existing SOCKS5 greeting/request (RFC 1928 via the reused
 //! `wstp` parser), accept only an explicit IPv4 CONNECT whose ATYP/address/port
-//! is the pre-declared internal destination, resolve it through the existing
-//! `InternalFlowResolver` (bridge-owned reservation binding + already-approved
-//! policy), then reply 0x00 *after* the internal connection is established and
-//! relay with the existing bidirectional relay (EOF propagated in both
-//! directions). Every refusal fails closed with 0x01/0x02/0x07/0x08 and leaves
-//! no flow behind.
+//! is one of the pre-declared internal destinations, resolve it through the
+//! existing `InternalFlowResolver` (bridge-owned reservation binding + already-
+//! approved policy), then reply 0x00 *after* the internal connection is
+//! established and relay with the existing bidirectional relay (EOF propagated
+//! in both directions). Every refusal fails closed with 0x01/0x02/0x07/0x08 and
+//! leaves no flow behind.
 //!
 //! Identity/issuance limitation (unit34): the local principal is a caller-supplied
 //! trusted record and must equal the binding's principal; the component does not
@@ -23,7 +23,14 @@
 //! issuance/lifetime contract is NOT implemented (see evidence doc); a memory
 //! fixture only shows correct operation with trusted parts. `serve` must not be
 //! exposed as a product listener until that contract exists.
+//!
+//! Multi-destination owner (unit37): one owner/reservation/principal/binding and
+//! one fixed admission cap can serve a fixed list of explicit IPv4 destinations.
+//! The task budget and cap are shared across the destinations; the single-
+//! destination [`InternalSocks5Entry`] API is preserved. This remains a component
+//! with no listener/serve wiring and no new authorization/issuance path.
 
+use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -64,16 +71,181 @@ impl LocalPrincipal {
 /// shutdown is reported as not clean (never silently successful).
 const ENTRY_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
-/// Shared admission/closed state of an entry. All connection handles share it,
-/// so the owner can stop new acceptance and count active flows consistently.
-#[derive(Default)]
-struct EntryShared {
-    active: AtomicUsize,
-    peak: AtomicUsize,
-    closed: AtomicBool,
+/// Bounded wait after aborting unjoined shutdown tasks. The normal 5 s grace
+/// above is unchanged; this only covers observing cancellations/aborts before
+/// the bridge is released. If it expires, the bridge/reservation is NOT
+/// released and shutdown returns an error (fail closed).
+const ENTRY_ABORT_DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+/// Why an owner refused to spawn a connection task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntrySpawnError {
+    /// The owner was closed/shut down; no task was created.
+    Closed,
+    /// The fixed task budget (max_flows + 1) is exhausted.
+    AtLimit,
 }
 
-/// Outcome of [`InternalSocks5EntryOwner::shutdown`].
+/// Per-task outcome accounting for an owner. `completed_ok` and `io_errors`
+/// are kept separate so a report can state whether tasks finished normally or
+/// ended with an I/O error, and whether that is resource reclamation or
+/// communication success (`EntryShutdownReport::all_clean` / `all_ok`).
+#[derive(Debug, Clone, Copy, Default)]
+struct TaskCounts {
+    spawned: usize,
+    tracked_at_shutdown: usize,
+    completed_ok: usize,
+    io_errors: usize,
+    panicked: usize,
+    timed_out_aborted: usize,
+}
+
+impl TaskCounts {
+    fn exited(&self) -> usize {
+        self.completed_ok + self.io_errors + self.panicked + self.timed_out_aborted
+    }
+}
+
+/// Fixed JoinSet and counters owned by an entry owner. Completed tasks are
+/// reaped opportunistically; shutdown joins within a grace, aborts only what
+/// remains, and then waits for the cancellations before releasing the bridge.
+struct TaskTracker {
+    tasks: JoinSet<io::Result<()>>,
+    spawned: usize,
+    completed_ok: usize,
+    io_errors: usize,
+    panicked: usize,
+}
+
+impl TaskTracker {
+    fn new() -> Self {
+        Self {
+            tasks: JoinSet::new(),
+            spawned: 0,
+            completed_ok: 0,
+            io_errors: 0,
+            panicked: 0,
+        }
+    }
+
+    /// Remove completed tasks from tracking and count them. Safe to call
+    /// between connections; bounded (never waits).
+    fn reap_completed(&mut self) {
+        while let Some(res) = self.tasks.try_join_next() {
+            match res {
+                Ok(Ok(())) => self.completed_ok += 1,
+                Ok(Err(_)) => self.io_errors += 1,
+                Err(_) => self.panicked += 1,
+            }
+        }
+    }
+
+    /// Reap completed tasks, then spawn one tracked task if the fixed budget
+    /// allows. The budget is `max_flows + 1` (one extra slot for a transient
+    /// handshake/refusal), not the data-flow cap.
+    fn try_spawn<F>(&mut self, max_slots: usize, task: F) -> Result<(), EntrySpawnError>
+    where
+        F: Future<Output = io::Result<()>> + Send + 'static,
+    {
+        self.reap_completed();
+        if self.tasks.len() >= max_slots {
+            return Err(EntrySpawnError::AtLimit);
+        }
+        self.tasks.spawn(task);
+        self.spawned += 1;
+        Ok(())
+    }
+
+    fn tracked(&self) -> usize {
+        self.tasks.len()
+    }
+
+    fn spawned(&self) -> usize {
+        self.spawned
+    }
+
+    /// Total tasks that exited (normally, with an I/O error, panicked, or were
+    /// cancelled/aborted).
+    fn exited(&self) -> usize {
+        self.completed_ok + self.io_errors + self.panicked
+    }
+
+    /// Stop tracking, join within `grace`, and only if anything remains abort
+    /// it and wait for the cancellations to be observed. Returns the counts and
+    /// the number genuinely outstanding when shutdown started (after reap).
+    ///
+    /// If the abort drain expires, returns Err without releasing the bridge:
+    /// the caller must not treat unjoined work as reclaimed. The bridge/reservation
+    /// release is the owner's next step and is skipped on this error.
+    async fn shutdown(mut self, grace: Duration) -> Result<(TaskCounts, usize), String> {
+        self.reap_completed();
+        let tracked_at_shutdown = self.tasks.len();
+        let total = self.spawned;
+        let deadline = tokio::time::Instant::now() + grace;
+        let mut counts = TaskCounts {
+            spawned: total,
+            tracked_at_shutdown,
+            completed_ok: self.completed_ok,
+            io_errors: self.io_errors,
+            panicked: self.panicked,
+            timed_out_aborted: 0,
+        };
+
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, self.tasks.join_next()).await {
+                Ok(Some(Ok(Ok(())))) => counts.completed_ok += 1,
+                Ok(Some(Ok(Err(_)))) => counts.io_errors += 1,
+                Ok(Some(Err(e))) if e.is_cancelled() => counts.timed_out_aborted += 1,
+                Ok(Some(Err(_))) => counts.panicked += 1,
+                Ok(None) => break,
+                Err(_) => break, // grace expired: abort the remainder below
+            }
+        }
+
+        if counts.exited() < total {
+            // Abort anything still tracked, then wait for the JoinSet to drain.
+            // Aborting does not by itself guarantee the tasks have been
+            // observed as cancelled; bridge shutdown would otherwise race them.
+            self.tasks.abort_all();
+            let drain_deadline = tokio::time::Instant::now() + ENTRY_ABORT_DRAIN_GRACE;
+            loop {
+                let remaining =
+                    drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(
+                        "shutdown aborted tasks but did not join them before the drain deadline; \
+                         bridge/reservation not released"
+                            .into(),
+                    );
+                }
+                match tokio::time::timeout(remaining, self.tasks.join_next()).await {
+                    Ok(Some(Ok(Ok(())))) => counts.completed_ok += 1,
+                    Ok(Some(Ok(Err(_)))) => counts.io_errors += 1,
+                    Ok(Some(Err(e))) if e.is_cancelled() => counts.timed_out_aborted += 1,
+                    Ok(Some(Err(_))) => counts.panicked += 1,
+                    Ok(None) => break,
+                    Err(_) => {
+                        return Err(
+                            "shutdown abort drain expired before all tasks were joined; \
+                             bridge/reservation not released"
+                                .into(),
+                        )
+                    }
+                }
+            }
+        }
+
+        debug_assert_eq!(counts.exited(), total);
+        Ok((counts, tracked_at_shutdown))
+    }
+}
+
+/// Outcome of [`InternalSocks5EntryOwner::shutdown`] (and the multi-destination
+/// owner with the same shape).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryShutdownReport {
     /// Total tasks spawned by the owner (monotonic, includes completed ones).
@@ -81,21 +253,50 @@ pub struct EntryShutdownReport {
     /// Tasks still tracked when shutdown started, after completed tasks were
     /// reaped (i.e. genuinely outstanding at that point).
     pub tracked_at_shutdown: usize,
-    pub exited: usize,
+    /// Tasks that returned `Ok(())` (normal completion, including a clean
+    /// relay/EOF end).
+    pub completed_ok: usize,
+    /// Tasks that returned `Err` (connection I/O error) but were not panics or
+    /// aborts.
+    pub io_errors: usize,
     pub panicked: usize,
     pub timed_out_aborted: usize,
+    /// Total tasks that exited (`completed_ok + io_errors + panicked +
+    /// timed_out_aborted`); kept as the total for existing callers/tests.
+    pub exited: usize,
     pub bridge: ShutdownReport,
 }
 
 impl EntryShutdownReport {
-    /// True only when every spawned task exited (normal or connection I/O
-    /// completion) without panic/timeout, all tracked work was reaped, and the
-    /// bridge shutdown was clean.
+    /// Resource-reclamation clean: every spawned task has exited (normally or
+    /// with an I/O error), nothing panicked or was aborted, and the bridge
+    /// shutdown was clean. This does NOT imply every CONNECT succeeded; use
+    /// [`Self::all_ok`] when communication success is required.
     pub fn all_clean(&self) -> bool {
         self.panicked == 0
             && self.timed_out_aborted == 0
             && self.exited == self.spawned
+            && self.completed_ok + self.io_errors == self.exited
             && self.bridge.all_clean
+    }
+
+    /// Clean and successful: [`Self::all_clean`] and no task ended with an I/O
+    /// error, i.e. every spawned connection task returned `Ok`.
+    pub fn all_ok(&self) -> bool {
+        self.all_clean() && self.io_errors == 0
+    }
+
+    fn from_counts(counts: TaskCounts, bridge: ShutdownReport) -> Self {
+        Self {
+            spawned: counts.spawned,
+            tracked_at_shutdown: counts.tracked_at_shutdown,
+            completed_ok: counts.completed_ok,
+            io_errors: counts.io_errors,
+            panicked: counts.panicked,
+            timed_out_aborted: counts.timed_out_aborted,
+            exited: counts.exited(),
+            bridge,
+        }
     }
 }
 
@@ -107,8 +308,9 @@ impl EntryShutdownReport {
 ///
 /// One entry may serve many CONNECTs concurrently; each CONNECT gets its own
 /// internal flow and relay. Stopping the owner stops new acceptance, joins its
-/// tracked tasks within a bounded grace, then shuts the bridge down, which
-/// releases the reservation/IPAM through the existing bridge ownership.
+/// tracked tasks within a bounded grace (aborting and draining only what
+/// remains), then shuts the bridge down, which releases the reservation/IPAM
+/// through the existing bridge ownership.
 ///
 /// Task accounting is finite before admission: the owner tracks a fixed budget
 /// of `max_flows + 1` tasks (one extra slot for an in-flight handshake or a
@@ -120,20 +322,14 @@ impl EntryShutdownReport {
 /// can be outstanding.
 pub struct InternalSocks5EntryOwner {
     entry: InternalSocks5Entry,
-    tasks: JoinSet<io::Result<()>>,
-    spawned: usize,
-    exited: usize,
-    panicked: usize,
+    tracker: TaskTracker,
 }
 
 impl InternalSocks5EntryOwner {
     pub fn new(entry: InternalSocks5Entry) -> Self {
         Self {
             entry,
-            tasks: JoinSet::new(),
-            spawned: 0,
-            exited: 0,
-            panicked: 0,
+            tracker: TaskTracker::new(),
         }
     }
 
@@ -148,30 +344,19 @@ impl InternalSocks5EntryOwner {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        // Reap completed tasks before allocating a new one so the tracked
-        // count cannot grow past the fixed budget across repeated cycles.
-        self.reap_completed();
         if self.entry.is_closed() {
             return Err(EntrySpawnError::Closed);
         }
-        if self.tasks.len() >= self.entry.max_task_slots() {
-            return Err(EntrySpawnError::AtLimit);
-        }
         let entry = self.entry.clone();
-        self.tasks.spawn(async move { entry.serve(app).await });
-        self.spawned += 1;
-        Ok(())
+        let max_slots = self.entry.max_task_slots();
+        self.tracker
+            .try_spawn(max_slots, async move { entry.serve(app).await })
     }
 
     /// Remove completed tasks from tracking and count them. Safe to call
     /// between connections; bounded (never waits).
     pub fn reap_completed(&mut self) {
-        while let Some(res) = self.tasks.try_join_next() {
-            match res {
-                Ok(Ok(())) | Ok(Err(_)) => self.exited += 1,
-                Err(_) => self.panicked += 1,
-            }
-        }
+        self.tracker.reap_completed();
     }
 
     /// Currently open CONNECTs tracked by the owner (observability).
@@ -186,81 +371,40 @@ impl InternalSocks5EntryOwner {
 
     /// Tasks currently tracked (running or completed-but-not-yet-reaped).
     pub fn tracked_tasks(&self) -> usize {
-        self.tasks.len()
+        self.tracker.tracked()
     }
 
     /// Total tasks spawned (monotonic, includes completed tasks).
     pub fn spawned_tasks(&self) -> usize {
-        self.spawned
+        self.tracker.spawned()
     }
 
     /// Tasks that exited (normally or with an I/O error) before shutdown.
     pub fn completed_tasks(&self) -> usize {
-        self.exited
+        self.tracker.exited()
     }
 
-    /// Stop new acceptance without joining/stopping tracked tasks yet.
+    /// Stop accepting new connections without joining/stopping tracked tasks yet.
     pub fn close(&self) {
         self.entry.close();
     }
 
     /// Stop new acceptance, reap completed tasks, join the rest within
-    /// [`ENTRY_SHUTDOWN_GRACE`], then release the bridge/reservation/IPAM.
-    /// A task that misses the grace is aborted and counted, and the result is
-    /// not clean. Consumes the owner (it is the shutdown authority).
-    pub async fn shutdown(mut self) -> Result<EntryShutdownReport, String> {
+    /// [`ENTRY_SHUTDOWN_GRACE`], abort/drain only any remainder, then release
+    /// the bridge/reservation/IPAM. A task that misses the grace is aborted and
+    /// counted; if the abort drain expires, the bridge/reservation is not
+    /// released and an error is returned (fail closed). Consumes the owner (it
+    /// is the shutdown authority).
+    pub async fn shutdown(self) -> Result<EntryShutdownReport, String> {
+        // Join/abort tracked tasks before closing the entry: closing first can
+        // let an in-flight task observe `closed` and return a clean Ok before
+        // its real termination is observed, hiding an I/O error or leak in the
+        // accounting. The owner is consumed here, so no new spawns can arrive.
+        let (counts, _tracked_at_shutdown) = self.tracker.shutdown(ENTRY_SHUTDOWN_GRACE).await?;
         self.entry.close();
-        self.reap_completed();
-        let tracked_at_shutdown = self.tasks.len();
-        let total_spawned = self.spawned;
-        let deadline = tokio::time::Instant::now() + ENTRY_SHUTDOWN_GRACE;
-        let mut exited = self.exited;
-        let mut panicked = self.panicked;
-        let mut timed_out = 0usize;
-
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            match tokio::time::timeout(remaining, self.tasks.join_next()).await {
-                Ok(Some(Ok(Ok(())) | Ok(Err(_)))) => exited += 1,
-                Ok(Some(Err(_))) => panicked += 1,
-                Ok(None) => break,
-                Err(_) => break, // grace expired: abort the remainder below
-            }
-        }
-
-        // Abort anything still tracked, then drain. A task that completed
-        // during the abort window is counted as exited, never as a timeout.
-        self.tasks.abort_all();
-        while let Some(res) = self.tasks.try_join_next() {
-            match res {
-                Ok(Ok(())) | Ok(Err(_)) => exited += 1,
-                Err(e) if e.is_cancelled() => timed_out += 1,
-                Err(_) => panicked += 1,
-            }
-        }
-        debug_assert_eq!(exited + panicked + timed_out, total_spawned);
         let bridge = self.entry.shutdown().await?;
-        Ok(EntryShutdownReport {
-            spawned: total_spawned,
-            tracked_at_shutdown,
-            exited,
-            panicked,
-            timed_out_aborted: timed_out,
-            bridge,
-        })
+        Ok(EntryShutdownReport::from_counts(counts, bridge))
     }
-}
-
-/// Why an owner refused to spawn a connection task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EntrySpawnError {
-    /// The owner was closed/shut down; no task was created.
-    Closed,
-    /// The fixed task budget (max_flows + 1) is exhausted.
-    AtLimit,
 }
 
 /// A trusted internal SOCKS5 CONNECT connection handle.
@@ -281,6 +425,29 @@ pub struct InternalSocks5Entry {
     /// Finite admission cap, fixed at construction and never larger than the
     /// bridge/TcpStack cap. Every clone sees the same value; there is no
     /// post-construction per-clone change.
+    max_flows: usize,
+    shared: Arc<EntryShared>,
+}
+
+/// Shared admission/closed state of an entry. All connection handles share it,
+/// so the owner can stop new acceptance and count active flows consistently.
+#[derive(Default)]
+struct EntryShared {
+    active: AtomicUsize,
+    peak: AtomicUsize,
+    closed: AtomicBool,
+}
+
+/// The immutable serve context shared by the single-destination and multi-
+/// destination paths. It contains no I/O and is cheap to clone per task.
+struct ServeContext {
+    bridge: Arc<TcpRouterBridge>,
+    principal: LocalPrincipal,
+    binding: LocalBinding,
+    policy: EgressPolicy,
+    handshake_timeout: Duration,
+    connect_timeout: Duration,
+    relay_limits: RelayLimits,
     max_flows: usize,
     shared: Arc<EntryShared>,
 }
@@ -374,6 +541,20 @@ impl InternalSocks5Entry {
         }
     }
 
+    fn context(&self) -> ServeContext {
+        ServeContext {
+            bridge: Arc::clone(&self.bridge),
+            principal: self.principal.clone(),
+            binding: self.binding.clone(),
+            policy: self.policy.clone(),
+            handshake_timeout: self.handshake_timeout,
+            connect_timeout: self.connect_timeout,
+            relay_limits: self.relay_limits,
+            max_flows: self.max_flows,
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     /// Fixed task budget: admission cap plus one slot for an in-flight
     /// handshake or a connection that will be refused at the cap. Bounds
     /// tracked tasks before admission.
@@ -393,9 +574,11 @@ impl InternalSocks5Entry {
     }
 }
 
-/// Admission slot for one connection. Owned from before the connection task
-/// is spawned (or from the start of a standalone `serve`) until the task ends,
-/// including the handshake and relay, so the cap cannot drift between checks.
+/// Admission slot for one connection. Acquired after the SOCKS5 greeting/request
+/// and the destination/principal checks, immediately before the internal
+/// connection; it is held through the internal connect and relay and dropped on
+/// every exit. The pre-admission greeting/request does not hold the cap (and the
+/// owner's extra task slot bounds an in-flight handshake).
 struct AdmissionPermit {
     shared: Arc<EntryShared>,
 }
@@ -443,104 +626,118 @@ impl InternalSocks5Entry {
     }
 }
 
+/// Serve one CONNECT whose target is one of `allowed`. The greeting/request is
+/// read from `app`; only an explicit IPv4 CONNECT matching a pre-declared
+/// address/port is admitted. The existing resolver/relay path is used unchanged;
+/// there is no DNS, external route, NAT/GW fallback, or new authorization.
+async fn serve_allowed_list<S>(
+    mut app: S,
+    allowed: &[SocketAddr],
+    ctx: &ServeContext,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    if ctx.shared.closed.load(Ordering::SeqCst) {
+        // Stopped: close without reading a request or opening a flow.
+        return Ok(());
+    }
+    let deadline = tokio::time::Instant::now() + ctx.handshake_timeout;
+    if read_greeting(&mut app, deadline).await? != GreetingOutcome::Selected {
+        // 0xFF already sent; no request is read and no flow is opened.
+        return Ok(());
+    }
+
+    let target = match read_request(&mut app, deadline).await? {
+        Socks5Request::Connect(target) => target,
+        Socks5Request::UdpAssociate(_) | Socks5Request::Unsupported(_) => {
+            reply(&mut app, 0x07).await?;
+            return Ok(());
+        }
+        Socks5Request::BadAddress => {
+            reply(&mut app, 0x08).await?;
+            return Ok(());
+        }
+    };
+
+    let matched = allowed.iter().copied().find(|candidate| {
+        target.atyp == 0x01
+            && target
+                .addr
+                .parse::<Ipv4Addr>()
+                .map(|ip| ip == candidate.ip())
+                .unwrap_or(false)
+            && target.port == candidate.port()
+    });
+    let Some(allowed) = matched else {
+        reply(&mut app, 0x02).await?;
+        return Ok(());
+    };
+    // Local principal must be the binding's principal for this connection.
+    if ctx.principal.as_str() != ctx.binding.principal {
+        reply(&mut app, 0x02).await?;
+        return Ok(());
+    }
+
+    // Finite admission, checked before starting the internal connection. The
+    // CAS loop makes the cap hold across concurrent CONNECTs; on refusal the
+    // SOCKS5 reply is 0x05 (ruleset) and no flow is opened. The permit is
+    // held for the internal connect + relay and dropped on every exit.
+    let Some(_permit) = AdmissionPermit::try_acquire(&ctx.shared, ctx.max_flows) else {
+        reply(&mut app, 0x05).await?;
+        return Ok(());
+    };
+
+    // Internal-only call boundary: the dedicated local resolver
+    // (`LocalResolver::resolve_local`) is consulted directly. It has no
+    // gateway/external argument and never returns Ok(None) with a fallback,
+    // so a non-internal/unassigned destination terminates here.
+    let resolver_ctx = LocalResolverContext {
+        addr: allowed.ip().to_string(),
+        port: allowed.port(),
+        binding: ctx.binding.clone(),
+        policy: ctx.policy.clone(),
+        deadline: std::time::Instant::now() + ctx.connect_timeout,
+        cancel: Arc::new(AtomicBool::new(false)),
+    };
+    let resolver = InternalFlowResolver::new(Arc::clone(&ctx.bridge), allowed);
+    let upstream = match resolver.resolve_local(resolver_ctx).await {
+        Ok(Some(stream)) => stream,
+        Ok(None) => {
+            reply(&mut app, 0x02).await?;
+            return Ok(());
+        }
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            reply(&mut app, 0x02).await?;
+            return Ok(());
+        }
+        Err(_) => {
+            reply(&mut app, 0x01).await?;
+            return Ok(());
+        }
+    };
+
+    let relayed = match reply(&mut app, 0x00).await {
+        Ok(()) => relay_bidirectional(app, upstream, ctx.relay_limits, 0).await,
+        Err(e) => Err(e),
+    };
+    // _flow_guard releases the admission slot on every return path.
+    relayed
+}
+
 impl InternalSocks5Entry {
-    /// Serve one CONNECT on `app`. Success reply (0x00) is written only after
-    /// the internal TCP connection is established; the existing bidirectional
-    /// relay then runs with EOF propagated in both directions. Refusals reply
-    /// 0x02 (not allowed/refused/declared mismatch/principal mismatch) or 0x01
-    /// (internal failure) and return without opening a flow. UDP ASSOCIATE
-    /// (0x03) and other CMD are answered 0x07; unsupported ATYP 0x08.
+    /// Serve one CONNECT on `app` against this entry's single pre-declared
+    /// destination. Success reply (0x00) is written only after the internal TCP
+    /// connection is established; the existing bidirectional relay then runs
+    /// with EOF propagated in both directions. Refusals reply 0x02 (not
+    /// allowed/refused/declared mismatch/principal mismatch) or 0x01 (internal
+    /// failure) and return without opening a flow. UDP ASSOCIATE (0x03) and
+    /// other CMD are answered 0x07; unsupported ATYP 0x08.
     pub async fn serve<S>(&self, app: S) -> io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let mut app = app;
-        if self.shared.closed.load(Ordering::SeqCst) {
-            // Stopped: close without reading a request or opening a flow.
-            return Ok(());
-        }
-        let deadline = tokio::time::Instant::now() + self.handshake_timeout;
-        if read_greeting(&mut app, deadline).await? != GreetingOutcome::Selected {
-            // 0xFF already sent; no request is read and no flow is opened.
-            return Ok(());
-        }
-
-        let target = match read_request(&mut app, deadline).await? {
-            Socks5Request::Connect(target) => target,
-            Socks5Request::UdpAssociate(_) | Socks5Request::Unsupported(_) => {
-                reply(&mut app, 0x07).await?;
-                return Ok(());
-            }
-            Socks5Request::BadAddress => {
-                reply(&mut app, 0x08).await?;
-                return Ok(());
-            }
-        };
-
-        // Explicit IPv4 ATYP equal to the pre-declared address/port. No DNS
-        // resolution and no fallback destination.
-        let declared = target.atyp == 0x01
-            && target
-                .addr
-                .parse::<Ipv4Addr>()
-                .map(|ip| ip == self.allowed.ip())
-                .unwrap_or(false);
-        if !declared || target.port != self.allowed.port() {
-            reply(&mut app, 0x02).await?;
-            return Ok(());
-        }
-        // Local principal must be the binding's principal for this connection.
-        if self.principal.as_str() != self.binding.principal {
-            reply(&mut app, 0x02).await?;
-            return Ok(());
-        }
-
-        // Finite admission, checked before starting the internal connection. The
-        // CAS loop makes the cap hold under concurrent CONNECTs; on refusal the
-        // SOCKS5 reply is 0x05 (ruleset) and no flow is opened. The permit is
-        // held for the whole task (handshake + relay) and dropped on every exit.
-        let Some(_permit) = AdmissionPermit::try_acquire(&self.shared, self.max_flows) else {
-            reply(&mut app, 0x05).await?;
-            return Ok(());
-        };
-
-        // Internal-only call boundary: the dedicated local resolver
-        // (`LocalResolver::resolve_local`) is consulted directly. It has no
-        // gateway/external argument and never returns Ok(None) with a fallback,
-        // so a non-internal/unassigned destination terminates here.
-        let ctx = LocalResolverContext {
-            addr: self.allowed.ip().to_string(),
-            port: self.allowed.port(),
-            binding: self.binding.clone(),
-            policy: self.policy.clone(),
-            deadline: std::time::Instant::now() + self.connect_timeout,
-            cancel: Arc::new(AtomicBool::new(false)),
-        };
-        let resolver = InternalFlowResolver::new(Arc::clone(&self.bridge), self.allowed);
-        let result = resolver.resolve_local(ctx).await;
-
-        let upstream = match result {
-            Ok(Some(stream)) => stream,
-            Ok(None) => {
-                reply(&mut app, 0x02).await?;
-                return Ok(());
-            }
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                reply(&mut app, 0x02).await?;
-                return Ok(());
-            }
-            Err(_) => {
-                reply(&mut app, 0x01).await?;
-                return Ok(());
-            }
-        };
-
-        let relayed = match reply(&mut app, 0x00).await {
-            Ok(()) => relay_bidirectional(app, upstream, self.relay_limits, 0).await,
-            Err(e) => Err(e),
-        };
-        // _flow_guard releases the admission slot on every return path.
-        relayed
+        serve_allowed_list(app, std::slice::from_ref(&self.allowed), &self.context()).await
     }
 
     /// Stop serving and release the owned bridge/reservation/IPAM through the
@@ -555,5 +752,173 @@ impl InternalSocks5Entry {
         let bridge = Arc::try_unwrap(self.bridge)
             .map_err(|_| "entry still has outstanding bridge Arc clones".to_string())?;
         Ok(bridge.shutdown().await)
+    }
+}
+
+/// Multi-destination owner (unit37): one owner/reservation/principal/binding
+/// and one fixed admission cap serving a fixed list of explicit IPv4
+/// destinations.
+///
+/// This is the independent LOC-05 next step: the existing single-destination
+/// entry contract is composed without changing it. The cap and the fixed task
+/// budget (`max_flows + 1`) are shared across all destinations, so a third
+/// concurrent CONNECT is refused by the shared cap (0x05) rather than getting a
+/// separate budget per destination. Each flow still gets its own task, internal
+/// connection, relay, and data; closing one does not affect another.
+///
+/// Scope limits: no listener/serve wiring, no DNS, no external route, no
+/// NAT/GW fallback, no new authentication/authorization/issuance, no real
+/// network. The list is fixed at construction and must be non-empty, IPv4-only,
+/// and duplicate-free. The reservation/binding is the caller's existing trusted
+/// parts; this component does not mint them.
+pub struct InternalSocks5MultiEntryOwner {
+    bridge: Arc<TcpRouterBridge>,
+    allowed: Arc<[SocketAddr]>,
+    principal: LocalPrincipal,
+    binding: LocalBinding,
+    policy: EgressPolicy,
+    handshake_timeout: Duration,
+    connect_timeout: Duration,
+    relay_limits: RelayLimits,
+    max_flows: usize,
+    shared: Arc<EntryShared>,
+    tracker: TaskTracker,
+}
+
+impl InternalSocks5MultiEntryOwner {
+    /// Build a multi-destination owner. `allowed` is the fixed explicit IPv4
+    /// destination list; `max_flows` is the shared data-flow cap
+    /// (1..=bridge TcpStack cap). Returns an error for an empty/non-IPv4/
+    /// duplicate list or an out-of-range cap rather than panicking on caller
+    /// configuration mistakes.
+    ///
+    /// The nine trusted parts are explicit so each caller's bridge, destination
+    /// list, principal, binding, policy, timeouts, limits, and cap are visible;
+    /// the scoped allow is intentional and bounded to this constructor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        bridge: Arc<TcpRouterBridge>,
+        allowed: Vec<SocketAddr>,
+        principal: LocalPrincipal,
+        binding: LocalBinding,
+        policy: EgressPolicy,
+        handshake_timeout: Duration,
+        connect_timeout: Duration,
+        relay_limits: RelayLimits,
+        max_flows: usize,
+    ) -> Result<Self, String> {
+        if allowed.is_empty() {
+            return Err("multi-destination owner requires at least one allowed destination".into());
+        }
+        if allowed.iter().any(|addr| addr.ip().is_ipv6()) {
+            return Err("multi-destination owner supports explicit IPv4 destinations only".into());
+        }
+        if allowed.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err("multi-destination owner allowed list contains duplicates".into());
+        }
+        if max_flows == 0 || max_flows > bridge.max_flows() {
+            return Err("multi-destination max_flows must be in 1..=bridge max_flows".into());
+        }
+        let shared = Arc::new(EntryShared::default());
+        let tracker = TaskTracker::new();
+        Ok(Self {
+            bridge,
+            allowed: Arc::from(allowed),
+            principal,
+            binding,
+            policy,
+            handshake_timeout,
+            connect_timeout,
+            relay_limits,
+            max_flows,
+            shared,
+            tracker,
+        })
+    }
+
+    fn context(&self) -> ServeContext {
+        ServeContext {
+            bridge: Arc::clone(&self.bridge),
+            principal: self.principal.clone(),
+            binding: self.binding.clone(),
+            policy: self.policy.clone(),
+            handshake_timeout: self.handshake_timeout,
+            connect_timeout: self.connect_timeout,
+            relay_limits: self.relay_limits,
+            max_flows: self.max_flows,
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// Spawn one connection; the task reads the greeting/request and routes it
+    /// to the matching pre-declared destination. The owner is the shutdown
+    /// authority and the cap/task budget are shared across destinations.
+    pub fn spawn<S>(&mut self, app: S) -> Result<(), EntrySpawnError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return Err(EntrySpawnError::Closed);
+        }
+        let allowed = Arc::clone(&self.allowed);
+        let ctx = self.context();
+        let max_slots = self.max_flows.saturating_add(1);
+        self.tracker.try_spawn(max_slots, async move {
+            serve_allowed_list(app, &allowed, &ctx).await
+        })
+    }
+
+    /// Remove completed tasks from tracking and count them. Safe to call
+    /// between connections; bounded (never waits).
+    pub fn reap_completed(&mut self) {
+        self.tracker.reap_completed();
+    }
+
+    /// Currently open CONNECTs across all destinations (observability).
+    pub fn active_flows(&self) -> usize {
+        self.shared.active.load(Ordering::SeqCst)
+    }
+
+    /// Highest concurrent CONNECT count across all destinations.
+    pub fn peak_flows(&self) -> usize {
+        self.shared.peak.load(Ordering::SeqCst)
+    }
+
+    /// Tasks currently tracked (running or completed-but-not-yet-reaped).
+    pub fn tracked_tasks(&self) -> usize {
+        self.tracker.tracked()
+    }
+
+    /// Total tasks spawned (monotonic, includes completed tasks).
+    pub fn spawned_tasks(&self) -> usize {
+        self.tracker.spawned()
+    }
+
+    /// Tasks that exited (normally or with an I/O error) before shutdown.
+    pub fn completed_tasks(&self) -> usize {
+        self.tracker.exited()
+    }
+
+    /// Stop accepting new CONNECTs across all destinations.
+    pub fn close(&self) {
+        self.shared.closed.store(true, Ordering::SeqCst);
+    }
+
+    /// Stop new acceptance, join tracked tasks within the normal grace, abort/
+    /// drain only a remainder, then release the bridge/reservation/IPAM. If the
+    /// abort drain expires, the bridge/reservation is not released and an error
+    /// is returned (fail closed). Consumes the owner (it is the shutdown
+    /// authority).
+    pub async fn shutdown(self) -> Result<EntryShutdownReport, String> {
+        // Join/abort before closing/releasing so an in-flight task's real
+        // termination (including an I/O error) is observed, not converted into
+        // a clean Ok by the closed flag. See the single-owner note.
+        let (counts, _tracked_at_shutdown) = self.tracker.shutdown(ENTRY_SHUTDOWN_GRACE).await?;
+        self.shared.closed.store(true, Ordering::SeqCst);
+        let bridge = Arc::try_unwrap(self.bridge).map_err(|_| {
+            "multi-destination entry still has outstanding bridge Arc clones".to_string()
+        })?;
+        let bridge_report = bridge.shutdown().await;
+        Ok(EntryShutdownReport::from_counts(counts, bridge_report))
     }
 }
