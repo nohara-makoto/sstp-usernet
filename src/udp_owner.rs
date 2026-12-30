@@ -151,14 +151,14 @@ struct UdpAssoc {
     active: AtomicBool,
 }
 
-struct UdpOwnerInner {
+pub(crate) struct UdpOwnerInner {
     router: Arc<Router>,
     sid: u64,
     client_ip: Ipv4Addr,
     allowed: Arc<[SocketAddr]>,
     max_associations: usize,
     associations: RwLock<HashMap<u16, Arc<UdpAssoc>>>,
-    closed: AtomicBool,
+    pub(crate) closed: AtomicBool,
     stats: UdpOwnerStats,
 }
 
@@ -265,48 +265,7 @@ impl InternalUdpOwner {
         destination: SocketAddr,
         local_port: u16,
     ) -> Result<InternalUdpOwnerHandle, String> {
-        if self.inner.closed.load(Ordering::SeqCst) {
-            return Err("udp owner closed".into());
-        }
-        if local_port == 0 {
-            return Err("udp association local port must be non-zero".into());
-        }
-        if !self.inner.allowed.contains(&destination) {
-            return Err("udp association destination is not in the fixed allowed list".into());
-        }
-
-        let (reply_tx, reply_rx) = mpsc::channel::<Vec<u8>>(QUEUE_CAP);
-        {
-            let mut map = self
-                .inner
-                .associations
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            if map.len() >= self.inner.max_associations {
-                return Err("udp association limit reached".into());
-            }
-            if map.contains_key(&local_port) {
-                return Err("udp association local port already in use".into());
-            }
-            let assoc = Arc::new(UdpAssoc {
-                allowed: destination,
-                dst_ip: match destination.ip() {
-                    IpAddr::V4(v4) => v4,
-                    IpAddr::V6(_) => unreachable!("validated IPv4"),
-                },
-                reply_tx,
-                stats: UdpAssocStats::default(),
-                active: AtomicBool::new(true),
-            });
-            map.insert(local_port, assoc);
-        }
-
-        Ok(InternalUdpOwnerHandle {
-            inner: Arc::clone(&self.inner),
-            local_port,
-            reply_rx,
-            shut_down: false,
-        })
+        attach_udp_to_inner(&self.inner, destination, local_port)
     }
 
     /// Number of currently active associations (observability; no I/O).
@@ -530,7 +489,106 @@ impl UdpOwnerInner {
     }
 }
 
-async fn udp_owner_dispatcher(inner: Arc<UdpOwnerInner>, mut rx: mpsc::Receiver<Vec<u8>>) {
+/// Create the shared UDP owner inner used by both the standalone owner and a
+/// common TCP/UDP owner. The caller must have validated the allowed list and
+/// max; the inner starts empty and closed=false.
+pub(crate) fn new_udp_owner_inner(
+    router: Arc<Router>,
+    sid: u64,
+    client_ip: Ipv4Addr,
+    allowed: Arc<[SocketAddr]>,
+    max_associations: usize,
+) -> Arc<UdpOwnerInner> {
+    Arc::new(UdpOwnerInner {
+        router,
+        sid,
+        client_ip,
+        allowed,
+        max_associations,
+        associations: RwLock::new(HashMap::new()),
+        closed: AtomicBool::new(false),
+        stats: UdpOwnerStats::default(),
+    })
+}
+
+/// Attach one association to an existing UDP owner inner. The caller must
+/// have validated the inner/allowed/max; this is the shared attach path for
+/// the standalone owner and a common TCP/UDP owner. It returns the same
+/// handle type and accounting as the standalone owner.
+pub(crate) fn attach_udp_to_inner(
+    inner: &Arc<UdpOwnerInner>,
+    destination: SocketAddr,
+    local_port: u16,
+) -> Result<InternalUdpOwnerHandle, String> {
+    if inner.closed.load(Ordering::SeqCst) {
+        return Err("udp owner closed".into());
+    }
+    if local_port == 0 {
+        return Err("udp association local port must be non-zero".into());
+    }
+    if !inner.allowed.contains(&destination) {
+        return Err("udp association destination is not in the fixed allowed list".into());
+    }
+
+    let (reply_tx, reply_rx) = mpsc::channel::<Vec<u8>>(QUEUE_CAP);
+    let mut map = inner
+        .associations
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if map.len() >= inner.max_associations {
+        return Err("udp association limit reached".into());
+    }
+    if map.contains_key(&local_port) {
+        return Err("udp association local port already in use".into());
+    }
+    let assoc = Arc::new(UdpAssoc {
+        allowed: destination,
+        dst_ip: match destination.ip() {
+            IpAddr::V4(v4) => v4,
+            IpAddr::V6(_) => unreachable!("validated IPv4"),
+        },
+        reply_tx,
+        stats: UdpAssocStats::default(),
+        active: AtomicBool::new(true),
+    });
+    map.insert(local_port, assoc);
+
+    Ok(InternalUdpOwnerHandle {
+        inner: Arc::clone(inner),
+        local_port,
+        reply_rx,
+        shut_down: false,
+    })
+}
+
+/// Number of active UDP associations for an existing owner inner.
+pub(crate) fn active_udp_associations(inner: &UdpOwnerInner) -> usize {
+    inner
+        .associations
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
+}
+
+/// Remove all UDP associations from an existing owner inner, marking each
+/// inactive. Returns the number removed. Used by a common owner shutdown.
+pub(crate) fn clear_udp_associations(inner: &UdpOwnerInner) -> usize {
+    let mut map = inner
+        .associations
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    for assoc in map.values() {
+        assoc.active.store(false, Ordering::SeqCst);
+    }
+    let n = map.len();
+    map.clear();
+    n
+}
+
+pub(crate) async fn udp_owner_dispatcher(
+    inner: Arc<UdpOwnerInner>,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+) {
     while let Some(frame) = rx.recv().await {
         // The frame is a raw IPv4 packet delivered to the owner's single
         // client endpoint. Demux by the destination (client-local) UDP port,
@@ -608,7 +666,7 @@ fn parse_owner_reply(
     Some(udp.payload().to_vec())
 }
 
-fn validate_owner(
+pub(crate) fn validate_owner(
     router: &Router,
     reservation: &Reservation,
     gate: &SessionGate,

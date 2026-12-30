@@ -766,6 +766,8 @@ pub(crate) async fn join_task(handle: Option<JoinHandle<()>>) -> TaskOutcome {
 mod tests {
     use super::*;
     #[cfg(feature = "wstp")]
+    use crate::common_owner::{CommonOwnerConfig, CommonOwnerReleaseStep, InternalCommonOwner};
+    #[cfg(feature = "wstp")]
     use crate::socks5_internal::{
         EntrySpawnError, InternalSocks5Entry, InternalSocks5EntryOwner,
         InternalSocks5MultiEntryOwner, LocalPrincipal,
@@ -814,10 +816,7 @@ mod tests {
             let this = self.get_mut();
             if !this.failed {
                 this.failed = true;
-                return Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "injected read error",
-                )));
+                return Poll::Ready(Err(std::io::Error::other("injected read error")));
             }
             Pin::new(&mut this.inner).poll_read(cx, buf)
         }
@@ -832,10 +831,7 @@ mod tests {
             let this = self.get_mut();
             if !this.failed {
                 this.failed = true;
-                return Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "injected write error",
-                )));
+                return Poll::Ready(Err(std::io::Error::other("injected write error")));
             }
             Pin::new(&mut this.inner).poll_write(cx, buf)
         }
@@ -4332,5 +4328,203 @@ pool_end = "10.100.0.199"
             reg.deliver_if_current("u2", b_gen, Some(b_ip)).is_err(),
             "B IPAM released"
         );
+    }
+
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit40_common_owner_tcp_udp_shared_reservation_and_individual_shutdown() {
+        let reg = test_registry();
+        let router = router();
+
+        let a = reg.reserve("u1", None).expect("reserve A");
+        let b_tcp = reg.reserve("u2", None).expect("reserve B tcp");
+        let b_udp = reg.reserve("u3", None).expect("reserve B udp");
+        let a_sid = a.session_id();
+        let a_ip = a.ip();
+        let a_gen = a.generation();
+        let b_tcp_sid = b_tcp.session_id();
+        let b_tcp_ip = b_tcp.ip();
+        let b_udp_sid = b_udp.session_id();
+        let b_udp_ip = b_udp.ip();
+        assert_ne!(a_ip, b_tcp_ip, "A/B TCP IPs differ");
+        assert_ne!(a_ip, b_udp_ip, "A/B UDP IPs differ");
+
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let gate_tcp = SessionGate::for_reservation(&b_tcp, true, true, true, true);
+        let gate_udp = SessionGate::for_reservation(&b_udp, true, true, true, true);
+
+        let observed_udp = Arc::new(Mutex::new(Vec::new()));
+        let udp_peer = spawn_udp_peer(
+            Arc::clone(&router),
+            b_udp,
+            gate_udp,
+            Arc::clone(&observed_udp),
+        )
+        .await
+        .expect("udp peer");
+        let tcp_peer = spawn_passive_peer(Arc::clone(&router), b_tcp, gate_tcp, 1400)
+            .await
+            .expect("tcp peer");
+
+        let binding_a = LocalBinding {
+            reservation_id: a_sid,
+            reservation_generation: a_gen,
+            owner: "u1".to_string(),
+            ip: a_ip,
+            principal: "u1".to_string(),
+        };
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(b_tcp_ip, 32), (b_udp_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let allowed = vec![
+            SocketAddr::new(IpAddr::V4(b_udp_ip), 12345),
+            SocketAddr::new(IpAddr::V4(b_udp_ip), 12346),
+        ];
+        let owner = InternalCommonOwner::new(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            binding_a,
+            policy,
+            CommonOwnerConfig {
+                allowed,
+                max_associations: 4,
+                mtu: 1400,
+                max_flows: 8,
+                idle_timeout: Duration::from_secs(60),
+            },
+        )
+        .await
+        .expect("common owner");
+
+        assert_eq!(owner.sid(), a_sid, "shared sid");
+        assert_eq!(owner.client_ip(), a_ip, "shared client IP");
+        assert_eq!(owner.active_udp_associations(), 0, "no UDP yet");
+
+        let mut udp1 = owner
+            .attach_udp(SocketAddr::new(IpAddr::V4(b_udp_ip), 12345), 40000)
+            .expect("udp1");
+        let mut tcp1 = owner
+            .connect_tcp(
+                SocketAddr::new(IpAddr::V4(b_tcp_ip), 12345),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("tcp1");
+
+        tcp1.write_all(b"common-tcp").await.expect("tcp write");
+        let mut tcp_buf = [0u8; 10];
+        tcp1.read_exact(&mut tcp_buf).await.expect("tcp read");
+        assert_eq!(&tcp_buf, b"common-tcp", "tcp echo");
+
+        udp1.send(b"common-udp").await.expect("udp1 send");
+        let udp_reply = timeout(Duration::from_secs(2), udp1.recv_reply())
+            .await
+            .expect("udp1 deadline")
+            .expect("udp1 reply");
+        assert_eq!(udp_reply, b"common-udp", "udp1 echo");
+
+        {
+            let observed = observed_udp.lock().unwrap();
+            assert_eq!(observed.len(), 1, "udp peer saw one datagram");
+            assert_eq!(observed[0].src, a_ip, "udp source is common owner IP");
+            assert_eq!(observed[0].src_port, 40000, "udp source port");
+            assert_eq!(observed[0].dst, b_udp_ip, "udp destination IP");
+            assert_eq!(observed[0].dst_port, 12345, "udp destination port");
+            assert_eq!(observed[0].payload, b"common-udp", "udp payload");
+        }
+
+        // Individual UDP shutdown must not affect the shared owner/TCP path.
+        let rep1 = udp1.shutdown().await.expect("udp1 shutdown");
+        assert!(rep1.removed, "udp1 removed");
+        assert!(!rep1.owner_closed, "owner still open");
+        assert_eq!(rep1.sent_datagrams, 1, "udp1 sent");
+        assert_eq!(rep1.replied_datagrams, 1, "udp1 replied");
+        assert_eq!(rep1.dropped_datagrams, 0, "udp1 dropped");
+
+        tcp1.write_all(b"common-tcp-after-udp1")
+            .await
+            .expect("tcp write after udp1");
+        let mut after_buf = [0u8; 21];
+        tcp1.read_exact(&mut after_buf)
+            .await
+            .expect("tcp read after udp1");
+        assert_eq!(
+            &after_buf, b"common-tcp-after-udp1",
+            "tcp survives udp1 shutdown"
+        );
+
+        // A second UDP association must survive a normal TCP shutdown.
+        let mut udp2 = owner
+            .attach_udp(SocketAddr::new(IpAddr::V4(b_udp_ip), 12346), 40001)
+            .expect("udp2");
+        udp2.send(b"common-udp2").await.expect("udp2 send");
+        let reply2 = timeout(Duration::from_secs(2), udp2.recv_reply())
+            .await
+            .expect("udp2 deadline")
+            .expect("udp2 reply");
+        assert_eq!(reply2, b"common-udp2", "udp2 echo before tcp shutdown");
+
+        tcp1.shutdown().await.expect("tcp1 shutdown");
+
+        udp2.send(b"common-udp2-after-tcp")
+            .await
+            .expect("udp2 send after tcp");
+        let reply2b = timeout(Duration::from_secs(2), udp2.recv_reply())
+            .await
+            .expect("udp2 deadline after")
+            .expect("udp2 reply after");
+        assert_eq!(
+            reply2b, b"common-udp2-after-tcp",
+            "udp2 survives tcp1 shutdown"
+        );
+
+        // Owner shutdown: one-time, ordered release and clean task outcomes.
+        let report = owner.shutdown().await.expect("owner shutdown");
+        assert!(report.all_clean, "owner shutdown clean: {report:?}");
+        assert_eq!(report.associations_before, 1, "one UDP at owner shutdown");
+        assert_eq!(report.associations_removed, 1, "UDP2 removed by owner");
+        assert!(report.gate_closed, "gate closed");
+        assert!(report.endpoint_released, "registration released");
+        assert!(report.reservation_released, "reservation released last");
+        assert_eq!(report.input_task, TaskOutcome::NormalExited, "input normal");
+        assert_eq!(
+            report.tcp_output_task,
+            TaskOutcome::NormalExited,
+            "tcp output normal"
+        );
+        assert_eq!(
+            report.udp_dispatcher_task,
+            TaskOutcome::NormalExited,
+            "udp dispatcher normal"
+        );
+        assert!(report.stack_clean, "tcp stack clean");
+        assert_eq!(
+            report.release_order,
+            vec![
+                CommonOwnerReleaseStep::GateClosed,
+                CommonOwnerReleaseStep::RegistrationReleased,
+                CommonOwnerReleaseStep::InputTaskJoined,
+                CommonOwnerReleaseStep::TcpStackStopped,
+                CommonOwnerReleaseStep::TcpOutputTaskJoined,
+                CommonOwnerReleaseStep::UdpDispatcherJoined,
+                CommonOwnerReleaseStep::ReservationReleased,
+            ],
+            "release order"
+        );
+        assert_eq!(router.entry(a_sid), None, "A shared endpoint released");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
+            "A IPAM released"
+        );
+        assert!(router.entry(b_tcp_sid).is_some(), "B tcp still registered");
+        assert!(router.entry(b_udp_sid).is_some(), "B udp still registered");
+
+        tcp_peer.shutdown().await;
+        udp_peer.shutdown().await;
+        assert_eq!(router.entry(b_tcp_sid), None, "B tcp released");
+        assert_eq!(router.entry(b_udp_sid), None, "B udp released");
     }
 }

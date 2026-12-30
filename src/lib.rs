@@ -75,6 +75,12 @@ pub mod socks5_internal;
 pub mod udp_internal;
 
 #[cfg(feature = "wstp")]
+/// U4 unit40: shared TCP/UDP internal owner boundary (one
+/// reservation/registration, common input demultiplex, TCP stack + UDP
+/// associations; in-memory only, no listener/socket/external fallback).
+pub mod common_owner;
+
+#[cfg(feature = "wstp")]
 /// U3 unit39: multi-association internal UDP owner (one reservation/registration,
 /// multiple fixed-destination associations demuxed by client-local UDP port).
 pub mod udp_owner;
