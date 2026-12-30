@@ -880,14 +880,14 @@ const UDP_FLOW_ABORT_OBSERVE_GRACE: Duration = Duration::from_secs(1);
 /// send-only owner handle plus a receiver task that owns the reply channel and
 /// removes the association on exit. Sending and receiving are independent, so
 /// a silent or bursty peer never gates the control (unit44).
-struct UdpFlow {
-    sender: InternalUdpOwnerSender,
-    shutdown: watch::Sender<bool>,
-    join: JoinHandle<()>,
+pub(crate) struct UdpFlow {
+    pub(crate) sender: InternalUdpOwnerSender,
+    pub(crate) shutdown: watch::Sender<bool>,
+    pub(crate) join: JoinHandle<()>,
 }
 
 /// Events a per-destination association task reports to the relay.
-enum UdpFlowEvent {
+pub(crate) enum UdpFlowEvent {
     /// A datagram reply, tagged with the destination it belongs to.
     Reply(SocketAddr, Vec<u8>),
     /// The association was removed (or was already gone) with its counters.
@@ -1154,7 +1154,7 @@ impl UdpAssociateShutdownReport {
 /// against one shared absolute deadline; remaining tasks are aborted and the
 /// cancellations are observed, but an aborted/panicked task makes the report
 /// unclean. Exit reports are intentionally not required for recovery.
-async fn shutdown_flows(
+pub(crate) async fn shutdown_flows(
     flows: &mut HashMap<SocketAddr, UdpFlow>,
     events: mpsc::Receiver<UdpFlowEvent>,
 ) -> UdpAssociateShutdownReport {

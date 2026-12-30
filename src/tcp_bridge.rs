@@ -769,9 +769,10 @@ mod tests {
     use crate::common_owner::{CommonOwnerConfig, CommonOwnerReleaseStep, InternalCommonOwner};
     #[cfg(feature = "wstp")]
     use crate::socks5_internal::{
-        CommonSocks5Config, EntrySpawnError, InternalSocks5CommonOwner, InternalSocks5Entry,
-        InternalSocks5EntryOwner, InternalSocks5MultiEntryOwner, LocalPrincipal,
-        UdpAssociateSupport, UdpAssociateTransport, UdpAssociateTransportFactory,
+        shutdown_flows, CommonSocks5Config, EntrySpawnError, InternalSocks5CommonOwner,
+        InternalSocks5Entry, InternalSocks5EntryOwner, InternalSocks5MultiEntryOwner,
+        LocalPrincipal, UdpAssociateSupport, UdpAssociateTransport, UdpAssociateTransportFactory,
+        UdpFlow,
     };
     #[cfg(feature = "wstp")]
     use crate::udp_internal::{InternalUdpAssociation, MAX_UDP_PAYLOAD};
@@ -779,6 +780,7 @@ mod tests {
     use crate::udp_owner::{InternalUdpOwner, UdpOwnerReleaseStep};
     #[cfg(feature = "wstp")]
     use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
+    use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::pin::Pin;
     #[cfg(feature = "wstp")]
@@ -793,7 +795,7 @@ mod tests {
     use futures_util::{SinkExt, StreamExt};
     use netstack_smoltcp::StackBuilder;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::sync::{mpsc, Notify};
+    use tokio::sync::{mpsc, watch, Notify};
     use tokio::time::timeout;
 
     use crate::config::ResolvedConfig;
@@ -6696,6 +6698,114 @@ pool_end = "10.100.0.199"
         assert!(report.all_clean(), "owner shutdown clean/ok: {report:?}");
         assert!(report.all_ok(), "owner shutdown ok");
         assert_eq!(report.timed_out_aborted, 0, "no owner aborts");
+        assert_eq!(router.entry(a_sid), None, "A endpoint released");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
+            "A IPAM released"
+        );
+        assert!(router.entry(peer_sid).is_some(), "peer alive");
+        udp_peer.shutdown().await;
+    }
+
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit45c_udp_associate_abort_is_not_clean() {
+        let reg = test_registry();
+        let router = router();
+        let a = reg.reserve("u1", None).expect("reserve A");
+        let a_sid = a.session_id();
+        let a_ip = a.ip();
+        let a_gen = a.generation();
+        let peer = reg.reserve("u2", None).expect("reserve peer");
+        let peer_sid = peer.session_id();
+        let peer_ip = peer.ip();
+
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let gate_peer = SessionGate::for_reservation(&peer, true, true, true, true);
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let udp_peer = spawn_udp_peer_mode(
+            Arc::clone(&router),
+            peer,
+            gate_peer,
+            Arc::clone(&observed),
+            UdpPeerMode::Echo,
+        )
+        .await
+        .expect("udp peer");
+
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(peer_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let owner = InternalSocks5CommonOwner::new(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            LocalBinding {
+                reservation_id: a_sid,
+                reservation_generation: a_gen,
+                owner: "u1".to_string(),
+                ip: a_ip,
+                principal: "u1".to_string(),
+            },
+            policy,
+            CommonSocks5Config {
+                udp_allowed: vec![SocketAddr::new(IpAddr::V4(peer_ip), 12345)],
+                tcp_allowed: vec![SocketAddr::new(IpAddr::V4(peer_ip), 12345)],
+                max_associations: 4,
+                max_flows: 8,
+                mtu: 1400,
+                idle_timeout: Duration::from_secs(60),
+                handshake_timeout: Duration::from_secs(5),
+                connect_timeout: Duration::from_secs(5),
+                relay_limits: RelayLimits::disabled(),
+            },
+            LocalPrincipal::new("u1"),
+        )
+        .await
+        .expect("common socks5 owner");
+
+        let peer_addr = SocketAddr::new(IpAddr::V4(peer_ip), 12345);
+        // One association exists, but its flow join is a test-only never-exiting
+        // future. The shared shutdown deadline must abort it and the report must
+        // be unclean; a normal join is the only clean path.
+        let (blocked_sender, blocked_receiver) = owner
+            .attach_udp_split_for_test(peer_addr, 40000)
+            .expect("attach blocked association");
+        drop(blocked_receiver);
+        let (blocked_shutdown, _blocked_rx) = watch::channel(false);
+        let blocked_join = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let mut flows = HashMap::new();
+        flows.insert(
+            peer_addr,
+            UdpFlow {
+                sender: blocked_sender,
+                shutdown: blocked_shutdown,
+                join: blocked_join,
+            },
+        );
+        let (_event_tx, events) = mpsc::channel(1);
+
+        let report = shutdown_flows(&mut flows, events).await;
+        assert_eq!(report.flows, 1, "one blocked flow");
+        assert_eq!(report.joined, 0, "blocked flow never joins normally");
+        assert_eq!(report.aborted, 1, "blocked flow aborted and observed");
+        assert_eq!(report.panicked, 0, "no panic");
+        assert_eq!(report.unobserved, 0, "abort completion observed");
+        assert!(!report.clean, "aborted flow must not be clean");
+        assert_eq!(
+            owner.active_udp_associations(),
+            0,
+            "blocked association released"
+        );
+
+        let report2 = owner.shutdown().await.expect("owner shutdown");
+        assert!(report2.all_clean(), "owner shutdown clean/ok: {report2:?}");
+        assert!(report2.all_ok(), "owner shutdown ok");
+        assert_eq!(report2.timed_out_aborted, 0, "no owner aborts");
         assert_eq!(router.entry(a_sid), None, "A endpoint released");
         assert!(
             reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
