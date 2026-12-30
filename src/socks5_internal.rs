@@ -796,8 +796,10 @@ where
 }
 
 /// RFC 1928 §7 SOCKS5 UDP relay frames. Request: RSV(2)=0, FRAG(1)=0,
-/// ATYP(1)=1, DST.ADDR(4), DST.PORT(2), DATA. Reply: REP(1), RSV(1)=0,
-/// ATYP(1)=1, BND.ADDR(4), BND.PORT(2), DATA. The 10-byte header is distinct
+/// ATYP(1)=1, DST.ADDR(4), DST.PORT(2), DATA. The UDP datagram has no
+/// REP/BND fields; the reply to a client request uses the same header layout
+/// with the source address/port of the received datagram. (The TCP ASSOCIATE
+/// reply is a different command-reply frame.) The 10-byte header is distinct
 /// from the UDP payload; the common owner endpoint MRU 1400 leaves 1372 bytes.
 const UDP_ASSOCIATE_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const UDP_ASSOCIATE_FIRST_LOCAL_PORT: u16 = 40100;
@@ -824,18 +826,11 @@ fn parse_udp_data_frame(frame: &[u8]) -> Option<(SocketAddr, Vec<u8>)> {
 
 fn udp_reply_frame(ip: Ipv4Addr, port: u16, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(10 + payload.len());
-    out.extend_from_slice(&[0x00, 0x00, 0x01]);
+    // RFC 1928 §7: RSV(2)=0, FRAG(1)=0, ATYP(1)=1, ADDR(4), PORT(2), DATA.
+    out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
     out.extend_from_slice(&ip.octets());
     out.extend_from_slice(&port.to_be_bytes());
     out.extend_from_slice(payload);
-    out
-}
-
-fn udp_error_reply(ip: Ipv4Addr, port: u16) -> Vec<u8> {
-    let mut out = Vec::with_capacity(10);
-    out.extend_from_slice(&[0x07, 0x00, 0x01]);
-    out.extend_from_slice(&ip.octets());
-    out.extend_from_slice(&port.to_be_bytes());
     out
 }
 
@@ -922,7 +917,9 @@ impl<'a> UdpAssociateRelay<'a> {
                         break;
                     }
                     if !is_allowed_udp_dst(&dst, owner.allowed(), &ctx.policy, ctx.binding.ip) {
-                        let _ = transport.send_reply(udp_error_reply(ip, port)).await;
+                        // RFC 1928 §7 has no UDP error response. A transfer
+                        // that is not permitted is dropped (fail closed) with
+                        // no UDP reply; TCP ASSOCIATE replies are separate.
                         continue;
                     }
                     if let std::collections::hash_map::Entry::Vacant(slot) = handles.entry(dst) {
@@ -1475,7 +1472,8 @@ impl InternalSocks5CommonOwner {
         self.tracker.exited()
     }
 
-    /// Stop accepting new CONNECTs without joining/stopping tracked tasks.
+    /// Stop new acceptance (CONNECT tasks and direct UDP attach) without
+    /// joining/stopping tracked tasks or existing associations.
     pub fn close(&self) {
         self.shared.closed.store(true, Ordering::SeqCst);
     }
@@ -1483,12 +1481,18 @@ impl InternalSocks5CommonOwner {
     /// Attach one fixed-destination UDP association to the same common owner.
     /// This is the existing UDP association path, not SOCKS5 UDP ASSOCIATE;
     /// the destination must be in the owner's UDP allowed list and the local
-    /// port unique/non-zero. The owner's max associations applies.
+    /// port unique/non-zero. The owner's max associations applies. After
+    /// `close`/`shutdown` new attaches are refused (the same admission
+    /// contract as `spawn`); existing associations are not affected by
+    /// `close` and are released by `shutdown`.
     pub fn attach_udp(
         &self,
         destination: SocketAddr,
         local_port: u16,
     ) -> Result<InternalUdpOwnerHandle, String> {
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return Err("entry closed".into());
+        }
         self.owner.attach_udp(destination, local_port)
     }
 
@@ -1539,5 +1543,24 @@ impl InternalSocks5CommonOwner {
             exited: counts.exited(),
             owner: owner_report,
         })
+    }
+}
+
+#[cfg(test)]
+mod udp_wire_tests {
+    use super::*;
+
+    /// RFC 1928 §7 UDP relay end point: RSV(2)=0, FRAG(1)=0, ATYP(1)=1,
+    /// DST.ADDR(4), DST.PORT(2), DATA. It has no REP/BND fields; the
+    /// 10-byte header is separate from the payload. The expected bytes are
+    /// written independently of the encoder (fixed IPv4/port/payload).
+    #[test]
+    fn udp_reply_frame_matches_rfc1928_section7() {
+        let frame = udp_reply_frame(Ipv4Addr::new(192, 0, 2, 20), 5353, b"hello");
+        let mut expected = vec![0x00, 0x00, 0x00, 0x01];
+        expected.extend_from_slice(&[192, 0, 2, 20]);
+        expected.extend_from_slice(&5353u16.to_be_bytes());
+        expected.extend_from_slice(b"hello");
+        assert_eq!(frame, expected);
     }
 }

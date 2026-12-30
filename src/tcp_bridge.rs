@@ -5007,21 +5007,19 @@ pool_end = "10.100.0.199"
     }
 
     #[cfg(feature = "wstp")]
-    fn parse_udp_reply(frame: &[u8]) -> Option<(u8, SocketAddr, Vec<u8>)> {
+    /// RFC 1928 §7 UDP datagram: RSV(2)=0, FRAG(1)=0, ATYP(1)=1,
+    /// IPv4 ADDR(4), PORT(2), DATA. There is no REP/BND; the source address
+    /// and port are the destination that produced the reply.
+    fn parse_udp_reply(frame: &[u8]) -> Option<(SocketAddr, Vec<u8>)> {
         if frame.len() < 10 {
             return None;
         }
-        let rep = frame[0];
-        if frame[1] != 0 || frame[2] != 0x01 {
+        if frame[0] != 0 || frame[1] != 0 || frame[2] != 0 || frame[3] != 0x01 {
             return None;
         }
-        let ip = Ipv4Addr::new(frame[3], frame[4], frame[5], frame[6]);
-        let port = u16::from_be_bytes([frame[7], frame[8]]);
-        Some((
-            rep,
-            SocketAddr::new(IpAddr::V4(ip), port),
-            frame[9..].to_vec(),
-        ))
+        let ip = Ipv4Addr::new(frame[4], frame[5], frame[6], frame[7]);
+        let port = u16::from_be_bytes([frame[8], frame[9]]);
+        Some((SocketAddr::new(IpAddr::V4(ip), port), frame[10..].to_vec()))
     }
 
     #[cfg(feature = "wstp")]
@@ -5140,8 +5138,17 @@ pool_end = "10.100.0.199"
             .await
             .expect("udp1 reply deadline")
             .expect("udp1 reply");
-        let (rep1, src1, payload1) = parse_udp_reply(&reply1).expect("udp1 reply header");
-        assert_eq!(rep1, 0x00, "udp1 success");
+        let (src1, payload1) = parse_udp_reply(&reply1).expect("udp1 reply header");
+        assert_eq!(
+            reply1.len(),
+            10 + b"assoc-1".len(),
+            "udp1 full 10-byte header + payload"
+        );
+        assert_eq!(
+            &reply1[..4],
+            &[0x00, 0x00, 0x00, 0x01],
+            "udp1 RFC 1928 §7 header"
+        );
         assert_eq!(
             src1,
             SocketAddr::new(IpAddr::V4(b_udp_ip), 12345),
@@ -5164,8 +5171,17 @@ pool_end = "10.100.0.199"
             .await
             .expect("udp2 reply deadline")
             .expect("udp2 reply");
-        let (rep2, src2, payload2) = parse_udp_reply(&reply2).expect("udp2 reply header");
-        assert_eq!(rep2, 0x00, "udp2 success");
+        let (src2, payload2) = parse_udp_reply(&reply2).expect("udp2 reply header");
+        assert_eq!(
+            reply2.len(),
+            10 + b"assoc-2".len(),
+            "udp2 full 10-byte header + payload"
+        );
+        assert_eq!(
+            &reply2[..4],
+            &[0x00, 0x00, 0x00, 0x01],
+            "udp2 RFC 1928 §7 header"
+        );
         assert_eq!(
             src2,
             SocketAddr::new(IpAddr::V4(b_udp_ip), 12346),
@@ -5253,8 +5269,17 @@ pool_end = "10.100.0.199"
             .await
             .expect("udp2 reply deadline")
             .expect("udp2 reply");
-        let (rep3, src3, payload3) = parse_udp_reply(&reply3).expect("udp2 reply header");
-        assert_eq!(rep3, 0x00, "udp2 success");
+        let (src3, payload3) = parse_udp_reply(&reply3).expect("udp2 reply header");
+        assert_eq!(
+            reply3.len(),
+            10 + b"assoc-3".len(),
+            "udp2 full 10-byte header + payload"
+        );
+        assert_eq!(
+            &reply3[..4],
+            &[0x00, 0x00, 0x00, 0x01],
+            "udp2 RFC 1928 §7 header"
+        );
         assert_eq!(
             src3,
             SocketAddr::new(IpAddr::V4(b_udp_ip), 12345),
@@ -5338,6 +5363,138 @@ pool_end = "10.100.0.199"
             "B udp peer registration maintained"
         );
 
+        tcp_peer.shutdown().await;
+        udp_peer.shutdown().await;
+    }
+
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit43_attach_udp_after_close_is_refused() {
+        let reg = test_registry();
+        let router = router();
+        let a = reg.reserve("u1", None).expect("reserve A");
+        let b_udp = reg.reserve("u2", None).expect("reserve B udp");
+        let b_tcp = reg.reserve("u3", None).expect("reserve B tcp");
+        let a_sid = a.session_id();
+        let a_ip = a.ip();
+        let a_gen = a.generation();
+        let b_udp_sid = b_udp.session_id();
+        let b_udp_ip = b_udp.ip();
+        let b_tcp_sid = b_tcp.session_id();
+        let b_tcp_ip = b_tcp.ip();
+        assert_ne!(a_ip, b_udp_ip, "A/B UDP IPs differ");
+        assert_ne!(a_ip, b_tcp_ip, "A/B TCP IPs differ");
+
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let gate_tcp = SessionGate::for_reservation(&b_tcp, true, true, true, true);
+        let tcp_peer = spawn_passive_peer(Arc::clone(&router), b_tcp, gate_tcp, 1400)
+            .await
+            .expect("tcp peer");
+        let binding_a = LocalBinding {
+            reservation_id: a_sid,
+            reservation_generation: a_gen,
+            owner: "u1".to_string(),
+            ip: a_ip,
+            principal: "u1".to_string(),
+        };
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(b_udp_ip, 32), (b_tcp_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let mut owner = InternalSocks5CommonOwner::new(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            binding_a,
+            policy.clone(),
+            CommonSocks5Config {
+                udp_allowed: vec![SocketAddr::new(IpAddr::V4(b_udp_ip), 12345)],
+                tcp_allowed: vec![SocketAddr::new(IpAddr::V4(b_tcp_ip), 12345)],
+                max_associations: 4,
+                max_flows: 8,
+                mtu: 1400,
+                idle_timeout: Duration::from_secs(60),
+                handshake_timeout: Duration::from_secs(5),
+                connect_timeout: Duration::from_secs(5),
+                relay_limits: RelayLimits::disabled(),
+            },
+            LocalPrincipal::new("u1"),
+        )
+        .await
+        .expect("common socks5 owner");
+
+        let observed_udp = Arc::new(Mutex::new(Vec::new()));
+        let gate_udp = SessionGate::for_reservation(&b_udp, true, true, true, true);
+        let udp_peer = spawn_udp_peer(
+            Arc::clone(&router),
+            b_udp,
+            gate_udp,
+            Arc::clone(&observed_udp),
+        )
+        .await
+        .expect("udp peer");
+
+        // Before close: direct attach works and carries data.
+        let mut udp1 = owner
+            .attach_udp(SocketAddr::new(IpAddr::V4(b_udp_ip), 12345), 40000)
+            .expect("udp1 attach before close");
+        assert_eq!(owner.active_udp_associations(), 1, "one UDP before close");
+        udp1.send(b"pre-close").await.expect("pre-close send");
+        let reply = timeout(Duration::from_secs(2), udp1.recv_reply())
+            .await
+            .expect("pre-close reply deadline")
+            .expect("pre-close reply");
+        assert_eq!(reply, b"pre-close", "pre-close echo");
+
+        // close() stops new acceptance: a new attach and a new CONNECT are
+        // refused, while the existing association is not affected by close.
+        owner.close();
+        assert!(
+            owner
+                .attach_udp(SocketAddr::new(IpAddr::V4(b_udp_ip), 12346), 40001)
+                .is_err(),
+            "attach after close refused"
+        );
+        let (app, _peer) = tokio::io::duplex(8);
+        assert!(
+            matches!(owner.spawn(app), Err(EntrySpawnError::Closed)),
+            "spawn after close refused"
+        );
+        udp1.send(b"after-close").await.expect("after-close send");
+        let reply2 = timeout(Duration::from_secs(2), udp1.recv_reply())
+            .await
+            .expect("after-close reply deadline")
+            .expect("after-close reply");
+        assert_eq!(
+            reply2, b"after-close",
+            "existing association survives close"
+        );
+
+        // Normal shutdown still releases the existing association exactly once
+        // and keeps B alive; the accounting remains finite and clean.
+        let report = owner.shutdown().await.expect("owner shutdown");
+        assert!(report.all_clean(), "shutdown clean/ok: {report:?}");
+        assert!(report.all_ok(), "shutdown ok");
+        assert_eq!(
+            report.owner.associations_before, 1,
+            "one UDP before shutdown"
+        );
+        assert_eq!(
+            report.owner.associations_removed, 1,
+            "existing UDP removed once"
+        );
+        assert_eq!(router.entry(a_sid), None, "A endpoint released");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
+            "A IPAM released"
+        );
+        assert!(router.entry(b_udp_sid).is_some(), "B udp survives");
+        assert!(router.entry(b_tcp_sid).is_some(), "B tcp survives");
+        assert!(
+            tcp_peer.registration.is_some(),
+            "B tcp peer registration kept"
+        );
         tcp_peer.shutdown().await;
         udp_peer.shutdown().await;
     }
