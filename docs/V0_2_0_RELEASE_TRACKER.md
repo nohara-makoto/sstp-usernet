@@ -85,7 +85,7 @@ R42 (relay/transport termination + release prep) 完了 → v0.2.0 共通ユー�
 - 試験: `unit41_socks5_connect_on_common_owner_with_udp_and_clean_shutdown`（TCP CONNECT #1 → UDP 関連付け → TCP 正常EOF 後も UDP 継続 → UDP 終了後に別 TCP CONNECT → 両タスク正常終了後 owner shutdown のタスク/順序/all_clean/all_ok、A endpoint/IPAM 解放、B 生存）と `unit41_common_socks5_mtu_effective_cap_1400`（576/1200/1400/1401/1500 で effective = min(mtu,1400)）。fixture はメモリ内の duplex/passive TCP/UDP echo のみで、実listener/実OCI/SSTP/PPP/実UDP ASSOCIATE socket/外部/TUN/VXLAN/負荷/異常/kill/fuzz は未実施。
 - 実測: `cargo test --lib unit41` 2/2、`--lib` 311/0/2（既存309 + 新2）、clippy --all-targets -D warnings exit 0、fmt --check exit 0、release build exit 0。
 - LOC-05/06/08 に unit41 を追記。entry-scoped root-of-trust 不足（local binding は reservation-only で entry scope/WSTP authz を持たない）は維持し、fixture の予約を実利用認証済みとは扱わない。UDP ASSOCIATE の正式 SOCKS5 UDP 成功としては扱わない。
-- commit <HASH>（parent 1cdcf24）、push 済み、HEAD==origin、worktree clean（実施後に確認）。PR #1/merge/tag/release/public化に非接触。
+- commit 865769d（parent 1cdcf24）、push 済み、HEAD==origin、worktree clean（実施後に確認）。PR #1/merge/tag/release/public化に非接触。
 
 ### U4 最新スナップショット (2026-12-29, unit29 / review 8170049012)
 
