@@ -104,6 +104,15 @@ R42 (relay/transport termination + release prep) 完了 → v0.2.0 共通ユー�
 - LOC-06/08: LOC-06 に unit43 の wire 修正/拒否時破棄/次 unit の同期待ち制約を、LOC-08 に close 後の新規 attach 拒否と既存 assoc の shutdown 1 回回収を追記。実 listener/実 OS UDP/SOCKS5 UDP ASSOCIATE socket/実OCI/SSTP/PPP/実端末/VXLAN/外部/NAT/GW/DNS fallback/負荷/異常/kill/fuzz/musl 再ビルド/実クラスタ/物理/独立性能は NOT RUN/未測定。認証 scope 未解決で no-auth fixture を本番認証根拠にしない。
 - commit `e7175f2263c4911e2227e297d879f4dfcc4512c2`（parent `c4b6a671d3a9ef0c3a8255ac7878625377391b6c`）、push 済み、HEAD==origin、worktree clean（実施後に確認）。PR #1/merge/tag/release/public化に非接触。証跡 `docs/results/R42/UNIT43_UDP_WIRE_AND_CLOSE_EVIDENCE.md`。
 
+### R42 unit44 (review 8217070654)
+
+- 対象: review 8217070654（report 8217051382 の CONTINUE）。unit43 の部分受理を受け、UDP ASSOCIATE の 1:1/5 秒待ち設計を、宛先ごとの受信タスク + 共有の有限イベントチャネル（64）へ変更。送信は応答を待たず、1 方向 flow・複数 datagram・複数応答（burst）・制御 EOF の回収を実装。unit43 の close 後 attach を許可済み 12345 + 別 local port 40001 に修正（拒否理由が close であることを明確化）。
+- 実装: `src/udp_owner.rs` に `InternalUdpOwnerSender`/`InternalUdpOwnerReceiver` と `insert_udp_association`（単一 handle と split 形が同じ挿入結果から構築）、`max_associations()`。`src/common_owner.rs` に `attach_udp_split`/`max_udp_associations()`。`src/socks5_internal.rs` の `UdpAssociateRelay` を per-flow sender + 受信タスク + 共有イベントへ変更（cap 到達/port 枯渇は datagram 破棄で制御継続、EOF で各 association を 1 回だけ削除して owner shutdown に委譲、`UDP_ASSOCIATE_REPLY_TIMEOUT` 削除）。`src/tcp_bridge.rs` に `UdpPeerMode`（Echo/Silent/EchoBurst）と `spawn_udp_peer_mode`、unit44a/b/c と reply ヘルパーを追加。
+- 試験: `unit44a`（silent flow 後も echo 応答、1 flow 3 datagram → 3 応答、burst 1 受領 → 2 応答、3 assoc + TCP 共存、EOF で 3 assoc 解放、owner shutdown all_clean/all_ok）、`unit44b`（one-way flow を持つ control の EOF で即解放 + TCP 継続、control2 が同じ宛先を再利用、3 タスク正常終了後に shutdown で A 解放/B 維持）、`unit44c`（max_associations=2 で 3 宛先は破棄され制御は生存、EOF/shutdown 清掃）。
+- 実測: RED（`git checkout -- src/socks5_internal.rs` の旧 1:1 relay）で unit44a/b/c 3 件 FAIL（silent 後の echo 応答が 2 秒 deadline、44c は cap 前提が再現せず active 0）。GREEN で `cargo test --locked --lib unit44` 3/3、`unit4` 8/8、`--lib` 317/0/2、clippy --all-targets -D warnings exit 0、fmt --check exit 0、`cargo build --locked --release` exit 0（host gnu、musl ではない）。
+- LOC-06/08: LOC-06 に unit44 の非同期 datagram relay（1:1/5 秒待ち撤去、複数 datagram/複数応答、cap 到達は破棄で制御継続）を、LOC-08 に制御 EOF ごとの association 1 回削除と owner shutdown の once-only 解放（assoc 0/removed 0、A endpoint/IPAM 解放、B 維持）を追記。実 listener/実 OS UDP/SOCKS5 UDP ASSOCIATE socket/実OCI/SSTP/PPP/実端末/VXLAN/外部/NAT/GW/DNS fallback/負荷/異常/kill/fuzz/musl 再ビルド/実クラスタ/物理/独立性能は NOT RUN/未測定。認証 scope 未解決で no-auth fixture を本番認証根拠にしない。
+- commit `5893047`（parent `1431405043f5932ec32ff27bbd729a23b63f6c0b`）、docs 別 commit、push 済み、HEAD==origin、worktree clean（実施後に確認）。PR #1/merge/tag/release/public 化に非接触。無料モデルのみ。
+
 ### U4 最新スナップショット (2026-12-29, unit29 / review 8170049012)
 
 - unit29: `ServerHandle::l2_port` で実run境界から排他的な in-process port handle を渡し、`L2PortHandle::release` で detach + キュー回収。`L2Runtime::take_port` はレジストリから外し二重takeを拒否。ドライバの Detach は detach 前に対象portの ingress キューを drain（release の Detach がコマンドチャネル経由でデータフレームより先に poll され、直前の reply が落ちる問題を修正）。
