@@ -12,20 +12,25 @@
 //! TCP/UDP calls (`TcpRouterBridge`, `InternalUdpAssociation`,
 //! `InternalUdpOwner`) remain available.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use netstack_smoltcp::smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
-use wstp_experimental::relay::EgressPolicy;
+use wstp_experimental::relay::{BoxedStream, EgressPolicy, ResolveFuture};
 
 use crate::ppp;
 use crate::router::{EntryKind, EntryMeta, Registration, Route, Router};
 use crate::session::{Reservation, SessionGate};
-use crate::tcp_bridge::{join_task, LocalBinding, TaskOutcome};
+use crate::tcp_bridge::{
+    join_task, LocalBinding, LocalResolver, LocalResolverContext, TaskOutcome,
+};
 use crate::tcp_buffer::Flow;
 use crate::tcp_stack::TcpStack;
 use crate::udp_owner::{
@@ -87,6 +92,16 @@ pub struct InternalCommonOwner {
     udp_dispatcher: Option<JoinHandle<()>>,
     stack: TcpStack,
     udp_inner: Arc<UdpOwnerInner>,
+    /// Fixed UDP association allowed destinations (the UDP side of the shared
+    /// endpoint; a SOCKS5 adapter may use a separate TCP CONNECT list, and
+    /// both lists are validated against the same binding/policy).
+    allowed: Arc<[SocketAddr]>,
+    max_flows: usize,
+    /// Effective TCP stack MTU: config.mtu capped at the shared 1400
+    /// UDP/registration endpoint MRU (see the constructor comment).
+    effective_mtu: u16,
+    binding: LocalBinding,
+    policy: EgressPolicy,
     closed: AtomicBool,
 }
 
@@ -144,6 +159,15 @@ impl InternalCommonOwner {
             return Err("common owner max_flows must be non-zero".into());
         }
 
+        // The shared endpoint/UDP registration contract is fixed at 1400
+        // (see udp_internal::ENDPOINT_MRU/MAX_UDP_PAYLOAD). The TCP stack is
+        // clamped to the same ceiling so a configured 1401..=1500 cannot
+        // create a TCP path above the finite endpoint MRU; 576..=1400 uses
+        // the configured value. The router registration and UDP associations
+        // remain the fixed 1400 contract.
+        let tcp_mtu = config.mtu.min(ENDPOINT_MRU as u16);
+        let allowed: Arc<[SocketAddr]> = Arc::from(config.allowed);
+
         let sid = reservation.session_id();
         let client_ip = reservation.ip();
         let owner = reservation.username().to_string();
@@ -165,7 +189,7 @@ impl InternalCommonOwner {
             Arc::clone(&router),
             sid,
             client_ip,
-            Arc::from(config.allowed),
+            Arc::clone(&allowed),
             config.max_associations,
         );
         let (udp_tx, udp_rx) = mpsc::channel::<Vec<u8>>(UDP_IN_CAP);
@@ -184,7 +208,7 @@ impl InternalCommonOwner {
             client_ip_addr,
             router.subnet_cidr(),
             router.server_ip(),
-            config.mtu,
+            tcp_mtu,
             config.max_flows,
             config.idle_timeout,
             reservation.generation(),
@@ -217,6 +241,11 @@ impl InternalCommonOwner {
             udp_dispatcher: Some(udp_dispatcher),
             stack,
             udp_inner,
+            allowed,
+            max_flows: config.max_flows,
+            effective_mtu: tcp_mtu,
+            binding,
+            policy,
             closed: AtomicBool::new(false),
         })
     }
@@ -264,6 +293,35 @@ impl InternalCommonOwner {
     /// The shared client virtual IP (TCP stack and UDP associations use it).
     pub fn client_ip(&self) -> Ipv4Addr {
         self.client_ip
+    }
+
+    /// The fixed UDP association allowed destinations (same list used by the
+    /// UDP side; a SOCKS5 TCP CONNECT list is separate and validated against
+    /// the same binding/policy by the adapter).
+    pub fn allowed(&self) -> &[SocketAddr] {
+        &self.allowed
+    }
+
+    /// The TCP/UDP flow cap fixed at construction (the TCP stack cap and the
+    /// SOCKS5 admission cap of an adapter built on this owner).
+    pub fn max_flows(&self) -> usize {
+        self.max_flows
+    }
+
+    /// Effective TCP stack MTU: the configured MTU capped at the shared 1400
+    /// endpoint/UDP MRU. 1401..=1500 requests are effective 1400.
+    pub fn effective_mtu(&self) -> u16 {
+        self.effective_mtu
+    }
+
+    /// The trusted reservation binding this endpoint was constructed with.
+    pub fn binding(&self) -> &LocalBinding {
+        &self.binding
+    }
+
+    /// The trusted egress policy this endpoint was constructed with.
+    pub fn policy(&self) -> &EgressPolicy {
+        &self.policy
     }
 
     /// Gracefully release the shared owner. Order: stop new work/clear UDP
@@ -339,6 +397,132 @@ impl InternalCommonOwner {
             stack_clean,
             release_order,
             all_clean,
+        })
+    }
+}
+
+/// Newtype adapting the common owner's [`Flow`] to the relay stream
+/// boundary. `Flow` intentionally has no Debug/Display output (it carries
+/// buffered flow state), so the adapter exposes only non-secret flow ids and
+/// delegates AsyncRead/AsyncWrite including half-close.
+struct CommonFlow(Flow);
+
+impl std::fmt::Debug for CommonFlow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommonFlow")
+            .field("id", &self.0.id)
+            .field("epoch", &self.0.epoch)
+            .finish()
+    }
+}
+
+impl AsyncRead for CommonFlow {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for CommonFlow {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+    }
+}
+
+/// Local resolver adapter for one fixed TCP CONNECT destination served by an
+/// existing [`InternalCommonOwner`]. It reuses the owner's single reservation,
+/// gate, binding, egress policy and TCP stack; it does not mint a second
+/// registration/IP or open an external path. The per-connection binding and
+/// policy must equal the owner's trusted values, and the destination must be
+/// the pre-declared CONNECT address, before any flow is opened.
+pub struct CommonOwnerResolver {
+    owner: Arc<InternalCommonOwner>,
+    allowed: SocketAddr,
+}
+
+impl CommonOwnerResolver {
+    pub fn new(owner: Arc<InternalCommonOwner>, allowed: SocketAddr) -> Self {
+        Self { owner, allowed }
+    }
+}
+
+fn same_policy(a: &EgressPolicy, b: &EgressPolicy) -> bool {
+    a.allow == b.allow && a.deny_cidrs == b.deny_cidrs && a.allow_public == b.allow_public
+}
+
+impl LocalResolver for CommonOwnerResolver {
+    fn resolve_local(&self, ctx: LocalResolverContext) -> ResolveFuture {
+        let owner = Arc::clone(&self.owner);
+        let allowed = self.allowed;
+        let binding = ctx.binding;
+        let policy = ctx.policy;
+        let addr = ctx.addr;
+        let port = ctx.port;
+        let deadline = ctx.deadline;
+        let cancel = Arc::clone(&ctx.cancel);
+        Box::pin(async move {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "resolver context cancelled",
+                ));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "resolver context deadline exceeded",
+                ));
+            }
+            let target: IpAddr = addr.parse().map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "resolver context address is not an IP",
+                )
+            })?;
+            if target != allowed.ip() || port != allowed.port() {
+                // Pre-declared internal CONNECT destination only. Fail closed;
+                // the caller must not fall back to external on Err.
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "internal destination is not pre-declared",
+                ));
+            }
+            if binding != *owner.binding() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "resolver binding does not match the common owner reservation",
+                ));
+            }
+            if !same_policy(&policy, owner.policy()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "resolver policy does not match the common owner policy",
+                ));
+            }
+            if !owner.policy().is_allowed(target) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "effective egress policy does not allow the internal destination",
+                ));
+            }
+            let flow = owner.connect_tcp(allowed, deadline - now).await?;
+            Ok(Some(Box::pin(CommonFlow(flow)) as BoxedStream))
         })
     }
 }

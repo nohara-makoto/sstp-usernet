@@ -44,10 +44,16 @@ use wstp_experimental::socks5::{
     read_greeting, read_request, reply, GreetingOutcome, Socks5Request,
 };
 
+use crate::common_owner::{
+    CommonOwnerConfig, CommonOwnerResolver, CommonOwnerShutdown, InternalCommonOwner,
+};
+use crate::router::Router;
+use crate::session::{Reservation, SessionGate};
 use crate::tcp_bridge::{
     InternalFlowResolver, LocalBinding, LocalResolver, LocalResolverContext, ShutdownReport,
     TcpRouterBridge,
 };
+use crate::udp_owner::{validate_allowed_destinations, InternalUdpOwnerHandle};
 
 /// Caller-supplied local principal for a trusted entry. The component does not
 /// authenticate or mint it; it must equal the binding's principal for the
@@ -438,10 +444,28 @@ struct EntryShared {
     closed: AtomicBool,
 }
 
+/// Builds the per-destination resolver for the bridge-backed entry. The
+/// bridge is captured once; each CONNECT gets a resolver bound to its
+/// pre-declared destination (the existing internal check path).
+type ResolverFactory = dyn Fn(SocketAddr) -> Arc<dyn LocalResolver + Send + Sync> + Send + Sync;
+type ResolverFactoryHandle = Arc<ResolverFactory>;
+
+fn bridge_resolver_factory(bridge: Arc<TcpRouterBridge>) -> ResolverFactoryHandle {
+    Arc::new(move |allowed| Arc::new(InternalFlowResolver::new(Arc::clone(&bridge), allowed)))
+}
+
+/// Builds the per-destination resolver for the common-owner adapter. Each
+/// CONNECT gets a resolver bound to the same owner (one reservation/stack) and
+/// its pre-declared destination; the resolver re-checks the binding/policy
+/// before opening the flow.
+fn common_resolver_factory(owner: Arc<InternalCommonOwner>) -> ResolverFactoryHandle {
+    Arc::new(move |allowed| Arc::new(CommonOwnerResolver::new(Arc::clone(&owner), allowed)))
+}
+
 /// The immutable serve context shared by the single-destination and multi-
 /// destination paths. It contains no I/O and is cheap to clone per task.
 struct ServeContext {
-    bridge: Arc<TcpRouterBridge>,
+    resolver_for: ResolverFactoryHandle,
     principal: LocalPrincipal,
     binding: LocalBinding,
     policy: EgressPolicy,
@@ -543,7 +567,7 @@ impl InternalSocks5Entry {
 
     fn context(&self) -> ServeContext {
         ServeContext {
-            bridge: Arc::clone(&self.bridge),
+            resolver_for: bridge_resolver_factory(Arc::clone(&self.bridge)),
             principal: self.principal.clone(),
             binding: self.binding.clone(),
             policy: self.policy.clone(),
@@ -700,7 +724,7 @@ where
         deadline: std::time::Instant::now() + ctx.connect_timeout,
         cancel: Arc::new(AtomicBool::new(false)),
     };
-    let resolver = InternalFlowResolver::new(Arc::clone(&ctx.bridge), allowed);
+    let resolver = (ctx.resolver_for)(allowed);
     let upstream = match resolver.resolve_local(resolver_ctx).await {
         Ok(Some(stream)) => stream,
         Ok(None) => {
@@ -842,7 +866,7 @@ impl InternalSocks5MultiEntryOwner {
 
     fn context(&self) -> ServeContext {
         ServeContext {
-            bridge: Arc::clone(&self.bridge),
+            resolver_for: bridge_resolver_factory(Arc::clone(&self.bridge)),
             principal: self.principal.clone(),
             binding: self.binding.clone(),
             policy: self.policy.clone(),
@@ -924,5 +948,277 @@ impl InternalSocks5MultiEntryOwner {
         })?;
         let bridge_report = bridge.shutdown().await;
         Ok(EntryShutdownReport::from_counts(counts, bridge_report))
+    }
+}
+
+/// Configuration for [`InternalSocks5CommonOwner`]. Two fixed destination
+/// lists share one trusted reservation/gate/binding/policy and one common
+/// owner/TCP stack: `udp_allowed` for the owner's UDP associations and
+/// `tcp_allowed` for SOCKS5 CONNECT. Both are validated by the existing
+/// destination checks; neither list is a second authorization identity.
+pub struct CommonSocks5Config {
+    pub udp_allowed: Vec<SocketAddr>,
+    pub tcp_allowed: Vec<SocketAddr>,
+    pub max_associations: usize,
+    pub max_flows: usize,
+    pub mtu: u16,
+    pub idle_timeout: Duration,
+    pub handshake_timeout: Duration,
+    pub connect_timeout: Duration,
+    pub relay_limits: RelayLimits,
+}
+
+/// Outcome of [`InternalSocks5CommonOwner::shutdown`]: per-task accounting
+/// plus the shared owner's ordered release report. The owner is consumed, so
+/// the release is one-time by construction; a non-clean result is returned
+/// rather than silently ignored.
+#[derive(Debug, Clone)]
+pub struct CommonEntryShutdownReport {
+    pub spawned: usize,
+    pub tracked_at_shutdown: usize,
+    pub completed_ok: usize,
+    pub io_errors: usize,
+    pub panicked: usize,
+    pub timed_out_aborted: usize,
+    pub exited: usize,
+    pub owner: CommonOwnerShutdown,
+}
+
+impl CommonEntryShutdownReport {
+    /// Resource-reclamation clean: every spawned task exited normally or with
+    /// an I/O error, nothing panicked/aborted, and the shared owner's release
+    /// was clean/ordered. Communication success is `all_ok`.
+    pub fn all_clean(&self) -> bool {
+        self.panicked == 0
+            && self.timed_out_aborted == 0
+            && self.exited == self.spawned
+            && self.completed_ok + self.io_errors == self.exited
+            && self.owner.all_clean
+    }
+
+    /// Clean and successful: no task ended with an I/O error.
+    pub fn all_ok(&self) -> bool {
+        self.all_clean() && self.io_errors == 0
+    }
+}
+
+/// A trusted internal SOCKS5 CONNECT entry owner backed by one
+/// [`InternalCommonOwner`] (one reservation/registration/TCP stack/UDP
+/// dispatcher). It reuses the existing SOCKS5 greeting/request parsing,
+/// fixed-destination allow-list, principal/binding check, finite admission and
+/// TaskTracker; the transport change is that CONNECT resolution goes through
+/// the common owner's TCP stack via [`CommonOwnerResolver`].
+///
+/// UDP ASSOCIATE is not implemented here: it remains the next independent
+/// unit and is answered 0x07 by the existing parser. This owner has no
+/// listener, no new socket/auth/ACL/issuer, and no external/NAT fallback.
+pub struct InternalSocks5CommonOwner {
+    owner: Arc<InternalCommonOwner>,
+    allowed: Arc<[SocketAddr]>,
+    principal: LocalPrincipal,
+    handshake_timeout: Duration,
+    connect_timeout: Duration,
+    relay_limits: RelayLimits,
+    max_flows: usize,
+    shared: Arc<EntryShared>,
+    tracker: TaskTracker,
+}
+
+impl InternalSocks5CommonOwner {
+    /// Build the shared common owner and the SOCKS5 CONNECT adapter over it.
+    /// Both fixed destination lists must satisfy the existing reservation/
+    /// gate/binding/policy checks; the principal must equal the binding
+    /// principal. Any failure leaves no owner/task behind (the common owner
+    /// constructor cleans up its partial resources).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new(
+        router: Arc<Router>,
+        reservation: Reservation,
+        gate: SessionGate,
+        binding: LocalBinding,
+        policy: EgressPolicy,
+        config: CommonSocks5Config,
+        principal: LocalPrincipal,
+    ) -> Result<Self, String> {
+        if principal.as_str() != binding.principal {
+            return Err("common socks5 principal does not match the binding principal".into());
+        }
+        validate_allowed_destinations(
+            &router,
+            &reservation,
+            &gate,
+            &binding,
+            &policy,
+            &config.udp_allowed,
+        )
+        .map_err(|e| format!("common socks5 UDP allowed: {e}"))?;
+        validate_allowed_destinations(
+            &router,
+            &reservation,
+            &gate,
+            &binding,
+            &policy,
+            &config.tcp_allowed,
+        )
+        .map_err(|e| format!("common socks5 TCP allowed: {e}"))?;
+
+        let owner = InternalCommonOwner::new(
+            router,
+            reservation,
+            gate,
+            binding,
+            policy,
+            CommonOwnerConfig {
+                allowed: config.udp_allowed,
+                max_associations: config.max_associations,
+                mtu: config.mtu,
+                max_flows: config.max_flows,
+                idle_timeout: config.idle_timeout,
+            },
+        )
+        .await
+        .map_err(|e| format!("common socks5 owner: {e}"))?;
+        let owner = Arc::new(owner);
+
+        Ok(Self {
+            owner,
+            allowed: Arc::from(config.tcp_allowed),
+            principal,
+            handshake_timeout: config.handshake_timeout,
+            connect_timeout: config.connect_timeout,
+            relay_limits: config.relay_limits,
+            max_flows: config.max_flows,
+            shared: Arc::new(EntryShared::default()),
+            tracker: TaskTracker::new(),
+        })
+    }
+
+    fn context(&self) -> ServeContext {
+        ServeContext {
+            resolver_for: common_resolver_factory(Arc::clone(&self.owner)),
+            principal: self.principal.clone(),
+            binding: self.owner.binding().clone(),
+            policy: self.owner.policy().clone(),
+            handshake_timeout: self.handshake_timeout,
+            connect_timeout: self.connect_timeout,
+            relay_limits: self.relay_limits,
+            max_flows: self.max_flows,
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// Spawn one SOCKS5 CONNECT task and track it. The fixed allowed list,
+    /// admission cap and task budget are shared by all destinations; after
+    /// `close`/`shutdown`, new tasks are refused without opening a flow.
+    pub fn spawn<S>(&mut self, app: S) -> Result<(), EntrySpawnError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return Err(EntrySpawnError::Closed);
+        }
+        let allowed = Arc::clone(&self.allowed);
+        let ctx = self.context();
+        let max_slots = self.max_flows.saturating_add(1);
+        self.tracker.try_spawn(max_slots, async move {
+            serve_allowed_list(app, &allowed, &ctx).await
+        })
+    }
+
+    /// Remove completed tasks from tracking and count them. Safe between
+    /// connections; bounded and never waits.
+    pub fn reap_completed(&mut self) {
+        self.tracker.reap_completed();
+    }
+
+    /// Currently open CONNECTs tracked by the owner (observability).
+    pub fn active_flows(&self) -> usize {
+        self.shared.active.load(Ordering::SeqCst)
+    }
+
+    /// Highest concurrent CONNECT count observed by the owner.
+    pub fn peak_flows(&self) -> usize {
+        self.shared.peak.load(Ordering::SeqCst)
+    }
+
+    /// Tasks currently tracked (running or completed-but-not-yet-reaped).
+    pub fn tracked_tasks(&self) -> usize {
+        self.tracker.tracked()
+    }
+
+    /// Total tasks spawned (monotonic, includes completed tasks).
+    pub fn spawned_tasks(&self) -> usize {
+        self.tracker.spawned()
+    }
+
+    /// Tasks that exited (normally or with an I/O error) before shutdown.
+    pub fn completed_tasks(&self) -> usize {
+        self.tracker.exited()
+    }
+
+    /// Stop accepting new CONNECTs without joining/stopping tracked tasks.
+    pub fn close(&self) {
+        self.shared.closed.store(true, Ordering::SeqCst);
+    }
+
+    /// Attach one fixed-destination UDP association to the same common owner.
+    /// This is the existing UDP association path, not SOCKS5 UDP ASSOCIATE;
+    /// the destination must be in the owner's UDP allowed list and the local
+    /// port unique/non-zero. The owner's max associations applies.
+    pub fn attach_udp(
+        &self,
+        destination: SocketAddr,
+        local_port: u16,
+    ) -> Result<InternalUdpOwnerHandle, String> {
+        self.owner.attach_udp(destination, local_port)
+    }
+
+    /// Number of active UDP associations on the shared owner (observability).
+    pub fn active_udp_associations(&self) -> usize {
+        self.owner.active_udp_associations()
+    }
+
+    /// The shared reservation sid (TCP stack and UDP associations use it).
+    pub fn sid(&self) -> u64 {
+        self.owner.sid()
+    }
+
+    /// The shared client virtual IP (TCP/UDP source address).
+    pub fn client_ip(&self) -> Ipv4Addr {
+        self.owner.client_ip()
+    }
+
+    /// Effective TCP stack MTU (configured MTU capped at 1400).
+    pub fn effective_mtu(&self) -> u16 {
+        self.owner.effective_mtu()
+    }
+
+    /// The shared TCP/UDP flow cap.
+    pub fn max_flows(&self) -> usize {
+        self.owner.max_flows()
+    }
+
+    /// Stop new acceptance, join tracked tasks within the bounded grace,
+    /// release the shared owner (UDP associations, gate, registration, TCP
+    /// stack, reservation/IPAM) in the owner's fixed order, and report both
+    /// the task counts and the owner release. Consumes the owner (shutdown
+    /// authority). If the task join/grace fails, the owner is not released
+    /// and an error is returned (fail closed).
+    pub async fn shutdown(self) -> Result<CommonEntryShutdownReport, String> {
+        let (counts, tracked_at_shutdown) = self.tracker.shutdown(ENTRY_SHUTDOWN_GRACE).await?;
+        self.shared.closed.store(true, Ordering::SeqCst);
+        let owner = Arc::try_unwrap(self.owner)
+            .map_err(|_| "common socks5 owner still has outstanding Arc clones".to_string())?;
+        let owner_report = owner.shutdown().await?;
+        Ok(CommonEntryShutdownReport {
+            spawned: counts.spawned,
+            tracked_at_shutdown,
+            completed_ok: counts.completed_ok,
+            io_errors: counts.io_errors,
+            panicked: counts.panicked,
+            timed_out_aborted: counts.timed_out_aborted,
+            exited: counts.exited(),
+            owner: owner_report,
+        })
     }
 }

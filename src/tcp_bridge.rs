@@ -769,8 +769,8 @@ mod tests {
     use crate::common_owner::{CommonOwnerConfig, CommonOwnerReleaseStep, InternalCommonOwner};
     #[cfg(feature = "wstp")]
     use crate::socks5_internal::{
-        EntrySpawnError, InternalSocks5Entry, InternalSocks5EntryOwner,
-        InternalSocks5MultiEntryOwner, LocalPrincipal,
+        CommonSocks5Config, EntrySpawnError, InternalSocks5CommonOwner, InternalSocks5Entry,
+        InternalSocks5EntryOwner, InternalSocks5MultiEntryOwner, LocalPrincipal,
     };
     #[cfg(feature = "wstp")]
     use crate::udp_internal::{InternalUdpAssociation, MAX_UDP_PAYLOAD};
@@ -786,7 +786,7 @@ mod tests {
     use std::task::{Context, Poll};
     #[cfg(feature = "wstp")]
     use wstp_experimental::relay::{
-        connect_egress_with_internal, AllowList, EgressPolicy, SessionBinding,
+        connect_egress_with_internal, AllowList, EgressPolicy, RelayLimits, SessionBinding,
     };
 
     use futures_util::{SinkExt, StreamExt};
@@ -4538,5 +4538,307 @@ pool_end = "10.100.0.199"
         udp_peer.shutdown().await;
         assert_eq!(router.entry(b_tcp_sid), None, "B tcp released");
         assert_eq!(router.entry(b_udp_sid), None, "B udp released");
+    }
+
+    #[cfg(feature = "wstp")]
+    async fn socks5_connect_client(
+        client: &mut tokio::io::DuplexStream,
+        target: SocketAddr,
+    ) -> std::io::Result<()> {
+        client.write_all(&[0x05, 0x01, 0x00]).await?;
+        let mut reply = [0u8; 2];
+        client.read_exact(&mut reply).await?;
+        assert_eq!(reply, [0x05, 0x00], "greeting selects no-auth");
+        let SocketAddr::V4(v4) = target else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "test target must be IPv4",
+            ));
+        };
+        let ip = v4.ip().octets();
+        let port = target.port();
+        client
+            .write_all(&[
+                0x05,
+                0x01,
+                0x00,
+                0x01,
+                ip[0],
+                ip[1],
+                ip[2],
+                ip[3],
+                (port >> 8) as u8,
+                port as u8,
+            ])
+            .await?;
+        let mut conn_reply = [0u8; 10]; // IPv4 REP/RSV/ATYP/ADDR/PORT
+        client.read_exact(&mut conn_reply).await?;
+        assert_eq!(
+            &conn_reply[..2],
+            &[0x05, 0x00],
+            "CONNECT established (IPv4 reply)"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit41_socks5_connect_on_common_owner_with_udp_and_clean_shutdown() {
+        let reg = test_registry();
+        let router = router();
+
+        let a = reg.reserve("u1", None).expect("reserve A");
+        let b_tcp = reg.reserve("u2", None).expect("reserve B tcp");
+        let b_udp = reg.reserve("u3", None).expect("reserve B udp");
+        let a_sid = a.session_id();
+        let a_ip = a.ip();
+        let a_gen = a.generation();
+        let b_tcp_sid = b_tcp.session_id();
+        let b_tcp_ip = b_tcp.ip();
+        let b_udp_sid = b_udp.session_id();
+        let b_udp_ip = b_udp.ip();
+        assert_ne!(a_ip, b_tcp_ip, "A/B TCP IPs differ");
+        assert_ne!(a_ip, b_udp_ip, "A/B UDP IPs differ");
+
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let gate_tcp = SessionGate::for_reservation(&b_tcp, true, true, true, true);
+        let gate_udp = SessionGate::for_reservation(&b_udp, true, true, true, true);
+
+        let observed_udp = Arc::new(Mutex::new(Vec::new()));
+        let udp_peer = spawn_udp_peer(
+            Arc::clone(&router),
+            b_udp,
+            gate_udp,
+            Arc::clone(&observed_udp),
+        )
+        .await
+        .expect("udp peer");
+        let tcp_peer = spawn_passive_peer(Arc::clone(&router), b_tcp, gate_tcp, 1400)
+            .await
+            .expect("tcp peer");
+
+        let binding_a = LocalBinding {
+            reservation_id: a_sid,
+            reservation_generation: a_gen,
+            owner: "u1".to_string(),
+            ip: a_ip,
+            principal: "u1".to_string(),
+        };
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(b_tcp_ip, 32), (b_udp_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let udp_allowed = vec![
+            SocketAddr::new(IpAddr::V4(b_udp_ip), 12345),
+            SocketAddr::new(IpAddr::V4(b_udp_ip), 12346),
+        ];
+        let tcp_allowed = vec![SocketAddr::new(IpAddr::V4(b_tcp_ip), 12345)];
+
+        let mut owner = InternalSocks5CommonOwner::new(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            binding_a.clone(),
+            policy.clone(),
+            CommonSocks5Config {
+                udp_allowed,
+                tcp_allowed,
+                max_associations: 4,
+                max_flows: 8,
+                mtu: 1400,
+                idle_timeout: Duration::from_secs(60),
+                handshake_timeout: Duration::from_secs(5),
+                connect_timeout: Duration::from_secs(5),
+                relay_limits: RelayLimits::disabled(),
+            },
+            LocalPrincipal::new("u1"),
+        )
+        .await
+        .expect("common socks5 owner");
+
+        assert_eq!(owner.sid(), a_sid, "shared sid");
+        assert_eq!(owner.client_ip(), a_ip, "shared client IP");
+        assert_eq!(owner.max_flows(), 8, "flow cap");
+        assert_eq!(owner.effective_mtu(), 1400, "effective MTU");
+
+        let b_tcp_addr = SocketAddr::new(IpAddr::V4(b_tcp_ip), 12345);
+        let b_udp_addr = SocketAddr::new(IpAddr::V4(b_udp_ip), 12345);
+
+        // TCP CONNECT #1 through the SOCKS5 adapter on the common owner.
+        let (server1, mut client1) = tokio::io::duplex(8192);
+        owner.spawn(server1).expect("spawn tcp1");
+        socks5_connect_client(&mut client1, b_tcp_addr)
+            .await
+            .expect("socks5 tcp1 connect");
+        client1.write_all(b"tcp-one").await.expect("tcp1 write");
+        let mut tcp_buf = [0u8; 7];
+        client1.read_exact(&mut tcp_buf).await.expect("tcp1 read");
+        assert_eq!(&tcp_buf, b"tcp-one", "tcp1 relay echo");
+
+        // A second UDP association on the same owner/IP. This is the existing
+        // raw UDP association path, not SOCKS5 UDP ASSOCIATE (next unit).
+        let mut udp1 = owner.attach_udp(b_udp_addr, 40000).expect("udp1 attach");
+        assert_eq!(owner.active_udp_associations(), 1, "one UDP association");
+        udp1.send(b"udp-one").await.expect("udp1 send");
+        let udp_reply = timeout(Duration::from_secs(2), udp1.recv_reply())
+            .await
+            .expect("udp1 deadline")
+            .expect("udp1 reply");
+        assert_eq!(udp_reply, b"udp-one", "udp1 echo");
+        {
+            let observed = observed_udp.lock().unwrap();
+            assert_eq!(observed.len(), 1, "udp peer saw one datagram");
+            assert_eq!(observed[0].src, a_ip, "udp source is common owner IP");
+            assert_eq!(observed[0].src_port, 40000, "udp source port");
+            assert_eq!(observed[0].dst, b_udp_ip, "udp destination IP");
+            assert_eq!(observed[0].dst_port, 12345, "udp destination port");
+            assert_eq!(observed[0].payload, b"udp-one", "udp payload");
+        }
+
+        // Normal TCP EOF must not affect the shared owner's UDP association.
+        client1.shutdown().await.expect("tcp1 client shutdown");
+        let mut eof = [0u8; 1];
+        let n = timeout(Duration::from_secs(2), client1.read(&mut eof))
+            .await
+            .expect("tcp1 EOF deadline")
+            .expect("tcp1 read");
+        assert_eq!(n, 0, "tcp1 peer observed normal EOF");
+        udp1.send(b"udp-after-tcp-eof")
+            .await
+            .expect("udp1 send after tcp EOF");
+        let udp_reply2 = timeout(Duration::from_secs(2), udp1.recv_reply())
+            .await
+            .expect("udp1 deadline after tcp EOF")
+            .expect("udp1 reply after tcp EOF");
+        assert_eq!(udp_reply2, b"udp-after-tcp-eof", "udp survives tcp EOF");
+
+        // UDP end must not affect a new SOCKS5 TCP CONNECT on the same owner.
+        let rep1 = udp1.shutdown().await.expect("udp1 shutdown");
+        assert!(rep1.removed, "udp1 removed");
+        assert_eq!(owner.active_udp_associations(), 0, "no UDP left");
+        let (server2, mut client2) = tokio::io::duplex(8192);
+        owner.spawn(server2).expect("spawn tcp2");
+        socks5_connect_client(&mut client2, b_tcp_addr)
+            .await
+            .expect("socks5 tcp2 connect");
+        client2.write_all(b"tcp-two").await.expect("tcp2 write");
+        let mut tcp_buf2 = [0u8; 7];
+        client2.read_exact(&mut tcp_buf2).await.expect("tcp2 read");
+        assert_eq!(&tcp_buf2, b"tcp-two", "tcp2 relay echo");
+
+        // Let both connection tasks exit normally, then owner shutdown is a
+        // one-time clean release (no aborted task is reported as clean).
+        drop(client2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while owner.completed_tasks() < 2 && std::time::Instant::now() < deadline {
+            owner.reap_completed();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        owner.reap_completed();
+        assert_eq!(owner.completed_tasks(), 2, "two CONNECT tasks completed");
+        assert_eq!(owner.active_flows(), 0, "no active CONNECTs");
+
+        let report = owner.shutdown().await.expect("owner shutdown");
+        assert!(report.all_ok(), "adapter shutdown clean/ok: {report:?}");
+        assert!(report.owner.all_clean, "shared owner release clean");
+        assert_eq!(report.spawned, 2, "two spawned CONNECT tasks");
+        assert_eq!(report.completed_ok, 2, "both tasks completed normally");
+        assert_eq!(report.io_errors, 0, "no I/O errors");
+        assert_eq!(report.panicked, 0, "no panics");
+        assert_eq!(report.timed_out_aborted, 0, "no aborts");
+        assert_eq!(
+            report.owner.associations_before, 0,
+            "no UDP at owner shutdown"
+        );
+        assert_eq!(
+            report.owner.associations_removed, 0,
+            "no UDP removed by owner"
+        );
+        assert_eq!(
+            report.owner.release_order,
+            vec![
+                CommonOwnerReleaseStep::GateClosed,
+                CommonOwnerReleaseStep::RegistrationReleased,
+                CommonOwnerReleaseStep::InputTaskJoined,
+                CommonOwnerReleaseStep::TcpStackStopped,
+                CommonOwnerReleaseStep::TcpOutputTaskJoined,
+                CommonOwnerReleaseStep::UdpDispatcherJoined,
+                CommonOwnerReleaseStep::ReservationReleased,
+            ],
+            "owner release order"
+        );
+        assert_eq!(router.entry(a_sid), None, "A shared endpoint released");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
+            "A IPAM released"
+        );
+        assert!(router.entry(b_tcp_sid).is_some(), "B tcp still registered");
+        assert!(router.entry(b_udp_sid).is_some(), "B udp still registered");
+
+        tcp_peer.shutdown().await;
+        udp_peer.shutdown().await;
+        assert_eq!(router.entry(b_tcp_sid), None, "B tcp released");
+        assert_eq!(router.entry(b_udp_sid), None, "B udp released");
+    }
+
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit41_common_socks5_mtu_effective_cap_1400() {
+        for mtu in [576u16, 1200, 1400, 1401, 1500] {
+            let reg = test_registry();
+            let router = router();
+            let a = reg.reserve("u1", None).expect("reserve A");
+            let b = reg.reserve("u2", None).expect("reserve B");
+            let a_sid = a.session_id();
+            let a_ip = a.ip();
+            let a_gen = a.generation();
+            let b_ip = b.ip();
+            let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+            let binding_a = LocalBinding {
+                reservation_id: a_sid,
+                reservation_generation: a_gen,
+                owner: "u1".to_string(),
+                ip: a_ip,
+                principal: "u1".to_string(),
+            };
+            let policy = EgressPolicy {
+                allow: AllowList::Explicit(vec![(b_ip, 32)]),
+                deny_cidrs: Vec::new(),
+                allow_public: false,
+            };
+            let owner = InternalSocks5CommonOwner::new(
+                Arc::clone(&router),
+                a,
+                gate_a,
+                binding_a,
+                policy,
+                CommonSocks5Config {
+                    udp_allowed: vec![SocketAddr::new(IpAddr::V4(b_ip), 12346)],
+                    tcp_allowed: vec![SocketAddr::new(IpAddr::V4(b_ip), 12345)],
+                    max_associations: 2,
+                    max_flows: 4,
+                    mtu,
+                    idle_timeout: Duration::from_secs(60),
+                    handshake_timeout: Duration::from_secs(5),
+                    connect_timeout: Duration::from_secs(5),
+                    relay_limits: RelayLimits::disabled(),
+                },
+                LocalPrincipal::new("u1"),
+            )
+            .await
+            .expect("common socks5 owner for mtu");
+            assert_eq!(
+                owner.effective_mtu(),
+                mtu.min(1400),
+                "effective MTU for configured {mtu}"
+            );
+            assert_eq!(owner.max_flows(), 4, "flow cap for configured {mtu}");
+            let report = owner.shutdown().await.expect("mtu owner shutdown");
+            assert!(
+                report.all_clean(),
+                "mtu shutdown clean for {mtu}: {report:?}"
+            );
+        }
     }
 }

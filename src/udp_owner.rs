@@ -698,14 +698,17 @@ fn parse_owner_reply(
     Some(udp.payload().to_vec())
 }
 
-pub(crate) fn validate_owner(
+/// Validate a fixed destination list against the existing trusted
+/// reservation/gate/binding/policy. This is the shared check for UDP
+/// associations and the SOCKS5 TCP CONNECT adapter; it does not create any
+/// registration/association and never falls back to external.
+pub(crate) fn validate_allowed_destinations(
     router: &Router,
     reservation: &Reservation,
     gate: &SessionGate,
     binding: &LocalBinding,
     policy: &EgressPolicy,
     allowed: &[SocketAddr],
-    max_associations: usize,
 ) -> Result<(), String> {
     if !gate.tied_to_reservation(reservation) {
         return Err("udp owner gate is not tied to the reservation".into());
@@ -720,11 +723,6 @@ pub(crate) fn validate_owner(
     }
     if allowed.is_empty() {
         return Err("udp owner requires at least one allowed destination".into());
-    }
-    if max_associations == 0 || max_associations > MAX_ASSOCIATIONS {
-        return Err(format!(
-            "udp owner max_associations must be in 1..={MAX_ASSOCIATIONS}"
-        ));
     }
 
     let mut seen = std::collections::HashSet::with_capacity(allowed.len());
@@ -747,6 +745,24 @@ pub(crate) fn validate_owner(
         if !policy.is_allowed(destination.ip()) {
             return Err("udp owner destination is not allowed by the current policy".into());
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_owner(
+    router: &Router,
+    reservation: &Reservation,
+    gate: &SessionGate,
+    binding: &LocalBinding,
+    policy: &EgressPolicy,
+    allowed: &[SocketAddr],
+    max_associations: usize,
+) -> Result<(), String> {
+    validate_allowed_destinations(router, reservation, gate, binding, policy, allowed)?;
+    if max_associations == 0 || max_associations > MAX_ASSOCIATIONS {
+        return Err(format!(
+            "udp owner max_associations must be in 1..={MAX_ASSOCIATIONS}"
+        ));
     }
     Ok(())
 }
