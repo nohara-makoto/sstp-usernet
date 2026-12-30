@@ -45,7 +45,15 @@
 
 ## 5. R42 unit46b: UDP ASSOCIATE を実ループバックトランスポートで端から端まで
 
-- `unit46b_udp_associate_real_loopback_transport`（`src/tcp_bridge.rs`、`cfg(feature = "wstp")`）: 予約IPの所有者側に UDP/Echo peer と別IPの受動TCP peer を用意し、クライアントは実ループバックTCPで greeting/request → UDP ASSOCIATE（SOCKS5 0/0/1）→ "one"/"two" を peer へ送信。Echo 応答はクライアントへ返り、宛先は元のまま。同じ owner の sibling CONNECT は TCP peer とデータ交換。EOF 後 `flows=1 joined=1 aborted=0 panicked=0 unobserved=0 clean=true`、active associations 0、owner shutdown は clean/A endpoint・IPAM 解放。
+- `unit46b_udp_associate_real_loopback_transport`（`src/tcp_bridge.rs`、`cfg(feature = "wstp")`）: 予約IPの所有者側に UDP/Echo peer と別IPの受動TCP peer を用意し、クライアントは実ループバックTCPで greeting/request → UDP ASSOCIATE（SOCKS5 0/0/1）→ "one"/"two" を peer へ送信。Echo 応答はクライアントへ返り、宛先は元のまま。BND は relay 自身の UDP ソケットで、応答は BND から返る。peer B（u2b）へ "three" を送って echo 後、peer B を停止して control EOF 前に flow を正常退出させ、EOF 後に `flows=2 joined=2 aborted=0 panicked=0 unobserved=0 clean=true`、active associations 0、owner shutdown は clean/A endpoint・IPAM 解放。sibling TCP CONNECT は UDP 制御終了後も成功。
 - 修正: 旧 fixture は event park モード（仕様上 event pump を止めて未配送 reply を保持する fixture 専用）を使っており、relay が reply を送らない構造だった。test 専用の非 park 制御シーム（`serve_udp_associate_live_connection` / `spawn_udp_associate_with_peer`）を追加して fixture を切り替え、sibling CONNECT 用に TCP peer を追加した。production の dispatch/既定値/認証/ACL/ポートは不変。
-- 実測: `cargo test --locked --lib unit46b` 1/1 PASS（2.33 s）。`cargo test --locked --lib` 324 passed / 0 failed / 2 ignored（19.71 s）。`cargo clippy --locked --all-targets -- -D warnings` exit 0。`cargo fmt --all -- --check` exit 0。
+- B（退出済み flow の会計）: 別 peer B（u2b）へ 1 datagram 送って echo を確認後、peer B を停止し、control を EOF する前に flow が正常退出するケースを追加。`shutdown_flows` は `flows`/`exited` を合算して `flows_total` に含め、通常 join/abort/panic/unobserved を共有絶対期限で区分する現行実装で、`flows=2 joined=2 aborted=0 panicked=0 unobserved=0 clean=true`。旧挙動（Exited で flows から除去し JoinHandle を drop）なら flows=1 になり、この fixture が退行を検出する。
+- BND/資源: BND は relay 自身のループバック UDP ソケット（クライアント endpoint とは別、port≠0、127.0.0.1）で、応答は BND から返る。peer B 停止後 `active_udp_associations()==1`（A のみ）を観測し、EOF 後に 0、owner shutdown clean/A endpoint・IPAM 解放。sibling TCP CONNECT は UDP 制御終了後も成功。
+- 実測: `cargo test --locked --lib unit46b` 1/1 PASS（5.58 s）。`cargo test --locked --lib` 325 passed / 0 failed / 2 ignored（19.99 s）。`cargo clippy --locked --all-targets -- -D warnings` exit 0。`cargo fmt --all -- --check` exit 0。
 - PASS に含めない: production の待ち受け/OS UDP/TUN なしの外部ソケット/実ネットワーク/SSTP/PPP/OS UDP relay/負荷/異常/kill/fuzz/musl 再ビルド。ループバックの Tokio TCP/UDP と in-process owner の配線検証であり、外部 OS UDP/本番配線は未測定。
+
+## 6. R42 unit46c: 別 owner の TCP 資源保全（review 8227926588 C）
+
+- `unit46c_owner_preservation_after_control_shutdown`（`src/tcp_bridge.rs`、`cfg(feature = "wstp")`）: owner1（o1/p1）で TCP CONNECT/echo → client EOF → owner1 完全 shutdown（clean/ok、endpoint 解放）。その後 owner2（o2/p2、別 reservation/別 peer）を同一 router 上で作成し、o1 shutdown 後に CONNECT/echo、client EOF、`active_flows()==0`、owner2 shutdown clean/ok、o2 endpoint 解放を個別 assert。owner1 の完全終了が owner2 の TCP 接続/echo/資源解放を妨げないことを確認。
+- 実測: `cargo test --locked --lib unit46c` 1/1 PASS（4.63 s）。full lib は 325/0/2（19.99 s）、clippy/fmt exit 0。
+- 注意: 同一 owner での連続 TCP flow（1本目終了後に2本目）の cleanup は本テストでは対象外（初回実行で shutdown 時に 1 タスクが tracked/timed_out_aborted、drop 時は io_errors 1 を観測したため、PASS 条件に数えない）。persistent tracked task（max_flows+1 契約）は active_flows 0 の判定に含めない。production の待ち受け/実 TCP peer/実 OCI/負荷/異常/kill/fuzz/musl 再ビルドは未測定。

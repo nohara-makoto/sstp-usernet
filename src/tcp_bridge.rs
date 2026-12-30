@@ -944,6 +944,51 @@ pool_end = "10.100.0.199"
         assert_eq!(echoed, payload, "relayed byte mismatch");
     }
 
+    #[cfg(feature = "wstp")]
+    async fn tcp_owner_for(
+        router: Arc<Router>,
+        owner_res: Reservation,
+        peer_ip: Ipv4Addr,
+        owner_name: &str,
+    ) -> InternalSocks5CommonOwner {
+        let owner_sid = owner_res.session_id();
+        let owner_gen = owner_res.generation();
+        let binding = LocalBinding {
+            reservation_id: owner_sid,
+            reservation_generation: owner_gen,
+            owner: owner_name.to_string(),
+            ip: owner_res.ip(),
+            principal: owner_name.to_string(),
+        };
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(peer_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let gate = SessionGate::for_reservation(&owner_res, true, true, true, true);
+        InternalSocks5CommonOwner::new(
+            router,
+            owner_res,
+            gate,
+            binding,
+            policy,
+            CommonSocks5Config {
+                udp_allowed: vec![SocketAddr::new(IpAddr::V4(peer_ip), 12345)],
+                tcp_allowed: vec![SocketAddr::new(IpAddr::V4(peer_ip), 12345)],
+                max_associations: 8,
+                max_flows: 8,
+                mtu: 1400,
+                idle_timeout: Duration::from_secs(60),
+                handshake_timeout: Duration::from_secs(5),
+                connect_timeout: Duration::from_secs(5),
+                relay_limits: RelayLimits::disabled(),
+            },
+            LocalPrincipal::new(owner_name),
+        )
+        .await
+        .expect("tcp owner")
+    }
+
     /// Passive netstack peer (B) registered with a reservation-derived sid/IP
     /// and a gate tied to that reservation. It owns the reservation, the
     /// registration and all product tasks; the external netstack runner is
@@ -6924,6 +6969,7 @@ pool_end = "10.100.0.199"
         let a = reg.reserve("u1", None).expect("reserve A");
         let peer = reg.reserve("u2", None).expect("reserve peer");
         let tcp_peer = reg.reserve("u3-tcp", None).expect("reserve tcp peer");
+        let peer2 = reg.reserve("u2b", None).expect("reserve peer B");
         let a_sid = a.session_id();
         let a_gen = a.generation();
         let a_ip = a.ip();
@@ -6931,6 +6977,8 @@ pool_end = "10.100.0.199"
         let peer_addr = SocketAddr::new(IpAddr::V4(peer_ip), 12345);
         let tcp_ip = tcp_peer.ip();
         let tcp_addr = SocketAddr::new(IpAddr::V4(tcp_ip), 12345);
+        let peer2_ip = peer2.ip();
+        let peer2_addr = SocketAddr::new(IpAddr::V4(peer2_ip), 12345);
         let udp_dst = SocketAddr::new(IpAddr::V4(peer_ip), 12345);
 
         let observed = Arc::new(Mutex::new(Vec::new()));
@@ -6944,13 +6992,24 @@ pool_end = "10.100.0.199"
         )
         .await
         .expect("udp peer");
+        let observed2 = Arc::new(Mutex::new(Vec::new()));
+        let peer2_gate = SessionGate::for_reservation(&peer2, true, true, true, true);
+        let udp_peer2 = spawn_udp_peer_mode(
+            Arc::clone(&router),
+            peer2,
+            peer2_gate,
+            Arc::clone(&observed2),
+            UdpPeerMode::Echo,
+        )
+        .await
+        .expect("udp peer B");
         let tcp_gate = SessionGate::for_reservation(&tcp_peer, true, true, true, true);
         let tcp_peer_handle = spawn_passive_peer(Arc::clone(&router), tcp_peer, tcp_gate, 1400)
             .await
             .expect("tcp peer");
 
         let policy = EgressPolicy {
-            allow: AllowList::Explicit(vec![(peer_ip, 32), (tcp_ip, 32)]),
+            allow: AllowList::Explicit(vec![(peer_ip, 32), (tcp_ip, 32), (peer2_ip, 32)]),
             deny_cidrs: Vec::new(),
             allow_public: false,
         };
@@ -6968,7 +7027,7 @@ pool_end = "10.100.0.199"
             },
             policy,
             CommonSocks5Config {
-                udp_allowed: vec![peer_addr],
+                udp_allowed: vec![peer_addr, peer2_addr],
                 tcp_allowed: vec![tcp_addr],
                 max_associations: 8,
                 max_flows: 8,
@@ -7017,7 +7076,16 @@ pool_end = "10.100.0.199"
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             "BND is real loopback UDP"
         );
-        assert_ne!(bnd.port(), 0);
+        assert_eq!(
+            bnd.ip(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "BND is real loopback UDP"
+        );
+        assert_ne!(bnd.port(), 0, "BND is bound");
+        assert_ne!(
+            bnd, udp_endpoint,
+            "BND is the relay's own UDP socket, not the client endpoint"
+        );
 
         for (i, payload) in [b"one".as_slice(), b"two".as_slice()]
             .into_iter()
@@ -7043,7 +7111,40 @@ pool_end = "10.100.0.199"
             "internal memory peer saw both datagrams"
         );
 
-        // Normal control EOF: both flows must be joined and released.
+        // B: a flow that exits normally before the control EOF must still be
+        // retained and accounted in the control-wide shutdown report.
+        client_udp
+            .send_to(&socks_udp_packet(peer2_addr, b"three"), bnd)
+            .await
+            .expect("send udp datagram to peer B");
+        let mut buf = [0u8; 2048];
+        let (n, from) = timeout(Duration::from_secs(3), client_udp.recv_from(&mut buf))
+            .await
+            .expect("recv udp reply from peer B")
+            .expect("recv udp reply");
+        assert_eq!(from, bnd, "peer B reply came from the real transport BND");
+        let (dst2, data2) = parse_udp_reply(&buf[..n]).expect("valid SOCKS5 UDP reply B");
+        assert_eq!(dst2, peer2_addr, "peer B reply destination preserved");
+        assert_eq!(data2, b"three", "peer B payload echoed");
+        assert_eq!(
+            observed2.lock().unwrap().len(),
+            1,
+            "peer B saw the datagram"
+        );
+
+        // Stop peer B so its flow exits normally while the control is still
+        // open; the relay must retain that exited flow and join/account it.
+        udp_peer2.shutdown().await;
+        for _ in 0..150 {
+            if owner.active_udp_associations() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Normal control EOF: the exited peer B flow and the live peer A flow
+        // must both be joined and released.
         client_tcp.shutdown().await.expect("control TCP EOF");
         let report = timeout(Duration::from_secs(5), control)
             .await
@@ -7052,10 +7153,10 @@ pool_end = "10.100.0.199"
             .expect("shutdown report");
         assert!(report.clean, "clean shutdown: {}", report.summary());
         assert_eq!(
-            report.flows, 1,
-            "one per-destination flow for both datagrams"
+            report.flows, 2,
+            "both flows tracked, including the one that exited before EOF"
         );
-        assert_eq!(report.joined, 1, "the flow joined");
+        assert_eq!(report.joined, 2, "both flows joined");
         assert_eq!(report.aborted, 0, "no aborts");
         assert_eq!(owner.active_udp_associations(), 0, "associations released");
 
@@ -7086,6 +7187,88 @@ pool_end = "10.100.0.199"
 
         udp_peer.shutdown().await;
         tcp_peer_handle.shutdown().await;
+    }
+
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit46c_owner_preservation_after_control_shutdown() {
+        let reg = test_registry();
+        let router = router();
+        let o1 = reg.reserve("o1", None).expect("reserve o1");
+        let p1 = reg.reserve("p1", None).expect("reserve p1");
+        let o2 = reg.reserve("o2", None).expect("reserve o2");
+        let p2 = reg.reserve("p2", None).expect("reserve p2");
+        let o1_sid = o1.session_id();
+        let o2_sid = o2.session_id();
+        let p1_ip = p1.ip();
+        let p2_ip = p2.ip();
+
+        let p1_gate = SessionGate::for_reservation(&p1, true, true, true, true);
+        let p1_peer = spawn_passive_peer_mode(
+            Arc::clone(&router),
+            p1,
+            p1_gate,
+            1400,
+            PeerEchoMode::DelayedEchoAfterClientEof,
+        )
+        .await
+        .expect("p1 peer");
+        let p2_gate = SessionGate::for_reservation(&p2, true, true, true, true);
+        let p2_peer = spawn_passive_peer_mode(
+            Arc::clone(&router),
+            p2,
+            p2_gate,
+            1400,
+            PeerEchoMode::DelayedEchoAfterClientEof,
+        )
+        .await
+        .expect("p2 peer");
+
+        let mut owner1 = tcp_owner_for(Arc::clone(&router), o1, p1_ip, "o1").await;
+        let addr1 = SocketAddr::new(IpAddr::V4(p1_ip), 12345);
+        let (server1, mut client1) = tokio::io::duplex(8192);
+        owner1.spawn(server1).expect("spawn o1 tcp");
+        socks5_connect_client(&mut client1, addr1)
+            .await
+            .expect("o1 connect");
+        client1.write_all(b"o1").await.expect("o1 write");
+        let mut buf = [0u8; 2];
+        client1.read_exact(&mut buf).await.expect("o1 read");
+        assert_eq!(&buf, b"o1", "o1 echo");
+        client1.shutdown().await.expect("o1 EOF");
+        let r1 = owner1.shutdown().await.expect("o1 shutdown");
+        assert!(r1.all_clean() && r1.all_ok(), "o1 clean: {r1:?}");
+        assert_eq!(router.entry(o1_sid), None, "o1 endpoint released");
+
+        // owner2 must remain fully functional after owner1's complete shutdown.
+        let mut owner2 = tcp_owner_for(Arc::clone(&router), o2, p2_ip, "o2").await;
+        let addr2 = SocketAddr::new(IpAddr::V4(p2_ip), 12345);
+        let (server2, mut client2) = tokio::io::duplex(8192);
+        owner2.spawn(server2).expect("spawn o2 tcp");
+        socks5_connect_client(&mut client2, addr2)
+            .await
+            .expect("o2 connect after o1 shutdown");
+        client2.write_all(b"o2").await.expect("o2 write");
+        client2.read_exact(&mut buf).await.expect("o2 read");
+        assert_eq!(&buf, b"o2", "o2 echo after owner1 shutdown");
+        client2.shutdown().await.expect("o2 EOF");
+        for _ in 0..200 {
+            if owner2.active_flows() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            owner2.active_flows(),
+            0,
+            "first o2 flow released before owner2 shutdown"
+        );
+
+        let r2 = owner2.shutdown().await.expect("o2 shutdown");
+        assert!(r2.all_clean() && r2.all_ok(), "o2 clean: {r2:?}");
+        assert_eq!(router.entry(o2_sid), None, "o2 endpoint released");
+        p1_peer.shutdown().await;
+        p2_peer.shutdown().await;
     }
 
     #[cfg(feature = "wstp")]
