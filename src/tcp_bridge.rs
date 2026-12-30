@@ -775,7 +775,7 @@ mod tests {
     #[cfg(feature = "wstp")]
     use crate::udp_internal::{InternalUdpAssociation, MAX_UDP_PAYLOAD};
     #[cfg(feature = "wstp")]
-    use crate::udp_owner::InternalUdpOwner;
+    use crate::udp_owner::{InternalUdpOwner, UdpOwnerReleaseStep};
     #[cfg(feature = "wstp")]
     use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -4305,6 +4305,18 @@ pool_end = "10.100.0.199"
             rep_owner.reservation_released,
             "A reservation/IPAM released"
         );
+        assert_eq!(
+            rep_owner.release_order,
+            vec![
+                UdpOwnerReleaseStep::AssociationsCleared,
+                UdpOwnerReleaseStep::GateClosed,
+                UdpOwnerReleaseStep::EndpointReleased,
+                UdpOwnerReleaseStep::DispatcherJoined,
+                UdpOwnerReleaseStep::ReservationReleased,
+            ],
+            "UDP owner release order"
+        );
+        assert!(rep_owner.all_clean, "owner shutdown clean: {rep_owner:?}");
         assert_eq!(rep_owner.sent_datagrams, 3, "owner sent total");
         assert_eq!(rep_owner.replied_datagrams, 3, "owner replied total");
         assert_eq!(rep_owner.dropped_datagrams, 0, "owner dropped total");

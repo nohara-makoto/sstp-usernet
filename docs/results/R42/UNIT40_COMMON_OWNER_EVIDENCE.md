@@ -36,6 +36,18 @@ PPP frame to the UDP dispatcher (`frame.clone()`), and sends IP-only frames to
 the TCP stack. The fixture also asserts the UDP peer observed the exact
 `10.100.0.100:40000 -> 10.100.0.102:12345` mapping and payload.
 
+## C — UDP owner shutdown accounting/order (same review)
+
+`InternalUdpOwner::shutdown` now reports an ordered release vector
+(`UdpOwnerReleaseStep`: AssociationsCleared, GateClosed, EndpointReleased,
+DispatcherJoined, ReservationReleased) plus `all_clean`. `all_clean` requires
+the gate closed, the endpoint actually absent from the router after the
+registration is dropped (not just the Option being present), the reservation
+dropped, associations removed == before, and the dispatcher outcome
+NormalExited. The sent/replied/dropped communication counts remain separate
+from this resource-recovery verdict. Unit39 asserts the exact order/all_clean;
+unit40 asserts the common owner's order/all_clean.
+
 ## Fixture and assertions
 
 `tcp_bridge::tests::unit40_common_owner_tcp_udp_shared_reservation_and_individual_shutdown`:
@@ -54,6 +66,8 @@ the TCP stack. The fixture also asserts the UDP peer observed the exact
 
 ```text
 cargo fmt --all
+cargo test --locked -p sstp-usernet --lib unit39
+  -> 1 passed; 0 failed (includes release_order/all_clean assertions)
 cargo test --locked -p sstp-usernet --lib unit40
   -> 1 passed; 0 failed
 

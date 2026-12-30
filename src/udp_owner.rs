@@ -122,8 +122,20 @@ pub struct UdpOwnerAssocShutdown {
     pub dropped_datagrams: u64,
 }
 
-/// Result of [`InternalUdpOwner::shutdown`] (the whole owner).
+/// Ordered resource-release steps for [`UdpOwnerShutdown`], matching the
+/// TCP owner's common contract: associations, gate, endpoint, dispatcher,
+/// reservation/IPAM last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UdpOwnerReleaseStep {
+    AssociationsCleared,
+    GateClosed,
+    EndpointReleased,
+    DispatcherJoined,
+    ReservationReleased,
+}
+
+/// Result of [`InternalUdpOwner::shutdown`] (the whole owner).
+#[derive(Debug, Clone)]
 pub struct UdpOwnerShutdown {
     /// Associations present when shutdown started, before the map is cleared.
     pub associations_before: usize,
@@ -138,6 +150,12 @@ pub struct UdpOwnerShutdown {
     pub endpoint_released: bool,
     /// The reservation was dropped, releasing its IP/session id (IPAM authority).
     pub reservation_released: bool,
+    /// Ordered release steps, including the final reservation/IPAM release.
+    pub release_order: Vec<UdpOwnerReleaseStep>,
+    /// True only when every release step completed and the dispatcher exited
+    /// normally; this is the resource-recovery verdict, separate from the
+    /// sent/replied/dropped communication counts.
+    pub all_clean: bool,
     pub sent_datagrams: u64,
     pub replied_datagrams: u64,
     pub dropped_datagrams: u64,
@@ -304,6 +322,9 @@ impl InternalUdpOwner {
             n
         };
 
+        let mut release_order = Vec::with_capacity(5);
+        release_order.push(UdpOwnerReleaseStep::AssociationsCleared);
+
         // Close the shared gate, then unregister the endpoint (this drops the
         // router-side inbound sender, so the dispatcher observes EOF).
         let gate_closed = if let Some(mut gate) = self.closing_gate.take() {
@@ -312,17 +333,26 @@ impl InternalUdpOwner {
         } else {
             false
         };
-        let endpoint_released = self.registration.is_some();
+        release_order.push(UdpOwnerReleaseStep::GateClosed);
         self.registration = None;
+        let endpoint_released = self.inner.router.entry(self.inner.sid).is_none();
+        release_order.push(UdpOwnerReleaseStep::EndpointReleased);
 
         // Collect the dispatcher task before releasing IPAM.
         let dispatcher_task = join_task(self.dispatcher.take()).await;
+        release_order.push(UdpOwnerReleaseStep::DispatcherJoined);
 
         // Release the reservation/IP/session id last.
         let reservation_released = self.reservation.is_some();
         drop(self.reservation);
+        release_order.push(UdpOwnerReleaseStep::ReservationReleased);
 
         let (sent, replied, dropped) = self.inner.stats.snapshot();
+        let all_clean = gate_closed
+            && endpoint_released
+            && reservation_released
+            && associations_removed == associations_before
+            && dispatcher_task == TaskOutcome::NormalExited;
         Ok(UdpOwnerShutdown {
             associations_before,
             associations_removed,
@@ -330,6 +360,8 @@ impl InternalUdpOwner {
             dispatcher_task,
             endpoint_released,
             reservation_released,
+            release_order,
+            all_clean,
             sent_datagrams: sent,
             replied_datagrams: replied,
             dropped_datagrams: dropped,
