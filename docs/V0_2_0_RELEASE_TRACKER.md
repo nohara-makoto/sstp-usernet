@@ -328,3 +328,13 @@ R41: 異常終了・再接続・リソース解放試験
   rechecked). No new privileges/sockets/dependencies/host settings/ACL/defaults.
 - Commit/push: existing branch only, commit/push, no merge/tag/release/public
   change; no secrets/PEM/logs.
+
+## R42 unit46b/c (review 8227926588) — UDP ASSOCIATE exited-flow accounting and separate-owner TCP preservation
+
+- unit46b (`unit46b_udp_associate_real_loopback_transport`): real loopback TCP control, real UDP BND (the relay's own socket, distinct from the client endpoint), two datagrams echoed, peer B stopped before control EOF so its flow exits normally; EOF then reports flows=2 joined=2 aborted=0 panicked=0 unobserved=0 clean=true, active associations 0, owner clean, sibling CONNECT still works. The fixture is a regression detector for dropping an Exited flow's JoinHandle (would report 1).
+- unit46c (`unit46c_owner_preservation_after_control_shutdown`): owner1 fully shut down (clean/ok, endpoint released), then a separate owner2 (new reservation/peer) performs CONNECT/echo after owner1 shutdown, EOF, active_flows 0, owner2 clean/ok, endpoint released.
+- Test seam: test-only non-parked live UDP ASSOCIATE control (`serve_udp_associate_live_connection`, `spawn_udp_associate_with_peer`); production dispatch/defaults/auth/ACL/ports unchanged. No new dependencies.
+- Measurements: `cargo test --locked --lib unit46b` 1/1 (5.58 s), `unit46c` 1/1 (4.63 s); full lib 325/0/2 (19.99 s); clippy --locked --all-targets -- -D warnings exit 0; fmt --check exit 0.
+- Docs: `docs/results/R42/UNIT45_UDP_ASSOCIATE_SHUTDOWN_EVIDENCE.md` sections 5/6; this tracker.
+- Not claimed/not measured: production listener/OS UDP/TUN-less external sockets/real network/SSTP/PPP/OS UDP relay/load/abnormal/kill/fuzz/musl rebuild; sequential TCP flows on one owner (initial runs showed a tracked/timed_out_aborted task at shutdown and io_errors on drop, not claimed as PASS); persistent tracked task (max_flows+1) not counted as a flow leak. No new privileges/sockets/dependencies/host settings/ACL/defaults; no merge/tag/release/publicization/PR #1; free model only.
+- Commit/push: existing branch only, commit/push, no merge/tag/release/public change; no secrets/PEM/logs.
