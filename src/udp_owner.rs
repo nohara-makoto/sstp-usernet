@@ -32,7 +32,6 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
 use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
 use tokio::sync::mpsc;
@@ -42,7 +41,7 @@ use wstp_experimental::relay::EgressPolicy;
 use crate::ppp;
 use crate::router::{EntryKind, EntryMeta, Registration, Route, Router};
 use crate::session::{Reservation, SessionGate};
-use crate::tcp_bridge::LocalBinding;
+use crate::tcp_bridge::{join_task, LocalBinding, TaskOutcome};
 use crate::udp_internal::{build_udp_packet, MAX_UDP_PAYLOAD};
 
 /// Endpoint MRU for the owner's single client endpoint (same order as the
@@ -52,8 +51,6 @@ const ENDPOINT_MRU: usize = crate::udp_internal::ENDPOINT_MRU;
 const QUEUE_CAP: usize = 64;
 /// Fixed upper bound on associations per owner (also the accepted constructor range).
 const MAX_ASSOCIATIONS: usize = 64;
-/// Bounded wait for the inbound dispatcher during owner shutdown before aborting it.
-const SHUTDOWN_JOIN: Duration = Duration::from_secs(2);
 
 /// Per-association counters. Communication success and drops are counted
 /// separately from resource lifecycle (association removal/registration
@@ -132,10 +129,11 @@ pub struct UdpOwnerShutdown {
     pub associations_before: usize,
     /// Associations removed from the owner during shutdown.
     pub associations_removed: usize,
-    /// The inbound dispatcher exited before the bounded wait (normal path).
-    pub dispatcher_exited_normally: bool,
-    /// True only if the dispatcher missed the bounded wait and was aborted.
-    pub dispatcher_timed_out_aborted: bool,
+    /// The shared gate was closed before the registration was dropped.
+    pub gate_closed: bool,
+    /// The inbound dispatcher task outcome, using the same
+    /// NormalExited/Panicked/TimedOutAborted vocabulary as the TCP bridge.
+    pub dispatcher_task: TaskOutcome,
     /// The shared client endpoint registration was removed from the router.
     pub endpoint_released: bool,
     /// The reservation was dropped, releasing its IP/session id (IPAM authority).
@@ -175,6 +173,7 @@ pub struct InternalUdpOwner {
     inner: Arc<UdpOwnerInner>,
     reservation: Option<Reservation>,
     registration: Option<Registration>,
+    closing_gate: Option<SessionGate>,
     dispatcher: Option<JoinHandle<()>>,
 }
 
@@ -228,7 +227,7 @@ impl InternalUdpOwner {
                 ENDPOINT_MRU,
                 ENDPOINT_MRU,
                 inbound_tx,
-                gate,
+                gate.clone(),
                 EntryMeta::new(EntryKind::UdpActive, owner),
             )
             .map_err(|e| format!("udp owner register: {e}"))?;
@@ -249,6 +248,7 @@ impl InternalUdpOwner {
             inner,
             reservation: Some(reservation),
             registration: Some(registration),
+            closing_gate: Some(gate),
             dispatcher: Some(dispatcher),
         })
     }
@@ -325,12 +325,12 @@ impl InternalUdpOwner {
     }
 
     /// Stop the owner: close new associations, remove all association state,
-    /// unregister the shared endpoint, drop the reservation (IPAM release),
-    /// then join/abort the inbound dispatcher within a bounded wait. The
-    /// endpoint/IPAM are released only here, never by individual association
-    /// shutdown. If the dispatcher misses the bounded wait it is aborted and
-    /// the report says so; the endpoint/IPAM are already released because the
-    /// component is shutdown-only and fail-closed on this path.
+    /// close the shared gate (no new deliveries), unregister the shared
+    /// endpoint, join/abort the inbound dispatcher within a bounded wait, and
+    /// only then drop the reservation (IPAM release last). The endpoint/IPAM
+    /// are released only here, never by individual association shutdown. The
+    /// dispatcher outcome is reported as NormalExited/Panicked/
+    /// TimedOutAborted; a timeout/abort is not reported as normal.
     pub async fn shutdown(mut self) -> Result<UdpOwnerShutdown, String> {
         self.inner.closed.store(true, Ordering::SeqCst);
         let associations_before = self.active_associations();
@@ -345,34 +345,30 @@ impl InternalUdpOwner {
             n
         };
 
-        // Drop the registration first: this unregisters the endpoint and closes
-        // the shared inbound sender, so the dispatcher can observe EOF.
-        let endpoint_released = self.registration.take().is_some();
-        // Then release the reservation/IPAM.
-        let reservation_released = self.reservation.take().is_some();
+        // Close the shared gate, then unregister the endpoint (this drops the
+        // router-side inbound sender, so the dispatcher observes EOF).
+        let gate_closed = if let Some(mut gate) = self.closing_gate.take() {
+            gate.close();
+            true
+        } else {
+            false
+        };
+        let endpoint_released = self.registration.is_some();
+        self.registration = None;
 
-        let mut dispatcher_exited_normally = false;
-        let mut dispatcher_timed_out_aborted = false;
-        if let Some(mut dispatcher) = self.dispatcher.take() {
-            let stopped = tokio::select! {
-                _ = &mut dispatcher => true,
-                _ = tokio::time::sleep(SHUTDOWN_JOIN) => false,
-            };
-            if stopped {
-                dispatcher_exited_normally = true;
-            } else {
-                dispatcher.abort();
-                let _ = dispatcher.await;
-                dispatcher_timed_out_aborted = true;
-            }
-        }
+        // Collect the dispatcher task before releasing IPAM.
+        let dispatcher_task = join_task(self.dispatcher.take()).await;
+
+        // Release the reservation/IP/session id last.
+        let reservation_released = self.reservation.is_some();
+        drop(self.reservation);
 
         let (sent, replied, dropped) = self.inner.stats.snapshot();
         Ok(UdpOwnerShutdown {
             associations_before,
             associations_removed,
-            dispatcher_exited_normally,
-            dispatcher_timed_out_aborted,
+            gate_closed,
+            dispatcher_task,
             endpoint_released,
             reservation_released,
             sent_datagrams: sent,

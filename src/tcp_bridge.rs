@@ -738,7 +738,11 @@ async fn connect_internal_checked(
     Ok(Some((boxed, observed)))
 }
 
-async fn join_task(handle: Option<JoinHandle<()>>) -> TaskOutcome {
+/// Join one task with a bounded grace, aborting it on timeout and reporting
+/// that this is not a normal completion. Shared by the TCP bridge and the UDP
+/// owner/association shutdown accounting so all components use the same
+/// NormalExited/Panicked/TimedOutAborted vocabulary.
+pub(crate) async fn join_task(handle: Option<JoinHandle<()>>) -> TaskOutcome {
     let Some(mut handle) = handle else {
         return TaskOutcome::NormalExited;
     };
@@ -3875,6 +3879,7 @@ pool_end = "10.100.0.199"
         let report = assoc.shutdown().await.expect("shutdown");
         assert!(report.endpoint_released, "endpoint released");
         assert!(report.reservation_released, "reservation released");
+        assert_eq!(report.task, TaskOutcome::NormalExited, "pump normal exit");
         assert_eq!(report.sent_datagrams, 1, "report sent");
         assert_eq!(report.replied_datagrams, 1, "report replied");
         assert_eq!(router.entry(a_sid), None, "A endpoint released");
@@ -3926,6 +3931,11 @@ pool_end = "10.100.0.199"
 
         let report2 = assoc2.shutdown().await.expect("shutdown 2");
         assert!(report2.endpoint_released && report2.reservation_released);
+        assert_eq!(
+            report2.task,
+            TaskOutcome::NormalExited,
+            "pump normal exit 2"
+        );
         assert_eq!(router.entry(c_sid), None, "C endpoint released");
         assert!(
             reg.deliver_if_current("u3", c_gen, Some(c_ip)).is_err(),
@@ -4288,13 +4298,11 @@ pool_end = "10.100.0.199"
             "one active at owner shutdown"
         );
         assert_eq!(rep_owner.associations_removed, 1, "assoc2 removed by owner");
-        assert!(
-            rep_owner.dispatcher_exited_normally,
+        assert!(rep_owner.gate_closed, "gate closed before unregister");
+        assert_eq!(
+            rep_owner.dispatcher_task,
+            TaskOutcome::NormalExited,
             "dispatcher normal exit"
-        );
-        assert!(
-            !rep_owner.dispatcher_timed_out_aborted,
-            "no dispatcher abort"
         );
         assert!(rep_owner.endpoint_released, "A endpoint released");
         assert!(

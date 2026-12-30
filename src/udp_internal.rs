@@ -27,7 +27,6 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
 use tokio::sync::mpsc;
@@ -48,8 +47,6 @@ pub(crate) const ENDPOINT_MRU: usize = 1400;
 pub(crate) const MAX_UDP_PAYLOAD: usize = ENDPOINT_MRU - 28;
 /// Bound channel capacity for the app/reply/endpoint pipes.
 const CHANNEL_CAP: usize = 64;
-/// Bounded wait for the pump task during shutdown before aborting it.
-const SHUTDOWN_JOIN: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Default)]
 pub struct UdpAssociationStats {
@@ -81,6 +78,9 @@ pub struct UdpAssociationShutdown {
     /// The reservation was dropped, releasing its IP/session id (IPAM is the
     /// authority; dropping the reservation is the release path).
     pub reservation_released: bool,
+    /// The pump task outcome, using the same NormalExited/Panicked/
+    /// TimedOutAborted vocabulary as the TCP bridge shutdown accounting.
+    pub task: crate::tcp_bridge::TaskOutcome,
 }
 
 /// One internal UDP ASSOCIATE association: a dedicated client endpoint plus a
@@ -93,6 +93,7 @@ pub struct InternalUdpAssociation {
     app_tx: mpsc::Sender<Vec<u8>>,
     reply_rx: mpsc::Receiver<Vec<u8>>,
     registration: Option<Registration>,
+    closing_gate: Option<SessionGate>,
     pump: Option<JoinHandle<()>>,
     stats: Arc<UdpAssociationStats>,
 }
@@ -181,6 +182,7 @@ impl InternalUdpAssociation {
             app_tx,
             reply_rx,
             registration: Some(registration),
+            closing_gate: Some(gate),
             pump: Some(pump),
             stats,
         })
@@ -214,31 +216,29 @@ impl InternalUdpAssociation {
     }
 
     /// Stop the pump (bounded join, abort if it does not observe closure),
-    /// unregister the client endpoint and drop the reservation (releasing its
-    /// IP/session id). Other sessions/associations are not touched. The
-    /// endpoint/reservation are always released here, so the handle is the
-    /// shutdown authority and does not leak resources on this path.
+    /// close the shared gate and unregister the client endpoint, then drop
+    /// the reservation last (releasing its IP/session id). Other
+    /// sessions/associations are not touched. The endpoint/reservation are
+    /// always released here, so the handle is the shutdown authority and
+    /// does not leak resources on this path. The pump outcome is reported
+    /// separately (NormalExited/Panicked/TimedOutAborted), not inferred from
+    /// successful communication.
     pub async fn shutdown(mut self) -> Result<UdpAssociationShutdown, String> {
-        // Close the app side so a normal pump exit is possible, then join
-        // within a bounded wait; abort only if it fails to observe closure.
+        // Close the app side so a normal pump exit is possible, then close
+        // the shared gate and unregister the endpoint.
         drop(self.app_tx);
-        if let Some(pump) = self.pump.take() {
-            let mut pump = pump;
-            let stopped = tokio::select! {
-                _ = &mut pump => true,
-                _ = tokio::time::sleep(SHUTDOWN_JOIN) => false,
-            };
-            if !stopped {
-                pump.abort();
-                let _ = pump.await;
-            }
+        if let Some(mut gate) = self.closing_gate.take() {
+            gate.close();
         }
+        let endpoint_released = self.registration.is_some();
+        self.registration = None;
 
-        let endpoint_released = self.registration.take().is_some();
-        // Dropping the reservation releases the IP/session id through the
-        // existing registry/IPAM Drop path.
-        drop(self.reservation);
+        let task = crate::tcp_bridge::join_task(self.pump.take()).await;
+
+        // Release the IP/session id after the endpoint is gone and the pump
+        // task is joined/aborted; this is the last release step.
         let reservation_released = true;
+        drop(self.reservation);
 
         Ok(UdpAssociationShutdown {
             sent_datagrams: self.stats.sent_datagrams(),
@@ -246,6 +246,7 @@ impl InternalUdpAssociation {
             dropped_datagrams: self.stats.dropped_datagrams(),
             endpoint_released,
             reservation_released,
+            task,
         })
     }
 }
