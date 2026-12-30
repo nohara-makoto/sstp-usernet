@@ -37,7 +37,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
@@ -57,6 +57,8 @@ use crate::tcp_bridge::{
     InternalFlowResolver, LocalBinding, LocalResolver, LocalResolverContext, ShutdownReport,
     TcpRouterBridge,
 };
+#[cfg(test)]
+use crate::udp_owner::InternalUdpOwnerReceiver;
 use crate::udp_owner::{
     validate_allowed_destinations, InternalUdpOwnerHandle, InternalUdpOwnerSender,
     UdpOwnerAssocShutdown,
@@ -105,11 +107,24 @@ pub trait UdpAssociateTransport: Send + 'static {
 #[derive(Clone)]
 pub struct UdpAssociateSupport {
     factory: Arc<dyn UdpAssociateTransportFactory>,
+    event_cap: usize,
 }
 
 impl UdpAssociateSupport {
     pub fn new(factory: Arc<dyn UdpAssociateTransportFactory>) -> Self {
-        Self { factory }
+        Self {
+            factory,
+            event_cap: UDP_FLOW_EVENT_CAP,
+        }
+    }
+
+    /// Test seam: shrink the shared event channel so a fixture can hold
+    /// undelivered replies and exercise shutdown with a full queue. Production
+    /// keeps the fixed 64 capacity.
+    #[cfg(test)]
+    pub fn with_event_cap(mut self, cap: usize) -> Self {
+        self.event_cap = cap.max(1);
+        self
     }
 }
 
@@ -852,8 +867,14 @@ fn is_allowed_udp_dst(
 /// lossy by design, so a saturated queue stalls that path rather than
 /// allocating more memory.
 const UDP_FLOW_EVENT_CAP: usize = 64;
-/// Bounded wait for one association task to exit after the control ended.
+/// Shared absolute deadline for joining all association tasks after the
+/// control ended. Remaining tasks are aborted and the cancellation observed;
+/// an abort is never reported as clean.
 const UDP_FLOW_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+/// Bounded observation of cancellation after aborting a task that missed the
+/// shared deadline. This is not a second shutdown grace: it only waits for the
+/// runtime to complete the abort.
+const UDP_FLOW_ABORT_OBSERVE_GRACE: Duration = Duration::from_secs(1);
 
 /// One destination association of a UDP ASSOCIATE control: a cloneable
 /// send-only owner handle plus a receiver task that owns the reply channel and
@@ -881,6 +902,7 @@ struct UdpAssociateRelay<'a> {
     next_local_port: u16,
     events: mpsc::Receiver<UdpFlowEvent>,
     event_tx: mpsc::Sender<UdpFlowEvent>,
+    event_park: bool,
 }
 
 /// Create one destination association and its receiver task.
@@ -972,7 +994,7 @@ impl<'a> UdpAssociateRelay<'a> {
     /// association are handled without a 1:1 assumption (unit44). On exit the
     /// relay stops the per-destination tasks (each removes its own association
     /// once) and leaves the shared owner/IPAM for other controls/TCP CONNECTs.
-    async fn run<S>(self, mut app: S) -> io::Result<()>
+    async fn run<S>(self, mut app: S) -> Result<UdpAssociateShutdownReport, io::Error>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -984,6 +1006,7 @@ impl<'a> UdpAssociateRelay<'a> {
             mut next_local_port,
             mut events,
             event_tx,
+            event_park,
         } = self;
         let mut result: io::Result<()> = Ok(());
 
@@ -1059,7 +1082,7 @@ impl<'a> UdpAssociateRelay<'a> {
                         break;
                     }
                 }
-                event = events.recv() => match event {
+                event = events.recv(), if !event_park => match event {
                     Some(UdpFlowEvent::Reply(dst, reply)) => {
                         let SocketAddr::V4(addr_v4) = dst else {
                             continue;
@@ -1083,88 +1106,227 @@ impl<'a> UdpAssociateRelay<'a> {
             }
         }
 
-        // Stop the association tasks first: each removes its own association
-        // exactly once, so the shared owner/IPAM is released only by the
-        // owner's shutdown (other controls/TCP keep it).
-        for flow in flows.values() {
-            let _ = flow.shutdown.send(true);
+        let report = shutdown_flows(&mut flows, events).await;
+        match (result, report.clean) {
+            (Ok(()), true) => Ok(report),
+            (Ok(()), false) => Err(io::Error::other(format!(
+                "udp associate normal shutdown incomplete: {}",
+                report.summary()
+            ))),
+            (Err(e), _) => Err(io::Error::other(format!(
+                "udp associate error: {e}; shutdown: {}",
+                report.summary()
+            ))),
         }
-        for (_, flow) in flows.drain() {
-            let mut join = flow.join;
-            match timeout(UDP_FLOW_SHUTDOWN_GRACE, &mut join).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => {
-                    // A panicked task dropped its receiver, which removes the
-                    // association; nothing else to reclaim here.
-                }
-                Err(_) => join.abort(),
-            }
+    }
+}
+
+/// Result of shutting down one UDP ASSOCIATE relay's per-destination tasks.
+///
+/// `clean` is true only when every receiver task was joined and exited
+/// normally before the shared deadline, with no abort, panic, or unobserved
+/// cancellation. An abort is never reported as clean/normal.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UdpAssociateShutdownReport {
+    pub flows: usize,
+    pub joined: usize,
+    pub aborted: usize,
+    pub panicked: usize,
+    pub unobserved: usize,
+    pub clean: bool,
+}
+
+impl UdpAssociateShutdownReport {
+    pub(crate) fn summary(&self) -> String {
+        format!(
+            "flows={} joined={} aborted={} panicked={} unobserved={} clean={}",
+            self.flows, self.joined, self.aborted, self.panicked, self.unobserved, self.clean
+        )
+    }
+}
+
+/// Stop the relay's per-destination receiver tasks and reclaim their UDP
+/// associations.
+///
+/// The event channel is closed before the tasks are signaled: a task blocked
+/// in `event_tx.send` then fails instead of waiting for the relay to drain,
+/// so resource recovery never depends on event delivery. All tasks are joined
+/// against one shared absolute deadline; remaining tasks are aborted and the
+/// cancellations are observed, but an aborted/panicked task makes the report
+/// unclean. Exit reports are intentionally not required for recovery.
+async fn shutdown_flows(
+    flows: &mut HashMap<SocketAddr, UdpFlow>,
+    events: mpsc::Receiver<UdpFlowEvent>,
+) -> UdpAssociateShutdownReport {
+    let flows_total = flows.len();
+    // Own and drop the receiver here so producers blocked in send() fail now;
+    // recovery must not depend on the relay draining exit reports.
+    drop(events);
+    for flow in flows.values() {
+        let _ = flow.shutdown.send(true);
+    }
+
+    let deadline = Instant::now() + UDP_FLOW_SHUTDOWN_GRACE;
+    let mut pending: Vec<UdpFlow> = Vec::new();
+    let mut joined = 0usize;
+    let mut aborted = 0usize;
+    let mut panicked = 0usize;
+
+    for (_, mut flow) in flows.drain() {
+        let now = Instant::now();
+        if now >= deadline {
+            pending.push(flow);
+            continue;
         }
-        // Drain exit reports so task/accounting state is not left unread.
-        while events.try_recv().is_ok() {}
-        result
+        match timeout(deadline - now, &mut flow.join).await {
+            Ok(Ok(())) => joined += 1,
+            Ok(Err(_)) => panicked += 1,
+            Err(_) => pending.push(flow),
+        }
+    }
+
+    let mut unobserved = 0usize;
+    for mut flow in pending {
+        flow.join.abort();
+        match timeout(UDP_FLOW_ABORT_OBSERVE_GRACE, &mut flow.join).await {
+            Ok(Ok(())) | Ok(Err(_)) => aborted += 1,
+            Err(_) => unobserved += 1,
+        }
+    }
+
+    UdpAssociateShutdownReport {
+        flows: flows_total,
+        joined,
+        aborted,
+        panicked,
+        unobserved,
+        clean: joined == flows_total && aborted == 0 && panicked == 0 && unobserved == 0,
     }
 }
 
 /// Serve one UDP ASSOCIATE control: validate the client source (the request
 /// ADDR/PORT is the client UDP source, not a data destination), reply with the
 /// injected transport's BND, and pump the relay until the control TCP EOF.
-async fn serve_udp_associate<S>(
+async fn serve_udp_associate<S>(app: S, target: Socks5Target, ctx: &ServeContext) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_udp_associate_inner(app, target, ctx, false)
+        .await
+        .map(|_| ())
+}
+
+/// Test seam: run the same UDP ASSOCIATE path but keep the event pump parked
+/// so a fixture can hold undelivered replies when the control EOFs. Returns
+/// the shutdown report for assertions. Production never uses this mode.
+#[cfg(test)]
+async fn serve_udp_associate_parked<S>(
+    app: S,
+    target: Socks5Target,
+    ctx: &ServeContext,
+) -> Result<UdpAssociateShutdownReport, io::Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_udp_associate_inner(app, target, ctx, true).await
+}
+
+/// Test seam: perform the SOCKS5 greeting/request read and hand the control to
+/// the parked UDP ASSOCIATE relay, returning its shutdown report. Only used by
+/// the unit45 fixture; production keeps the normal dispatch.
+#[cfg(test)]
+async fn serve_udp_associate_parked_connection<S>(
+    mut app: S,
+    ctx: &ServeContext,
+) -> Result<UdpAssociateShutdownReport, io::Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let deadline = tokio::time::Instant::now() + ctx.handshake_timeout;
+    if read_greeting(&mut app, deadline).await? != GreetingOutcome::Selected {
+        return Ok(clean_shutdown_report());
+    }
+    let target = match read_request(&mut app, deadline).await? {
+        Socks5Request::UdpAssociate(target) => target,
+        _ => {
+            reply(&mut app, 0x07).await?;
+            return Ok(clean_shutdown_report());
+        }
+    };
+    serve_udp_associate_parked(app, target, ctx).await
+}
+
+/// A clean shutdown report for a control that never opened a flow (closed or
+/// refused before the relay). Zero flows is clean; the review's invariants
+/// only apply to tasks that exist.
+fn clean_shutdown_report() -> UdpAssociateShutdownReport {
+    UdpAssociateShutdownReport {
+        flows: 0,
+        joined: 0,
+        aborted: 0,
+        panicked: 0,
+        unobserved: 0,
+        clean: true,
+    }
+}
+
+async fn serve_udp_associate_inner<S>(
     mut app: S,
     target: Socks5Target,
     ctx: &ServeContext,
-) -> io::Result<()>
+    park_events: bool,
+) -> Result<UdpAssociateShutdownReport, io::Error>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     if ctx.shared.closed.load(Ordering::SeqCst) {
-        return Ok(());
+        return Ok(clean_shutdown_report());
     }
     if ctx.principal.as_str() != ctx.binding.principal {
         reply(&mut app, 0x02).await?;
-        return Ok(());
+        return Ok(clean_shutdown_report());
     }
     if target.atyp != 0x01 {
         reply(&mut app, 0x08).await?;
-        return Ok(());
+        return Ok(clean_shutdown_report());
     }
     let src_ip = match target.addr.parse::<Ipv4Addr>() {
         Ok(ip) => ip,
         Err(_) => {
             reply(&mut app, 0x08).await?;
-            return Ok(());
+            return Ok(clean_shutdown_report());
         }
     };
     // The control target is the client's UDP source, not the data destination.
     if src_ip != ctx.binding.ip || target.port == 0 {
         reply(&mut app, 0x07).await?;
-        return Ok(());
+        return Ok(clean_shutdown_report());
     }
     let Some(support) = ctx.udp_associate.as_ref() else {
         reply(&mut app, 0x07).await?;
-        return Ok(());
+        return Ok(clean_shutdown_report());
     };
     let Some(owner) = ctx.common_owner.as_ref() else {
         reply(&mut app, 0x07).await?;
-        return Ok(());
+        return Ok(clean_shutdown_report());
     };
     let Some(_permit) = AdmissionPermit::try_acquire(&ctx.shared, ctx.max_flows) else {
         reply(&mut app, 0x05).await?;
-        return Ok(());
+        return Ok(clean_shutdown_report());
     };
 
     let transport = support.factory.create();
     let bnd = transport.server_addr();
     let SocketAddr::V4(bnd_v4) = bnd else {
         reply(&mut app, 0x07).await?;
-        return Ok(());
+        return Ok(clean_shutdown_report());
     };
     let mut rep = vec![5u8, 0, 0, 1];
     rep.extend_from_slice(&bnd_v4.ip().octets());
     rep.extend_from_slice(&bnd_v4.port().to_be_bytes());
     app.write_all(&rep).await?;
 
-    let (event_tx, event_rx) = mpsc::channel::<UdpFlowEvent>(UDP_FLOW_EVENT_CAP);
+    let (event_tx, event_rx) = mpsc::channel::<UdpFlowEvent>(support.event_cap);
     let relay = UdpAssociateRelay {
         owner: Arc::clone(owner),
         transport,
@@ -1173,6 +1335,7 @@ where
         next_local_port: UDP_ASSOCIATE_FIRST_LOCAL_PORT,
         events: event_rx,
         event_tx,
+        event_park: park_events,
     };
     relay.run(app).await
 }
@@ -1573,6 +1736,21 @@ impl InternalSocks5CommonOwner {
         })
     }
 
+    /// Test seam: run one parked UDP ASSOCIATE control and return its shutdown
+    /// report. The task is not owner-tracked; the fixture awaits it before the
+    /// owner shutdown, so it is complete before release.
+    #[cfg(test)]
+    pub(crate) fn spawn_udp_associate_parked<S>(
+        &self,
+        app: S,
+    ) -> tokio::task::JoinHandle<Result<UdpAssociateShutdownReport, io::Error>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let ctx = self.context();
+        tokio::spawn(async move { serve_udp_associate_parked_connection(app, &ctx).await })
+    }
+
     /// Remove completed tasks from tracking and count them. Safe between
     /// connections; bounded and never waits.
     pub fn reap_completed(&mut self) {
@@ -1626,6 +1804,18 @@ impl InternalSocks5CommonOwner {
             return Err("entry closed".into());
         }
         self.owner.attach_udp(destination, local_port)
+    }
+
+    /// Test seam: the split sender/receiver used by the UDP ASSOCIATE relay,
+    /// for the unit45 generation/reuse contract. Production uses the relay's
+    /// internal attach path; this exposes the same owner operation to tests.
+    #[cfg(test)]
+    pub fn attach_udp_split_for_test(
+        &self,
+        destination: SocketAddr,
+        local_port: u16,
+    ) -> Result<(InternalUdpOwnerSender, InternalUdpOwnerReceiver), String> {
+        self.owner.attach_udp_split(destination, local_port)
     }
 
     /// Number of active UDP associations on the shared owner (observability).

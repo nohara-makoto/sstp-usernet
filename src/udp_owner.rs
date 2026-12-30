@@ -162,6 +162,7 @@ pub struct UdpOwnerShutdown {
 }
 
 struct UdpAssoc {
+    generation: u64,
     allowed: SocketAddr,
     dst_ip: Ipv4Addr,
     reply_tx: mpsc::Sender<Vec<u8>>,
@@ -176,6 +177,7 @@ pub(crate) struct UdpOwnerInner {
     allowed: Arc<[SocketAddr]>,
     max_associations: usize,
     associations: RwLock<HashMap<u16, Arc<UdpAssoc>>>,
+    next_generation: AtomicU64,
     pub(crate) closed: AtomicBool,
     stats: UdpOwnerStats,
 }
@@ -257,6 +259,7 @@ impl InternalUdpOwner {
             allowed: Arc::from(allowed),
             max_associations,
             associations: RwLock::new(HashMap::new()),
+            next_generation: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             stats: UdpOwnerStats::default(),
         });
@@ -387,6 +390,7 @@ impl From<(u64, u64, u64)> for UdpOwnerStats {
 pub struct InternalUdpOwnerSender {
     inner: Arc<UdpOwnerInner>,
     local_port: u16,
+    generation: u64,
 }
 
 impl InternalUdpOwnerSender {
@@ -394,7 +398,7 @@ impl InternalUdpOwnerSender {
     /// owner's client IP/local port. Same payload bound and failure behavior
     /// as [`InternalUdpOwnerHandle::send`].
     pub async fn send(&self, payload: impl Into<Vec<u8>>) -> Result<(), String> {
-        send_payload(&self.inner, self.local_port, payload).await
+        send_payload(&self.inner, self.local_port, self.generation, payload).await
     }
 
     /// Local port of this association (its identity in the owner map).
@@ -408,6 +412,7 @@ impl InternalUdpOwnerSender {
 pub struct InternalUdpOwnerReceiver {
     inner: Arc<UdpOwnerInner>,
     local_port: u16,
+    generation: u64,
     reply_rx: mpsc::Receiver<Vec<u8>>,
     shut_down: bool,
 }
@@ -417,6 +422,21 @@ impl InternalUdpOwnerReceiver {
     /// closed or the reply channel ended.
     pub async fn recv_reply(&mut self) -> Option<Vec<u8>> {
         if self.inner.closed.load(Ordering::SeqCst) {
+            return None;
+        }
+        // A stale receiver must not consume/deliver a reused port's replies.
+        let current = {
+            let map = self
+                .inner
+                .associations
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            matches!(
+                map.get(&self.local_port),
+                Some(assoc) if assoc.generation == self.generation
+            )
+        };
+        if !current {
             return None;
         }
         self.reply_rx.recv().await
@@ -429,7 +449,8 @@ impl InternalUdpOwnerReceiver {
     /// API keeps its `Result` for compatibility).
     pub async fn shutdown(mut self) -> UdpOwnerAssocShutdown {
         self.shut_down = true;
-        self.inner.remove_association(self.local_port)
+        self.inner
+            .remove_association(self.local_port, self.generation)
     }
 
     /// Local port of this association (its identity in the owner map).
@@ -441,7 +462,8 @@ impl InternalUdpOwnerReceiver {
 impl Drop for InternalUdpOwnerReceiver {
     fn drop(&mut self) {
         if !self.shut_down {
-            self.inner.remove_association(self.local_port);
+            self.inner
+                .remove_association(self.local_port, self.generation);
         }
     }
 }
@@ -451,6 +473,7 @@ impl Drop for InternalUdpOwnerReceiver {
 async fn send_payload(
     inner: &UdpOwnerInner,
     local_port: u16,
+    generation: u64,
     payload: impl Into<Vec<u8>>,
 ) -> Result<(), String> {
     let payload = payload.into();
@@ -459,7 +482,7 @@ async fn send_payload(
             "udp payload exceeds {MAX_UDP_PAYLOAD} bytes (endpoint MRU {ENDPOINT_MRU})"
         ));
     }
-    inner.send_association(local_port, &payload)
+    inner.send_association(local_port, generation, &payload)
 }
 
 /// Handle to one association owned by an [`InternalUdpOwner`].
@@ -474,6 +497,7 @@ async fn send_payload(
 pub struct InternalUdpOwnerHandle {
     inner: Arc<UdpOwnerInner>,
     local_port: u16,
+    generation: u64,
     reply_rx: mpsc::Receiver<Vec<u8>>,
     shut_down: bool,
 }
@@ -484,11 +508,11 @@ impl InternalUdpOwnerHandle {
     /// [`MAX_UDP_PAYLOAD`] before any queueing/builder cast. Returns an error
     /// if the owner/association is closed or the association is gone.
     pub async fn send(&self, payload: impl Into<Vec<u8>>) -> Result<(), String> {
-        send_payload(&self.inner, self.local_port, payload).await
+        send_payload(&self.inner, self.local_port, self.generation, payload).await
     }
 
     /// Per-association counters (sent/replied/dropped) for the last lookup;
-    /// zeros after the association has been removed.
+    /// zeros after the association has been removed or this handle is stale.
     pub fn stats(&self) -> (u64, u64, u64) {
         let map = self
             .inner
@@ -496,15 +520,29 @@ impl InternalUdpOwnerHandle {
             .read()
             .unwrap_or_else(|e| e.into_inner());
         match map.get(&self.local_port) {
-            Some(assoc) => assoc.stats.snapshot(),
-            None => (0, 0, 0),
+            Some(assoc) if assoc.generation == self.generation => assoc.stats.snapshot(),
+            _ => (0, 0, 0),
         }
     }
 
     /// Receive one reply payload, or `None` when the association/owner is
-    /// closed or the reply channel ended.
+    /// closed, this handle is stale, or the reply channel ended.
     pub async fn recv_reply(&mut self) -> Option<Vec<u8>> {
         if self.inner.closed.load(Ordering::SeqCst) {
+            return None;
+        }
+        let current = {
+            let map = self
+                .inner
+                .associations
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            matches!(
+                map.get(&self.local_port),
+                Some(assoc) if assoc.generation == self.generation
+            )
+        };
+        if !current {
             return None;
         }
         self.reply_rx.recv().await
@@ -512,17 +550,22 @@ impl InternalUdpOwnerHandle {
 
     /// Remove this association from the owner only. The shared
     /// reservation/registration/IPAM and other associations remain usable.
-    /// Returns the association counters and whether removal happened.
+    /// Returns the association counters and whether removal happened. A stale
+    /// handle (its association was removed and the port reused) removes
+    /// nothing.
     pub async fn shutdown(mut self) -> Result<UdpOwnerAssocShutdown, String> {
         self.shut_down = true;
-        Ok(self.inner.remove_association(self.local_port))
+        Ok(self
+            .inner
+            .remove_association(self.local_port, self.generation))
     }
 }
 
 impl Drop for InternalUdpOwnerHandle {
     fn drop(&mut self) {
         if !self.shut_down {
-            self.inner.remove_association(self.local_port);
+            self.inner
+                .remove_association(self.local_port, self.generation);
         }
     }
 }
@@ -535,7 +578,12 @@ impl UdpOwnerInner {
         self.max_associations
     }
 
-    fn send_association(&self, local_port: u16, payload: &[u8]) -> Result<(), String> {
+    fn send_association(
+        &self,
+        local_port: u16,
+        generation: u64,
+        payload: &[u8],
+    ) -> Result<(), String> {
         if self.closed.load(Ordering::SeqCst) {
             return Err("udp owner closed".into());
         }
@@ -544,6 +592,11 @@ impl UdpOwnerInner {
             let Some(assoc) = map.get(&local_port) else {
                 return Err("udp association not found".into());
             };
+            if assoc.generation != generation {
+                // The port was reused after this handle's association was
+                // removed: never route a stale send into the new association.
+                return Err("udp association is stale (local port reused)".into());
+            }
             if !assoc.active.load(Ordering::SeqCst) {
                 return Err("udp association closed".into());
             }
@@ -577,10 +630,13 @@ impl UdpOwnerInner {
         }
     }
 
-    fn remove_association(&self, local_port: u16) -> UdpOwnerAssocShutdown {
+    fn remove_association(&self, local_port: u16, generation: u64) -> UdpOwnerAssocShutdown {
         let assoc = {
             let mut map = self.associations.write().unwrap_or_else(|e| e.into_inner());
-            map.remove(&local_port)
+            match map.get(&local_port) {
+                Some(existing) if existing.generation == generation => map.remove(&local_port),
+                _ => None,
+            }
         };
         let owner_closed = self.closed.load(Ordering::SeqCst);
         match assoc {
@@ -625,15 +681,16 @@ pub(crate) fn new_udp_owner_inner(
         allowed,
         max_associations,
         associations: RwLock::new(HashMap::new()),
+        next_generation: AtomicU64::new(0),
         closed: AtomicBool::new(false),
         stats: UdpOwnerStats::default(),
     })
 }
 
 /// Pieces returned by `insert_udp_association`: the shared inner, the
-/// assigned local port and the association's reply channel. Both the single
-/// handle and the split sender/receiver are built from these.
-type UdpAssociationParts = (Arc<UdpOwnerInner>, u16, mpsc::Receiver<Vec<u8>>);
+/// assigned local port, the association generation and the reply channel.
+/// Both the single handle and the split sender/receiver are built from these.
+type UdpAssociationParts = (Arc<UdpOwnerInner>, u16, u64, mpsc::Receiver<Vec<u8>>);
 
 /// Create the association and return the pieces needed by either the single
 /// handle or the split sender/receiver. Building both types from these pieces
@@ -665,7 +722,9 @@ fn insert_udp_association(
     if map.contains_key(&local_port) {
         return Err("udp association local port already in use".into());
     }
+    let generation = inner.next_generation.fetch_add(1, Ordering::Relaxed);
     let assoc = Arc::new(UdpAssoc {
+        generation,
         allowed: destination,
         dst_ip: match destination.ip() {
             IpAddr::V4(v4) => v4,
@@ -677,7 +736,7 @@ fn insert_udp_association(
     });
     map.insert(local_port, assoc);
 
-    Ok((Arc::clone(inner), local_port, reply_rx))
+    Ok((Arc::clone(inner), local_port, generation, reply_rx))
 }
 
 /// Attach one association to an existing UDP owner inner and return the
@@ -690,10 +749,12 @@ pub(crate) fn attach_udp_to_inner(
     destination: SocketAddr,
     local_port: u16,
 ) -> Result<InternalUdpOwnerHandle, String> {
-    let (inner, local_port, reply_rx) = insert_udp_association(inner, destination, local_port)?;
+    let (inner, local_port, generation, reply_rx) =
+        insert_udp_association(inner, destination, local_port)?;
     Ok(InternalUdpOwnerHandle {
         inner,
         local_port,
+        generation,
         reply_rx,
         shut_down: false,
     })
@@ -707,15 +768,18 @@ pub(crate) fn attach_udp_split_to_inner(
     destination: SocketAddr,
     local_port: u16,
 ) -> Result<(InternalUdpOwnerSender, InternalUdpOwnerReceiver), String> {
-    let (inner, local_port, reply_rx) = insert_udp_association(inner, destination, local_port)?;
+    let (inner, local_port, generation, reply_rx) =
+        insert_udp_association(inner, destination, local_port)?;
     Ok((
         InternalUdpOwnerSender {
             inner: Arc::clone(&inner),
             local_port,
+            generation,
         },
         InternalUdpOwnerReceiver {
             inner,
             local_port,
+            generation,
             reply_rx,
             shut_down: false,
         },

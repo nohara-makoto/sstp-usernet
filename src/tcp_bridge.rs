@@ -6381,4 +6381,327 @@ pool_end = "10.100.0.199"
         peer2.shutdown().await;
         peer3.shutdown().await;
     }
+
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit45a_udp_associate_shutdown_with_pending_events_releases_all() {
+        let reg = test_registry();
+        let router = router();
+        let a = reg.reserve("u1", None).expect("reserve A");
+        let a_sid = a.session_id();
+        let a_ip = a.ip();
+        let a_gen = a.generation();
+
+        let peer_count = 8usize;
+        let mut peer_reservations = Vec::new();
+        let mut peer_ips = Vec::new();
+        let mut peer_sids = Vec::new();
+        for i in 0..peer_count {
+            let peer = reg.reserve(&format!("u2-{i}"), None).expect("reserve peer");
+            peer_sids.push(peer.session_id());
+            peer_ips.push(peer.ip());
+            peer_reservations.push(peer);
+        }
+
+        let observed_all = Arc::new(Mutex::new(Vec::new()));
+        let mut peers = Vec::new();
+        for peer in peer_reservations {
+            let gate = SessionGate::for_reservation(&peer, true, true, true, true);
+            let spawned = spawn_udp_peer_mode(
+                Arc::clone(&router),
+                peer,
+                gate,
+                Arc::clone(&observed_all),
+                UdpPeerMode::Echo,
+            )
+            .await
+            .expect("udp peer");
+            peers.push(spawned);
+        }
+
+        let udp_allowed: Vec<SocketAddr> = peer_ips
+            .iter()
+            .map(|ip| SocketAddr::new(IpAddr::V4(*ip), 12345))
+            .collect();
+        let tcp_peer_res = reg.reserve("u10", None).expect("reserve tcp peer");
+        let tcp_sid = tcp_peer_res.session_id();
+        let tcp_ip = tcp_peer_res.ip();
+        let tcp_gate = SessionGate::for_reservation(&tcp_peer_res, true, true, true, true);
+        let tcp_peer = spawn_passive_peer(Arc::clone(&router), tcp_peer_res, tcp_gate, 1400)
+            .await
+            .expect("tcp peer");
+        let tcp_allowed = vec![SocketAddr::new(IpAddr::V4(tcp_ip), 12345)];
+
+        let allow: Vec<(Ipv4Addr, u8)> = peer_ips
+            .iter()
+            .map(|ip| (*ip, 32))
+            .chain(std::iter::once((tcp_ip, 32)))
+            .collect();
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(allow),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let factory = Arc::new(MemoryUdpAssociateFactory::new(SocketAddr::new(
+            IpAddr::V4(a_ip),
+            40000,
+        )));
+        let support_factory: Arc<dyn UdpAssociateTransportFactory> = Arc::new((*factory).clone());
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let mut owner = InternalSocks5CommonOwner::new(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            LocalBinding {
+                reservation_id: a_sid,
+                reservation_generation: a_gen,
+                owner: "u1".to_string(),
+                ip: a_ip,
+                principal: "u1".to_string(),
+            },
+            policy.clone(),
+            CommonSocks5Config {
+                udp_allowed: udp_allowed.clone(),
+                tcp_allowed,
+                max_associations: 16,
+                max_flows: 16,
+                mtu: 1400,
+                idle_timeout: Duration::from_secs(60),
+                handshake_timeout: Duration::from_secs(5),
+                connect_timeout: Duration::from_secs(5),
+                relay_limits: RelayLimits::disabled(),
+            },
+            LocalPrincipal::new("u1"),
+        )
+        .await
+        .expect("common socks5 owner");
+        owner = owner
+            .with_udp_associate(UdpAssociateSupport::new(support_factory).with_event_cap(4))
+            .expect("udp associate support");
+
+        // Parked event pump with a 4-slot queue: 8 flows produce replies that
+        // backpressure the receiver tasks while the control stays open.
+        let (server, mut client) = tokio::io::duplex(8192);
+        let control = owner.spawn_udp_associate_parked(server);
+        socks5_udp_associate_client(&mut client, SocketAddr::new(IpAddr::V4(a_ip), 50000))
+            .await
+            .expect("udp associate handshake");
+        let mut udp = factory.take_client().expect("memory client 1");
+        for (i, dst) in udp_allowed.iter().enumerate() {
+            udp.send_request(socks_udp_packet(*dst, format!("pending-{i}").as_bytes()))
+                .await
+                .expect("send pending datagram");
+        }
+        assert!(
+            wait_active_associations(&mut owner, peer_count, Duration::from_secs(2)).await,
+            "8 flows created"
+        );
+        assert!(
+            wait_observed(&observed_all, peer_count, Duration::from_secs(2)).await,
+            "all peers received their datagram"
+        );
+
+        // Normal control EOF with replies still queued in the 4-slot event
+        // channel and receiver tasks blocked on it.
+        client.shutdown().await.expect("control EOF");
+        let report = timeout(Duration::from_secs(5), control)
+            .await
+            .expect("parked control join deadline")
+            .expect("parked control result")
+            .expect("shutdown report");
+        assert!(report.clean, "clean shutdown: {}", report.summary());
+        assert_eq!(report.flows, peer_count, "8 flows tracked");
+        assert_eq!(report.joined, peer_count, "all joined");
+        assert_eq!(report.aborted, 0, "no aborts");
+        assert_eq!(report.panicked, 0, "no panics");
+        assert_eq!(report.unobserved, 0, "no unobserved cancellations");
+        assert_eq!(
+            owner.active_udp_associations(),
+            0,
+            "all UDP associations released"
+        );
+
+        // Sibling TCP and a second normal UDP control keep working, including
+        // local-port reuse after the parked control.
+        let (server_tcp, mut client_tcp) = tokio::io::duplex(8192);
+        owner.spawn(server_tcp).expect("spawn tcp sibling");
+        socks5_connect_client(&mut client_tcp, SocketAddr::new(IpAddr::V4(tcp_ip), 12345))
+            .await
+            .expect("tcp sibling connect");
+        client_tcp
+            .write_all(b"tcp-after-parked-eof")
+            .await
+            .expect("tcp sibling write");
+        let mut tcp_buf = vec![0u8; b"tcp-after-parked-eof".len()];
+        client_tcp
+            .read_exact(&mut tcp_buf)
+            .await
+            .expect("tcp sibling read");
+        assert_eq!(&tcp_buf, b"tcp-after-parked-eof", "TCP sibling survived");
+        client_tcp.shutdown().await.expect("tcp sibling EOF");
+
+        let (server2, mut client2) = tokio::io::duplex(8192);
+        owner.spawn(server2).expect("spawn udp control 2");
+        socks5_udp_associate_client(&mut client2, SocketAddr::new(IpAddr::V4(a_ip), 50001))
+            .await
+            .expect("second udp associate handshake");
+        let mut udp2 = factory.take_client().expect("memory client 2");
+        udp2.send_request(socks_udp_packet(udp_allowed[0], b"reuse-1"))
+            .await
+            .expect("send reuse datagram");
+        expect_udp_reply(
+            &mut udp2,
+            udp_allowed[0],
+            b"reuse-1",
+            Duration::from_secs(2),
+        )
+        .await;
+        client2.shutdown().await.expect("second control EOF");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while owner.active_udp_associations() != 0 && std::time::Instant::now() < deadline {
+            owner.reap_completed();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            owner.active_udp_associations(),
+            0,
+            "second control released its association"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while owner.completed_tasks() < 2 && std::time::Instant::now() < deadline {
+            owner.reap_completed();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            owner.completed_tasks(),
+            2,
+            "sibling TCP and second UDP controls completed"
+        );
+
+        let report = owner.shutdown().await.expect("owner shutdown");
+        assert!(report.all_clean(), "owner shutdown clean/ok: {report:?}");
+        assert!(report.all_ok(), "owner shutdown ok");
+        assert_eq!(report.timed_out_aborted, 0, "no owner aborts");
+        assert_eq!(router.entry(a_sid), None, "A endpoint released");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
+            "A IPAM released"
+        );
+        for sid in &peer_sids {
+            assert!(router.entry(*sid).is_some(), "udp peer alive");
+        }
+        assert!(router.entry(tcp_sid).is_some(), "tcp peer alive");
+
+        for peer in peers {
+            peer.shutdown().await;
+        }
+        tcp_peer.shutdown().await;
+    }
+
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit45b_split_sender_generation_blocks_after_port_reuse() {
+        let reg = test_registry();
+        let router = router();
+        let a = reg.reserve("u1", None).expect("reserve A");
+        let a_sid = a.session_id();
+        let a_ip = a.ip();
+        let a_gen = a.generation();
+        let peer = reg.reserve("u2", None).expect("reserve peer");
+        let peer_sid = peer.session_id();
+        let peer_ip = peer.ip();
+
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let gate_peer = SessionGate::for_reservation(&peer, true, true, true, true);
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let udp_peer = spawn_udp_peer_mode(
+            Arc::clone(&router),
+            peer,
+            gate_peer,
+            Arc::clone(&observed),
+            UdpPeerMode::Echo,
+        )
+        .await
+        .expect("udp peer");
+
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(peer_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let owner = InternalSocks5CommonOwner::new(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            LocalBinding {
+                reservation_id: a_sid,
+                reservation_generation: a_gen,
+                owner: "u1".to_string(),
+                ip: a_ip,
+                principal: "u1".to_string(),
+            },
+            policy,
+            CommonSocks5Config {
+                udp_allowed: vec![SocketAddr::new(IpAddr::V4(peer_ip), 12345)],
+                tcp_allowed: vec![SocketAddr::new(IpAddr::V4(peer_ip), 12345)],
+                max_associations: 8,
+                max_flows: 8,
+                mtu: 1400,
+                idle_timeout: Duration::from_secs(60),
+                handshake_timeout: Duration::from_secs(5),
+                connect_timeout: Duration::from_secs(5),
+                relay_limits: RelayLimits::disabled(),
+            },
+            LocalPrincipal::new("u1"),
+        )
+        .await
+        .expect("common socks5 owner");
+
+        let peer_addr = SocketAddr::new(IpAddr::V4(peer_ip), 12345);
+        let (sender_a, mut receiver_a) = owner
+            .attach_udp_split_for_test(peer_addr, 40000)
+            .expect("attach A");
+        sender_a.send(b"first").await.expect("A send");
+        let reply = timeout(Duration::from_secs(2), receiver_a.recv_reply())
+            .await
+            .expect("A reply deadline")
+            .expect("A reply");
+        assert_eq!(reply, b"first", "A echo intact");
+        let removed_a = receiver_a.shutdown().await;
+        assert!(removed_a.removed, "A association removed once");
+        assert_eq!(owner.active_udp_associations(), 0, "A released");
+
+        // Reuse the same local port for a new association. The old sender must
+        // be bound to A's generation and fail instead of mixing into B.
+        let (sender_b, mut receiver_b) = owner
+            .attach_udp_split_for_test(peer_addr, 40000)
+            .expect("attach B on reused port");
+        assert_eq!(owner.active_udp_associations(), 1, "B active");
+        assert!(
+            sender_a.send(b"stale").await.is_err(),
+            "old sender rejected after port reuse"
+        );
+        sender_b.send(b"second").await.expect("B send");
+        let reply_b = timeout(Duration::from_secs(2), receiver_b.recv_reply())
+            .await
+            .expect("B reply deadline")
+            .expect("B reply");
+        assert_eq!(reply_b, b"second", "B traffic normal after reuse");
+
+        let removed_b = receiver_b.shutdown().await;
+        assert!(removed_b.removed, "B removed once");
+        assert_eq!(owner.active_udp_associations(), 0, "B released");
+
+        let report = owner.shutdown().await.expect("owner shutdown");
+        assert!(report.all_clean(), "owner shutdown clean/ok: {report:?}");
+        assert!(report.all_ok(), "owner shutdown ok");
+        assert_eq!(report.timed_out_aborted, 0, "no owner aborts");
+        assert_eq!(router.entry(a_sid), None, "A endpoint released");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
+            "A IPAM released"
+        );
+        assert!(router.entry(peer_sid).is_some(), "peer alive");
+        udp_peer.shutdown().await;
+    }
 }
