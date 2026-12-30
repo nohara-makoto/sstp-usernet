@@ -113,6 +113,14 @@ R42 (relay/transport termination + release prep) 完了 → v0.2.0 共通ユー�
 - LOC-06/08: LOC-06 に unit44 の非同期 datagram relay（1:1/5 秒待ち撤去、複数 datagram/複数応答、cap 到達は破棄で制御継続）を、LOC-08 に制御 EOF ごとの association 1 回削除と owner shutdown の once-only 解放（assoc 0/removed 0、A endpoint/IPAM 解放、B 維持）を追記。実 listener/実 OS UDP/SOCKS5 UDP ASSOCIATE socket/実OCI/SSTP/PPP/実端末/VXLAN/外部/NAT/GW/DNS fallback/負荷/異常/kill/fuzz/musl 再ビルド/実クラスタ/物理/独立性能は NOT RUN/未測定。認証 scope 未解決で no-auth fixture を本番認証根拠にしない。
 - commit `5893047`（parent `1431405043f5932ec32ff27bbd729a23b63f6c0b`）、docs 別 commit、push 済み、HEAD==origin、worktree clean（実施後に確認）。PR #1/merge/tag/release/public 化に非接触。無料モデルのみ。
 
+### R42 unit45 (review 8222483979)
+
+- 対象: review 8222483979（report 8222448950 の CONTINUE）。unit44 の部分受理を受け、UDP ASSOCIATE の通常終了で、有限キュー・複数関連付けでも終了通知の配送可否に依存せず全タスクを join し clean/normal を明示する。あわせて split sender の local port だけの所有権を association generation に結び、ポート再利用後に古い sender が新関連付けへ混ざらないことを確認する。
+- 実装: `src/udp_owner.rs` に `UdpAssoc.generation` と `next_generation`、sender/receiver/handle の generation 保持、send/recv/shutdown/Drop の generation 一致検査（不一致は Err/None/削除せず）。`src/socks5_internal.rs` の `shutdown_flows` は event channel を先に閉じ、1 つの shared absolute deadline（2 秒）で全 flow を join、超過分は abort 後に完了を観測（1 秒）し、abort/panic/unobserved があれば clean にしない。通常 EOF で clean でない場合は `Err` を伝播。`event_park` と `with_event_cap` は `#[cfg(test)]` の fixture 専用（production 64 枠/通常 pump）。`src/tcp_bridge.rs` に unit45a/b（8 flow + 4 枠の未配送 reply + 正常 EOF、TCP sibling と 2 本目 control の再利用/owner 清掃、同一 local port 再利用後の旧 sender 拒否と B 通常通信）を追加。
+- 実測: `cargo test --locked --lib unit45` 3 連続 2/2 PASS（2.35/2.34/2.33 s）、`unit44` 3/3 PASS、`--lib` 319/0/2（約18.7 s）、`clippy --lib --tests -D warnings` exit 0、`rustfmt --check`（変更3ファイル）exit 0、`cargo build --locked --release` exit 0（host gnu、musl ではない）。RED/GREEN の旧実装再現は未実施（旧問題はコード差分とレビュー指摘に基づく）。
+- LOC-06/08: LOC-06 に unit45 の generation による sender/receiver/handle の同一性検査とポート再利用時の旧 sender 拒否を、LOC-08 に event channel 閉鎖 + shared 2 秒 deadline + abort 完了観測 + clean でない場合の明示 Err（8 flow/4 枠の pending reply fixture、TCP sibling/2 本目 control/owner 清掃）を追記。実 listener/実 OS UDP/SOCKS5 UDP ASSOCIATE socket/実OCI/SSTP/PPP/実端末/VXLAN/外部/NAT/GW/DNS fallback/負荷/異常/kill/fuzz/musl 再ビルド/実クラスタ/物理/独立性能は NOT RUN/未測定。認証 scope 未解決で no-auth fixture を本番認証根拠にしない。
+- commit `a562a51`（parent `cfbe443f9757c6c5687fe4582f9818f9d1ec16f1`）、docs/tracker 本 commit、push 済み、HEAD==origin、worktree clean（実施後に確認）。PR #1/merge/tag/release/public 化/権限変更に非接触。無料モデルのみ。
+
 ### U4 最新スナップショット (2026-12-29, unit29 / review 8170049012)
 
 - unit29: `ServerHandle::l2_port` で実run境界から排他的な in-process port handle を渡し、`L2PortHandle::release` で detach + キュー回収。`L2Runtime::take_port` はレジストリから外し二重takeを拒否。ドライバの Detach は detach 前に対象portの ingress キューを drain（release の Detach がコマンドチャネル経由でデータフレームより先に poll され、直前の reply が落ちる問題を修正）。

@@ -1,0 +1,43 @@
+# R42 unit45 — UDP ASSOCIATE clean shutdown and association generation (memory fixture)
+
+- 対象: review 8222483979（report 8222448950 の CONTINUE）。unit44 の部分受理を受け、UDP ASSOCIATE の通常終了で、有限キュー・複数関連付けでも終了通知の配送可否に依存せず全タスクを join し、clean/normal を明示することを目標にした。あわせて split sender の local port だけの所有権を association generation に結び、ポート再利用後に古い sender が新関連付けへ混ざらないことを確認する。
+- 状態: code commit `a562a51`（parent `cfbe443`）。docs（本票 + tracker）は別 commit。push 済み、HEAD==origin、worktree clean（実施後に確認）。
+- 範囲: メモリ内の trusted fixture のみ。実 UDP listener/実 OS UDP/SOCKS5 UDP ASSOCIATE socket/実OCI/SSTP/PPP/実端末/VXLAN/外部 OS UDP/NAT/GW/DNS fallback/負荷/異常/kill/fuzz/musl 再ビルド/実クラスタ/物理/独立性能は未実施（NOT RUN のまま）。新規依存なし。PR #1/merge/tag/release/public 化/権限変更に非接触。無料モデルのみ。
+
+## 1. 実装
+
+### 1.1 association generation（`src/udp_owner.rs`）
+
+- `UdpAssoc` に `generation: u64`、`UdpOwnerInner` に `next_generation: AtomicU64` を追加。`insert_udp_association` で毎回新しい generation を採番し、`UdpAssociationParts` に含めて単一 handle と split sender/receiver の両方を同じ generation から構築する（検証/挿入経路は 1 本のまま）。
+- `InternalUdpOwnerSender` / `InternalUdpOwnerReceiver` / `InternalUdpOwnerHandle` が generation を保持。send は port と generation の一致を確認し、不一致（ポート再利用後）はルーティングせず `Err`。receiver の `recv_reply` は generation 不一致/削除済みなら `None`。shutdown/Drop は generation 一致時のみ削除し、古い receiver が新関連付けを削除しない。既存の単一 handle API と既定 policy は不変。
+- これにより、association 終了後に同じ local port で新関連付けが作られても、古い sender の送信が新関連付けの送信状態に混ざらない。既存の 1 回削除/owner shutdown 委譲の契約は維持。
+
+### 1.2 終了処理（`src/socks5_internal.rs`）
+
+- `shutdown_flows` は event channel を先に所有権ごと drop して閉じ、全 flow に shutdown 信号を送る。producer が `event_tx.send(Reply/Exited)` で待っていても、チャネル閉鎖で即座に失敗して終了できる。終了通知の配送を資源回収の前提にしない。
+- 全タスクを 1 つの shared absolute deadline（2 秒）で join。期限超過分は abort し、abort 後の完了を短い観測窓（1 秒）で確認する。abort/panic/unobserved が 1 件でもあれば clean ではない。clean は「全 flow が通常 join、aborted/panicked/unobserved が 0」のときのみ。0 flow は clean。
+- `run` はレポートを返し、通常 EOF で clean でなければ `Err` を返して明示的に伝播する。I/O エラー時も shutdown 結果をメッセージに含める。旧実装の「per-flow 2 秒 + abort 完了未観測 + クリーン判定なし」を撤去。
+- `event_park` は `#[cfg(test)]` の fixture 専用モード（event pump を止めて未配送 reply をキューに残す）。production は常に false。`UdpAssociateSupport::with_event_cap` も `#[cfg(test)]` で、既定は 64 のまま。テスト専用 spawn/report ヘルパは production の dispatch/既定値/認証/ACL/既定ポートを変えない。
+
+## 2. 試験（`src/tcp_bridge.rs`、`cfg(feature = "wstp")`）
+
+| 試験 | 実測内容 |
+| --- | --- |
+| `unit45a_udp_associate_shutdown_with_pending_events_releases_all` | event cap 4 の fixture で 8 宛先/8 flow を作成し、peer が 8 件受信した状態（reply は 4 枠の event channel に未配送、receiver 側は backpressure）で正常 control EOF。parked relay の shutdown report が `flows=8 joined=8 aborted=0 panicked=0 unobserved=0 clean=true`、active associations 0。その後 TCP sibling 接続/データ、2 本目の通常 UDP control が同じポート/関連付けを再利用して echo 応答、EOF で 0、owner shutdown all_clean/all_ok/timed_out_aborted=0、A endpoint/IPAM 解放、peer/TCP 維持。 |
+| `unit45b_split_sender_generation_blocks_after_port_reuse` | 同一宛先に local port 40000 で A を attach/echo/shutdown（removed=true、active 0）、同じ 40000 で B を attach。古い A sender の送信が Err（generation 不一致）、B は echo 成功（`second`）、B shutdown removed=true/active 0、owner shutdown clean。 |
+
+## 3. 実測（host debug、toolchain 1.100.1）
+
+- `cargo test --locked --lib unit45` を 3 連続: 各回 `2 passed; 0 failed`（2.35 s / 2.34 s / 2.33 s）。
+- `cargo test --locked --lib unit44`: 3/3 PASS。
+- `cargo test --locked --lib`: 319 passed / 0 failed / 2 ignored（約18.7 s）。
+- `cargo clippy --locked --lib --tests -- -D warnings`: exit 0。
+- `rustfmt --edition 2021 --check`（変更3ファイル）: exit 0。
+- `cargo build --locked --release`: exit 0（host gnu、musl ではない）。
+- 証跡: 本票。RED/GREEN の旧実装再現は今回行わず、旧問題は 1.2 のコード差分とレビュー指摘に基づく（未測定の旧条件を PASS に数えない）。
+
+## 4. 未達/未測定（PASS に含めない）
+
+- 実 UDP listener/実 OS UDP/SOCKS5 UDP ASSOCIATE socket/実OCI/SSTP/PPP/実端末/VXLAN/外部 OS UDP/NAT/GW/DNS fallback/負荷/異常/kill/fuzz/musl 再ビルド/実クラスタ/物理/独立性能は NOT RUN/未測定。generation は in-memory owner の契約で、実 listener 配線での検証は次単位。
+- event cap 4 / event park は `#[cfg(test)]` の fixture 専用。production の 64 枠・通常 pump の挙動は unit44 の既存試験で維持（unit44 3/3）。park モードを production の通常経路に使っていない。
+- 報告書式/秘密: 秘密/PEM/NT ハッシュ/認証情報/生ログ全文は含まない。PR #1/merge/tag/release/public 化に非接触。無料モデルのみ。
