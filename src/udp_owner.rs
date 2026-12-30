@@ -379,12 +379,98 @@ impl From<(u64, u64, u64)> for UdpOwnerStats {
     }
 }
 
+/// Send side of one UDP association: cloneable and send-only. It carries the
+/// same owner/client-IP/local-port identity as [`InternalUdpOwnerHandle`] but
+/// not the reply receiver, so a receiver task and the caller can drive one
+/// association concurrently (unit44 async UDP ASSOCIATE relay).
+#[derive(Clone)]
+pub struct InternalUdpOwnerSender {
+    inner: Arc<UdpOwnerInner>,
+    local_port: u16,
+}
+
+impl InternalUdpOwnerSender {
+    /// Send one payload to this association's fixed destination from the
+    /// owner's client IP/local port. Same payload bound and failure behavior
+    /// as [`InternalUdpOwnerHandle::send`].
+    pub async fn send(&self, payload: impl Into<Vec<u8>>) -> Result<(), String> {
+        send_payload(&self.inner, self.local_port, payload).await
+    }
+
+    /// Local port of this association (its identity in the owner map).
+    pub fn local_port(&self) -> u16 {
+        self.local_port
+    }
+}
+
+/// Receive side of one UDP association: owns the reply channel and the
+/// association removal contract (shutdown or drop removes it exactly once).
+pub struct InternalUdpOwnerReceiver {
+    inner: Arc<UdpOwnerInner>,
+    local_port: u16,
+    reply_rx: mpsc::Receiver<Vec<u8>>,
+    shut_down: bool,
+}
+
+impl InternalUdpOwnerReceiver {
+    /// Receive one reply payload, or `None` when the association/owner is
+    /// closed or the reply channel ended.
+    pub async fn recv_reply(&mut self) -> Option<Vec<u8>> {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.reply_rx.recv().await
+    }
+
+    /// Remove this association from the owner only. The shared
+    /// reservation/registration/IPAM and other associations remain usable.
+    /// Returns the association counters and whether removal happened. This
+    /// removal cannot fail, so the return is the report itself (the single-handle
+    /// API keeps its `Result` for compatibility).
+    pub async fn shutdown(mut self) -> UdpOwnerAssocShutdown {
+        self.shut_down = true;
+        self.inner.remove_association(self.local_port)
+    }
+
+    /// Local port of this association (its identity in the owner map).
+    pub fn local_port(&self) -> u16 {
+        self.local_port
+    }
+}
+
+impl Drop for InternalUdpOwnerReceiver {
+    fn drop(&mut self) {
+        if !self.shut_down {
+            self.inner.remove_association(self.local_port);
+        }
+    }
+}
+
+/// Shared send path for the handle and its split sender: one payload bound,
+/// one owner/association check.
+async fn send_payload(
+    inner: &UdpOwnerInner,
+    local_port: u16,
+    payload: impl Into<Vec<u8>>,
+) -> Result<(), String> {
+    let payload = payload.into();
+    if payload.len() > MAX_UDP_PAYLOAD {
+        return Err(format!(
+            "udp payload exceeds {MAX_UDP_PAYLOAD} bytes (endpoint MRU {ENDPOINT_MRU})"
+        ));
+    }
+    inner.send_association(local_port, &payload)
+}
+
 /// Handle to one association owned by an [`InternalUdpOwner`].
 ///
 /// The handle is the single ownership/termination handle for that association:
 /// [`Self::shutdown`] removes it from the owner without touching the shared
 /// reservation/registration or other associations. Dropping the handle without
 /// an explicit shutdown also removes it (best-effort resource cleanup).
+/// Callers that need to send and receive concurrently (one task per direction)
+/// use [`InternalUdpOwnerSender`] + [`InternalUdpOwnerReceiver`] from
+/// `attach_udp_split_to_inner`/`InternalCommonOwner::attach_udp_split` instead.
 pub struct InternalUdpOwnerHandle {
     inner: Arc<UdpOwnerInner>,
     local_port: u16,
@@ -398,13 +484,7 @@ impl InternalUdpOwnerHandle {
     /// [`MAX_UDP_PAYLOAD`] before any queueing/builder cast. Returns an error
     /// if the owner/association is closed or the association is gone.
     pub async fn send(&self, payload: impl Into<Vec<u8>>) -> Result<(), String> {
-        let payload = payload.into();
-        if payload.len() > MAX_UDP_PAYLOAD {
-            return Err(format!(
-                "udp payload exceeds {MAX_UDP_PAYLOAD} bytes (endpoint MRU {ENDPOINT_MRU})"
-            ));
-        }
-        self.inner.send_association(self.local_port, &payload)
+        send_payload(&self.inner, self.local_port, payload).await
     }
 
     /// Per-association counters (sent/replied/dropped) for the last lookup;
@@ -448,6 +528,13 @@ impl Drop for InternalUdpOwnerHandle {
 }
 
 impl UdpOwnerInner {
+    /// Maximum concurrent associations (constructor bound), used for the
+    /// pre-check in the caller's attach path so a full cap is not retried
+    /// port-by-port.
+    pub(crate) fn max_associations(&self) -> usize {
+        self.max_associations
+    }
+
     fn send_association(&self, local_port: u16, payload: &[u8]) -> Result<(), String> {
         if self.closed.load(Ordering::SeqCst) {
             return Err("udp owner closed".into());
@@ -543,15 +630,20 @@ pub(crate) fn new_udp_owner_inner(
     })
 }
 
-/// Attach one association to an existing UDP owner inner. The caller must
-/// have validated the inner/allowed/max; this is the shared attach path for
-/// the standalone owner and a common TCP/UDP owner. It returns the same
-/// handle type and accounting as the standalone owner.
-pub(crate) fn attach_udp_to_inner(
+/// Pieces returned by `insert_udp_association`: the shared inner, the
+/// assigned local port and the association's reply channel. Both the single
+/// handle and the split sender/receiver are built from these.
+type UdpAssociationParts = (Arc<UdpOwnerInner>, u16, mpsc::Receiver<Vec<u8>>);
+
+/// Create the association and return the pieces needed by either the single
+/// handle or the split sender/receiver. Building both types from these pieces
+/// (instead of moving out of a handle that implements `Drop`) keeps one
+/// validation/insertion path and preserves the removal contract.
+fn insert_udp_association(
     inner: &Arc<UdpOwnerInner>,
     destination: SocketAddr,
     local_port: u16,
-) -> Result<InternalUdpOwnerHandle, String> {
+) -> Result<UdpAssociationParts, String> {
     if inner.closed.load(Ordering::SeqCst) {
         return Err("udp owner closed".into());
     }
@@ -585,12 +677,49 @@ pub(crate) fn attach_udp_to_inner(
     });
     map.insert(local_port, assoc);
 
+    Ok((Arc::clone(inner), local_port, reply_rx))
+}
+
+/// Attach one association to an existing UDP owner inner and return the
+/// single-handle form. The caller must have validated the inner/allowed/max;
+/// this is the shared attach path for the standalone owner and a common
+/// TCP/UDP owner. It returns the same handle type and accounting as the
+/// standalone owner.
+pub(crate) fn attach_udp_to_inner(
+    inner: &Arc<UdpOwnerInner>,
+    destination: SocketAddr,
+    local_port: u16,
+) -> Result<InternalUdpOwnerHandle, String> {
+    let (inner, local_port, reply_rx) = insert_udp_association(inner, destination, local_port)?;
     Ok(InternalUdpOwnerHandle {
-        inner: Arc::clone(inner),
+        inner,
         local_port,
         reply_rx,
         shut_down: false,
     })
+}
+
+/// Attach one UDP association and split it into a cloneable send-only sender
+/// and a receiver that owns the reply channel (unit44: the UDP ASSOCIATE relay
+/// sends and receives independently per destination).
+pub(crate) fn attach_udp_split_to_inner(
+    inner: &Arc<UdpOwnerInner>,
+    destination: SocketAddr,
+    local_port: u16,
+) -> Result<(InternalUdpOwnerSender, InternalUdpOwnerReceiver), String> {
+    let (inner, local_port, reply_rx) = insert_udp_association(inner, destination, local_port)?;
+    Ok((
+        InternalUdpOwnerSender {
+            inner: Arc::clone(&inner),
+            local_port,
+        },
+        InternalUdpOwnerReceiver {
+            inner,
+            local_port,
+            reply_rx,
+            shut_down: false,
+        },
+    ))
 }
 
 /// Number of active UDP associations for an existing owner inner.

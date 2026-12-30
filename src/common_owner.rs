@@ -34,8 +34,9 @@ use crate::tcp_bridge::{
 use crate::tcp_buffer::Flow;
 use crate::tcp_stack::TcpStack;
 use crate::udp_owner::{
-    active_udp_associations, attach_udp_to_inner, clear_udp_associations, new_udp_owner_inner,
-    udp_owner_dispatcher, validate_owner, InternalUdpOwnerHandle, UdpOwnerInner,
+    active_udp_associations, attach_udp_split_to_inner, attach_udp_to_inner,
+    clear_udp_associations, new_udp_owner_inner, udp_owner_dispatcher, validate_owner,
+    InternalUdpOwnerHandle, InternalUdpOwnerReceiver, InternalUdpOwnerSender, UdpOwnerInner,
 };
 
 /// Shared endpoint MRU (same as the TCP/UDP components: no fragmentation).
@@ -280,9 +281,29 @@ impl InternalCommonOwner {
         attach_udp_to_inner(&self.udp_inner, destination, local_port)
     }
 
+    /// Attach one UDP association and split it into a cloneable send-only
+    /// sender and a receiver that owns the reply channel (unit44: the UDP
+    /// ASSOCIATE relay sends and receives independently per destination).
+    pub fn attach_udp_split(
+        &self,
+        destination: SocketAddr,
+        local_port: u16,
+    ) -> Result<(InternalUdpOwnerSender, InternalUdpOwnerReceiver), String> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err("common owner closed".into());
+        }
+        attach_udp_split_to_inner(&self.udp_inner, destination, local_port)
+    }
+
     /// Number of active UDP associations (observability; no I/O).
     pub fn active_udp_associations(&self) -> usize {
         active_udp_associations(&self.udp_inner)
+    }
+
+    /// Maximum concurrent UDP associations (constructor bound), used for the
+    /// relay's admission pre-check so a full cap is not retried per port.
+    pub fn max_udp_associations(&self) -> usize {
+        self.udp_inner.max_associations()
     }
 
     /// The shared reservation sid (both the TCP stack and UDP dispatcher use it).

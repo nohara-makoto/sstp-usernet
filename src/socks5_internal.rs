@@ -40,7 +40,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::task::JoinSet;
+use tokio::sync::{mpsc, watch};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 use wstp_experimental::relay::{relay_bidirectional, EgressPolicy, RelayLimits};
 use wstp_experimental::socks5::{
@@ -56,7 +57,10 @@ use crate::tcp_bridge::{
     InternalFlowResolver, LocalBinding, LocalResolver, LocalResolverContext, ShutdownReport,
     TcpRouterBridge,
 };
-use crate::udp_owner::{validate_allowed_destinations, InternalUdpOwnerHandle};
+use crate::udp_owner::{
+    validate_allowed_destinations, InternalUdpOwnerHandle, InternalUdpOwnerSender,
+    UdpOwnerAssocShutdown,
+};
 
 /// Caller-supplied local principal for a trusted entry. The component does not
 /// authenticate or mint it; it must equal the binding's principal for the
@@ -801,7 +805,6 @@ where
 /// with the source address/port of the received datagram. (The TCP ASSOCIATE
 /// reply is a different command-reply frame.) The 10-byte header is distinct
 /// from the UDP payload; the common owner endpoint MRU 1400 leaves 1372 bytes.
-const UDP_ASSOCIATE_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const UDP_ASSOCIATE_FIRST_LOCAL_PORT: u16 = 40100;
 const MAX_UDP_ASSOCIATE_PAYLOAD: usize = 1372;
 
@@ -843,20 +846,132 @@ fn is_allowed_udp_dst(
     dst.port() != 0 && dst.ip() != client_ip && allowed.contains(dst) && policy.is_allowed(dst.ip())
 }
 
+/// Upper bound on events (replies/exit reports) queued from per-destination
+/// association tasks to the relay. The relay is the only reader; a full queue
+/// backpressures the producing task instead of growing without bound. UDP is
+/// lossy by design, so a saturated queue stalls that path rather than
+/// allocating more memory.
+const UDP_FLOW_EVENT_CAP: usize = 64;
+/// Bounded wait for one association task to exit after the control ended.
+const UDP_FLOW_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// One destination association of a UDP ASSOCIATE control: a cloneable
+/// send-only owner handle plus a receiver task that owns the reply channel and
+/// removes the association on exit. Sending and receiving are independent, so
+/// a silent or bursty peer never gates the control (unit44).
+struct UdpFlow {
+    sender: InternalUdpOwnerSender,
+    shutdown: watch::Sender<bool>,
+    join: JoinHandle<()>,
+}
+
+/// Events a per-destination association task reports to the relay.
+enum UdpFlowEvent {
+    /// A datagram reply, tagged with the destination it belongs to.
+    Reply(SocketAddr, Vec<u8>),
+    /// The association was removed (or was already gone) with its counters.
+    Exited(SocketAddr, UdpOwnerAssocShutdown),
+}
+
 struct UdpAssociateRelay<'a> {
     owner: Arc<InternalCommonOwner>,
     transport: Box<dyn UdpAssociateTransport>,
     ctx: &'a ServeContext,
-    handles: HashMap<SocketAddr, InternalUdpOwnerHandle>,
+    flows: HashMap<SocketAddr, UdpFlow>,
     next_local_port: u16,
+    events: mpsc::Receiver<UdpFlowEvent>,
+    event_tx: mpsc::Sender<UdpFlowEvent>,
+}
+
+/// Create one destination association and its receiver task.
+///
+/// The owner-wide association cap is checked first. When it is reached the
+/// datagram is dropped (RFC 1928 §7 has no UDP error reply) rather than
+/// failing the control. Local-port collisions with other controls are retried
+/// across the port span; if no port is available the caller drops the
+/// datagram. The returned next port is the first free candidate for the next
+/// destination.
+fn spawn_flow(
+    owner: &InternalCommonOwner,
+    dst: SocketAddr,
+    first_port: u16,
+    event_tx: mpsc::Sender<UdpFlowEvent>,
+) -> Result<(UdpFlow, u16), String> {
+    if owner.active_udp_associations() >= owner.max_udp_associations() {
+        return Err("udp association limit reached".to_string());
+    }
+    let mut port = first_port;
+    let mut attached = None;
+    for _ in 0..1024 {
+        match owner.attach_udp_split(dst, port) {
+            Ok(pair) => {
+                attached = Some(pair);
+                break;
+            }
+            Err(_) => port = port.wrapping_add(1).max(1),
+        }
+    }
+    let Some((sender, receiver)) = attached else {
+        return Err("udp associate local port allocation failed".to_string());
+    };
+    let next_port = port.wrapping_add(1).max(1);
+
+    // The receiver task owns the reply channel; the relay keeps the
+    // cloneable sender and sends without waiting for a reply.
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let join = tokio::spawn(async move {
+        let mut receiver = receiver;
+        let mut shutdown = shutdown_rx;
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                reply = receiver.recv_reply() => match reply {
+                    Some(reply) => {
+                        if event_tx
+                            .send(UdpFlowEvent::Reply(dst, reply))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+            }
+        }
+        // Remove this association exactly once and report its counters before
+        // the task ends, including when the relay or owner went away first.
+        let removed = receiver.shutdown().await;
+        let _ = event_tx.send(UdpFlowEvent::Exited(dst, removed)).await;
+    });
+
+    Ok((
+        UdpFlow {
+            sender,
+            shutdown: shutdown_tx,
+            join,
+        },
+        next_port,
+    ))
 }
 
 impl<'a> UdpAssociateRelay<'a> {
     /// Pump one UDP ASSOCIATE control until the control TCP EOF. Each data
     /// frame is validated, routed through a per-destination common-owner UDP
-    /// association, and replied with a SOCKS5 UDP header. On exit all
-    /// per-destination handles are shut down; the shared owner/IPAM remains
-    /// for other controls/TCP CONNECTs.
+    /// association, and replied with a SOCKS5 UDP header.
+    ///
+    /// Sending and receiving are independent: a datagram is queued to its
+    /// destination association without waiting for a reply, and replies from
+    /// any association are written as they arrive. A one-way flow therefore
+    /// does not end the control, and multiple datagrams/replies per
+    /// association are handled without a 1:1 assumption (unit44). On exit the
+    /// relay stops the per-destination tasks (each removes its own association
+    /// once) and leaves the shared owner/IPAM for other controls/TCP CONNECTs.
     async fn run<S>(self, mut app: S) -> io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -865,8 +980,10 @@ impl<'a> UdpAssociateRelay<'a> {
             owner,
             mut transport,
             ctx,
-            mut handles,
+            mut flows,
             mut next_local_port,
+            mut events,
+            event_tx,
         } = self;
         let mut result: io::Result<()> = Ok(());
 
@@ -908,11 +1025,9 @@ impl<'a> UdpAssociateRelay<'a> {
                         Some(value) => value,
                         None => continue,
                     };
-                    let SocketAddr::V4(addr_v4) = dst else {
+                    let SocketAddr::V4(_) = dst else {
                         continue;
                     };
-                    let ip = *addr_v4.ip();
-                    let port = addr_v4.port();
                     if ctx.shared.closed.load(Ordering::SeqCst) {
                         break;
                     }
@@ -922,57 +1037,71 @@ impl<'a> UdpAssociateRelay<'a> {
                         // no UDP reply; TCP ASSOCIATE replies are separate.
                         continue;
                     }
-                    if let std::collections::hash_map::Entry::Vacant(slot) = handles.entry(dst) {
-                        let mut attached = None;
-                        for _ in 0..1024 {
-                            match owner.attach_udp(dst, next_local_port) {
-                                Ok(handle) => {
-                                    attached = Some(handle);
-                                    break;
+                    let flow = match flows.entry(dst) {
+                        std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            match spawn_flow(&owner, dst, next_local_port, event_tx.clone()) {
+                                Ok((flow, next_port)) => {
+                                    next_local_port = next_port;
+                                    slot.insert(flow)
                                 }
                                 Err(_) => {
-                                    next_local_port = next_local_port.wrapping_add(1).max(1);
+                                    // Association cap reached or no free local
+                                    // port: drop this datagram and keep the
+                                    // control alive (no UDP reply exists).
+                                    continue;
                                 }
                             }
                         }
-                        let Some(handle) = attached else {
-                            result = Err(io::Error::other(
-                                "udp associate local port allocation failed",
-                            ));
-                            break;
-                        };
-                        next_local_port = next_local_port.wrapping_add(1).max(1);
-                        slot.insert(handle);
-                    }
-                    let Some(handle) = handles.get_mut(&dst) else {
-                        result = Err(io::Error::other("udp associate handle missing"));
-                        break;
                     };
-                    if let Err(e) = handle.send(payload).await {
+                    if let Err(e) = flow.sender.send(payload).await {
                         result = Err(io::Error::other(e));
                         break;
                     }
-                    let reply = match timeout(UDP_ASSOCIATE_REPLY_TIMEOUT, handle.recv_reply()).await {
-                        Ok(Some(reply)) => reply,
-                        Ok(None) | Err(_) => {
-                            result = Err(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "udp associate reply timeout/closed",
-                            ));
+                }
+                event = events.recv() => match event {
+                    Some(UdpFlowEvent::Reply(dst, reply)) => {
+                        let SocketAddr::V4(addr_v4) = dst else {
+                            continue;
+                        };
+                        if let Err(e) = transport
+                            .send_reply(udp_reply_frame(*addr_v4.ip(), addr_v4.port(), &reply))
+                            .await
+                        {
+                            result = Err(e);
                             break;
                         }
-                    };
-                    if let Err(e) = transport.send_reply(udp_reply_frame(ip, port, &reply)).await {
-                        result = Err(e);
-                        break;
                     }
-                }
+                    Some(UdpFlowEvent::Exited(dst, _removed)) => {
+                        // The task removed the association; forget it so the
+                        // next datagram to this dst re-attaches if the owner
+                        // still has capacity.
+                        flows.remove(&dst);
+                    }
+                    None => break,
+                },
             }
         }
 
-        for (_, handle) in handles.drain() {
-            let _ = handle.shutdown().await;
+        // Stop the association tasks first: each removes its own association
+        // exactly once, so the shared owner/IPAM is released only by the
+        // owner's shutdown (other controls/TCP keep it).
+        for flow in flows.values() {
+            let _ = flow.shutdown.send(true);
         }
+        for (_, flow) in flows.drain() {
+            let mut join = flow.join;
+            match timeout(UDP_FLOW_SHUTDOWN_GRACE, &mut join).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    // A panicked task dropped its receiver, which removes the
+                    // association; nothing else to reclaim here.
+                }
+                Err(_) => join.abort(),
+            }
+        }
+        // Drain exit reports so task/accounting state is not left unread.
+        while events.try_recv().is_ok() {}
         result
     }
 }
@@ -1035,12 +1164,15 @@ where
     rep.extend_from_slice(&bnd_v4.port().to_be_bytes());
     app.write_all(&rep).await?;
 
+    let (event_tx, event_rx) = mpsc::channel::<UdpFlowEvent>(UDP_FLOW_EVENT_CAP);
     let relay = UdpAssociateRelay {
         owner: Arc::clone(owner),
         transport,
         ctx,
-        handles: HashMap::new(),
+        flows: HashMap::new(),
         next_local_port: UDP_ASSOCIATE_FIRST_LOCAL_PORT,
+        events: event_rx,
+        event_tx,
     };
     relay.run(app).await
 }
