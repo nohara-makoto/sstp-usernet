@@ -1,7 +1,7 @@
 # R42 unit45 — UDP ASSOCIATE clean shutdown and association generation (memory fixture)
 
 - 対象: review 8222483979（report 8222448950 の CONTINUE）。unit44 の部分受理を受け、UDP ASSOCIATE の通常終了で、有限キュー・複数関連付けでも終了通知の配送可否に依存せず全タスクを join し、clean/normal を明示することを目標にした。あわせて split sender の local port だけの所有権を association generation に結び、ポート再利用後に古い sender が新関連付けへ混ざらないことを確認する。
-- 状態: code commit `a562a51`（parent `cfbe443`）。docs（本票 + tracker）は別 commit。push 済み、HEAD==origin、worktree clean（実施後に確認）。
+- 状態: code commits `a562a51`（base）/ `18824dd`（abort fixture）、docs（本票 + tracker）は別 commit。push 済み、HEAD==origin、worktree clean（実施後に確認）。
 - 範囲: メモリ内の trusted fixture のみ。実 UDP listener/実 OS UDP/SOCKS5 UDP ASSOCIATE socket/実OCI/SSTP/PPP/実端末/VXLAN/外部 OS UDP/NAT/GW/DNS fallback/負荷/異常/kill/fuzz/musl 再ビルド/実クラスタ/物理/独立性能は未実施（NOT RUN のまま）。新規依存なし。PR #1/merge/tag/release/public 化/権限変更に非接触。無料モデルのみ。
 
 ## 1. 実装
@@ -25,12 +25,13 @@
 | --- | --- |
 | `unit45a_udp_associate_shutdown_with_pending_events_releases_all` | event cap 4 の fixture で 8 宛先/8 flow を作成し、peer が 8 件受信した状態（reply は 4 枠の event channel に未配送、receiver 側は backpressure）で正常 control EOF。parked relay の shutdown report が `flows=8 joined=8 aborted=0 panicked=0 unobserved=0 clean=true`、active associations 0。その後 TCP sibling 接続/データ、2 本目の通常 UDP control が同じポート/関連付けを再利用して echo 応答、EOF で 0、owner shutdown all_clean/all_ok/timed_out_aborted=0、A endpoint/IPAM 解放、peer/TCP 維持。 |
 | `unit45b_split_sender_generation_blocks_after_port_reuse` | 同一宛先に local port 40000 で A を attach/echo/shutdown（removed=true、active 0）、同じ 40000 で B を attach。古い A sender の送信が Err（generation 不一致）、B は echo 成功（`second`）、B shutdown removed=true/active 0、owner shutdown clean。 |
+| `unit45c_udp_associate_abort_is_not_clean` | 1 関連付けを残し、その flow join をテスト専用の 60 秒 sleep（shutdown を無視）に差し替えて `shutdown_flows` を直接呼ぶ。2 秒の shared deadline で abort、abort 完了を観測して `flows=1 joined=0 aborted=1 panicked=0 unobserved=0 clean=false`、関連付けは owner 側で解放、owner shutdown は clean。通常 join のみ clean という基準を fixture で固定。 |
 
 ## 3. 実測（host debug、toolchain 1.100.1）
 
-- `cargo test --locked --lib unit45` を 3 連続: 各回 `2 passed; 0 failed`（2.35 s / 2.34 s / 2.33 s）。
+- `cargo test --locked --lib unit45` を 3 連続: 各回 `3 passed; 0 failed`（2.36 s / 2.34 s / 2.37 s、a/b/c）。`unit45c` 単体 1/1 PASS（2.03 s）。
 - `cargo test --locked --lib unit44`: 3/3 PASS。
-- `cargo test --locked --lib`: 319 passed / 0 failed / 2 ignored（約18.7 s）。
+- `cargo test --locked --lib`: 320 passed / 0 failed / 2 ignored（約19.0 s）。
 - `cargo clippy --locked --lib --tests -- -D warnings`: exit 0。
 - `rustfmt --edition 2021 --check`（変更3ファイル）: exit 0。
 - `cargo build --locked --release`: exit 0（host gnu、musl ではない）。
