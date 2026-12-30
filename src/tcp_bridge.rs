@@ -771,6 +771,7 @@ mod tests {
     use crate::socks5_internal::{
         CommonSocks5Config, EntrySpawnError, InternalSocks5CommonOwner, InternalSocks5Entry,
         InternalSocks5EntryOwner, InternalSocks5MultiEntryOwner, LocalPrincipal,
+        UdpAssociateSupport, UdpAssociateTransport, UdpAssociateTransportFactory,
     };
     #[cfg(feature = "wstp")]
     use crate::udp_internal::{InternalUdpAssociation, MAX_UDP_PAYLOAD};
@@ -4840,5 +4841,504 @@ pool_end = "10.100.0.199"
                 "mtu shutdown clean for {mtu}: {report:?}"
             );
         }
+    }
+
+    #[cfg(feature = "wstp")]
+    struct MemoryUdpAssociateServer {
+        server_addr: SocketAddr,
+        client_to_server: mpsc::Receiver<Vec<u8>>,
+        server_to_client: mpsc::Sender<Vec<u8>>,
+    }
+
+    #[cfg(feature = "wstp")]
+    impl UdpAssociateTransport for MemoryUdpAssociateServer {
+        fn server_addr(&self) -> SocketAddr {
+            self.server_addr
+        }
+
+        fn send_reply(
+            &mut self,
+            frame: Vec<u8>,
+        ) -> Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + '_>> {
+            Box::pin(async move {
+                self.server_to_client.send(frame).await.map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "udp associate client closed",
+                    )
+                })
+            })
+        }
+
+        fn recv_request(
+            &mut self,
+        ) -> Pin<Box<dyn std::future::Future<Output = std::io::Result<Vec<u8>>> + Send + '_>>
+        {
+            Box::pin(async move {
+                self.client_to_server.recv().await.ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "udp associate transport closed",
+                    )
+                })
+            })
+        }
+    }
+
+    #[cfg(feature = "wstp")]
+    struct MemoryUdpAssociateClient {
+        server_addr: SocketAddr,
+        client_to_server: mpsc::Sender<Vec<u8>>,
+        server_to_client: mpsc::Receiver<Vec<u8>>,
+    }
+
+    #[cfg(feature = "wstp")]
+    impl MemoryUdpAssociateClient {
+        async fn send_request(&mut self, frame: Vec<u8>) -> std::io::Result<()> {
+            self.client_to_server.send(frame).await.map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "udp associate server closed",
+                )
+            })
+        }
+
+        async fn recv_reply(&mut self) -> std::io::Result<Vec<u8>> {
+            self.server_to_client.recv().await.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "udp associate server closed",
+                )
+            })
+        }
+    }
+
+    #[cfg(feature = "wstp")]
+    #[derive(Clone)]
+    struct MemoryUdpAssociateFactory {
+        server_addr: SocketAddr,
+        clients: Arc<Mutex<Vec<MemoryUdpAssociateClient>>>,
+    }
+
+    #[cfg(feature = "wstp")]
+    impl MemoryUdpAssociateFactory {
+        fn new(server_addr: SocketAddr) -> Self {
+            Self {
+                server_addr,
+                clients: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn take_client(&self) -> Option<MemoryUdpAssociateClient> {
+            self.clients.lock().unwrap().pop()
+        }
+    }
+
+    #[cfg(feature = "wstp")]
+    impl UdpAssociateTransportFactory for MemoryUdpAssociateFactory {
+        fn create(&self) -> Box<dyn UdpAssociateTransport> {
+            let (client_to_server_tx, client_to_server_rx) = mpsc::channel::<Vec<u8>>(64);
+            let (server_to_client_tx, server_to_client_rx) = mpsc::channel::<Vec<u8>>(64);
+            let client = MemoryUdpAssociateClient {
+                server_addr: self.server_addr,
+                client_to_server: client_to_server_tx,
+                server_to_client: server_to_client_rx,
+            };
+            self.clients.lock().unwrap().push(client);
+            Box::new(MemoryUdpAssociateServer {
+                server_addr: self.server_addr,
+                client_to_server: client_to_server_rx,
+                server_to_client: server_to_client_tx,
+            })
+        }
+    }
+
+    #[cfg(feature = "wstp")]
+    async fn socks5_udp_associate_client(
+        client: &mut tokio::io::DuplexStream,
+        source: SocketAddr,
+    ) -> std::io::Result<SocketAddr> {
+        client.write_all(&[0x05, 0x01, 0x00]).await?;
+        let mut greeting = [0u8; 2];
+        client.read_exact(&mut greeting).await?;
+        assert_eq!(greeting, [0x05, 0x00], "greeting selects no-auth");
+        let SocketAddr::V4(v4) = source else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "test UDP ASSOCIATE source must be IPv4",
+            ));
+        };
+        let ip = v4.ip().octets();
+        let port = v4.port();
+        client
+            .write_all(&[
+                0x05,
+                0x03,
+                0x00,
+                0x01,
+                ip[0],
+                ip[1],
+                ip[2],
+                ip[3],
+                (port >> 8) as u8,
+                port as u8,
+            ])
+            .await?;
+        let mut reply = [0u8; 10];
+        client.read_exact(&mut reply).await?;
+        assert_eq!(&reply[..2], &[0x05, 0x00], "UDP ASSOCIATE success");
+        assert_eq!(reply[3], 0x01, "UDP ASSOCIATE BND is IPv4");
+        Ok(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(reply[4], reply[5], reply[6], reply[7])),
+            u16::from_be_bytes([reply[8], reply[9]]),
+        ))
+    }
+
+    #[cfg(feature = "wstp")]
+    fn socks_udp_packet(dst: SocketAddr, payload: &[u8]) -> Vec<u8> {
+        let SocketAddr::V4(v4) = dst else {
+            panic!("test UDP destination must be IPv4");
+        };
+        let mut out = vec![0u8, 0, 0, 0x01];
+        out.extend_from_slice(&v4.ip().octets());
+        out.extend_from_slice(&v4.port().to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[cfg(feature = "wstp")]
+    fn parse_udp_reply(frame: &[u8]) -> Option<(u8, SocketAddr, Vec<u8>)> {
+        if frame.len() < 10 {
+            return None;
+        }
+        let rep = frame[0];
+        if frame[1] != 0 || frame[2] != 0x01 {
+            return None;
+        }
+        let ip = Ipv4Addr::new(frame[3], frame[4], frame[5], frame[6]);
+        let port = u16::from_be_bytes([frame[7], frame[8]]);
+        Some((
+            rep,
+            SocketAddr::new(IpAddr::V4(ip), port),
+            frame[9..].to_vec(),
+        ))
+    }
+
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit42_udp_associate_control_and_data_on_common_owner() {
+        let reg = test_registry();
+        let router = router();
+        let a = reg.reserve("u1", None).expect("reserve A");
+        let b_tcp = reg.reserve("u2", None).expect("reserve B tcp");
+        let b_udp = reg.reserve("u3", None).expect("reserve B udp");
+        let a_sid = a.session_id();
+        let a_ip = a.ip();
+        let a_gen = a.generation();
+        let b_tcp_sid = b_tcp.session_id();
+        let b_tcp_ip = b_tcp.ip();
+        let b_udp_sid = b_udp.session_id();
+        let b_udp_ip = b_udp.ip();
+        assert_ne!(a_ip, b_tcp_ip, "A/B TCP IPs differ");
+        assert_ne!(a_ip, b_udp_ip, "A/B UDP IPs differ");
+
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let gate_tcp = SessionGate::for_reservation(&b_tcp, true, true, true, true);
+        let gate_udp = SessionGate::for_reservation(&b_udp, true, true, true, true);
+
+        let observed_udp = Arc::new(Mutex::new(Vec::new()));
+        let udp_peer = spawn_udp_peer(
+            Arc::clone(&router),
+            b_udp,
+            gate_udp,
+            Arc::clone(&observed_udp),
+        )
+        .await
+        .expect("udp peer");
+        let tcp_peer = spawn_passive_peer(Arc::clone(&router), b_tcp, gate_tcp, 1400)
+            .await
+            .expect("tcp peer");
+
+        let binding_a = LocalBinding {
+            reservation_id: a_sid,
+            reservation_generation: a_gen,
+            owner: "u1".to_string(),
+            ip: a_ip,
+            principal: "u1".to_string(),
+        };
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(b_tcp_ip, 32), (b_udp_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let udp_allowed = vec![
+            SocketAddr::new(IpAddr::V4(b_udp_ip), 12345),
+            SocketAddr::new(IpAddr::V4(b_udp_ip), 12346),
+        ];
+        let tcp_allowed = vec![SocketAddr::new(IpAddr::V4(b_tcp_ip), 12345)];
+        let factory = Arc::new(MemoryUdpAssociateFactory::new(SocketAddr::new(
+            IpAddr::V4(a_ip),
+            40000,
+        )));
+        let support_factory: Arc<dyn UdpAssociateTransportFactory> = Arc::new((*factory).clone());
+        let mut owner = InternalSocks5CommonOwner::new(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            binding_a,
+            policy.clone(),
+            CommonSocks5Config {
+                udp_allowed,
+                tcp_allowed,
+                max_associations: 4,
+                max_flows: 8,
+                mtu: 1400,
+                idle_timeout: Duration::from_secs(60),
+                handshake_timeout: Duration::from_secs(5),
+                connect_timeout: Duration::from_secs(5),
+                relay_limits: RelayLimits::disabled(),
+            },
+            LocalPrincipal::new("u1"),
+        )
+        .await
+        .expect("common socks5 owner");
+        owner = owner
+            .with_udp_associate(UdpAssociateSupport::new(support_factory))
+            .expect("udp associate support");
+        assert_eq!(owner.client_ip(), a_ip, "shared client IP");
+        assert_eq!(
+            owner.active_udp_associations(),
+            0,
+            "no UDP before ASSOCIATE"
+        );
+
+        // UDP ASSOCIATE control #1: BND is the injected transport test address,
+        // not a real UDP socket; the control target is the client source.
+        let (server1, mut client1) = tokio::io::duplex(8192);
+        owner.spawn(server1).expect("spawn udp control 1");
+        let bnd =
+            socks5_udp_associate_client(&mut client1, SocketAddr::new(IpAddr::V4(a_ip), 50000))
+                .await
+                .expect("udp associate handshake");
+        assert_eq!(
+            bnd,
+            SocketAddr::new(IpAddr::V4(a_ip), 40000),
+            "BND is the transport test address"
+        );
+        let mut udp1 = factory.take_client().expect("memory client 1");
+        assert_eq!(udp1.server_addr, bnd, "memory client BND");
+
+        // Data to B_udp:12345 and B_udp:12346: one per-destination association,
+        // same virtual IP, data/payload preserved.
+        udp1.send_request(socks_udp_packet(
+            SocketAddr::new(IpAddr::V4(b_udp_ip), 12345),
+            b"assoc-1",
+        ))
+        .await
+        .expect("udp1 send 12345");
+        let reply1 = timeout(Duration::from_secs(2), udp1.recv_reply())
+            .await
+            .expect("udp1 reply deadline")
+            .expect("udp1 reply");
+        let (rep1, src1, payload1) = parse_udp_reply(&reply1).expect("udp1 reply header");
+        assert_eq!(rep1, 0x00, "udp1 success");
+        assert_eq!(
+            src1,
+            SocketAddr::new(IpAddr::V4(b_udp_ip), 12345),
+            "udp1 source"
+        );
+        assert_eq!(payload1, b"assoc-1", "udp1 payload");
+        assert_eq!(
+            owner.active_udp_associations(),
+            1,
+            "one per-destination handle"
+        );
+
+        udp1.send_request(socks_udp_packet(
+            SocketAddr::new(IpAddr::V4(b_udp_ip), 12346),
+            b"assoc-2",
+        ))
+        .await
+        .expect("udp1 send 12346");
+        let reply2 = timeout(Duration::from_secs(2), udp1.recv_reply())
+            .await
+            .expect("udp2 reply deadline")
+            .expect("udp2 reply");
+        let (rep2, src2, payload2) = parse_udp_reply(&reply2).expect("udp2 reply header");
+        assert_eq!(rep2, 0x00, "udp2 success");
+        assert_eq!(
+            src2,
+            SocketAddr::new(IpAddr::V4(b_udp_ip), 12346),
+            "udp2 source"
+        );
+        assert_eq!(payload2, b"assoc-2", "udp2 payload");
+        assert_eq!(
+            owner.active_udp_associations(),
+            2,
+            "two per-destination handles"
+        );
+        {
+            let observed = observed_udp.lock().unwrap();
+            assert_eq!(observed.len(), 2, "both UDP destinations observed");
+            assert_eq!(observed[0].src, a_ip, "udp1 source IP is common owner");
+            assert_eq!(observed[0].dst, b_udp_ip, "udp1 destination IP");
+            assert_eq!(observed[0].dst_port, 12345, "udp1 destination port");
+            assert_eq!(observed[0].payload, b"assoc-1", "udp1 payload");
+            assert_eq!(observed[1].src, a_ip, "udp2 source IP is common owner");
+            assert_eq!(observed[1].dst, b_udp_ip, "udp2 destination IP");
+            assert_eq!(observed[1].dst_port, 12346, "udp2 destination port");
+            assert_eq!(observed[1].payload, b"assoc-2", "udp2 payload");
+        }
+
+        // A TCP CONNECT on the same owner coexists with the UDP ASSOCIATE control.
+        let (server_tcp, mut client_tcp) = tokio::io::duplex(8192);
+        owner.spawn(server_tcp).expect("spawn tcp1");
+        socks5_connect_client(
+            &mut client_tcp,
+            SocketAddr::new(IpAddr::V4(b_tcp_ip), 12345),
+        )
+        .await
+        .expect("tcp connect");
+        client_tcp
+            .write_all(b"tcp-during-udp")
+            .await
+            .expect("tcp write");
+        let mut tcp_buf = vec![0u8; b"tcp-during-udp".len()];
+        client_tcp.read_exact(&mut tcp_buf).await.expect("tcp read");
+        assert_eq!(&tcp_buf, b"tcp-during-udp", "tcp coexists with udp control");
+
+        // UDP control #1 EOF releases its two per-destination associations;
+        // TCP #1 survives.
+        client1.shutdown().await.expect("udp control EOF");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while owner.active_udp_associations() != 0 && std::time::Instant::now() < deadline {
+            owner.reap_completed();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            owner.active_udp_associations(),
+            0,
+            "udp control EOF released its associations"
+        );
+        client_tcp
+            .write_all(b"tcp-after-udp-eof")
+            .await
+            .expect("tcp2 write");
+        let mut tcp_buf2 = vec![0u8; b"tcp-after-udp-eof".len()];
+        client_tcp
+            .read_exact(&mut tcp_buf2)
+            .await
+            .expect("tcp2 read");
+        assert_eq!(
+            &tcp_buf2, b"tcp-after-udp-eof",
+            "tcp survives udp control EOF"
+        );
+
+        // A new UDP ASSOCIATE control #2 works after the first control EOF.
+        let (server2, mut client2) = tokio::io::duplex(8192);
+        owner.spawn(server2).expect("spawn udp control 2");
+        let bnd2 =
+            socks5_udp_associate_client(&mut client2, SocketAddr::new(IpAddr::V4(a_ip), 50001))
+                .await
+                .expect("udp2 handshake");
+        assert_eq!(bnd2, SocketAddr::new(IpAddr::V4(a_ip), 40000));
+        let mut udp2 = factory.take_client().expect("memory client 2");
+        udp2.send_request(socks_udp_packet(
+            SocketAddr::new(IpAddr::V4(b_udp_ip), 12345),
+            b"assoc-3",
+        ))
+        .await
+        .expect("udp2 send");
+        let reply3 = timeout(Duration::from_secs(2), udp2.recv_reply())
+            .await
+            .expect("udp2 reply deadline")
+            .expect("udp2 reply");
+        let (rep3, src3, payload3) = parse_udp_reply(&reply3).expect("udp2 reply header");
+        assert_eq!(rep3, 0x00, "udp2 success");
+        assert_eq!(
+            src3,
+            SocketAddr::new(IpAddr::V4(b_udp_ip), 12345),
+            "udp2 source"
+        );
+        assert_eq!(payload3, b"assoc-3", "udp2 payload");
+        assert_eq!(
+            owner.active_udp_associations(),
+            1,
+            "one new UDP association"
+        );
+
+        // UDP control #2 EOF; TCP #1 still works.
+        client2.shutdown().await.expect("udp2 EOF");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while owner.active_udp_associations() != 0 && std::time::Instant::now() < deadline {
+            owner.reap_completed();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            owner.active_udp_associations(),
+            0,
+            "udp control #2 EOF released its association"
+        );
+        client_tcp
+            .write_all(b"tcp-after-udp2")
+            .await
+            .expect("tcp3 write");
+        let mut tcp_buf3 = vec![0u8; b"tcp-after-udp2".len()];
+        client_tcp
+            .read_exact(&mut tcp_buf3)
+            .await
+            .expect("tcp3 read");
+        assert_eq!(
+            &tcp_buf3, b"tcp-after-udp2",
+            "tcp survives udp control #2 EOF"
+        );
+
+        // Close TCP #1, let all three control tasks finish, then owner shutdown.
+        drop(client_tcp);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while owner.completed_tasks() < 3 && std::time::Instant::now() < deadline {
+            owner.reap_completed();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        owner.reap_completed();
+        assert_eq!(
+            owner.completed_tasks(),
+            3,
+            "three control tasks completed normally"
+        );
+        let report = owner.shutdown().await.expect("owner shutdown");
+        assert!(report.all_clean(), "owner shutdown clean/ok: {report:?}");
+        assert!(report.owner.all_clean, "owner release clean");
+        assert_eq!(report.spawned, 3, "three spawned control tasks");
+        assert_eq!(report.completed_ok, 3, "three tasks completed normally");
+        assert_eq!(report.io_errors, 0, "no I/O errors");
+        assert_eq!(report.panicked, 0, "no panics");
+        assert_eq!(report.timed_out_aborted, 0, "no aborts");
+        assert_eq!(
+            report.owner.associations_before, 0,
+            "no UDP at owner shutdown"
+        );
+        assert_eq!(
+            report.owner.associations_removed, 0,
+            "no UDP removed by owner"
+        );
+        assert_eq!(router.entry(a_sid), None, "A shared endpoint released");
+        assert!(
+            reg.deliver_if_current("u1", a_gen, Some(a_ip)).is_err(),
+            "A IPAM released"
+        );
+        assert!(router.entry(b_tcp_sid).is_some(), "B tcp still registered");
+        assert!(router.entry(b_udp_sid).is_some(), "B udp still registered");
+        assert!(
+            tcp_peer.registration.is_some(),
+            "B tcp peer registration maintained"
+        );
+        assert!(
+            router.entry(b_udp_sid).is_some(),
+            "B udp peer registration maintained"
+        );
+
+        tcp_peer.shutdown().await;
+        udp_peer.shutdown().await;
     }
 }

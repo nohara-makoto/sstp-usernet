@@ -30,18 +30,21 @@
 //! destination [`InternalSocks5Entry`] API is preserved. This remains a component
 //! with no listener/serve wiring and no new authorization/issuance path.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::task::JoinSet;
+use tokio::time::timeout;
 use wstp_experimental::relay::{relay_bidirectional, EgressPolicy, RelayLimits};
 use wstp_experimental::socks5::{
-    read_greeting, read_request, reply, GreetingOutcome, Socks5Request,
+    read_greeting, read_request, reply, GreetingOutcome, Socks5Request, Socks5Target,
 };
 
 use crate::common_owner::{
@@ -69,6 +72,40 @@ impl LocalPrincipal {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// Injected trusted datagram transport for SOCKS5 UDP ASSOCIATE (unit42).
+///
+/// The transport is explicitly supplied by the caller (memory fixture today;
+/// a real loopback/UDP transport later). Its `server_addr` is the BND returned
+/// by UDP ASSOCIATE and must not be mistaken for a production UDP listener.
+/// The relay never opens a socket itself; it only sends/receives frames through
+/// this object and uses the common owner's existing UDP associations for data.
+pub trait UdpAssociateTransportFactory: Send + Sync + 'static {
+    fn create(&self) -> Box<dyn UdpAssociateTransport>;
+}
+
+pub trait UdpAssociateTransport: Send + 'static {
+    /// Test/proxy UDP relay address returned as BND in the ASSOCIATE reply.
+    fn server_addr(&self) -> SocketAddr;
+    /// Send one SOCKS5 UDP relay reply frame to the client's UDP endpoint.
+    fn send_reply(
+        &mut self,
+        frame: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>>;
+    /// Receive one client SOCKS5 UDP relay frame.
+    fn recv_request(&mut self) -> Pin<Box<dyn Future<Output = io::Result<Vec<u8>>> + Send + '_>>;
+}
+
+#[derive(Clone)]
+pub struct UdpAssociateSupport {
+    factory: Arc<dyn UdpAssociateTransportFactory>,
+}
+
+impl UdpAssociateSupport {
+    pub fn new(factory: Arc<dyn UdpAssociateTransportFactory>) -> Self {
+        Self { factory }
     }
 }
 
@@ -474,6 +511,10 @@ struct ServeContext {
     relay_limits: RelayLimits,
     max_flows: usize,
     shared: Arc<EntryShared>,
+    /// unit42: common owner and injected UDP ASSOCIATE transport, present only
+    /// on the common-owner adapter configured with UDP ASSOCIATE support.
+    common_owner: Option<Arc<InternalCommonOwner>>,
+    udp_associate: Option<UdpAssociateSupport>,
 }
 
 impl InternalSocks5Entry {
@@ -576,6 +617,8 @@ impl InternalSocks5Entry {
             relay_limits: self.relay_limits,
             max_flows: self.max_flows,
             shared: Arc::clone(&self.shared),
+            common_owner: None,
+            udp_associate: None,
         }
     }
 
@@ -674,7 +717,10 @@ where
 
     let target = match read_request(&mut app, deadline).await? {
         Socks5Request::Connect(target) => target,
-        Socks5Request::UdpAssociate(_) | Socks5Request::Unsupported(_) => {
+        Socks5Request::UdpAssociate(target) => {
+            return serve_udp_associate(app, target, ctx).await;
+        }
+        Socks5Request::Unsupported(_) => {
             reply(&mut app, 0x07).await?;
             return Ok(());
         }
@@ -747,6 +793,259 @@ where
     };
     // _flow_guard releases the admission slot on every return path.
     relayed
+}
+
+/// RFC 1928 §7 SOCKS5 UDP relay frames. Request: RSV(2)=0, FRAG(1)=0,
+/// ATYP(1)=1, DST.ADDR(4), DST.PORT(2), DATA. Reply: REP(1), RSV(1)=0,
+/// ATYP(1)=1, BND.ADDR(4), BND.PORT(2), DATA. The 10-byte header is distinct
+/// from the UDP payload; the common owner endpoint MRU 1400 leaves 1372 bytes.
+const UDP_ASSOCIATE_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+const UDP_ASSOCIATE_FIRST_LOCAL_PORT: u16 = 40100;
+const MAX_UDP_ASSOCIATE_PAYLOAD: usize = 1372;
+
+fn parse_udp_data_frame(frame: &[u8]) -> Option<(SocketAddr, Vec<u8>)> {
+    if frame.len() < 10 {
+        return None;
+    }
+    if frame[0] != 0 || frame[1] != 0 || frame[2] != 0 || frame[3] != 0x01 {
+        return None;
+    }
+    let ip = Ipv4Addr::new(frame[4], frame[5], frame[6], frame[7]);
+    let port = u16::from_be_bytes([frame[8], frame[9]]);
+    if port == 0 {
+        return None;
+    }
+    let payload = frame.get(10..)?.to_vec();
+    if payload.len() > MAX_UDP_ASSOCIATE_PAYLOAD {
+        return None;
+    }
+    Some((SocketAddr::new(IpAddr::V4(ip), port), payload))
+}
+
+fn udp_reply_frame(ip: Ipv4Addr, port: u16, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10 + payload.len());
+    out.extend_from_slice(&[0x00, 0x00, 0x01]);
+    out.extend_from_slice(&ip.octets());
+    out.extend_from_slice(&port.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn udp_error_reply(ip: Ipv4Addr, port: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10);
+    out.extend_from_slice(&[0x07, 0x00, 0x01]);
+    out.extend_from_slice(&ip.octets());
+    out.extend_from_slice(&port.to_be_bytes());
+    out
+}
+
+fn is_allowed_udp_dst(
+    dst: &SocketAddr,
+    allowed: &[SocketAddr],
+    policy: &EgressPolicy,
+    client_ip: Ipv4Addr,
+) -> bool {
+    dst.port() != 0 && dst.ip() != client_ip && allowed.contains(dst) && policy.is_allowed(dst.ip())
+}
+
+struct UdpAssociateRelay<'a> {
+    owner: Arc<InternalCommonOwner>,
+    transport: Box<dyn UdpAssociateTransport>,
+    ctx: &'a ServeContext,
+    handles: HashMap<SocketAddr, InternalUdpOwnerHandle>,
+    next_local_port: u16,
+}
+
+impl<'a> UdpAssociateRelay<'a> {
+    /// Pump one UDP ASSOCIATE control until the control TCP EOF. Each data
+    /// frame is validated, routed through a per-destination common-owner UDP
+    /// association, and replied with a SOCKS5 UDP header. On exit all
+    /// per-destination handles are shut down; the shared owner/IPAM remains
+    /// for other controls/TCP CONNECTs.
+    async fn run<S>(self, mut app: S) -> io::Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let Self {
+            owner,
+            mut transport,
+            ctx,
+            mut handles,
+            mut next_local_port,
+        } = self;
+        let mut result: io::Result<()> = Ok(());
+
+        loop {
+            let control_read = {
+                let app = &mut app;
+                async move {
+                    let mut buf = [0u8; 1];
+                    match app.read(&mut buf).await {
+                        Ok(0) => Ok(false),
+                        Ok(_) => Ok(true),
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+
+            tokio::select! {
+                read = control_read => match read {
+                    // Normal control EOF or an unexpected post-associate
+                    // command: this one-command connection ends and its
+                    // per-destination associations are reclaimed below.
+                    Ok(false) | Ok(true) => break,
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                },
+                frame = transport.recv_request() => {
+                    let frame = match frame {
+                        Ok(frame) => frame,
+                        Err(e) => {
+                            result = Err(io::Error::other(format!(
+                                "udp associate transport recv: {e}"
+                            )));
+                            break;
+                        }
+                    };
+                    let (dst, payload) = match parse_udp_data_frame(&frame) {
+                        Some(value) => value,
+                        None => continue,
+                    };
+                    let SocketAddr::V4(addr_v4) = dst else {
+                        continue;
+                    };
+                    let ip = *addr_v4.ip();
+                    let port = addr_v4.port();
+                    if ctx.shared.closed.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if !is_allowed_udp_dst(&dst, owner.allowed(), &ctx.policy, ctx.binding.ip) {
+                        let _ = transport.send_reply(udp_error_reply(ip, port)).await;
+                        continue;
+                    }
+                    if let std::collections::hash_map::Entry::Vacant(slot) = handles.entry(dst) {
+                        let mut attached = None;
+                        for _ in 0..1024 {
+                            match owner.attach_udp(dst, next_local_port) {
+                                Ok(handle) => {
+                                    attached = Some(handle);
+                                    break;
+                                }
+                                Err(_) => {
+                                    next_local_port = next_local_port.wrapping_add(1).max(1);
+                                }
+                            }
+                        }
+                        let Some(handle) = attached else {
+                            result = Err(io::Error::other(
+                                "udp associate local port allocation failed",
+                            ));
+                            break;
+                        };
+                        next_local_port = next_local_port.wrapping_add(1).max(1);
+                        slot.insert(handle);
+                    }
+                    let Some(handle) = handles.get_mut(&dst) else {
+                        result = Err(io::Error::other("udp associate handle missing"));
+                        break;
+                    };
+                    if let Err(e) = handle.send(payload).await {
+                        result = Err(io::Error::other(e));
+                        break;
+                    }
+                    let reply = match timeout(UDP_ASSOCIATE_REPLY_TIMEOUT, handle.recv_reply()).await {
+                        Ok(Some(reply)) => reply,
+                        Ok(None) | Err(_) => {
+                            result = Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "udp associate reply timeout/closed",
+                            ));
+                            break;
+                        }
+                    };
+                    if let Err(e) = transport.send_reply(udp_reply_frame(ip, port, &reply)).await {
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
+        }
+
+        for (_, handle) in handles.drain() {
+            let _ = handle.shutdown().await;
+        }
+        result
+    }
+}
+
+/// Serve one UDP ASSOCIATE control: validate the client source (the request
+/// ADDR/PORT is the client UDP source, not a data destination), reply with the
+/// injected transport's BND, and pump the relay until the control TCP EOF.
+async fn serve_udp_associate<S>(
+    mut app: S,
+    target: Socks5Target,
+    ctx: &ServeContext,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    if ctx.shared.closed.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    if ctx.principal.as_str() != ctx.binding.principal {
+        reply(&mut app, 0x02).await?;
+        return Ok(());
+    }
+    if target.atyp != 0x01 {
+        reply(&mut app, 0x08).await?;
+        return Ok(());
+    }
+    let src_ip = match target.addr.parse::<Ipv4Addr>() {
+        Ok(ip) => ip,
+        Err(_) => {
+            reply(&mut app, 0x08).await?;
+            return Ok(());
+        }
+    };
+    // The control target is the client's UDP source, not the data destination.
+    if src_ip != ctx.binding.ip || target.port == 0 {
+        reply(&mut app, 0x07).await?;
+        return Ok(());
+    }
+    let Some(support) = ctx.udp_associate.as_ref() else {
+        reply(&mut app, 0x07).await?;
+        return Ok(());
+    };
+    let Some(owner) = ctx.common_owner.as_ref() else {
+        reply(&mut app, 0x07).await?;
+        return Ok(());
+    };
+    let Some(_permit) = AdmissionPermit::try_acquire(&ctx.shared, ctx.max_flows) else {
+        reply(&mut app, 0x05).await?;
+        return Ok(());
+    };
+
+    let transport = support.factory.create();
+    let bnd = transport.server_addr();
+    let SocketAddr::V4(bnd_v4) = bnd else {
+        reply(&mut app, 0x07).await?;
+        return Ok(());
+    };
+    let mut rep = vec![5u8, 0, 0, 1];
+    rep.extend_from_slice(&bnd_v4.ip().octets());
+    rep.extend_from_slice(&bnd_v4.port().to_be_bytes());
+    app.write_all(&rep).await?;
+
+    let relay = UdpAssociateRelay {
+        owner: Arc::clone(owner),
+        transport,
+        ctx,
+        handles: HashMap::new(),
+        next_local_port: UDP_ASSOCIATE_FIRST_LOCAL_PORT,
+    };
+    relay.run(app).await
 }
 
 impl InternalSocks5Entry {
@@ -875,6 +1174,8 @@ impl InternalSocks5MultiEntryOwner {
             relay_limits: self.relay_limits,
             max_flows: self.max_flows,
             shared: Arc::clone(&self.shared),
+            common_owner: None,
+            udp_associate: None,
         }
     }
 
@@ -1002,15 +1303,17 @@ impl CommonEntryShutdownReport {
     }
 }
 
-/// A trusted internal SOCKS5 CONNECT entry owner backed by one
+/// A trusted internal SOCKS5 CONNECT/UDP ASSOCIATE entry owner backed by one
 /// [`InternalCommonOwner`] (one reservation/registration/TCP stack/UDP
 /// dispatcher). It reuses the existing SOCKS5 greeting/request parsing,
 /// fixed-destination allow-list, principal/binding check, finite admission and
-/// TaskTracker; the transport change is that CONNECT resolution goes through
-/// the common owner's TCP stack via [`CommonOwnerResolver`].
+/// TaskTracker; CONNECT resolution goes through the common owner's TCP stack
+/// via [`CommonOwnerResolver`].
 ///
-/// UDP ASSOCIATE is not implemented here: it remains the next independent
-/// unit and is answered 0x07 by the existing parser. This owner has no
+/// UDP ASSOCIATE is available only when
+/// [`InternalSocks5CommonOwner::with_udp_associate`] supplies a trusted
+/// transport; otherwise it is answered 0x07 as before. The transport is an
+/// explicitly injected memory/test object (unit42); this owner has no
 /// listener, no new socket/auth/ACL/issuer, and no external/NAT fallback.
 pub struct InternalSocks5CommonOwner {
     owner: Arc<InternalCommonOwner>,
@@ -1022,6 +1325,7 @@ pub struct InternalSocks5CommonOwner {
     max_flows: usize,
     shared: Arc<EntryShared>,
     tracker: TaskTracker,
+    udp_associate: Option<UdpAssociateSupport>,
 }
 
 impl InternalSocks5CommonOwner {
@@ -1090,7 +1394,20 @@ impl InternalSocks5CommonOwner {
             max_flows: config.max_flows,
             shared: Arc::new(EntryShared::default()),
             tracker: TaskTracker::new(),
+            udp_associate: None,
         })
+    }
+
+    /// Attach the injected UDP ASSOCIATE transport factory before any task is
+    /// spawned. The common owner is otherwise unchanged; with no support, UDP
+    /// ASSOCIATE remains 0x07. Returns an error if a task/flow is already
+    /// tracked (the support must be configured before use).
+    pub fn with_udp_associate(mut self, support: UdpAssociateSupport) -> Result<Self, String> {
+        if self.active_flows() != 0 || self.tracked_tasks() != 0 {
+            return Err("udp associate support must be attached before tasks".into());
+        }
+        self.udp_associate = Some(support);
+        Ok(self)
     }
 
     fn context(&self) -> ServeContext {
@@ -1104,6 +1421,8 @@ impl InternalSocks5CommonOwner {
             relay_limits: self.relay_limits,
             max_flows: self.max_flows,
             shared: Arc::clone(&self.shared),
+            common_owner: Some(Arc::clone(&self.owner)),
+            udp_associate: self.udp_associate.clone(),
         }
     }
 
