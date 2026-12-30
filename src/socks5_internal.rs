@@ -90,6 +90,19 @@ impl LocalPrincipal {
 /// this object and uses the common owner's existing UDP associations for data.
 pub trait UdpAssociateTransportFactory: Send + Sync + 'static {
     fn create(&self) -> Box<dyn UdpAssociateTransport>;
+    /// Real client-facing transports: bind/connect the UDP socket for the
+    /// accepted TCP peer and the client's UDP endpoint (the ASSOCIATE
+    /// request source). The default keeps the existing per-control transport
+    /// so memory/test factories and the trusted in-memory contract are
+    /// unchanged; a real adapter overrides this and must not learn endpoints.
+    fn create_for(
+        &self,
+        _client_peer: SocketAddr,
+        _udp_endpoint: SocketAddr,
+    ) -> Box<dyn UdpAssociateTransport> {
+        let _ = (_client_peer, _udp_endpoint);
+        self.create()
+    }
 }
 
 pub trait UdpAssociateTransport: Send + 'static {
@@ -868,13 +881,45 @@ fn is_allowed_udp_dst(
 /// allocating more memory.
 const UDP_FLOW_EVENT_CAP: usize = 64;
 /// Shared absolute deadline for joining all association tasks after the
-/// control ended. Remaining tasks are aborted and the cancellation observed;
-/// an abort is never reported as clean.
+/// control ended, including flows whose receiver already reported Exited.
+/// Remaining tasks are aborted and the cancellations observed; an abort is
+/// never reported as clean.
 const UDP_FLOW_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
-/// Bounded observation of cancellation after aborting a task that missed the
-/// shared deadline. This is not a second shutdown grace: it only waits for the
-/// runtime to complete the abort.
+/// One shared window for observing cancellations after aborting the tasks
+/// that missed the normal-join deadline. It is not per flow: observing each
+/// pending task with its own window would make the shutdown wait grow with
+/// the number of flows.
 const UDP_FLOW_ABORT_OBSERVE_GRACE: Duration = Duration::from_secs(1);
+
+/// Outcome of observing one association task's join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlowJoinOutcome {
+    /// Completed normally (including a late completion observed in the
+    /// abort phase).
+    Joined,
+    /// Completion observed after the task was aborted.
+    Aborted,
+    /// The task panicked.
+    Panicked,
+    /// Still running when the shared deadline expired.
+    Unobserved,
+}
+
+/// Await one flow's join against a single absolute deadline. The handle stays
+/// owned by the flow on timeout, so a later abort can still observe the task;
+/// it is never dropped without being joined or aborted.
+async fn await_flow_join(flow: &mut UdpFlow, deadline: Instant) -> FlowJoinOutcome {
+    let now = Instant::now();
+    if now >= deadline {
+        return FlowJoinOutcome::Unobserved;
+    }
+    match timeout(deadline - now, &mut flow.join).await {
+        Ok(Ok(())) => FlowJoinOutcome::Joined,
+        Ok(Err(err)) if err.is_cancelled() => FlowJoinOutcome::Aborted,
+        Ok(Err(_)) => FlowJoinOutcome::Panicked,
+        Err(_) => FlowJoinOutcome::Unobserved,
+    }
+}
 
 /// One destination association of a UDP ASSOCIATE control: a cloneable
 /// send-only owner handle plus a receiver task that owns the reply channel and
@@ -899,6 +944,11 @@ struct UdpAssociateRelay<'a> {
     transport: Box<dyn UdpAssociateTransport>,
     ctx: &'a ServeContext,
     flows: HashMap<SocketAddr, UdpFlow>,
+    /// Flows whose receiver already reported Exited. They were removed from
+    /// the routing map (so a later datagram attaches a new association and
+    /// never reuses the old handle) but their JoinHandles are retained here
+    /// and joined/accounted during shutdown instead of being dropped.
+    exited_flows: Vec<UdpFlow>,
     next_local_port: u16,
     events: mpsc::Receiver<UdpFlowEvent>,
     event_tx: mpsc::Sender<UdpFlowEvent>,
@@ -1003,6 +1053,7 @@ impl<'a> UdpAssociateRelay<'a> {
             mut transport,
             ctx,
             mut flows,
+            mut exited_flows,
             mut next_local_port,
             mut events,
             event_tx,
@@ -1096,17 +1147,24 @@ impl<'a> UdpAssociateRelay<'a> {
                         }
                     }
                     Some(UdpFlowEvent::Exited(dst, _removed)) => {
-                        // The task removed the association; forget it so the
-                        // next datagram to this dst re-attaches if the owner
-                        // still has capacity.
-                        flows.remove(&dst);
+                        // The receiver task already removed the association
+                        // and is about to end. Move the flow out of the routing
+                        // map instead of dropping its JoinHandle: the handle is
+                        // retained in exited_flows and joined/accounted during
+                        // shutdown, so a normally exited flow still counts in
+                        // the control-wide totals and clean decision. A later
+                        // datagram for dst creates a new association (new
+                        // generation); the old handle is never reused.
+                        if let Some(flow) = flows.remove(&dst) {
+                            exited_flows.push(flow);
+                        }
                     }
                     None => break,
                 },
             }
         }
 
-        let report = shutdown_flows(&mut flows, events).await;
+        let report = shutdown_flows(&mut flows, &mut exited_flows, events).await;
         match (result, report.clean) {
             (Ok(()), true) => Ok(report),
             (Ok(()), false) => Err(io::Error::other(format!(
@@ -1150,47 +1208,91 @@ impl UdpAssociateShutdownReport {
 ///
 /// The event channel is closed before the tasks are signaled: a task blocked
 /// in `event_tx.send` then fails instead of waiting for the relay to drain,
-/// so resource recovery never depends on event delivery. All tasks are joined
-/// against one shared absolute deadline; remaining tasks are aborted and the
-/// cancellations are observed, but an aborted/panicked task makes the report
-/// unclean. Exit reports are intentionally not required for recovery.
+/// so resource recovery never depends on event delivery. Flows that already
+/// reported Exited are in `exited` (removed from the routing map so a later
+/// datagram attaches a new association); their JoinHandles are kept here and
+/// joined/accounted like any other flow, so the report covers every task the
+/// relay owns. All tasks are joined against one shared absolute deadline;
+/// remaining tasks are aborted first and their cancellations observed against
+/// one short shared deadline. A flow that was aborted, panicked, or unobserved
+/// makes the report unclean; an abort is never reported as clean/normal.
 pub(crate) async fn shutdown_flows(
     flows: &mut HashMap<SocketAddr, UdpFlow>,
+    exited: &mut Vec<UdpFlow>,
     events: mpsc::Receiver<UdpFlowEvent>,
 ) -> UdpAssociateShutdownReport {
-    let flows_total = flows.len();
-    // Own and drop the receiver here so producers blocked in send() fail now;
-    // recovery must not depend on the relay draining exit reports.
+    shutdown_flows_with_deadlines(
+        flows,
+        exited,
+        events,
+        UDP_FLOW_SHUTDOWN_GRACE,
+        UDP_FLOW_ABORT_OBSERVE_GRACE,
+    )
+    .await
+}
+
+/// Same shutdown with injectable windows so the shared-deadline contract can
+/// be asserted without a 3-second production wait.
+pub(crate) async fn shutdown_flows_with_deadlines(
+    flows: &mut HashMap<SocketAddr, UdpFlow>,
+    exited: &mut Vec<UdpFlow>,
+    events: mpsc::Receiver<UdpFlowEvent>,
+    grace: Duration,
+    abort_grace: Duration,
+) -> UdpAssociateShutdownReport {
+    // Drain both sets into owned flows so the JoinHandles stay alive until
+    // they have been joined or aborted.
+    let mut all: Vec<UdpFlow> = flows.drain().map(|(_, flow)| flow).collect();
+    all.append(exited);
+    let flows_total = all.len();
+
     drop(events);
-    for flow in flows.values() {
+    for flow in &all {
         let _ = flow.shutdown.send(true);
     }
 
-    let deadline = Instant::now() + UDP_FLOW_SHUTDOWN_GRACE;
+    // One absolute deadline for the whole normal-join phase: the wait does
+    // not grow with the number of flows.
+    let normal_deadline = Instant::now() + grace;
     let mut pending: Vec<UdpFlow> = Vec::new();
     let mut joined = 0usize;
-    let mut aborted = 0usize;
     let mut panicked = 0usize;
 
-    for (_, mut flow) in flows.drain() {
-        let now = Instant::now();
-        if now >= deadline {
-            pending.push(flow);
-            continue;
-        }
-        match timeout(deadline - now, &mut flow.join).await {
-            Ok(Ok(())) => joined += 1,
-            Ok(Err(_)) => panicked += 1,
-            Err(_) => pending.push(flow),
+    for mut flow in all {
+        match await_flow_join(&mut flow, normal_deadline).await {
+            FlowJoinOutcome::Joined => joined += 1,
+            FlowJoinOutcome::Panicked => panicked += 1,
+            FlowJoinOutcome::Aborted | FlowJoinOutcome::Unobserved => pending.push(flow),
         }
     }
 
+    // Abort every flow that missed the shared normal deadline before
+    // observing any cancellation, then observe the cancellations against one
+    // short shared deadline. A per-flow observe window would make the total
+    // wait scale with the flow count.
+    let mut abort_inflight: Vec<UdpFlow> = Vec::new();
+    let mut aborted = 0usize;
     let mut unobserved = 0usize;
     for mut flow in pending {
-        flow.join.abort();
-        match timeout(UDP_FLOW_ABORT_OBSERVE_GRACE, &mut flow.join).await {
-            Ok(Ok(())) | Ok(Err(_)) => aborted += 1,
-            Err(_) => unobserved += 1,
+        if flow.join.is_finished() {
+            // It completed in the race between the deadline and the abort;
+            // reaping it now keeps it a normal join, not an abort.
+            match (&mut flow.join).await {
+                Ok(()) => joined += 1,
+                Err(_) => panicked += 1,
+            }
+        } else {
+            flow.join.abort();
+            aborted += 1;
+            abort_inflight.push(flow);
+        }
+    }
+
+    let abort_deadline = Instant::now() + abort_grace;
+    for mut flow in abort_inflight {
+        match await_flow_join(&mut flow, abort_deadline).await {
+            FlowJoinOutcome::Joined | FlowJoinOutcome::Aborted | FlowJoinOutcome::Panicked => {}
+            FlowJoinOutcome::Unobserved => unobserved += 1,
         }
     }
 
@@ -1211,7 +1313,7 @@ async fn serve_udp_associate<S>(app: S, target: Socks5Target, ctx: &ServeContext
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    serve_udp_associate_inner(app, target, ctx, false)
+    serve_udp_associate_inner(app, target, ctx, false, None)
         .await
         .map(|_| ())
 }
@@ -1220,24 +1322,36 @@ where
 /// so a fixture can hold undelivered replies when the control EOFs. Returns
 /// the shutdown report for assertions. Production never uses this mode.
 #[cfg(test)]
-async fn serve_udp_associate_parked<S>(
+async fn serve_udp_associate_parked_connection<S>(
     app: S,
-    target: Socks5Target,
     ctx: &ServeContext,
 ) -> Result<UdpAssociateShutdownReport, io::Error>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    serve_udp_associate_inner(app, target, ctx, true).await
+    serve_udp_associate_connection(app, ctx, None, true).await
 }
 
-/// Test seam: perform the SOCKS5 greeting/request read and hand the control to
-/// the parked UDP ASSOCIATE relay, returning its shutdown report. Only used by
-/// the unit45 fixture; production keeps the normal dispatch.
+/// Test seam: live (non-parked) control with an explicit real TCP peer, used
+/// by the loopback transport fixture so events are forwarded normally.
 #[cfg(test)]
-async fn serve_udp_associate_parked_connection<S>(
+async fn serve_udp_associate_live_connection<S>(
+    app: S,
+    ctx: &ServeContext,
+    client_peer: SocketAddr,
+) -> Result<UdpAssociateShutdownReport, io::Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_udp_associate_connection(app, ctx, Some(client_peer), false).await
+}
+
+#[cfg(test)]
+async fn serve_udp_associate_connection<S>(
     mut app: S,
     ctx: &ServeContext,
+    client_peer: Option<SocketAddr>,
+    park_events: bool,
 ) -> Result<UdpAssociateShutdownReport, io::Error>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1253,7 +1367,7 @@ where
             return Ok(clean_shutdown_report());
         }
     };
-    serve_udp_associate_parked(app, target, ctx).await
+    serve_udp_associate_inner(app, target, ctx, park_events, client_peer).await
 }
 
 /// A clean shutdown report for a control that never opened a flow (closed or
@@ -1275,6 +1389,7 @@ async fn serve_udp_associate_inner<S>(
     target: Socks5Target,
     ctx: &ServeContext,
     park_events: bool,
+    client_peer: Option<SocketAddr>,
 ) -> Result<UdpAssociateShutdownReport, io::Error>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1297,8 +1412,15 @@ where
             return Ok(clean_shutdown_report());
         }
     };
-    // The control target is the client's UDP source, not the data destination.
-    if src_ip != ctx.binding.ip || target.port == 0 {
+    // The control target is the client's UDP source, not the data
+    // destination. In the real path it is the accepted TCP peer's IP (the
+    // client's UDP source must share that IP and be non-zero); the trusted
+    // in-memory path keeps the virtual binding IP check.
+    let expected_src_ip: IpAddr = match client_peer {
+        Some(peer) => peer.ip(),
+        None => IpAddr::V4(ctx.binding.ip),
+    };
+    if src_ip != expected_src_ip || target.port == 0 {
         reply(&mut app, 0x07).await?;
         return Ok(clean_shutdown_report());
     }
@@ -1315,7 +1437,12 @@ where
         return Ok(clean_shutdown_report());
     };
 
-    let transport = support.factory.create();
+    let transport = match client_peer {
+        Some(peer) => support
+            .factory
+            .create_for(peer, SocketAddr::new(IpAddr::V4(src_ip), target.port)),
+        None => support.factory.create(),
+    };
     let bnd = transport.server_addr();
     let SocketAddr::V4(bnd_v4) = bnd else {
         reply(&mut app, 0x07).await?;
@@ -1332,6 +1459,7 @@ where
         transport,
         ctx,
         flows: HashMap::new(),
+        exited_flows: Vec::new(),
         next_local_port: UDP_ASSOCIATE_FIRST_LOCAL_PORT,
         events: event_rx,
         event_tx,
@@ -1749,6 +1877,24 @@ impl InternalSocks5CommonOwner {
     {
         let ctx = self.context();
         tokio::spawn(async move { serve_udp_associate_parked_connection(app, &ctx).await })
+    }
+
+    /// Test seam: live UDP ASSOCIATE control with the real accepted TCP peer,
+    /// using the normal (non-parked) event pump. The fixture uses this to
+    /// exercise the client-facing transport end to end.
+    #[cfg(test)]
+    pub(crate) fn spawn_udp_associate_with_peer<S>(
+        &self,
+        app: S,
+        client_peer: SocketAddr,
+    ) -> tokio::task::JoinHandle<Result<UdpAssociateShutdownReport, io::Error>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let ctx = self.context();
+        tokio::spawn(
+            async move { serve_udp_associate_live_connection(app, &ctx, client_peer).await },
+        )
     }
 
     /// Remove completed tasks from tracking and count them. Safe between

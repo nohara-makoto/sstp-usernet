@@ -769,10 +769,10 @@ mod tests {
     use crate::common_owner::{CommonOwnerConfig, CommonOwnerReleaseStep, InternalCommonOwner};
     #[cfg(feature = "wstp")]
     use crate::socks5_internal::{
-        shutdown_flows, CommonSocks5Config, EntrySpawnError, InternalSocks5CommonOwner,
-        InternalSocks5Entry, InternalSocks5EntryOwner, InternalSocks5MultiEntryOwner,
-        LocalPrincipal, UdpAssociateSupport, UdpAssociateTransport, UdpAssociateTransportFactory,
-        UdpFlow,
+        shutdown_flows, shutdown_flows_with_deadlines, CommonSocks5Config, EntrySpawnError,
+        InternalSocks5CommonOwner, InternalSocks5Entry, InternalSocks5EntryOwner,
+        InternalSocks5MultiEntryOwner, LocalPrincipal, UdpAssociateSupport, UdpAssociateTransport,
+        UdpAssociateTransportFactory, UdpFlow,
     };
     #[cfg(feature = "wstp")]
     use crate::udp_internal::{InternalUdpAssociation, MAX_UDP_PAYLOAD};
@@ -6601,6 +6601,494 @@ pool_end = "10.100.0.199"
     }
 
     #[cfg(feature = "wstp")]
+    struct UdpFlowFixture {
+        owner: InternalSocks5CommonOwner,
+        dsts: Vec<SocketAddr>,
+    }
+
+    #[cfg(feature = "wstp")]
+    async fn udp_flow_fixture(peers: usize) -> UdpFlowFixture {
+        let reg = test_registry();
+        let router = router();
+        let a = reg.reserve("u1", None).expect("reserve A");
+        let mut peer_ips = Vec::new();
+        for i in 0..peers {
+            let peer = reg.reserve(&format!("u2-{i}"), None).expect("reserve peer");
+            peer_ips.push(peer.ip());
+        }
+        let a_sid = a.session_id();
+        let a_gen = a.generation();
+        let a_ip = a.ip();
+        let gate_a = SessionGate::for_reservation(&a, true, true, true, true);
+        let tcp_peer = reg.reserve("u3-tcp", None).expect("reserve tcp peer");
+        let tcp_ip = tcp_peer.ip();
+        let udp_allowed: Vec<SocketAddr> = peer_ips
+            .iter()
+            .enumerate()
+            .map(|(i, ip)| SocketAddr::new(IpAddr::V4(*ip), 12345 + i as u16))
+            .collect();
+        let allow: Vec<(Ipv4Addr, u8)> = peer_ips
+            .iter()
+            .map(|ip| (*ip, 32))
+            .chain(std::iter::once((tcp_ip, 32)))
+            .collect();
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(allow),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let owner = InternalSocks5CommonOwner::new(
+            Arc::clone(&router),
+            a,
+            gate_a,
+            LocalBinding {
+                reservation_id: a_sid,
+                reservation_generation: a_gen,
+                owner: "u1".to_string(),
+                ip: a_ip,
+                principal: "u1".to_string(),
+            },
+            policy,
+            CommonSocks5Config {
+                udp_allowed,
+                tcp_allowed: vec![SocketAddr::new(IpAddr::V4(tcp_ip), 12345)],
+                max_associations: 32,
+                max_flows: 32,
+                mtu: 1400,
+                idle_timeout: Duration::from_secs(60),
+                handshake_timeout: Duration::from_secs(5),
+                connect_timeout: Duration::from_secs(5),
+                relay_limits: RelayLimits::disabled(),
+            },
+            LocalPrincipal::new("u1"),
+        )
+        .await
+        .expect("common socks5 owner");
+        let dsts = peer_ips
+            .iter()
+            .enumerate()
+            .map(|(i, ip)| SocketAddr::new(IpAddr::V4(*ip), 12345 + i as u16))
+            .collect();
+        UdpFlowFixture { owner, dsts }
+    }
+
+    /// Build a flow with a real owner sender/shutdown pair and a test-chosen
+    /// join, dropping the receiver so no real association task is awaited.
+    #[cfg(feature = "wstp")]
+    fn make_flow(
+        owner: &InternalSocks5CommonOwner,
+        dst: SocketAddr,
+        port: u16,
+        join: tokio::task::JoinHandle<()>,
+    ) -> UdpFlow {
+        let (sender, receiver) = owner
+            .attach_udp_split_for_test(dst, port)
+            .expect("attach udp association");
+        drop(receiver);
+        let (shutdown, _rx) = tokio::sync::watch::channel(false);
+        UdpFlow {
+            sender,
+            shutdown,
+            join,
+        }
+    }
+
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit46a_shutdown_shared_deadline_not_per_flow() {
+        let fx = udp_flow_fixture(6).await;
+        let mut flows: HashMap<SocketAddr, UdpFlow> = HashMap::new();
+        let mut exited: Vec<UdpFlow> = Vec::new();
+        for (i, dst) in fx.dsts.iter().enumerate() {
+            let join = tokio::spawn(async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+            let flow = make_flow(&fx.owner, *dst, 40000 + i as u16, join);
+            if i % 3 == 2 {
+                exited.push(flow);
+            } else {
+                flows.insert(*dst, flow);
+            }
+        }
+        let (_event_tx, events) = mpsc::channel(1);
+        let start = std::time::Instant::now();
+        let report = shutdown_flows_with_deadlines(
+            &mut flows,
+            &mut exited,
+            events,
+            Duration::from_millis(300),
+            Duration::from_millis(300),
+        )
+        .await;
+        let elapsed = start.elapsed();
+
+        assert_eq!(report.flows, 6, "both buckets counted");
+        assert_eq!(report.joined, 0, "no normal joins");
+        assert_eq!(report.aborted, 6, "all six aborted and observed");
+        assert_eq!(report.panicked, 0, "no panics");
+        assert_eq!(report.unobserved, 0, "all cancellations observed");
+        assert!(!report.clean, "aborts are not clean");
+        assert!(
+            elapsed < Duration::from_secs(1_200),
+            "one shared deadline, not per flow: {elapsed:?}"
+        );
+
+        let _ = fx.owner.shutdown().await;
+    }
+
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit46a_shutdown_counts_exited_flows_in_total() {
+        let fx = udp_flow_fixture(2).await;
+        let mut flows: HashMap<SocketAddr, UdpFlow> = HashMap::new();
+
+        let completed = make_flow(&fx.owner, fx.dsts[0], 40000, tokio::spawn(async {}));
+        let blocked_join = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let blocked = make_flow(&fx.owner, fx.dsts[1], 40001, blocked_join);
+        let mut exited = vec![completed, blocked];
+
+        let (_event_tx, events) = mpsc::channel(1);
+        let report = shutdown_flows_with_deadlines(
+            &mut flows,
+            &mut exited,
+            events,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert_eq!(report.flows, 2, "exited flows are in the total");
+        assert_eq!(report.joined, 1, "completed exited flow joined");
+        assert_eq!(report.aborted, 1, "blocked exited flow aborted");
+        assert_eq!(report.panicked, 0, "no panics");
+        assert_eq!(report.unobserved, 0, "cancellation observed");
+        assert!(!report.clean, "one abort is not clean");
+
+        let _ = fx.owner.shutdown().await;
+    }
+
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit46a_shutdown_joined_exited_flow_within_grace_is_clean() {
+        let fx = udp_flow_fixture(1).await;
+        let mut flows: HashMap<SocketAddr, UdpFlow> = HashMap::new();
+        let join = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        let mut exited = vec![make_flow(&fx.owner, fx.dsts[0], 40000, join)];
+
+        let (_event_tx, events) = mpsc::channel(1);
+        let report = shutdown_flows_with_deadlines(
+            &mut flows,
+            &mut exited,
+            events,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert_eq!(report.flows, 1);
+        assert_eq!(report.joined, 1, "late normal completion is a join");
+        assert_eq!(report.aborted, 0, "not aborted");
+        assert!(report.clean, "normal completion within grace is clean");
+
+        let _ = fx.owner.shutdown().await;
+    }
+
+    /// Real client-facing UDP transport for the loopback fixture: a dedicated
+    /// 127.0.0.1 ephemeral UDP socket connected to the client's UDP endpoint,
+    /// so send/reply can only reach that explicit peer. The internal side
+    /// still uses the owner's virtual-IP associations (memory peer).
+    #[cfg(feature = "wstp")]
+    struct LoopbackUdpAssociateTransport {
+        socket: tokio::net::UdpSocket,
+    }
+
+    #[cfg(feature = "wstp")]
+    impl UdpAssociateTransport for LoopbackUdpAssociateTransport {
+        fn server_addr(&self) -> SocketAddr {
+            self.socket.local_addr().expect("loopback udp local addr")
+        }
+
+        fn send_reply(
+            &mut self,
+            frame: Vec<u8>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + '_>>
+        {
+            Box::pin(async move {
+                self.socket.send(&frame).await.map(|_| ())?;
+                Ok(())
+            })
+        }
+
+        fn recv_request(
+            &mut self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = std::io::Result<Vec<u8>>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                let mut buf = vec![0u8; 65535];
+                let (n, _) = self.socket.recv_from(&mut buf).await?;
+                buf.truncate(n);
+                Ok(buf)
+            })
+        }
+    }
+
+    #[cfg(feature = "wstp")]
+    #[derive(Clone, Default)]
+    struct LoopbackUdpAssociateFactory;
+
+    #[cfg(feature = "wstp")]
+    impl UdpAssociateTransportFactory for LoopbackUdpAssociateFactory {
+        fn create(&self) -> Box<dyn UdpAssociateTransport> {
+            panic!("loopback transport requires create_for(client_peer, udp_endpoint)");
+        }
+
+        fn create_for(
+            &self,
+            client_peer: SocketAddr,
+            udp_endpoint: SocketAddr,
+        ) -> Box<dyn UdpAssociateTransport> {
+            assert_eq!(
+                client_peer.ip(),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "loopback fixture TCP peer must be loopback"
+            );
+            assert_eq!(
+                udp_endpoint.ip(),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "loopback fixture UDP endpoint must be loopback"
+            );
+            assert_ne!(udp_endpoint.port(), 0, "UDP endpoint port must be non-zero");
+            let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback udp");
+            std_sock
+                .connect(udp_endpoint)
+                .expect("connect loopback udp to client endpoint");
+            std_sock
+                .set_nonblocking(true)
+                .expect("set loopback udp nonblocking");
+            let socket = tokio::net::UdpSocket::from_std(std_sock).expect("tokio loopback udp");
+            Box::new(LoopbackUdpAssociateTransport { socket })
+        }
+    }
+
+    #[cfg(feature = "wstp")]
+    async fn socks5_udp_associate_client_tcp(
+        client: &mut tokio::net::TcpStream,
+        source: SocketAddr,
+    ) -> std::io::Result<SocketAddr> {
+        client.write_all(&[0x05, 0x01, 0x00]).await?;
+        let mut greeting = [0u8; 2];
+        client.read_exact(&mut greeting).await?;
+        assert_eq!(greeting, [0x05, 0x00], "greeting selects no-auth");
+        let SocketAddr::V4(v4) = source else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "test UDP ASSOCIATE source must be IPv4",
+            ));
+        };
+        let ip = v4.ip().octets();
+        let port = v4.port();
+        client
+            .write_all(&[
+                0x05,
+                0x03,
+                0x00,
+                0x01,
+                ip[0],
+                ip[1],
+                ip[2],
+                ip[3],
+                (port >> 8) as u8,
+                port as u8,
+            ])
+            .await?;
+        let mut reply = [0u8; 10];
+        client.read_exact(&mut reply).await?;
+        assert_eq!(&reply[..2], &[0x05, 0x00], "UDP ASSOCIATE success");
+        assert_eq!(reply[3], 0x01, "UDP ASSOCIATE BND is IPv4");
+        Ok(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(reply[4], reply[5], reply[6], reply[7])),
+            u16::from_be_bytes([reply[8], reply[9]]),
+        ))
+    }
+
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit46b_udp_associate_real_loopback_transport() {
+        let reg = test_registry();
+        let router = router();
+        let a = reg.reserve("u1", None).expect("reserve A");
+        let peer = reg.reserve("u2", None).expect("reserve peer");
+        let tcp_peer = reg.reserve("u3-tcp", None).expect("reserve tcp peer");
+        let a_sid = a.session_id();
+        let a_gen = a.generation();
+        let a_ip = a.ip();
+        let peer_ip = peer.ip();
+        let peer_addr = SocketAddr::new(IpAddr::V4(peer_ip), 12345);
+        let tcp_ip = tcp_peer.ip();
+        let tcp_addr = SocketAddr::new(IpAddr::V4(tcp_ip), 12345);
+        let udp_dst = SocketAddr::new(IpAddr::V4(peer_ip), 12345);
+
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let peer_gate = SessionGate::for_reservation(&peer, true, true, true, true);
+        let udp_peer = spawn_udp_peer_mode(
+            Arc::clone(&router),
+            peer,
+            peer_gate,
+            Arc::clone(&observed),
+            UdpPeerMode::Echo,
+        )
+        .await
+        .expect("udp peer");
+        let tcp_gate = SessionGate::for_reservation(&tcp_peer, true, true, true, true);
+        let tcp_peer_handle = spawn_passive_peer(Arc::clone(&router), tcp_peer, tcp_gate, 1400)
+            .await
+            .expect("tcp peer");
+
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(peer_ip, 32), (tcp_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let a_gate = SessionGate::for_reservation(&a, true, true, true, true);
+        let owner = InternalSocks5CommonOwner::new(
+            Arc::clone(&router),
+            a,
+            a_gate,
+            LocalBinding {
+                reservation_id: a_sid,
+                reservation_generation: a_gen,
+                owner: "u1".to_string(),
+                ip: a_ip,
+                principal: "u1".to_string(),
+            },
+            policy,
+            CommonSocks5Config {
+                udp_allowed: vec![peer_addr],
+                tcp_allowed: vec![tcp_addr],
+                max_associations: 8,
+                max_flows: 8,
+                mtu: 1400,
+                idle_timeout: Duration::from_secs(60),
+                handshake_timeout: Duration::from_secs(5),
+                connect_timeout: Duration::from_secs(5),
+                relay_limits: RelayLimits::disabled(),
+            },
+            LocalPrincipal::new("u1"),
+        )
+        .await
+        .expect("common socks5 owner");
+        let mut owner = owner
+            .with_udp_associate(UdpAssociateSupport::new(Arc::new(
+                LoopbackUdpAssociateFactory,
+            )))
+            .expect("udp associate support");
+
+        // Real isolated loopback TCP control: the accepted peer address is a
+        // real 127.0.0.1 ephemeral port, not a virtual binding IP.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback tcp listener");
+        let mut client_tcp =
+            tokio::net::TcpStream::connect(listener.local_addr().expect("tcp local"))
+                .await
+                .expect("connect loopback tcp");
+        let (server_tcp, peer_addr) = listener.accept().await.expect("accept loopback tcp");
+        assert_eq!(peer_addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        // Client-side real UDP endpoint; the ASSOCIATE request source is this
+        // address (loopback IP, non-zero port).
+        let client_udp = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback client udp");
+        let udp_endpoint = client_udp.local_addr().expect("client udp local");
+        assert_ne!(udp_endpoint.port(), 0);
+
+        let control = owner.spawn_udp_associate_with_peer(server_tcp, peer_addr);
+        let bnd = socks5_udp_associate_client_tcp(&mut client_tcp, udp_endpoint)
+            .await
+            .expect("udp associate handshake");
+        assert_eq!(
+            bnd.ip(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "BND is real loopback UDP"
+        );
+        assert_ne!(bnd.port(), 0);
+
+        for (i, payload) in [b"one".as_slice(), b"two".as_slice()]
+            .into_iter()
+            .enumerate()
+        {
+            client_udp
+                .send_to(&socks_udp_packet(udp_dst, payload), bnd)
+                .await
+                .expect("send udp datagram");
+            let mut buf = [0u8; 2048];
+            let (n, from) = timeout(Duration::from_secs(3), client_udp.recv_from(&mut buf))
+                .await
+                .expect("recv udp reply timeout")
+                .expect("recv udp reply");
+            assert_eq!(from, bnd, "reply came from the real transport BND");
+            let (dst, data) = parse_udp_reply(&buf[..n]).expect("valid SOCKS5 UDP reply");
+            assert_eq!(dst, udp_dst, "reply destination preserved");
+            assert_eq!(data, payload, "payload {i} echoed");
+        }
+        assert_eq!(
+            observed.lock().unwrap().len(),
+            2,
+            "internal memory peer saw both datagrams"
+        );
+
+        // Normal control EOF: both flows must be joined and released.
+        client_tcp.shutdown().await.expect("control TCP EOF");
+        let report = timeout(Duration::from_secs(5), control)
+            .await
+            .expect("parked control join deadline")
+            .expect("parked control result")
+            .expect("shutdown report");
+        assert!(report.clean, "clean shutdown: {}", report.summary());
+        assert_eq!(
+            report.flows, 1,
+            "one per-destination flow for both datagrams"
+        );
+        assert_eq!(report.joined, 1, "the flow joined");
+        assert_eq!(report.aborted, 0, "no aborts");
+        assert_eq!(owner.active_udp_associations(), 0, "associations released");
+
+        // A sibling TCP CONNECT on the same owner still works after the UDP
+        // control ended and its associations were released.
+        let (server_tcp2, mut client_tcp2) = tokio::io::duplex(8192);
+        owner.spawn(server_tcp2).expect("spawn tcp sibling");
+        socks5_connect_client(&mut client_tcp2, tcp_addr)
+            .await
+            .expect("tcp sibling connect");
+        client_tcp2
+            .write_all(b"tcp-after-udp")
+            .await
+            .expect("tcp sibling write");
+        let mut tcp_buf = vec![0u8; b"tcp-after-udp".len()];
+        client_tcp2
+            .read_exact(&mut tcp_buf)
+            .await
+            .expect("tcp sibling read");
+        assert_eq!(&tcp_buf, b"tcp-after-udp", "TCP sibling survived");
+        client_tcp2.shutdown().await.expect("tcp sibling EOF");
+
+        let report = owner.shutdown().await.expect("owner shutdown");
+        assert!(report.all_clean(), "owner shutdown clean/ok: {report:?}");
+        assert!(report.all_ok(), "owner shutdown ok");
+        assert_eq!(report.timed_out_aborted, 0, "no owner aborts");
+        assert_eq!(router.entry(a_sid), None, "A endpoint released");
+
+        udp_peer.shutdown().await;
+        tcp_peer_handle.shutdown().await;
+    }
+
+    #[cfg(feature = "wstp")]
     #[tokio::test]
     async fn unit45b_split_sender_generation_blocks_after_port_reuse() {
         let reg = test_registry();
@@ -6789,7 +7277,7 @@ pool_end = "10.100.0.199"
         );
         let (_event_tx, events) = mpsc::channel(1);
 
-        let report = shutdown_flows(&mut flows, events).await;
+        let report = shutdown_flows(&mut flows, &mut Vec::new(), events).await;
         assert_eq!(report.flows, 1, "one blocked flow");
         assert_eq!(report.joined, 0, "blocked flow never joins normally");
         assert_eq!(report.aborted, 1, "blocked flow aborted and observed");

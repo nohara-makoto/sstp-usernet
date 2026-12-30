@@ -42,3 +42,10 @@
 - 実 UDP listener/実 OS UDP/SOCKS5 UDP ASSOCIATE socket/実OCI/SSTP/PPP/実端末/VXLAN/外部 OS UDP/NAT/GW/DNS fallback/負荷/異常/kill/fuzz/musl 再ビルド/実クラスタ/物理/独立性能は NOT RUN/未測定。generation は in-memory owner の契約で、実 listener 配線での検証は次単位。
 - event cap 4 / event park は `#[cfg(test)]` の fixture 専用。production の 64 枠・通常 pump の挙動は unit44 の既存試験で維持（unit44 3/3）。park モードを production の通常経路に使っていない。
 - 報告書式/秘密: 秘密/PEM/NT ハッシュ/認証情報/生ログ全文は含まない。PR #1/merge/tag/release/public 化に非接触。無料モデルのみ。
+
+## 5. R42 unit46b: UDP ASSOCIATE を実ループバックトランスポートで端から端まで
+
+- `unit46b_udp_associate_real_loopback_transport`（`src/tcp_bridge.rs`、`cfg(feature = "wstp")`）: 予約IPの所有者側に UDP/Echo peer と別IPの受動TCP peer を用意し、クライアントは実ループバックTCPで greeting/request → UDP ASSOCIATE（SOCKS5 0/0/1）→ "one"/"two" を peer へ送信。Echo 応答はクライアントへ返り、宛先は元のまま。同じ owner の sibling CONNECT は TCP peer とデータ交換。EOF 後 `flows=1 joined=1 aborted=0 panicked=0 unobserved=0 clean=true`、active associations 0、owner shutdown は clean/A endpoint・IPAM 解放。
+- 修正: 旧 fixture は event park モード（仕様上 event pump を止めて未配送 reply を保持する fixture 専用）を使っており、relay が reply を送らない構造だった。test 専用の非 park 制御シーム（`serve_udp_associate_live_connection` / `spawn_udp_associate_with_peer`）を追加して fixture を切り替え、sibling CONNECT 用に TCP peer を追加した。production の dispatch/既定値/認証/ACL/ポートは不変。
+- 実測: `cargo test --locked --lib unit46b` 1/1 PASS（2.33 s）。`cargo test --locked --lib` 324 passed / 0 failed / 2 ignored（19.71 s）。`cargo clippy --locked --all-targets -- -D warnings` exit 0。`cargo fmt --all -- --check` exit 0。
+- PASS に含めない: production の待ち受け/OS UDP/TUN なしの外部ソケット/実ネットワーク/SSTP/PPP/OS UDP relay/負荷/異常/kill/fuzz/musl 再ビルド。ループバックの Tokio TCP/UDP と in-process owner の配線検証であり、外部 OS UDP/本番配線は未測定。
