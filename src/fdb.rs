@@ -264,17 +264,24 @@ impl Fdb {
         }
     }
 
-    /// Resolve a key, mirroring `etherbridge_resolve_entry` (dynamic entries
-    /// older than `max_age` are unknown; the boundary is `>`, not `>=`).
-    pub fn resolve(&self, now: u64, segment: SegmentId, mac: Mac) -> Option<PortId> {
+    /// Resolve a key with the single active-entry judgment: a dynamic entry
+    /// older than `max_age` is unknown; the boundary is `>`, not `>=`.
+    /// `active_entry` exposes the same entry view used by Core forwarding.
+    pub fn active_entry(&self, now: u64, segment: SegmentId, mac: Mac) -> Option<Entry> {
         if is_multicast(mac) || is_any(mac) {
             return None;
         }
-        let entry = self.entries.get(&(segment, mac))?;
+        let entry = self.entries.get(&(segment, mac)).copied()?;
         if entry.kind == EntryType::Dynamic && now.saturating_sub(entry.age) > self.max_age {
             return None;
         }
-        Some(entry.port)
+        Some(entry)
+    }
+
+    /// Resolve a key, mirroring `etherbridge_resolve_entry` (dynamic entries
+    /// older than `max_age` are unknown; the boundary is `>`, not `>=`).
+    pub fn resolve(&self, now: u64, segment: SegmentId, mac: Mac) -> Option<PortId> {
+        self.active_entry(now, segment, mac).map(|entry| entry.port)
     }
 
     /// Raw entry count per segment, including expired dynamic entries not
@@ -469,8 +476,7 @@ impl Fdb {
             .entries
             .iter()
             .filter(|(_, entry)| {
-                entry.kind == EntryType::Dynamic
-                    && now.saturating_sub(entry.age) >= max_age
+                entry.kind == EntryType::Dynamic && now.saturating_sub(entry.age) >= max_age
             })
             .map(|(key, _)| *key)
             .collect();
@@ -591,9 +597,7 @@ impl Fdb {
             let expected = self
                 .entries
                 .values()
-                .filter(|candidate| {
-                    candidate.kind == EntryType::Dynamic && candidate.port == *port
-                })
+                .filter(|candidate| candidate.kind == EntryType::Dynamic && candidate.port == *port)
                 .count() as u32;
             assert_eq!(*count, expected, "port dynamic count mismatch");
         }
@@ -1237,6 +1241,23 @@ mod tests {
         assert_eq!(fdb.len(), 0);
         assert_eq!(fdb.segment_raw(segment(1)), 0);
         assert_eq!(fdb.port_dynamic_raw(P1), 0);
+        fdb.check_invariants();
+    }
+
+    #[test]
+    fn r3e_active_entry_matches_resolve_and_exact_timeout() {
+        let mut fdb = Fdb::new(4, 60);
+        assert_eq!(fdb.map(10, P1, segment(1), mac(1)), MapOutcome::Created);
+
+        // Exact max_age: resolve/active_entry still know it (`>` boundary).
+        assert_eq!(fdb.resolve(70, segment(1), mac(1)), Some(P1));
+        assert_eq!(fdb.active_entry(70, segment(1), mac(1)).unwrap().age, 10);
+        assert_eq!(fdb.active_entry(71, segment(1), mac(1)), None);
+
+        // The periodic sweep uses `>=` and removes it at the same time.
+        assert_eq!(fdb.age(70), 1);
+        assert_eq!(fdb.resolve(70, segment(1), mac(1)), None);
+        assert_eq!(fdb.active_entry(70, segment(1), mac(1)), None);
         fdb.check_invariants();
     }
 }

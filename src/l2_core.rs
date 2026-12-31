@@ -29,10 +29,10 @@ use std::sync::Arc;
 /// Ethernet II header length in bytes.
 pub const ETH_LEN: usize = 14;
 
+use crate::fdb::{Entry, EntryType, FdbError, MapOutcome};
 /// Re-export the shared neutral key/port types so the core and the FDB
 /// cannot drift into two definitions of `(SegmentId, Mac)` / `PortId`.
-pub use crate::fdb::{Mac, SegmentId, PortId};
-use crate::fdb::{Entry, EntryType, FdbError, MapOutcome};
+pub use crate::fdb::{Mac, PortId, SegmentId};
 
 /// Generation-tagged handle returned when a port is created. An old handle
 /// stops being valid if the port id is reused after a detach.
@@ -467,8 +467,7 @@ impl Core {
             *used = used.saturating_sub(1);
         }
         let removed = self.fdb.detach_port(handle.port);
-        self.stats.reclaimed_entries =
-            self.stats.reclaimed_entries.saturating_add(removed as u64);
+        self.stats.reclaimed_entries = self.stats.reclaimed_entries.saturating_add(removed as u64);
         self.reclaim_queue(handle.port);
         self.stats.ports_removed = self.stats.ports_removed.saturating_add(1);
         Ok(())
@@ -586,16 +585,13 @@ impl Core {
         }
         match self.fdb.remove_owned(handle.port, segment, mac) {
             Ok(true) => {
-                self.stats.reclaimed_entries =
-                    self.stats.reclaimed_entries.saturating_add(1);
+                self.stats.reclaimed_entries = self.stats.reclaimed_entries.saturating_add(1);
                 Ok(true)
             }
             Ok(false) => Ok(false),
             Err(FdbError::Esrch) => Ok(false),
             Err(FdbError::Eaddrnotavail) => Err(CoreError::InvalidMac),
-            Err(FdbError::Eaddrinuse) | Err(FdbError::Enospc) => {
-                Err(CoreError::StaticConflict)
-            }
+            Err(FdbError::Eaddrinuse) | Err(FdbError::Enospc) => Err(CoreError::StaticConflict),
         }
     }
 
@@ -621,16 +617,13 @@ impl Core {
         }
         match self.fdb.remove_dynamic_owned(handle.port, segment, mac) {
             Ok(true) => {
-                self.stats.reclaimed_entries =
-                    self.stats.reclaimed_entries.saturating_add(1);
+                self.stats.reclaimed_entries = self.stats.reclaimed_entries.saturating_add(1);
                 Ok(true)
             }
             Ok(false) => Ok(false),
             Err(FdbError::Esrch) => Ok(false),
             Err(FdbError::Eaddrnotavail) => Err(CoreError::InvalidMac),
-            Err(FdbError::Eaddrinuse) | Err(FdbError::Enospc) => {
-                Err(CoreError::StaticConflict)
-            }
+            Err(FdbError::Eaddrinuse) | Err(FdbError::Enospc) => Err(CoreError::StaticConflict),
         }
     }
 
@@ -654,30 +647,16 @@ impl Core {
         Ok(removed)
     }
 
-    fn entry_expired(&self, entry: &Entry, now: u64) -> bool {
-        entry.kind == EntryType::Dynamic
-            && now.saturating_sub(entry.age) >= self.policy.dynamic_timeout
-    }
-
-    /// Active lookup: an expired dynamic entry is not returned; forwarding
-    /// treats it as unknown. The returned entry is the shared FDB entry view
-    /// (port/kind/age), without per-entry generation or hit counters.
+    /// Active lookup: the FDB's `active_entry` is the sole judgment; an expired
+    /// dynamic entry is not returned. The returned entry is the shared FDB
+    /// entry view (port/kind/age), without per-entry generation or hit
+    /// counters. Exact `max_age` is still active until `age()` sweeps it.
     pub fn lookup(&self, segment: SegmentId, mac: Mac) -> Option<Entry> {
-        let entry = self.fdb.entry(segment, mac)?;
-        if self.entry_expired(&entry, self.clock.now()) {
-            None
-        } else {
-            Some(entry)
-        }
+        self.fdb.active_entry(self.clock.now(), segment, mac)
     }
 
     fn lookup_active(&self, segment: SegmentId, mac: Mac, now: u64) -> Option<Entry> {
-        let entry = self.fdb.entry(segment, mac)?;
-        if self.entry_expired(&entry, now) {
-            None
-        } else {
-            Some(entry)
-        }
+        self.fdb.active_entry(now, segment, mac)
     }
 
     /// Per-copy admission check against the current counters. Uses checked
@@ -823,8 +802,7 @@ impl Core {
                     None => true,
                 };
                 if !destination_has_room {
-                    self.stats.dropped_mac_limit =
-                        self.stats.dropped_mac_limit.saturating_add(1);
+                    self.stats.dropped_mac_limit = self.stats.dropped_mac_limit.saturating_add(1);
                     IngressOutcome::NotLearned {
                         mac: src,
                         reason: SourceReject::MacLimitPerPort,
@@ -883,8 +861,7 @@ impl Core {
         }
         if let Some(limit) = self.policy.max_fdb_per_segment {
             if self.fdb.segment_raw(segment) >= limit {
-                self.stats.dropped_segment_full =
-                    self.stats.dropped_segment_full.saturating_add(1);
+                self.stats.dropped_segment_full = self.stats.dropped_segment_full.saturating_add(1);
                 return IngressOutcome::NotLearned {
                     mac,
                     reason: SourceReject::SegmentFdbFull,
@@ -893,8 +870,7 @@ impl Core {
         }
         if let Some(limit) = self.policy.max_macs_per_port {
             if self.fdb.port_dynamic_raw(handle.port) >= limit {
-                self.stats.dropped_mac_limit =
-                    self.stats.dropped_mac_limit.saturating_add(1);
+                self.stats.dropped_mac_limit = self.stats.dropped_mac_limit.saturating_add(1);
                 return IngressOutcome::NotLearned {
                     mac,
                     reason: SourceReject::MacLimitPerPort,
@@ -1082,7 +1058,7 @@ impl Core {
             self.ports.keys().copied().map(|p| (p, 0)).collect();
         let mut allocated_per_port: BTreeMap<PortId, u32> =
             self.ports.keys().copied().map(|p| (p, 0)).collect();
-        for (_, entry) in self.fdb.entries() {
+        for (key, entry) in self.fdb.entries() {
             match entry.kind {
                 EntryType::Static => static_entries += 1,
                 EntryType::Dynamic => {
@@ -1091,15 +1067,15 @@ impl Core {
                     } else {
                         allocated_per_port.insert(entry.port, 1);
                     }
-                    if self.entry_expired(&entry, now) {
-                        expired_entries += 1;
-                    } else {
+                    if self.fdb.active_entry(now, key.0, key.1).is_some() {
                         dynamic_entries += 1;
                         if let Some(count) = active_per_port.get_mut(&entry.port) {
                             *count = count.saturating_add(1);
                         } else {
                             active_per_port.insert(entry.port, 1);
                         }
+                    } else {
+                        expired_entries += 1;
                     }
                 }
             }
@@ -1643,6 +1619,10 @@ mod tests {
         clock.advance(59);
         assert!(c.lookup(SegmentId(1), mac(1)).is_some());
         clock.advance(1);
+        // Exact max_age before the periodic sweep is still known (Fdb uses
+        // `> max_age`); only after age() at the same time is it unknown.
+        assert!(c.lookup(SegmentId(1), mac(1)).is_some());
+        assert_eq!(c.expire(), 1);
         assert!(c.lookup(SegmentId(1), mac(1)).is_none());
         // Expired destination is unknown: flood from P2 to P1 (not a P2 copy).
         assert!(matches!(

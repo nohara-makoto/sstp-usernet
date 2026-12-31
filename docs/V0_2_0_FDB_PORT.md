@@ -105,7 +105,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 | `r3d_key_full_cap_count_and_reclaim` | cap=maxで新規Full、detach後に新規Created、`stats.entries == len` の一致 |
 | `r3d_invariants_many_keys_including_full_segment_ids` | 300 key（衝突ID含む）の混在操作、`check_invariants`、全ageで0 |
 
-43/43（`fdb` フィルタ、R3eのfdb 3件を含む。うち `fdb` モジュール25件＝r3d 21件＋review 8252215435 Bの4件と、既存 l2/l2_core/l2_runtime のFDB関連14件）でPASS。全libは 401 passed / 0 failed / 2 ignored（R3eの12件を含む）。clippy `--no-deps -- -D warnings`、`--no-default-features` check は exit 0。`rustfmt --check` は既存の `src/fdb.rs:469/591` と `src/l2_core.rs:29/467/586/594/621/629/823/883/893` の未整形ドリフトで exit 1（本件で追加したtest blockは整形済み。このドリフトはR3c以前の既存で、本件のdiffには含めない）。
+44/44（`fdb` フィルタ、R3e/R3Bの境界fixture 4件を含む。うち `fdb` モジュール25件＝r3d 21件＋review 8252215435 Bの4件と、既存 l2/l2_core/l2_runtime のFDB関連14件）でPASS。全libは 402 passed / 0 failed / 2 ignored（R3eの12件とBの1件を含む）。clippy `--no-deps -- -D warnings`、`--no-default-features` check は exit 0。`rustfmt --edition 2021 --check src/fdb.rs src/l2_core.rs` は2ファイルを一度整形した後 exit 0（製品動作不変）。
 
 ### 5.1 `l2_core` R3e fixtures（C配線の契約）
 
@@ -124,7 +124,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 | `r3e_remove_static_dynamic_owner_rules_and_flush` | 静的/動的の所有者規則、別port・静的を動的に削除しない、flush_dynamicはstaticを残す |
 | `r3e_full_segment_ids_no_collapse_and_no_cross_segment_forward` | 1/65537/0xFF0001で同一MACが独立entry、known unicastが別segmentへ転送されない |
 
-RED: 旧 `l2_core`（`a454d53`）に「新規contract: 期限切れ未sweepの同一port refresh、`expired==0`」を追加したscratch試験は `Learned{Added}`/`expired=1` でFAIL。GREEN: 修正後 `r3e` 12/12、全lib 401/0/2（`cargo test -p sstp-usernet --lib`）。
+RED: 旧 `l2_core`（`a454d53`）に「新規contract: 期限切れ未sweepの同一port refresh、`expired==0`」を追加したscratch試験は `Learned{Added}`/`expired=1` でFAIL。GREEN: 修正後 `r3e` 12/12、全lib 402/0/2（`cargo test -p sstp-usernet --lib`）。
 
 ## 6. 今回の範囲外（次unit）
 
@@ -137,12 +137,19 @@ RED: 旧 `l2_core`（`a454d53`）に「新規contract: 期限切れ未sweepの�
 - **不具合**: 旧 `fdb_key` は `((segment.0 as u64) << 48) | mac` で、16bitの `vp` しか保持しなかった。`SegmentId(1)` と `SegmentId(65537)` の同一MACが同一keyになり、学習/移動/resolveが別segmentへ誤配送し得た。旧 `r3d_segments_are_independent` は100/200の小値のみで取りこぼしていた。
 - **修正**: キーを neutral の `(SegmentId, Mac)` 組（`BTreeMap`）へ変更し、16bitシフト/バケット/`mix64`/二重索引を削除。`check_buckets` は単一mapの `check_invariants`（`entries.len()==num`、全keyが完全な組で存在、multicast/anyなし）に置換。CのSMR/RBT二重構造は移植しない理由も§4に明記。
 - **RED/GREEN**: 新規4 fixtureは旧packing実装では第2のmapが `Moved` になるためRED。本修正後 `cargo test --lib fdb` は 39/39、全lib 389/0/2。RED実行は別実装への一時差し替えでは行わず、旧コードのkey式と新規fixtureの対比で確認（必要なら次回、old blobでのRED実行を追加）。
-- **配線（C）は未実施**: `l2_core` は独自のFDB/カウントを保持したままで、`crate::fdb::Fdb` への差し替えは次unit。Cを行うまで、新FDBをl2_coreに混在させない。
+- **配線（C）**: 本節Bの時点では未実施だったが、§7.1で `l2_core` を `crate::fdb::Fdb` に置換済み（CはR3eで完了）。
 
 ### 7.1 review 8255108678 C: `l2_core` へのFDB実統合
 
 - **置換**: `l2_core.rs` の `Kind`/`FdbEntry`/`BTreeMap<(SegmentId, Mac), FdbEntry>`/`fdb_segments`/per-port `dynamic_macs`/第二のmapを削除し、`fdb: crate::fdb::Fdb` を唯一のauthorityにした。`Mac`/`SegmentId`/`PortId` は `crate::fdb` から再export。Coreはport/queue/generation/queue budgetのみ保持。
-- **境界**: `learn_new(segment, mac, handle, now)` はglobal/segment/port capをFdbのraw countで判定し、新規のみ `Fdb::map` の `Created` を使う。既存keyのrefresh/moveは `Fdb::map` に委譲（raw満杯でも可）。moveは移動先のport dynamic rawを確認してから `Fdb::map`。`add_static`/`remove_static`/`remove_dynamic`/`flush_dynamic`/`detach_port`/`remove_segment`/`expire` はFdbの所有権/カウンタ/一括削除APIを使い、Coreは `reclaimed_entries` 等の会計だけ加算。`lookup` は `Fdb::entry` + expiry、`snapshot` はFdbのentries/mapsから raw/expired/active/allocated を構築。通常learn/resolveに全FDB scanなし。Fdbとqueueのbudgetは独立。
-- **RED/GREEN**: 旧 `a454d53` のl2_coreに新規contract（期限切れ未sweepの同一port refresh、`expired==0`）を追加したscratch試験は `Learned{Added}`/`expired=1` でFAIL。修正後 `r3e` 12/12、全lib 401/0/2。
-- **検証**: `cargo test -p sstp-usernet --lib` 401/0/2、`cargo clippy -p sstp-usernet --lib --no-deps -- -D warnings` exit 0、`cargo check -p sstp-usernet --no-default-features --lib` exit 0、`rustfmt --check` は既存ドリフト（`fdb.rs:469/591`、`l2_core.rs:29/467/586/594/621/629/823/883/893`）で exit 1（追加test blockは整形済み）。`fdb` 39/39。
+- **境界（現在）**: `learn_new(segment, mac, handle, now)` はglobal/segment/port capをFdbのraw countで判定し、新規のみ `Fdb::map` の `Created` を使う。既存keyのrefresh/moveは `Fdb::map` に委譲（raw満杯でも可）。moveは移動先のport dynamic rawを確認してから `Fdb::map`。`add_static`/`remove_static`/`remove_dynamic`/`flush_dynamic`/`detach_port`/`remove_segment`/`expire` はFdbの所有権/カウンタ/一括削除APIを使い、Coreは `reclaimed_entries` 等の会計だけ加算。`lookup`/`lookup_active`/`snapshot` は `Fdb::active_entry`（single judgment）を使い、通常learn/resolveに全FDB scanなし。Fdbとqueueのbudgetは独立。
+- **RED/GREEN**: 旧 `a454d53` のl2_coreに新規contract（期限切れ未sweepの同一port refresh、`expired==0`）を追加したscratch試験は `Learned{Added}`/`expired=1` でFAIL。修正後 `r3e` 12/12、全lib 402/0/2。
+- **検証**: `cargo test -p sstp-usernet --lib` 402/0/2、`cargo clippy -p sstp-usernet --lib --no-deps -- -D warnings` exit 0、`cargo check -p sstp-usernet --no-default-features --lib` exit 0、`rustfmt --edition 2021 --check src/fdb.rs src/l2_core.rs` exit 0（2ファイルを一度整形、製品動作不変）。`fdb` 44/44。
 - **証跡**: `docs/results/R42/R3e_FDB_COUNTERS_EVIDENCE.md`。
+
+### 7.2 review 8260477648 B: 単一のactive-entry判定（exact timeout）
+
+- **不整合**: 旧 `Core::entry_expired` は `now-age >= dynamic_timeout` だったが、`Fdb::resolve` は `now-age > max_age`。exact timeoutの未sweep entryがCoreではunknown、Fdbではknownという不一致があり、実フレーム転送の境界がCの `>` からずれていた。
+- **修正**: `Fdb::active_entry(now, segment, mac)` を追加し、動的は `> max_age` のみunknown、staticは年齢非依存でknown。`Fdb::resolve` は `active_entry` に委譲。`Core::lookup`/`lookup_active`/`snapshot` はFdbの `active_entry` だけを使い、`Core::entry_expired`（`>=`）を削除。`snapshot`のexpired/active/allocatedも同じ判定。exact timeoutの未sweepはknown、同時刻の `age()`/sweep後はunknown。旧 `r3b_lookup_and_forward_treat_expired_as_unknown` の「exact timeoutで即unknown」を「known→`expire()`後にunknown」へ置換。`r3e_active_entry_matches_resolve_and_exact_timeout`（fdb）でresolve/active_entry一致とage後のunknownを固定。
+- **検証**: `cargo test --lib` 402/0/2、`fdb` 44/44、clippy/`--no-default-features` exit 0、`rustfmt --check` 2ファイル exit 0（一度のrustfmt、製品動作不変）。RED/GREENはBの境界テスト置換前後で、既存の期限切れunknown試験が新contract（exactはknown、sweep後はunknown）に適合。
+- **証跡**: 本ファイル§7.2、`docs/results/R42/R3e_FDB_COUNTERS_EVIDENCE.md` のB節（commit後に追記）。
