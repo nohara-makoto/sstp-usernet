@@ -52,4 +52,4 @@ RED: 新規4 fixtureは旧16bit packing実装では第2のmapが `Moved` にな�
 - `docs/V0_2_0_FDB_PORT.md`: §2–§7 更新
 - `docs/V0_2_0_RELEASE_TRACKER.md`: R3d fix 行
 - `docs/results/R42/R3d_FIX_KEY_8252215435_EVIDENCE.md`: 本ファイル
-- commit: TBD（commit/push後に追記）
+- commit: `08b6bfe166a157fd5cc645593f3c3138757b761c`

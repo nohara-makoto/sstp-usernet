@@ -8,6 +8,13 @@
 - 実測（commit `d41302a`、debug、toolchain 1.100.1）: `cargo test --lib fdb` 35/35（r3d 21 + 既存FDB関連14）、`cargo test --lib` 385/0/2/2、`cargo clippy --all-targets -- -D warnings` exit 0、`cargo fmt --all -- --check` exit 0、`cargo check --no-default-features` exit 0。
 - 未達/NOT RUN: `l2_core` へのFDB配線、`if_veb` port policy（学習ON/OFF、unknown flood、任意source allow-list、LOCKED、link-local MAC、portキュー/順次送信）、実VXLAN/実VTEP/実NIC/実OCI/負荷/musl再ビルド/fuzz/異常系。旧 `l2.rs` 静的モデルは履歴で、新設計の合格に数えない。
 
+### R3d fix (2026-12-31) review 8252215435 B: 24bit key / single-map FDB
+
+- 範囲: `src/fdb.rs` のキーを neutral (SegmentId 32bit, Mac 48bit) のBTreeMapへ。16bitシフト/256バケット/mix64/二重索引を削除。`check_buckets`→`check_invariants`。新規4 fixture（RED→GREEN）。`docs/V0_2_0_FDB_PORT.md` §7 と本trackerを更新。
+- 実測（commit `08b6bfe166a157fd5cc645593f3c3138757b761c`、debug、toolchain 1.100.1）: `cargo test --lib fdb` 39/39（fdb module 25 + 既存FDB関連14）、`cargo test --lib` 389/0/2、clippy `--no-deps -- -D warnings` exit 0、rustfmt check src/fdb.rs exit 0、--no-default-features exit 0。RED は old blob での一時差し替えでは未実行（新規fixtureは旧keyで第2がMovedになる設計）。
+- 未達/NOT RUN: C（`l2_core` へのFDB配線）、`if_veb` port policy、実VXLAN/実VTEP/実NIC/実OCI/負荷/musl再ビルド/fuzz/異常系。旧 `l2.rs` 静的モデルは履歴。
+- 証跡: `docs/results/R42/R3d_FIX_KEY_8252215435_EVIDENCE.md`
+
 ## 現在のフェーズ
 
 R42 (relay/transport termination + release prep) 完了 → v0.2.0 共通ユーザーモードネットワーク統合 (U0〜U5) へ移行。
