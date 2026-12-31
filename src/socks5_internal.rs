@@ -30,7 +30,7 @@
 //! destination [`InternalSocks5Entry`] API is preserved. This remains a component
 //! with no listener/serve wiring and no new authorization/issuance path.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -971,6 +971,88 @@ pub(crate) struct UdpFlow {
     pub(crate) join: JoinHandle<()>,
 }
 
+/// Fixed ceiling on incomplete exited JoinHandles retained by one control.
+/// Normal exits are reaped as soon as their receiver reports Exited; this
+/// bound only covers handles that are still running when the cap is reached.
+/// Overflow is counted unobserved (fail-closed) rather than growing without
+/// limit across a long-lived control.
+const UDP_EXITED_RETENTION_CAP: usize = 16;
+
+/// Bounded accounting for flows that reported Exited but whose JoinHandle is
+/// not finished yet. Cumulative counts are constant-size; only the pending
+/// handles are retained, and only up to `cap`.
+pub(crate) struct UdpExitedFlows {
+    pending: VecDeque<UdpFlow>,
+    cap: usize,
+    total: usize,
+    joined: usize,
+    aborted: usize,
+    panicked: usize,
+    unobserved: usize,
+}
+
+impl UdpExitedFlows {
+    fn new(cap: usize) -> Self {
+        Self {
+            pending: VecDeque::new(),
+            cap: cap.max(1),
+            total: 0,
+            joined: 0,
+            aborted: 0,
+            panicked: 0,
+            unobserved: 0,
+        }
+    }
+
+    fn push(&mut self, flow: UdpFlow) {
+        self.total += 1;
+        if self.pending.len() >= self.cap {
+            // Retain only a finite number of incomplete handles. The flow is
+            // exiting; dropping the handle detaches it while the task still
+            // removes its association and ends. Account the overflow as
+            // unobserved instead of growing this control's retention.
+            self.unobserved += 1;
+            drop(flow);
+            return;
+        }
+        self.pending.push_back(flow);
+    }
+
+    /// Join every retained handle that has already completed, classifying it
+    /// exactly once. A handle that is still running is kept for the next pass.
+    async fn reap_finished(&mut self) {
+        let mut finished = Vec::new();
+        let mut keep = VecDeque::new();
+        while let Some(flow) = self.pending.pop_front() {
+            if flow.join.is_finished() {
+                finished.push(flow);
+            } else {
+                keep.push_back(flow);
+            }
+        }
+        self.pending = keep;
+        for mut flow in finished {
+            match (&mut flow.join).await {
+                Ok(()) => self.joined += 1,
+                Err(err) if err.is_cancelled() => self.aborted += 1,
+                Err(_) => self.panicked += 1,
+            }
+        }
+    }
+
+    fn take_pending(&mut self) -> Vec<UdpFlow> {
+        self.pending.drain(..).collect()
+    }
+
+    fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn classified(&self) -> (usize, usize, usize, usize) {
+        (self.joined, self.aborted, self.panicked, self.unobserved)
+    }
+}
+
 /// Events a per-destination association task reports to the relay.
 pub(crate) enum UdpFlowEvent {
     /// A datagram reply, tagged with the destination it belongs to.
@@ -986,9 +1068,10 @@ struct UdpAssociateRelay<'a> {
     flows: HashMap<SocketAddr, UdpFlow>,
     /// Flows whose receiver already reported Exited. They were removed from
     /// the routing map (so a later datagram attaches a new association and
-    /// never reuses the old handle) but their JoinHandles are retained here
-    /// and joined/accounted during shutdown instead of being dropped.
-    exited_flows: Vec<UdpFlow>,
+    /// never reuses the old handle) but their JoinHandles are retained in a
+    /// bounded queue and joined/accounted promptly, so a long-lived control
+    /// does not accumulate one handle per exited flow.
+    exited: UdpExitedFlows,
     next_local_port: u16,
     events: mpsc::Receiver<UdpFlowEvent>,
     event_tx: mpsc::Sender<UdpFlowEvent>,
@@ -1095,7 +1178,7 @@ impl<'a> UdpAssociateRelay<'a> {
             mut transport,
             ctx,
             mut flows,
-            mut exited_flows,
+            mut exited,
             mut next_local_port,
             mut events,
             event_tx,
@@ -1139,6 +1222,11 @@ impl<'a> UdpAssociateRelay<'a> {
                     std::future::pending::<Option<SocketAddr>>().await
                 }
             };
+
+            // Reap any retained exited handle that completed while this
+            // iteration was busy, keeping retention bounded and accounting
+            // normal exits during activity rather than at shutdown.
+            exited.reap_finished().await;
 
             tokio::select! {
                 read = control_read => match read {
@@ -1222,7 +1310,11 @@ impl<'a> UdpAssociateRelay<'a> {
                         // datagram for dst creates a new association (new
                         // generation); the old handle is never reused.
                         if let Some(flow) = flows.remove(&dst) {
-                            exited_flows.push(flow);
+                            exited.push(flow);
+                            // Reap immediately when the receiver task has
+                            // already finished; otherwise it stays bounded
+                            // and is reaped at the top of the next iteration.
+                            exited.reap_finished().await;
                         }
                     }
                     None => break,
@@ -1247,7 +1339,14 @@ impl<'a> UdpAssociateRelay<'a> {
             }
         }
 
-        let report = shutdown_flows(&mut flows, &mut exited_flows, events).await;
+        let report = shutdown_exited_flows(
+            &mut flows,
+            &mut exited,
+            events,
+            UDP_FLOW_SHUTDOWN_GRACE,
+            UDP_FLOW_ABORT_OBSERVE_GRACE,
+        )
+        .await;
         match (result, report.clean) {
             (Ok(()), true) => Ok(report),
             (Ok(()), false) => Err(io::Error::other(format!(
@@ -1299,6 +1398,7 @@ impl UdpAssociateShutdownReport {
 /// remaining tasks are aborted first and their cancellations observed against
 /// one short shared deadline. A flow that was aborted, panicked, or unobserved
 /// makes the report unclean; an abort is never reported as clean/normal.
+#[cfg(test)]
 pub(crate) async fn shutdown_flows(
     flows: &mut HashMap<SocketAddr, UdpFlow>,
     exited: &mut Vec<UdpFlow>,
@@ -1312,6 +1412,34 @@ pub(crate) async fn shutdown_flows(
         UDP_FLOW_ABORT_OBSERVE_GRACE,
     )
     .await
+}
+
+/// Shutdown entry for a relay using bounded exited accounting. The pending
+/// exited handles are joined with the active flows under one shared deadline;
+/// counts already classified in `UdpExitedFlows` are folded into the report so
+/// `flows = joined + aborted + panicked + unobserved` still holds.
+async fn shutdown_exited_flows(
+    flows: &mut HashMap<SocketAddr, UdpFlow>,
+    exited: &mut UdpExitedFlows,
+    events: mpsc::Receiver<UdpFlowEvent>,
+    grace: Duration,
+    abort_grace: Duration,
+) -> UdpAssociateShutdownReport {
+    let pending_count = exited.pending_len();
+    let mut pending = exited.take_pending();
+    let mut report =
+        shutdown_flows_with_deadlines(flows, &mut pending, events, grace, abort_grace).await;
+    let (joined, aborted, panicked, unobserved) = exited.classified();
+    report.flows += exited.total - pending_count;
+    report.joined += joined;
+    report.aborted += aborted;
+    report.panicked += panicked;
+    report.unobserved += unobserved;
+    report.clean = report.joined == report.flows
+        && report.aborted == 0
+        && report.panicked == 0
+        && report.unobserved == 0;
+    report
 }
 
 /// Same shutdown with injectable windows so the shared-deadline contract can
@@ -1339,42 +1467,34 @@ pub(crate) async fn shutdown_flows_with_deadlines(
     let normal_deadline = Instant::now() + grace;
     let mut pending: Vec<UdpFlow> = Vec::new();
     let mut joined = 0usize;
+    let mut aborted = 0usize;
     let mut panicked = 0usize;
+    let mut unobserved = 0usize;
 
     for mut flow in all {
         match await_flow_join(&mut flow, normal_deadline).await {
             FlowJoinOutcome::Joined => joined += 1,
             FlowJoinOutcome::Panicked => panicked += 1,
-            FlowJoinOutcome::Aborted | FlowJoinOutcome::Unobserved => pending.push(flow),
+            // Terminal outcome: classify it once and do not re-await it in
+            // the abort phase (a cancelled JoinHandle would otherwise be
+            // polled a second time and double-classified).
+            FlowJoinOutcome::Aborted => aborted += 1,
+            // Still running: only these go to the abort phase.
+            FlowJoinOutcome::Unobserved => pending.push(flow),
         }
     }
 
-    // Abort every flow that missed the shared normal deadline before
-    // observing any cancellation, then observe the cancellations against one
-    // short shared deadline. A per-flow observe window would make the total
-    // wait scale with the flow count.
-    let mut abort_inflight: Vec<UdpFlow> = Vec::new();
-    let mut aborted = 0usize;
-    let mut unobserved = 0usize;
-    for mut flow in pending {
-        if flow.join.is_finished() {
-            // It completed in the race between the deadline and the abort;
-            // reaping it now keeps it a normal join, not an abort.
-            match (&mut flow.join).await {
-                Ok(()) => joined += 1,
-                Err(_) => panicked += 1,
-            }
-        } else {
-            flow.join.abort();
-            aborted += 1;
-            abort_inflight.push(flow);
-        }
-    }
-
+    // Abort every flow that missed the shared normal deadline, then observe
+    // each cancellation/terminal outcome exactly once against one shared
+    // deadline. A per-flow observe window would make the total wait scale
+    // with the flow count.
     let abort_deadline = Instant::now() + abort_grace;
-    for mut flow in abort_inflight {
+    for mut flow in pending {
+        flow.join.abort();
         match await_flow_join(&mut flow, abort_deadline).await {
-            FlowJoinOutcome::Joined | FlowJoinOutcome::Aborted | FlowJoinOutcome::Panicked => {}
+            FlowJoinOutcome::Joined => joined += 1,
+            FlowJoinOutcome::Aborted => aborted += 1,
+            FlowJoinOutcome::Panicked => panicked += 1,
             FlowJoinOutcome::Unobserved => unobserved += 1,
         }
     }
@@ -1542,7 +1662,7 @@ where
         transport,
         ctx,
         flows: HashMap::new(),
-        exited_flows: Vec::new(),
+        exited: UdpExitedFlows::new(UDP_EXITED_RETENTION_CAP),
         next_local_port: UDP_ASSOCIATE_FIRST_LOCAL_PORT,
         events: event_rx,
         event_tx,

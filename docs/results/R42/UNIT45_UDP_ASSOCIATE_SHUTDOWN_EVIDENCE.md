@@ -57,3 +57,11 @@
 - `unit46c_owner_preservation_after_control_shutdown`（`src/tcp_bridge.rs`、`cfg(feature = "wstp")`）: owner1（o1/p1）で TCP CONNECT/echo → client EOF → owner1 完全 shutdown（clean/ok、endpoint 解放）。その後 owner2（o2/p2、別 reservation/別 peer）を同一 router 上で作成し、o1 shutdown 後に CONNECT/echo、client EOF、`active_flows()==0`、owner2 shutdown clean/ok、o2 endpoint 解放を個別 assert。owner1 の完全終了が owner2 の TCP 接続/echo/資源解放を妨げないことを確認。
 - 実測: `cargo test --locked --lib unit46c` 1/1 PASS（4.63 s）。full lib は 325/0/2（19.99 s）、clippy/fmt exit 0。
 - 注意: 同一 owner での連続 TCP flow（1本目終了後に2本目）の cleanup は本テストでは対象外（初回実行で shutdown 時に 1 タスクが tracked/timed_out_aborted、drop 時は io_errors 1 を観測したため、PASS 条件に数えない）。persistent tracked task（max_flows+1 契約）は active_flows 0 の判定に含めない。production の待ち受け/実 TCP peer/実 OCI/負荷/異常/kill/fuzz/musl 再ビルドは未測定。
+
+## 7. R42 unit47a/unit47c: 有限の退出済み会計・prompt reap・逐次再attach
+
+- `unit47a_udp_exited_flows_bounded_prompt_reap`（`src/tcp_bridge.rs`、`cfg(feature = "wstp")`）: owner cap 2、6 本の逐次 flow（4 本退出、EOF 時に 2 本生存）。test seam で各 flow を閉じ、同じ宛先へ再attach。同時数は 2 を超えず、累積退出 4 が cap 2 を超える。EOF 後 `flows=6 joined=6 aborted=0 panicked=0 unobserved=0 clean=true`、active 0、owner clean/ok、A endpoint/IPAM 解放。
+- `unit47c_udp_seam_close_sequential_reattach`: 2 flow を seam で閉じ（control は開いたまま）、それぞれ新しい flow/reply で再attach。EOF 後 `flows=4 joined=4 clean`、active 0、owner clean。
+- コード: `UdpExitedFlows`（有界 `VecDeque`、固定 cap 16、累積 total/joined/aborted/panicked/unobserved、overflow は unobserved で fail-closed）が無界の `exited_flows: Vec<UdpFlow>` を置換。relay は Exited 受領時と各ループ先頭で完了 handle を reap。`shutdown_exited_flows` が既に分類した exited 数を report に合算。共有絶対期限の shutdown は terminal な Aborted/Joined/Panicked を 1 回だけ分類し、消費済み JoinHandle を再 await しない。abort 側も pending 各 flow を 1 回だけ分類し、発行時 aborted 加算＋unobserved の二重計上を排除。
+- 実測: `cargo test --locked --lib unit47a` 1/1、`unit47c` 1/1。full lib 327 passed / 0 failed / 2 ignored（20.95 s）。`cargo clippy --locked --all-targets -- -D warnings` exit 0。`cargo fmt --all -- --check` exit 0。
+- PASS に含めない: production の待ち受け/OS UDP/実ネットワーク/SSTP/PPP/負荷/異常/kill/fuzz/musl 再ビルド。seam は `#[cfg(test)]` のみ。新しい権限/ソケット/依存/ホスト設定/ACL/既定値の変更なし。PR #1/merge/tag/release/public 化に非接触。無料モデルのみ。

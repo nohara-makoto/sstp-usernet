@@ -7397,6 +7397,201 @@ pool_end = "10.100.0.199"
         tcp_peer_handle.shutdown().await;
     }
 
+    /// unit47a: bounded exited-flow accounting and prompt reap. The owner cap is
+    /// two; six sequential flows (four exited, two live at EOF) exceed the
+    /// active cap cumulatively while never exceeding it concurrently. Each
+    /// exit is observed through the test seam and re-attached, and the final
+    /// report must account all six flows with clean joins.
+    #[cfg(feature = "wstp")]
+    #[tokio::test]
+    async fn unit47a_udp_exited_flows_bounded_prompt_reap() {
+        let reg = test_registry();
+        let router = router();
+        let a = reg.reserve("u1", None).expect("reserve A");
+        let peer = reg.reserve("u2", None).expect("reserve peer");
+        let peer2 = reg.reserve("u2b", None).expect("reserve peer B");
+        let tcp_peer = reg.reserve("u3-tcp", None).expect("reserve tcp peer");
+        let a_sid = a.session_id();
+        let a_gen = a.generation();
+        let a_ip = a.ip();
+        let peer_ip = peer.ip();
+        let peer2_ip = peer2.ip();
+        let tcp_ip = tcp_peer.ip();
+        let peer_addr = SocketAddr::new(IpAddr::V4(peer_ip), 12345);
+        let peer2_addr = SocketAddr::new(IpAddr::V4(peer2_ip), 12345);
+        let tcp_addr = SocketAddr::new(IpAddr::V4(tcp_ip), 12345);
+
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observed2 = Arc::new(Mutex::new(Vec::new()));
+        let peer_gate = SessionGate::for_reservation(&peer, true, true, true, true);
+        let udp_peer = spawn_udp_peer_mode(
+            Arc::clone(&router),
+            peer,
+            peer_gate,
+            Arc::clone(&observed),
+            UdpPeerMode::Echo,
+        )
+        .await
+        .expect("udp peer");
+        let peer2_gate = SessionGate::for_reservation(&peer2, true, true, true, true);
+        let udp_peer2 = spawn_udp_peer_mode(
+            Arc::clone(&router),
+            peer2,
+            peer2_gate,
+            Arc::clone(&observed2),
+            UdpPeerMode::Echo,
+        )
+        .await
+        .expect("udp peer B");
+        let tcp_gate = SessionGate::for_reservation(&tcp_peer, true, true, true, true);
+        let tcp_peer_handle = spawn_passive_peer(Arc::clone(&router), tcp_peer, tcp_gate, 1400)
+            .await
+            .expect("tcp peer");
+
+        let policy = EgressPolicy {
+            allow: AllowList::Explicit(vec![(peer_ip, 32), (tcp_ip, 32), (peer2_ip, 32)]),
+            deny_cidrs: Vec::new(),
+            allow_public: false,
+        };
+        let a_gate = SessionGate::for_reservation(&a, true, true, true, true);
+        let (close_seam, _close_tx) = UdpCloseSeam::new();
+        let owner = InternalSocks5CommonOwner::new(
+            Arc::clone(&router),
+            a,
+            a_gate,
+            LocalBinding {
+                reservation_id: a_sid,
+                reservation_generation: a_gen,
+                owner: "u1".to_string(),
+                ip: a_ip,
+                principal: "u1".to_string(),
+            },
+            policy,
+            CommonSocks5Config {
+                udp_allowed: vec![peer_addr, peer2_addr],
+                tcp_allowed: vec![tcp_addr],
+                max_associations: 2,
+                max_flows: 8,
+                mtu: 1400,
+                idle_timeout: Duration::from_secs(60),
+                handshake_timeout: Duration::from_secs(5),
+                connect_timeout: Duration::from_secs(5),
+                relay_limits: RelayLimits::disabled(),
+            },
+            LocalPrincipal::new("u1"),
+        )
+        .await
+        .expect("common socks5 owner");
+        let owner = owner
+            .with_udp_associate(
+                UdpAssociateSupport::new(Arc::new(LoopbackUdpAssociateFactory))
+                    .with_close_seam(close_seam.clone()),
+            )
+            .expect("udp associate support");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback tcp listener");
+        let mut client_tcp =
+            tokio::net::TcpStream::connect(listener.local_addr().expect("tcp local"))
+                .await
+                .expect("connect loopback tcp");
+        let (server_tcp, control_peer) = listener.accept().await.expect("accept loopback tcp");
+        let client_udp = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback client udp");
+        let udp_endpoint = client_udp.local_addr().expect("client udp local");
+        let control = owner.spawn_udp_associate_with_peer(server_tcp, control_peer);
+        let bnd = socks5_udp_associate_client_tcp(&mut client_tcp, udp_endpoint)
+            .await
+            .expect("udp associate handshake");
+
+        async fn wait_active(owner: &InternalSocks5CommonOwner, want: usize, what: &str) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let active = owner.active_udp_associations();
+                if active == want {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{what}: active={active} want={want}"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        // Four exited flows and two live flows at EOF: cumulative exits (4)
+        // exceed the active cap (2), while concurrency never does. Each exit
+        // is reaped/accounted promptly so the same destination can re-attach.
+        assert_eq!(
+            udp_roundtrip(&client_udp, bnd, peer_addr, "seq0").await,
+            b"seq0"
+        );
+        assert_eq!(
+            udp_roundtrip(&client_udp, bnd, peer2_addr, "seq1").await,
+            b"seq1"
+        );
+        assert_eq!(owner.active_udp_associations(), 2, "two active flows");
+
+        close_seam.close(peer_addr);
+        wait_active(&owner, 1, "after closing f0").await;
+        assert_eq!(
+            udp_roundtrip(&client_udp, bnd, peer_addr, "seq2").await,
+            b"seq2"
+        );
+        assert_eq!(owner.active_udp_associations(), 2, "f0 re-attached");
+
+        close_seam.close(peer2_addr);
+        wait_active(&owner, 1, "after closing f1").await;
+        assert_eq!(
+            udp_roundtrip(&client_udp, bnd, peer2_addr, "seq3").await,
+            b"seq3"
+        );
+        assert_eq!(owner.active_udp_associations(), 2, "f1 re-attached");
+
+        close_seam.close(peer_addr);
+        wait_active(&owner, 1, "after closing f0'").await;
+        assert_eq!(
+            udp_roundtrip(&client_udp, bnd, peer_addr, "seq4").await,
+            b"seq4"
+        );
+        assert_eq!(owner.active_udp_associations(), 2, "f0' re-attached");
+
+        close_seam.close(peer2_addr);
+        wait_active(&owner, 1, "after closing f1'").await;
+        assert_eq!(
+            udp_roundtrip(&client_udp, bnd, peer2_addr, "seq5").await,
+            b"seq5"
+        );
+        assert_eq!(owner.active_udp_associations(), 2, "f1' re-attached");
+
+        client_tcp.shutdown().await.expect("control TCP EOF");
+        let report = timeout(Duration::from_secs(5), control)
+            .await
+            .expect("control join deadline")
+            .expect("control result")
+            .expect("shutdown report");
+        assert!(report.clean, "clean shutdown: {}", report.summary());
+        assert_eq!(report.flows, 6, "four exited + two live flows accounted");
+        assert_eq!(report.joined, 6, "all six flows joined");
+        assert_eq!(report.aborted, 0, "no aborts");
+        assert_eq!(report.panicked, 0, "no panics");
+        assert_eq!(report.unobserved, 0, "no unobserved");
+        assert_eq!(owner.active_udp_associations(), 0, "associations released");
+
+        let owner_report = owner.shutdown().await.expect("owner shutdown");
+        assert!(
+            owner_report.all_clean() && owner_report.all_ok(),
+            "owner shutdown clean/ok: {owner_report:?}"
+        );
+        assert_eq!(router.entry(a_sid), None, "A endpoint released");
+
+        udp_peer.shutdown().await;
+        udp_peer2.shutdown().await;
+        tcp_peer_handle.shutdown().await;
+    }
+
     #[cfg(feature = "wstp")]
     #[tokio::test]
     async fn unit46c_owner_preservation_after_control_shutdown() {
