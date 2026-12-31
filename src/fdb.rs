@@ -28,20 +28,24 @@
 //! ownership/BTreeMap/injected time, and `add_addr` uses the project's
 //! approved finite cap (max entries, duplicate checked before capacity) instead
 //! of the C `num+1 >= max` off-by-one.
+//!
+//! Key representation: the C key packs a 16-bit VLAN id as `(vp<<48)|e64`.
+//! This project requires a full 32-bit neutral segment id plus a 48-bit MAC,
+//! so the key is the neutral pair `(SegmentId, Mac)` in a single `BTreeMap`.
+//! No 16-bit truncation and no secondary bucket index is used: a single
+//! ordered map gives uniqueness, exact membership and one source of truth.
 
 use std::collections::BTreeMap;
 
-/// Number of hash buckets (OpenBSD `ETHERBRIDGE_TABLE_BITS`).
-pub const TABLE_BITS: u32 = 8;
-pub const TABLE_SIZE: usize = 1usize << TABLE_BITS;
-const TABLE_MASK: usize = TABLE_SIZE - 1;
-
 /// Neutral 24-bit VNI/Segment identifier (24-bit VNI mapped to a neutral ID).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+///
+/// The public type is `u32` so the full neutral 32-bit id can be carried
+/// without loss; the adapter is responsible for rejecting VNI >= 2^24.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub struct SegmentId(pub u32);
 
 /// Ethernet destination/source hardware address.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub struct Mac(pub [u8; 6]);
 
 /// Opaque port identifier owned by the caller/core (not by this module).
@@ -120,34 +124,18 @@ fn is_any(mac: Mac) -> bool {
     mac.0 == [0u8; 6]
 }
 
-fn fdb_key(segment: SegmentId, mac: Mac) -> u64 {
-    let mut addr = [0u8; 8];
-    addr[2..].copy_from_slice(&mac.0);
-    ((segment.0 as u64) << 48) | u64::from_be_bytes(addr)
-}
-
-/// SplitMix64 mixing for bucket distribution. Only the bucket distribution is
-/// replaced; lookup correctness does not depend on the hash (the key map is
-/// authoritative).
-fn mix64(key: u64) -> u64 {
-    let mut z = key.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
-
 /// The forwarding database for one bridge/segment namespace.
 ///
 /// Invariants:
 /// - `entries.len() == num` and `num <= max` (except during no public mutation).
-/// - Every key in `entries` appears exactly once across `buckets`.
+/// - The key is the full `(SegmentId, Mac)` pair; a `BTreeMap` cannot
+///   collapse two distinct pairs, and there is no 16/24-bit packing.
 /// - Static entries never move or are overwritten by `map`.
 /// - A dynamic entry is removed by `age` when `now - age >= max_age`;
 ///   `resolve` reports it unknown only when `now - age > max_age` (the C
 ///   boundary difference is preserved and covered by a test).
 pub struct Fdb {
-    entries: BTreeMap<u64, Entry>,
-    buckets: Vec<Vec<u64>>,
+    entries: BTreeMap<(SegmentId, Mac), Entry>,
     num: u32,
     max: u32,
     max_age: u64,
@@ -157,7 +145,6 @@ impl Fdb {
     pub fn new(max: u32, max_age: u64) -> Self {
         Self {
             entries: BTreeMap::new(),
-            buckets: vec![Vec::new(); TABLE_SIZE],
             num: 0,
             max,
             max_age,
@@ -180,43 +167,10 @@ impl Fdb {
         self.num == 0
     }
 
-    fn bucket_index(&self, key: u64) -> usize {
-        (mix64(key) as usize) & TABLE_MASK
-    }
-
-    fn remove_from_bucket(&mut self, key: u64) {
-        let idx = self.bucket_index(key);
-        if let Some(pos) = self.buckets[idx].iter().position(|&k| k == key) {
-            self.buckets[idx].remove(pos);
-        }
-    }
-
-    fn push_to_bucket(&mut self, key: u64) {
-        let idx = self.bucket_index(key);
-        self.buckets[idx].push(key);
-    }
-
-    fn rebuild_buckets(&mut self) {
-        for bucket in self.buckets.iter_mut() {
-            bucket.clear();
-        }
-        let keys: Vec<u64> = self.entries.keys().copied().collect();
-        for key in keys {
-            self.push_to_bucket(key);
-        }
-    }
-
-    #[cfg(test)]
-    fn check_buckets(&self) {
-        let mut seen = vec![false; TABLE_SIZE];
-        for (idx, bucket) in self.buckets.iter().enumerate() {
-            for &key in bucket {
-                assert!(!seen[idx], "duplicate bucket key");
-                seen[idx] = true;
-                assert!(self.entries.contains_key(&key), "bucket key without entry");
-            }
-        }
-        assert_eq!(self.entries.len(), self.num as usize, "num != entries");
+    /// Copy of every raw entry, keyed by its full neutral key. This is a
+    /// diagnostic/admin iterator; it is not used on the normal ingress path.
+    pub fn entries(&self) -> impl Iterator<Item = ((SegmentId, Mac), Entry)> + '_ {
+        self.entries.iter().map(|(&key, &entry)| (key, entry))
     }
 
     /// Learn/refresh/move an address, mirroring `etherbridge_map`.
@@ -226,7 +180,7 @@ impl Fdb {
         if is_multicast(mac) || is_any(mac) {
             return MapOutcome::Ignored;
         }
-        let key = fdb_key(segment, mac);
+        let key = (segment, mac);
         let existing = self.entries.get(&key).copied();
 
         let Some(existing) = existing else {
@@ -242,7 +196,6 @@ impl Fdb {
                     kind: EntryType::Dynamic,
                 },
             );
-            self.push_to_bucket(key);
             self.num += 1;
             return MapOutcome::Created;
         };
@@ -255,9 +208,9 @@ impl Fdb {
 
         if existing.kind == EntryType::Dynamic && existing.port != port {
             // Existing dynamic entry: replace it in place, moving it to the
-            // tail of its hash bucket (OpenBSD inserts the new entry and
-            // removes the old one; the entry count does not change).
-            self.remove_from_bucket(key);
+            // new port. The C bucket tail placement is a hash-internal detail
+            // and is not observable; the single map keeps the entry key and
+            // updates its value atomically.
             if let Some(slot) = self.entries.get_mut(&key) {
                 *slot = Entry {
                     port,
@@ -266,7 +219,6 @@ impl Fdb {
                     kind: EntryType::Dynamic,
                 };
             }
-            self.push_to_bucket(key);
             return MapOutcome::Moved;
         }
 
@@ -287,7 +239,7 @@ impl Fdb {
         if is_multicast(mac) || is_any(mac) {
             return None;
         }
-        let entry = self.entries.get(&fdb_key(segment, mac))?;
+        let entry = self.entries.get(&(segment, mac))?;
         if entry.kind == EntryType::Dynamic && now.saturating_sub(entry.age) > self.max_age {
             return None;
         }
@@ -306,7 +258,7 @@ impl Fdb {
         if is_multicast(mac) || is_any(mac) {
             return Err(FdbError::Eaddrnotavail);
         }
-        let key = fdb_key(segment, mac);
+        let key = (segment, mac);
         if let Some(existing) = self.entries.get(&key) {
             if existing.kind == EntryType::Static && existing.port == port {
                 return Ok(());
@@ -325,7 +277,6 @@ impl Fdb {
                 kind: EntryType::Static,
             },
         );
-        self.push_to_bucket(key);
         self.num += 1;
         Ok(())
     }
@@ -335,11 +286,9 @@ impl Fdb {
         if is_multicast(mac) || is_any(mac) {
             return Err(FdbError::Esrch);
         }
-        let key = fdb_key(segment, mac);
-        if self.entries.remove(&key).is_none() {
+        if self.entries.remove(&(segment, mac)).is_none() {
             return Err(FdbError::Esrch);
         }
-        self.remove_from_bucket(key);
         self.num -= 1;
         Ok(())
     }
@@ -349,7 +298,6 @@ impl Fdb {
     pub fn detach_port(&mut self, port: PortId) -> u32 {
         let before = self.num;
         self.entries.retain(|_, entry| entry.port != port);
-        self.rebuild_buckets();
         self.num = self.entries.len() as u32;
         before - self.num
     }
@@ -366,7 +314,6 @@ impl Fdb {
                     .retain(|_, entry| entry.kind == EntryType::Static);
             }
         }
-        self.rebuild_buckets();
         self.num = self.entries.len() as u32;
         before - self.num
     }
@@ -380,7 +327,6 @@ impl Fdb {
         self.entries.retain(|_, entry| {
             entry.kind == EntryType::Static || now.saturating_sub(entry.age) < max_age
         });
-        self.rebuild_buckets();
         self.num = self.entries.len() as u32;
         before - self.num
     }
@@ -404,13 +350,32 @@ impl Fdb {
         if is_multicast(mac) || is_any(mac) {
             return None;
         }
-        self.entries.get(&fdb_key(segment, mac)).copied()
+        self.entries.get(&(segment, mac)).copied()
     }
 
-    /// Test/diagnostic invariant check (bucket consistency and accounting).
+    /// Test/diagnostic invariant check (accounting and key integrity).
+    ///
+    /// The single `BTreeMap` makes key uniqueness and exact membership
+    /// structural; this check verifies the maintained `num`, rejects any
+    /// multicast/any key that slipped in, and confirms every key is reachable
+    /// through its full `(SegmentId, Mac)` pair (no packed/truncated key).
     #[cfg(test)]
     pub fn check_invariants(&self) {
-        self.check_buckets();
+        assert_eq!(self.entries.len(), self.num as usize, "num != entries");
+        for (&(segment, mac), entry) in &self.entries {
+            assert!(
+                self.entries.contains_key(&(segment, mac)),
+                "key not present under its full pair"
+            );
+            assert!(
+                !is_multicast(mac) && !is_any(mac),
+                "multicast/any entry present"
+            );
+            // The key pair is the authoritative lookup key. Expiry is a
+            // time-dependent state, not a table invariant, so this check does
+            // not resolve entries against a fabricated "now".
+            let _ = entry;
+        }
     }
 }
 
@@ -429,6 +394,9 @@ mod tests {
     const P1: PortId = PortId(1);
     const P2: PortId = PortId(2);
     const P3: PortId = PortId(3);
+    const P4: PortId = PortId(4);
+    const P5: PortId = PortId(5);
+    const P6: PortId = PortId(6);
 
     #[test]
     fn r3d_map_new_refresh_and_count() {
@@ -732,6 +700,182 @@ mod tests {
         let before = fdb.len();
         assert_eq!(fdb.age(1000), before);
         assert_eq!(fdb.len(), 0);
+        fdb.check_invariants();
+    }
+
+    // R3d review 8252215435 blocker B: the old key packed the segment into
+    // the top 16 bits of a u64 (`(segment << 48) | mac`), so SegmentId 1 and
+    // 65537 with the same MAC collapsed into one entry. These fixtures are
+    // RED against that implementation (they assert two distinct entries).
+    #[test]
+    fn r3d_key_full_32bit_segment_no_collapse() {
+        // Each pair gets a fresh table so the overlapping segment ids in the
+        // review list do not turn later pairs into moves.
+        let pairs = [(1u32, 65537u32), (0x000001, 0xFF0001), (0xFFFFFE, 0xFFFFFF)];
+        for (i, (a, b)) in pairs.iter().enumerate() {
+            let mut fdb = Fdb::new(64, 100);
+            let port_a = PortId(i as u32 + 1);
+            let port_b = PortId(100 + i as u32);
+            assert_eq!(
+                fdb.map(10, port_a, segment(*a), mac(1)),
+                MapOutcome::Created,
+                "segment {a} should be a new entry"
+            );
+            assert_eq!(
+                fdb.map(10, port_b, segment(*b), mac(1)),
+                MapOutcome::Created,
+                "segment {b} should be a new entry even with the same MAC"
+            );
+            assert_eq!(fdb.len(), 2);
+            assert_eq!(fdb.resolve(10, segment(*a), mac(1)), Some(port_a));
+            assert_eq!(fdb.resolve(10, segment(*b), mac(1)), Some(port_b));
+            assert_eq!(fdb.entry(segment(*a), mac(1)).unwrap().port, port_a);
+            assert_eq!(fdb.entry(segment(*b), mac(1)).unwrap().port, port_b);
+            fdb.check_invariants();
+        }
+    }
+
+    #[test]
+    fn r3d_key_full_operations_isolated_per_segment() {
+        let mut fdb = Fdb::new(16, 100);
+        // Same MAC, different full segment ids.
+        assert_eq!(fdb.map(100, P1, segment(1), mac(9)), MapOutcome::Created);
+        assert_eq!(
+            fdb.map(250, P2, segment(65537), mac(9)),
+            MapOutcome::Created
+        );
+
+        // Move only the segment-1 entry.
+        assert_eq!(fdb.map(300, P3, segment(1), mac(9)), MapOutcome::Moved);
+        assert_eq!(fdb.resolve(300, segment(1), mac(9)), Some(P3));
+        assert_eq!(fdb.resolve(300, segment(65537), mac(9)), Some(P2));
+        assert_eq!(fdb.len(), 2);
+
+        // Static/dynamic conflicts are per key/segment, not global.
+        assert_eq!(fdb.add_static(300, P4, segment(1), mac(8)), Ok(()));
+        assert_eq!(fdb.add_static(300, P5, segment(65537), mac(8)), Ok(()));
+        assert_eq!(
+            fdb.add_static(400, P4, segment(1), mac(9)),
+            Err(FdbError::Eaddrinuse)
+        );
+        assert_eq!(
+            fdb.add_static(400, P5, segment(65537), mac(9)),
+            Err(FdbError::Eaddrinuse)
+        );
+
+        // Delete only the segment-1 dynamic entry; segment 65537 survives.
+        assert_eq!(fdb.del(segment(1), mac(9)), Ok(()));
+        assert_eq!(fdb.resolve(349, segment(1), mac(9)), None);
+        assert_eq!(fdb.resolve(349, segment(65537), mac(9)), Some(P2));
+        assert_eq!(fdb.len(), 3);
+
+        // Expiry must not touch the other segment's dynamic entry. The
+        // segment-1 dynamic entry was deleted; segment 65537 is young.
+        assert_eq!(fdb.age(349), 0);
+        assert_eq!(fdb.resolve(349, segment(1), mac(8)), Some(P4));
+        assert_eq!(fdb.resolve(349, segment(65537), mac(9)), Some(P2));
+        assert_eq!(fdb.len(), 3);
+
+        // Now a genuinely expired entry in one segment is reclaimed while the
+        // young entry in the other segment survives.
+        assert_eq!(fdb.map(1, P6, segment(2), mac(7)), MapOutcome::Created);
+        // Refresh the other segment's dynamic entry so it is still young at
+        // the sweep time; otherwise the sweep would legitimately expire it.
+        assert_eq!(
+            fdb.map(350, P2, segment(65537), mac(9)),
+            MapOutcome::Refreshed
+        );
+        assert_eq!(fdb.age(400), 1);
+        assert_eq!(fdb.resolve(400, segment(2), mac(7)), None);
+        assert_eq!(fdb.resolve(400, segment(1), mac(8)), Some(P4));
+        assert_eq!(fdb.resolve(400, segment(65537), mac(9)), Some(P2));
+        assert_eq!(fdb.len(), 3);
+
+        // Detach only port P4 (the segment-1 static pin); the other
+        // segment's entries and the dynamic entry on P2 survive.
+        assert_eq!(fdb.detach_port(P4), 1);
+        assert_eq!(fdb.resolve(400, segment(1), mac(8)), None);
+        assert_eq!(fdb.resolve(400, segment(65537), mac(8)), Some(P5));
+        assert_eq!(fdb.resolve(400, segment(65537), mac(9)), Some(P2));
+        assert_eq!(fdb.len(), 2);
+        fdb.check_invariants();
+    }
+
+    #[test]
+    fn r3d_key_full_cap_count_and_reclaim() {
+        let mut fdb = Fdb::new(3, 100);
+        assert_eq!(fdb.map(1, P1, segment(1), mac(1)), MapOutcome::Created);
+        assert_eq!(fdb.map(1, P2, segment(65537), mac(1)), MapOutcome::Created);
+        assert_eq!(
+            fdb.map(1, P3, segment(0xFFFFFE), mac(1)),
+            MapOutcome::Created
+        );
+        assert_eq!(fdb.len(), 3);
+        assert_eq!(fdb.stats().entries, 3);
+        assert_eq!(fdb.map(2, P1, segment(0xFFFFFF), mac(1)), MapOutcome::Full);
+        assert_eq!(fdb.len(), 3);
+
+        // Reclaim one port, then a new key fits and the count matches the map.
+        assert_eq!(fdb.detach_port(P2), 1);
+        assert_eq!(fdb.len(), 2);
+        assert_eq!(fdb.stats().entries, 2);
+        assert_eq!(
+            fdb.map(3, P4, segment(0xFFFFFF), mac(2)),
+            MapOutcome::Created
+        );
+        assert_eq!(fdb.len(), 3);
+        assert_eq!(fdb.stats().entries, 3);
+        fdb.check_invariants();
+    }
+
+    #[test]
+    fn r3d_invariants_many_keys_including_full_segment_ids() {
+        let mut fdb = Fdb::new(400, 100);
+        // 300 keys spread over segments that the old 16-bit packing would
+        // collide (1/65537, 0x000001/0xFF0001, 0xFFFFFE/0xFFFFFF) plus a
+        // dense range. The old bucket check could also mistake a normal
+        // same-bucket pair for a duplicate; there is no bucket index now.
+        for i in 0..300u32 {
+            let seg = if i < 3 {
+                [1u32, 65537, 0x000001][i as usize]
+            } else if i < 6 {
+                [0xFF0001u32, 0xFFFFFE, 0xFFFFFF][i as usize - 3]
+            } else {
+                1000 + i
+            };
+            let mac = mac((i % 251) as u8);
+            let port = PortId(1 + (i % 7) as u32);
+            let outcome = fdb.map(i as u64 + 1, port, segment(seg), mac);
+            assert!(matches!(
+                outcome,
+                MapOutcome::Created | MapOutcome::Moved | MapOutcome::Refreshed
+            ));
+            fdb.check_invariants();
+        }
+        assert_eq!(fdb.len(), 300);
+        assert_eq!(fdb.stats().entries, 300);
+
+        // Exercise move/refresh/static/del/age across the full key space.
+        for i in 0..100u32 {
+            let seg = if i < 3 {
+                [1u32, 65537, 0x000001][i as usize]
+            } else if i < 6 {
+                [0xFF0001u32, 0xFFFFFE, 0xFFFFFF][i as usize - 3]
+            } else {
+                1000 + i
+            };
+            let mac = mac((i % 251) as u8);
+            let out = fdb.map(1000 + i as u64, PortId(50), segment(seg), mac);
+            assert!(matches!(out, MapOutcome::Moved | MapOutcome::Refreshed));
+            fdb.check_invariants();
+        }
+        assert_eq!(fdb.len(), 300);
+        assert_eq!(fdb.stats().entries, 300);
+
+        // Age everything, then verify the table is empty and consistent.
+        assert_eq!(fdb.age(10000), 300);
+        assert_eq!(fdb.len(), 0);
+        assert!(fdb.is_empty());
         fdb.check_invariants();
     }
 }
