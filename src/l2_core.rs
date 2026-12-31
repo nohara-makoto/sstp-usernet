@@ -117,6 +117,9 @@ pub struct Stats {
     /// Queue copies that could not be accepted because a port or global
     /// limit was reached. One ingress frame can contribute more than one.
     pub queue_drop_copies: u64,
+    /// Ingress frames rejected while learning because a segment's raw FDB
+    /// (including entries not yet aged out) was at its limit.
+    pub dropped_segment_full: u64,
     /// Ingress frames with no egress copy accepted (for example hairpin
     /// with no other port, or every copy globally full).
     pub frame_dropped_no_egress: u64,
@@ -141,6 +144,7 @@ pub enum CoreError {
     PortFull,
     PortNotFound,
     FdbFull,
+    SegmentFdbFull,
     MacLimitPerPort,
     StaleHandle,
     GenerationExhausted,
@@ -235,6 +239,11 @@ pub struct Policy {
     pub max_ports_per_segment: Option<u32>,
     pub max_fdb: u32,
     pub max_macs_per_port: Option<u32>,
+    /// Maximum number of FDB entries (static and dynamic, including expired
+    /// dynamic entries not yet aged out) per segment. `None` means no
+    /// per-segment limit beyond the global `max_fdb`. This is an explicit
+    /// test/design setting; the core has no product default.
+    pub max_fdb_per_segment: Option<u32>,
     /// Virtual seconds before a dynamic entry expires. Must be non-zero.
     pub dynamic_timeout: u64,
     /// Maximum Ethernet frame length (including the 14-byte header) accepted
@@ -248,9 +257,7 @@ pub struct Policy {
     pub global_max_bytes: u64,
 }
 
-/// Result of one ingress learning decision. Delivery is attempted by the
-/// same call and is observable through the egress queues/dequeue; the
-/// outcome reports only the FDB/learning decision.
+/// How a source entry changed during ingress learning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LearnAction {
     Added,
@@ -263,9 +270,14 @@ pub enum SourceReject {
     ZeroSource,
     GroupSource,
     FdbFull,
+    SegmentFdbFull,
     MacLimitPerPort,
 }
 
+/// Result of one ingress learning decision. Delivery is attempted by the
+/// same call and is reported separately by [`Core::ingress_report`] (see
+/// [`ForwardOutcome`]); the egress queues/dequeue remain observable. This
+/// enum reports only the FDB/learning decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IngressOutcome {
     Learned {
@@ -283,14 +295,53 @@ pub enum IngressOutcome {
     },
 }
 
+/// Per-frame forwarding result, reported separately from the learning
+/// decision by [`Core::ingress_report`]. Counts are per copy (a flooded
+/// frame can contribute one per egress port); `no_egress`/`hairpin_dropped`
+/// distinguish cases where no copy was attempted from all attempted copies
+/// being refused by queue limits.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForwardOutcome {
+    pub egress_ports: u32,
+    pub accepted_copies: u32,
+    pub dropped_copies: u32,
+    pub no_egress: bool,
+    pub hairpin_dropped: bool,
+    pub all_copies_dropped: bool,
+}
+
+/// Result of one ingress call: the FDB/learning decision plus the delivery
+/// result for the same frame. This is the explicit separation the adapter
+/// should consume; [`Core::ingress`] returns only the learning part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngressReport {
+    pub learning: IngressOutcome,
+    pub forward: ForwardOutcome,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     pub segments: u32,
     pub ports: u32,
+    /// Active entries: dynamic entries that have not aged out plus static
+    /// entries. This is the logical view used by forwarding lookups.
     pub fdb_entries: u32,
+    /// Raw entries stored in the FDB, including expired dynamic entries that
+    /// have not been collected by `expire` yet. Capacity (`max_fdb` and
+    /// `max_fdb_per_segment`) is enforced on this raw view, so a full raw FDB
+    /// is never hidden by an active-only count.
+    pub fdb_raw_entries: u32,
+    /// Dynamic entries in the raw FDB that are past `dynamic_timeout`.
+    pub expired_entries: u32,
     pub dynamic_entries: u32,
     pub static_entries: u32,
     pub dynamic_macs_per_port: BTreeMap<PortId, u32>,
+    /// Raw dynamic entries per port, including expired entries not yet
+    /// collected. Lets a caller see allocated-but-not-yet-active entries.
+    pub allocated_dynamic_macs_per_port: BTreeMap<PortId, u32>,
+    /// Raw FDB entries per segment (dynamic + static, including expired
+    /// dynamic entries not yet collected).
+    pub fdb_entries_per_segment: BTreeMap<SegmentId, u32>,
     pub queue_frames: u32,
     pub queue_bytes: u64,
     pub port_queue_frames: BTreeMap<PortId, u32>,
@@ -325,6 +376,10 @@ pub struct Core {
     segments: BTreeMap<SegmentId, u32>,
     ports: BTreeMap<PortId, PortState>,
     fdb: BTreeMap<(SegmentId, Mac), FdbEntry>,
+    /// Raw FDB entry count per segment (dynamic + static, including expired
+    /// dynamic entries not yet collected). Maintained incrementally so the
+    /// normal learn/move/refresh path does not scan the FDB.
+    fdb_segments: BTreeMap<SegmentId, u32>,
     queues: BTreeMap<PortId, PortQueue>,
     queue_frames: u32,
     queue_bytes: u64,
@@ -335,19 +390,24 @@ pub struct Core {
 impl Core {
     pub fn new(policy: Policy, clock: Arc<dyn Clock>) -> Result<Self, CoreError> {
         if policy.max_segments == 0 || policy.max_ports == 0 || policy.max_fdb == 0 {
-            return Err(CoreError::InvalidSegmentId);
+            return Err(CoreError::InvalidPolicy);
         }
         if policy.dynamic_timeout == 0 {
-            return Err(CoreError::InvalidSegmentId);
+            return Err(CoreError::InvalidPolicy);
         }
         if let Some(per) = policy.max_ports_per_segment {
             if per == 0 {
-                return Err(CoreError::InvalidPortId);
+                return Err(CoreError::InvalidPolicy);
             }
         }
         if let Some(per) = policy.max_macs_per_port {
             if per == 0 {
-                return Err(CoreError::InvalidPortId);
+                return Err(CoreError::InvalidPolicy);
+            }
+        }
+        if let Some(per) = policy.max_fdb_per_segment {
+            if per == 0 {
+                return Err(CoreError::InvalidPolicy);
             }
         }
         if policy.max_frame_len < ETH_LEN
@@ -364,6 +424,7 @@ impl Core {
             segments: BTreeMap::new(),
             ports: BTreeMap::new(),
             fdb: BTreeMap::new(),
+            fdb_segments: BTreeMap::new(),
             queues: BTreeMap::new(),
             queue_frames: 0,
             queue_bytes: 0,
@@ -427,7 +488,7 @@ impl Core {
         if let Some(used) = self.segments.get_mut(&segment) {
             *used += 1;
         }
-        self.stats.ports_added += 1;
+        self.stats.ports_added = self.stats.ports_added.saturating_add(1);
         Ok(handle)
     }
 
@@ -448,11 +509,28 @@ impl Core {
             *used = used.saturating_sub(1);
         }
         let before = self.fdb.len();
-        self.fdb.retain(|_, entry| entry.port != handle.port);
+        let mut touched_segments: BTreeMap<SegmentId, u32> = BTreeMap::new();
+        self.fdb.retain(|segment, entry| {
+            if entry.port == handle.port {
+                let count = touched_segments.entry(segment.0).or_insert(0);
+                *count = count.saturating_add(1);
+                false
+            } else {
+                true
+            }
+        });
+        for (segment, count) in touched_segments {
+            if let Some(current) = self.fdb_segments.get_mut(&segment) {
+                *current = current.saturating_sub(count);
+                if *current == 0 {
+                    self.fdb_segments.remove(&segment);
+                }
+            }
+        }
         let removed = before - self.fdb.len();
-        self.stats.reclaimed_entries += removed as u64;
+        self.stats.reclaimed_entries = self.stats.reclaimed_entries.saturating_add(removed as u64);
         self.reclaim_queue(handle.port);
-        self.stats.ports_removed += 1;
+        self.stats.ports_removed = self.stats.ports_removed.saturating_add(1);
         Ok(())
     }
 
@@ -484,44 +562,89 @@ impl Core {
         self.ports.retain(|_, state| state.segment != segment);
         self.segments.remove(&segment);
         self.fdb.retain(|(seg, _), _| *seg != segment);
+        self.fdb_segments.remove(&segment);
         let removed = before - self.fdb.len();
         for port in removed_ports {
             self.reclaim_queue(port);
         }
-        self.stats.reclaimed_entries += removed as u64;
+        self.stats.reclaimed_entries = self.stats.reclaimed_entries.saturating_add(removed as u64);
         self.stats.ports_removed = self.stats.ports_removed.saturating_add(port_count);
         Ok(())
     }
 
+    /// Raw FDB entry count per segment, including expired dynamic entries
+    /// not yet collected. Maintained incrementally on insert/remove/move so
+    /// the hot path never scans the FDB.
+    fn segment_fdb_count(&self, segment: SegmentId) -> u32 {
+        self.fdb_segments.get(&segment).copied().unwrap_or(0)
+    }
+
+    fn note_fdb_insert(&mut self, segment: SegmentId) {
+        let count = self.fdb_segments.entry(segment).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    fn note_fdb_remove(&mut self, segment: SegmentId) {
+        if let Some(count) = self.fdb_segments.get_mut(&segment) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.fdb_segments.remove(&segment);
+            }
+        }
+    }
+
+    fn port_dynamic_count(&self, port: PortId) -> u32 {
+        self.ports
+            .get(&port)
+            .map(|state| state.dynamic_macs)
+            .unwrap_or(0)
+    }
+
+    fn inc_port_dynamic(&mut self, port: PortId) {
+        if let Some(state) = self.ports.get_mut(&port) {
+            state.dynamic_macs = state.dynamic_macs.saturating_add(1);
+        }
+    }
+
+    fn dec_port_dynamic(&mut self, port: PortId) {
+        if let Some(state) = self.ports.get_mut(&port) {
+            state.dynamic_macs = state.dynamic_macs.saturating_sub(1);
+        }
+    }
+
     /// Explicit static destination registration. Dynamic learning never
-    /// overwrites a static entry. Re-registering the same static key on the
-    /// same current-generation port is idempotent; a different port or a
-    /// dynamic entry for the same key is rejected so management moves are
-    /// never silent.
+    /// overwrites a static entry. The management handle must be current:
+    /// a stale handle (for example after a port id was detached and reused)
+    /// is rejected, and only a re-registration on the same current port
+    /// generation is idempotent. A different port or a dynamic entry for the
+    /// same key is rejected so management moves are never silent.
     pub fn add_static(
         &mut self,
+        handle: PortHandle,
         segment: SegmentId,
         mac: Mac,
-        port: PortId,
     ) -> Result<(), CoreError> {
         if mac.is_zero() || mac.is_group() {
             return Err(CoreError::InvalidMac);
         }
         let state = self
             .ports
-            .get(&port)
+            .get(&handle.port)
             .copied()
             .ok_or(CoreError::PortNotFound)?;
+        if state.generation != handle.generation {
+            return Err(CoreError::StaleHandle);
+        }
         if state.segment != segment {
             return Err(CoreError::PortNotFound);
         }
         let key = (segment, mac);
         match self.fdb.get(&key) {
             Some(existing) if existing.kind == Kind::Static => {
-                // Idempotent only for the same port/generation. Detach
-                // reclaims every entry on a port, so a reused port id with a
-                // new generation cannot inherit this static entry.
-                if existing.port == port && existing.generation == state.generation {
+                // Idempotent only for the same current-generation port.
+                // Detach reclaims every entry on a port, so a reused port id
+                // with a new generation cannot inherit this static entry.
+                if existing.port == handle.port && existing.generation == handle.generation {
                     return Ok(());
                 }
                 return Err(CoreError::StaticConflict);
@@ -532,17 +655,136 @@ impl Core {
         if self.fdb.len() as u32 >= self.policy.max_fdb {
             return Err(CoreError::FdbFull);
         }
+        if let Some(limit) = self.policy.max_fdb_per_segment {
+            if self.segment_fdb_count(segment) >= limit {
+                return Err(CoreError::SegmentFdbFull);
+            }
+        }
         self.fdb.insert(
             key,
             FdbEntry {
-                port,
-                generation: state.generation,
+                port: handle.port,
+                generation: handle.generation,
                 kind: Kind::Static,
                 last_seen: 0,
                 hits: 0,
             },
         );
+        self.note_fdb_insert(segment);
         Ok(())
+    }
+
+    /// Remove one static entry owned by the current port handle. Returns
+    /// `Ok(false)` when the key is absent or belongs to another port; the
+    /// entry is never silently deleted by a different handle. Removing a
+    /// static pin does not require detaching the port.
+    pub fn remove_static(
+        &mut self,
+        handle: PortHandle,
+        segment: SegmentId,
+        mac: Mac,
+    ) -> Result<bool, CoreError> {
+        let state = self
+            .ports
+            .get(&handle.port)
+            .copied()
+            .ok_or(CoreError::PortNotFound)?;
+        if state.generation != handle.generation {
+            return Err(CoreError::StaleHandle);
+        }
+        if state.segment != segment {
+            return Err(CoreError::PortNotFound);
+        }
+        let key = (segment, mac);
+        let Some(existing) = self.fdb.get(&key).copied() else {
+            return Ok(false);
+        };
+        if existing.kind != Kind::Static
+            || existing.port != handle.port
+            || existing.generation != handle.generation
+        {
+            return Ok(false);
+        }
+        self.fdb.remove(&key);
+        self.note_fdb_remove(segment);
+        self.stats.reclaimed_entries = self.stats.reclaimed_entries.saturating_add(1);
+        Ok(true)
+    }
+
+    /// Remove one dynamic entry owned by the current port handle and
+    /// decrement that port's active dynamic count and the segment raw count.
+    pub fn remove_dynamic(
+        &mut self,
+        handle: PortHandle,
+        segment: SegmentId,
+        mac: Mac,
+    ) -> Result<bool, CoreError> {
+        let state = self
+            .ports
+            .get(&handle.port)
+            .copied()
+            .ok_or(CoreError::PortNotFound)?;
+        if state.generation != handle.generation {
+            return Err(CoreError::StaleHandle);
+        }
+        if state.segment != segment {
+            return Err(CoreError::PortNotFound);
+        }
+        let key = (segment, mac);
+        let Some(existing) = self.fdb.get(&key).copied() else {
+            return Ok(false);
+        };
+        if existing.kind != Kind::Dynamic
+            || existing.port != handle.port
+            || existing.generation != handle.generation
+        {
+            return Ok(false);
+        }
+        self.fdb.remove(&key);
+        self.note_fdb_remove(segment);
+        self.dec_port_dynamic(handle.port);
+        self.stats.reclaimed_entries = self.stats.reclaimed_entries.saturating_add(1);
+        Ok(true)
+    }
+
+    /// Remove every dynamic entry owned by the current port handle, keeping
+    /// static entries and other ports. Returns the number removed. The port's
+    /// active dynamic count is reset to zero because all of its dynamic
+    /// entries were removed.
+    pub fn flush_dynamic(&mut self, handle: PortHandle) -> Result<u32, CoreError> {
+        let state = self
+            .ports
+            .get(&handle.port)
+            .copied()
+            .ok_or(CoreError::PortNotFound)?;
+        if state.generation != handle.generation {
+            return Err(CoreError::StaleHandle);
+        }
+        let doomed: Vec<(SegmentId, Mac)> = self
+            .fdb
+            .iter()
+            .filter(|(_, entry)| {
+                entry.kind == Kind::Dynamic
+                    && entry.port == handle.port
+                    && entry.generation == handle.generation
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        let mut removed = 0u32;
+        for key in doomed {
+            let segment = key.0;
+            self.fdb.remove(&key);
+            self.note_fdb_remove(segment);
+            removed = removed.saturating_add(1);
+        }
+        if removed > 0 {
+            if let Some(state) = self.ports.get_mut(&handle.port) {
+                state.dynamic_macs = 0;
+            }
+            self.stats.reclaimed_entries =
+                self.stats.reclaimed_entries.saturating_add(removed as u64);
+        }
+        Ok(removed)
     }
 
     fn entry_expired(&self, entry: &FdbEntry, now: u64) -> bool {
@@ -570,31 +812,32 @@ impl Core {
         }
     }
 
-    /// Recompute one port's dynamic counter from active FDB entries. Called
-    /// whenever a port's count can change (new/move/expire) so a per-port
-    /// limit and the snapshot never trust a stale increment.
-    fn reconcile_port(&mut self, port: PortId, now: u64) {
-        let mut count = 0u32;
-        for entry in self.fdb.values() {
-            if entry.kind == Kind::Dynamic && entry.port == port && !self.entry_expired(entry, now)
-            {
-                count = count.saturating_add(1);
-            }
-        }
-        if let Some(state) = self.ports.get_mut(&port) {
-            state.dynamic_macs = count;
-        }
-    }
-
+    /// Per-copy admission check against the current counters. Uses checked
+    /// subtraction so an impossible over-budget state fails closed instead of
+    /// wrapping or saturating into "room". The caller must enqueue immediately
+    /// after a successful check so the global counters cannot be bypassed by
+    /// batching several copies against one reservation.
     fn queue_can_accept(&self, port: PortId, len: usize) -> bool {
         let Some(q) = self.queues.get(&port) else {
             return false;
         };
         let len = len as u64;
-        q.frame_count < self.policy.per_port_max_frames
-            && q.bytes.saturating_add(len) <= self.policy.per_port_max_bytes
-            && self.queue_frames < self.policy.global_max_frames
-            && self.queue_bytes.saturating_add(len) <= self.policy.global_max_bytes
+        if q.frame_count >= self.policy.per_port_max_frames {
+            return false;
+        }
+        let Some(room) = self.policy.per_port_max_bytes.checked_sub(q.bytes) else {
+            return false;
+        };
+        if len > room {
+            return false;
+        }
+        if self.queue_frames >= self.policy.global_max_frames {
+            return false;
+        }
+        let Some(room) = self.policy.global_max_bytes.checked_sub(self.queue_bytes) else {
+            return false;
+        };
+        len <= room
     }
 
     fn enqueue(&mut self, port: PortId, frame: Arc<[u8]>) {
@@ -619,6 +862,18 @@ impl Core {
         handle: PortHandle,
         frame: &[u8],
     ) -> Result<IngressOutcome, CoreError> {
+        Ok(self.ingress_report(handle, frame)?.learning)
+    }
+
+    /// Same as [`Core::ingress`] but also returns the per-frame forwarding
+    /// result, so the learning decision and delivery are reported separately
+    /// instead of being inferred from aggregate stats. Delivery attempts are
+    /// per copy; see [`ForwardOutcome`].
+    pub fn ingress_report(
+        &mut self,
+        handle: PortHandle,
+        frame: &[u8],
+    ) -> Result<IngressReport, CoreError> {
         let state = self
             .ports
             .get(&handle.port)
@@ -639,19 +894,25 @@ impl Core {
         let segment = state.segment;
 
         if src.is_zero() {
-            self.stats.not_learned_source += 1;
+            self.stats.not_learned_source = self.stats.not_learned_source.saturating_add(1);
             self.stats.invalid_source_dropped = self.stats.invalid_source_dropped.saturating_add(1);
-            return Ok(IngressOutcome::NotLearned {
-                mac: src,
-                reason: SourceReject::ZeroSource,
+            return Ok(IngressReport {
+                learning: IngressOutcome::NotLearned {
+                    mac: src,
+                    reason: SourceReject::ZeroSource,
+                },
+                forward: ForwardOutcome::default(),
             });
         }
         if src.is_group() {
-            self.stats.not_learned_source += 1;
+            self.stats.not_learned_source = self.stats.not_learned_source.saturating_add(1);
             self.stats.invalid_source_dropped = self.stats.invalid_source_dropped.saturating_add(1);
-            return Ok(IngressOutcome::NotLearned {
-                mac: src,
-                reason: SourceReject::GroupSource,
+            return Ok(IngressReport {
+                learning: IngressOutcome::NotLearned {
+                    mac: src,
+                    reason: SourceReject::GroupSource,
+                },
+                forward: ForwardOutcome::default(),
             });
         }
 
@@ -659,12 +920,17 @@ impl Core {
         let existing = self.fdb.get(&key).copied();
         let learning = if let Some(existing) = existing {
             if existing.kind == Kind::Static {
-                self.stats.static_blocked += 1;
+                self.stats.static_blocked = self.stats.static_blocked.saturating_add(1);
                 IngressOutcome::StaticProtected { mac: src }
             } else if self.entry_expired(&existing, now) {
-                // Expired source: remove only that entry, then learn anew.
+                // Expired source: remove only that entry, decrementing the
+                // old port's active count and the segment raw count, count
+                // the expiry, then learn anew on the ingress port.
+                let old_port = existing.port;
                 self.fdb.remove(&key);
-                self.reconcile_port(existing.port, now);
+                self.note_fdb_remove(segment);
+                self.dec_port_dynamic(old_port);
+                self.stats.expired = self.stats.expired.saturating_add(1);
                 self.learn_new(key, handle, now)
             } else if existing.port == handle.port {
                 let entry = FdbEntry {
@@ -675,7 +941,7 @@ impl Core {
                     hits: existing.hits.saturating_add(1),
                 };
                 self.fdb.insert(key, entry);
-                self.stats.refreshed += 1;
+                self.stats.refreshed = self.stats.refreshed.saturating_add(1);
                 IngressOutcome::Learned {
                     mac: src,
                     port: handle.port,
@@ -688,17 +954,11 @@ impl Core {
                 // entry or either counter. The FDB already contains the key,
                 // so global FDB capacity does not block a legitimate move.
                 let destination_has_room = match self.policy.max_macs_per_port {
-                    Some(limit) => {
-                        self.reconcile_port(handle.port, now);
-                        self.ports
-                            .get(&handle.port)
-                            .map(|p| p.dynamic_macs < limit)
-                            .unwrap_or(false)
-                    }
+                    Some(limit) => self.port_dynamic_count(handle.port) < limit,
                     None => true,
                 };
                 if !destination_has_room {
-                    self.stats.dropped_mac_limit += 1;
+                    self.stats.dropped_mac_limit = self.stats.dropped_mac_limit.saturating_add(1);
                     IngressOutcome::NotLearned {
                         mac: src,
                         reason: SourceReject::MacLimitPerPort,
@@ -712,9 +972,9 @@ impl Core {
                         hits: existing.hits.saturating_add(1),
                     };
                     self.fdb.insert(key, entry);
-                    self.reconcile_port(existing.port, now);
-                    self.reconcile_port(handle.port, now);
-                    self.stats.moved += 1;
+                    self.dec_port_dynamic(existing.port);
+                    self.inc_port_dynamic(handle.port);
+                    self.stats.moved = self.stats.moved.saturating_add(1);
                     IngressOutcome::Learned {
                         mac: src,
                         port: handle.port,
@@ -727,27 +987,37 @@ impl Core {
             self.learn_new(key, handle, now)
         };
 
-        self.forward(handle, frame, dst, segment, now);
-        Ok(learning)
+        let forward = self.forward(handle, frame, dst, segment, now);
+        Ok(IngressReport { learning, forward })
     }
 
+    /// Add a new dynamic entry. Capacity is the raw FDB view: expired dynamic
+    /// entries still occupy a slot until `expire` or an ingress relearn
+    /// reclaims them. At a full raw boundary this returns FdbFull instead of
+    /// evicting live entries; the owner must call `expire` on its schedule
+    /// (or batch-expire before learning) when capacity is required. Snapshot
+    /// exposes raw/expired/active separately so the constraint is not hidden.
     fn learn_new(&mut self, key: (SegmentId, Mac), handle: PortHandle, now: u64) -> IngressOutcome {
+        let segment = key.0;
         if self.fdb.len() as u32 >= self.policy.max_fdb {
-            self.stats.dropped_full += 1;
+            self.stats.dropped_full = self.stats.dropped_full.saturating_add(1);
             return IngressOutcome::NotLearned {
                 mac: key.1,
                 reason: SourceReject::FdbFull,
             };
         }
+        if let Some(limit) = self.policy.max_fdb_per_segment {
+            if self.segment_fdb_count(segment) >= limit {
+                self.stats.dropped_segment_full = self.stats.dropped_segment_full.saturating_add(1);
+                return IngressOutcome::NotLearned {
+                    mac: key.1,
+                    reason: SourceReject::SegmentFdbFull,
+                };
+            }
+        }
         if let Some(limit) = self.policy.max_macs_per_port {
-            self.reconcile_port(handle.port, now);
-            let used = self
-                .ports
-                .get(&handle.port)
-                .map(|p| p.dynamic_macs)
-                .unwrap_or(0);
-            if used >= limit {
-                self.stats.dropped_mac_limit += 1;
+            if self.port_dynamic_count(handle.port) >= limit {
+                self.stats.dropped_mac_limit = self.stats.dropped_mac_limit.saturating_add(1);
                 return IngressOutcome::NotLearned {
                     mac: key.1,
                     reason: SourceReject::MacLimitPerPort,
@@ -764,8 +1034,9 @@ impl Core {
                 hits: 1,
             },
         );
-        self.reconcile_port(handle.port, now);
-        self.stats.learned += 1;
+        self.note_fdb_insert(segment);
+        self.inc_port_dynamic(handle.port);
+        self.stats.learned = self.stats.learned.saturating_add(1);
         IngressOutcome::Learned {
             mac: key.1,
             port: handle.port,
@@ -778,8 +1049,16 @@ impl Core {
     /// copy to the live owning port in the ingress segment. Unknown unicast,
     /// broadcast and multicast: one copy to every other port in the segment.
     /// A destination equal to the ingress port is never reflected. Stale or
-    /// foreign entries are not delivered to. Queue-full drops are per copy;
-    /// a frame with no accepted copy counts as fully dropped.
+    /// foreign entries are not delivered to. Each copy is checked and
+    /// enqueued immediately against the current counters (no batched
+    /// reservation), so the global frame/byte limits cannot be exceeded by
+    /// several destinations; the first accepted copy builds the shared
+    /// `Arc<[u8]>` and later copies clone it. Per-port and global drops are
+    /// per copy; a frame with no accepted copy counts as fully dropped.
+    /// Budgets account for logical payload bytes per queued copy, not
+    /// allocator/Arc overhead; `max_frame_len` bounds each frame and the
+    /// number of copies is bounded by the port count, so memory overhead is
+    /// O(copies) and is not presented as part of the byte budget.
     fn forward(
         &mut self,
         handle: PortHandle,
@@ -787,11 +1066,14 @@ impl Core {
         dst: Mac,
         segment: SegmentId,
         now: u64,
-    ) {
+    ) -> ForwardOutcome {
         if dst.is_zero() {
             self.stats.frame_dropped_no_egress =
                 self.stats.frame_dropped_no_egress.saturating_add(1);
-            return;
+            return ForwardOutcome {
+                no_egress: true,
+                ..ForwardOutcome::default()
+            };
         }
         let mut egress: Vec<PortId> = Vec::new();
         if dst.is_group() {
@@ -803,7 +1085,10 @@ impl Core {
         } else if let Some(entry) = self.lookup_active(segment, dst, now) {
             if entry.port == handle.port {
                 self.stats.hairpin_dropped = self.stats.hairpin_dropped.saturating_add(1);
-                return;
+                return ForwardOutcome {
+                    hairpin_dropped: true,
+                    ..ForwardOutcome::default()
+                };
             }
             match self.ports.get(&entry.port) {
                 Some(state) if state.segment == segment && state.generation == entry.generation => {
@@ -813,7 +1098,10 @@ impl Core {
                     // Stale/foreign entry: never deliver to it.
                     self.stats.frame_dropped_no_egress =
                         self.stats.frame_dropped_no_egress.saturating_add(1);
-                    return;
+                    return ForwardOutcome {
+                        no_egress: true,
+                        ..ForwardOutcome::default()
+                    };
                 }
             }
         } else {
@@ -827,36 +1115,46 @@ impl Core {
         if egress.is_empty() {
             self.stats.frame_dropped_no_egress =
                 self.stats.frame_dropped_no_egress.saturating_add(1);
-            return;
+            return ForwardOutcome {
+                no_egress: true,
+                ..ForwardOutcome::default()
+            };
         }
 
-        let mut accepted: Vec<PortId> = Vec::new();
+        let mut owned: Option<Arc<[u8]>> = None;
+        let mut accepted = 0u32;
         let mut dropped_copies = 0u32;
         for &port in &egress {
             if self.queue_can_accept(port, frame.len()) {
-                accepted.push(port);
+                match owned.as_ref() {
+                    Some(arc) => self.enqueue(port, Arc::clone(arc)),
+                    None => {
+                        let arc: Arc<[u8]> = Arc::from(frame);
+                        self.enqueue(port, arc.clone());
+                        owned = Some(arc);
+                    }
+                }
+                accepted = accepted.saturating_add(1);
             } else {
                 dropped_copies = dropped_copies.saturating_add(1);
             }
         }
-        if accepted.is_empty() {
+        if accepted == 0 {
             self.stats.frame_dropped_all_copies =
                 self.stats.frame_dropped_all_copies.saturating_add(1);
-            self.stats.queue_drop_copies = self
-                .stats
-                .queue_drop_copies
-                .saturating_add(dropped_copies as u64);
-            return;
-        }
-        let owned: Arc<[u8]> = Arc::from(frame);
-        for port in &accepted {
-            self.enqueue(*port, Arc::clone(&owned));
         }
         if dropped_copies > 0 {
             self.stats.queue_drop_copies = self
                 .stats
                 .queue_drop_copies
                 .saturating_add(dropped_copies as u64);
+        }
+        ForwardOutcome {
+            egress_ports: egress.len() as u32,
+            accepted_copies: accepted,
+            dropped_copies,
+            all_copies_dropped: accepted == 0,
+            ..ForwardOutcome::default()
         }
     }
 
@@ -892,40 +1190,75 @@ impl Core {
         }
     }
 
-    /// Drop dynamic entries older than or equal to the timeout using the
-    /// injected clock (no separate wall-clock argument). Recomputes every
-    /// port's dynamic counter, including ports left at zero.
+    /// Remove dynamic entries older than or equal to the timeout using the
+    /// injected clock. One FDB scan collects expirations and decrements the
+    /// per-port and per-segment counters incrementally; there is no second
+    /// per-port rescan.
     pub fn expire(&mut self) -> usize {
         let now = self.clock.now();
         let timeout = self.policy.dynamic_timeout;
-        let before = self.fdb.len();
-        self.fdb.retain(|_, entry| {
-            entry.kind == Kind::Static || now.saturating_sub(entry.last_seen) < timeout
+        let mut expired: u32 = 0;
+        let mut per_port: BTreeMap<PortId, u32> = BTreeMap::new();
+        let mut per_segment: BTreeMap<SegmentId, u32> = BTreeMap::new();
+        self.fdb.retain(|segment, entry| {
+            if entry.kind == Kind::Static || now.saturating_sub(entry.last_seen) < timeout {
+                true
+            } else {
+                expired = expired.saturating_add(1);
+                let count = per_port.entry(entry.port).or_insert(0);
+                *count = count.saturating_add(1);
+                let count = per_segment.entry(segment.0).or_insert(0);
+                *count = count.saturating_add(1);
+                false
+            }
         });
-        let expired = before - self.fdb.len();
         if expired > 0 {
-            self.stats.expired += expired as u64;
+            self.stats.expired = self.stats.expired.saturating_add(expired as u64);
+            for (port, count) in per_port {
+                if let Some(state) = self.ports.get_mut(&port) {
+                    state.dynamic_macs = state.dynamic_macs.saturating_sub(count);
+                }
+            }
+            for (segment, count) in per_segment {
+                if let Some(current) = self.fdb_segments.get_mut(&segment) {
+                    *current = current.saturating_sub(count);
+                    if *current == 0 {
+                        self.fdb_segments.remove(&segment);
+                    }
+                }
+            }
         }
-        let ports: Vec<PortId> = self.ports.keys().copied().collect();
-        for port in ports {
-            self.reconcile_port(port, now);
-        }
-        expired
+        expired as usize
     }
 
     pub fn snapshot(&self) -> Snapshot {
         let now = self.clock.now();
         let mut dynamic_entries = 0u32;
         let mut static_entries = 0u32;
-        let mut dynamic_macs_per_port: BTreeMap<PortId, u32> =
+        let mut expired_entries = 0u32;
+        let mut active_per_port: BTreeMap<PortId, u32> =
+            self.ports.keys().copied().map(|p| (p, 0)).collect();
+        let mut allocated_per_port: BTreeMap<PortId, u32> =
             self.ports.keys().copied().map(|p| (p, 0)).collect();
         for entry in self.fdb.values() {
-            if entry.kind == Kind::Static {
-                static_entries += 1;
-            } else if !self.entry_expired(entry, now) {
-                dynamic_entries += 1;
-                if let Some(count) = dynamic_macs_per_port.get_mut(&entry.port) {
-                    *count = count.saturating_add(1);
+            match entry.kind {
+                Kind::Static => static_entries += 1,
+                Kind::Dynamic => {
+                    if let Some(count) = allocated_per_port.get_mut(&entry.port) {
+                        *count = count.saturating_add(1);
+                    } else {
+                        allocated_per_port.insert(entry.port, 1);
+                    }
+                    if self.entry_expired(entry, now) {
+                        expired_entries += 1;
+                    } else {
+                        dynamic_entries += 1;
+                        if let Some(count) = active_per_port.get_mut(&entry.port) {
+                            *count = count.saturating_add(1);
+                        } else {
+                            active_per_port.insert(entry.port, 1);
+                        }
+                    }
                 }
             }
         }
@@ -939,9 +1272,13 @@ impl Core {
             segments: self.segments.len() as u32,
             ports: self.ports.len() as u32,
             fdb_entries: dynamic_entries + static_entries,
+            fdb_raw_entries: self.fdb.len() as u32,
+            expired_entries,
             dynamic_entries,
             static_entries,
-            dynamic_macs_per_port,
+            dynamic_macs_per_port: active_per_port,
+            allocated_dynamic_macs_per_port: allocated_per_port,
+            fdb_entries_per_segment: self.fdb_segments.clone(),
             queue_frames: self.queue_frames,
             queue_bytes: self.queue_bytes,
             port_queue_frames,
@@ -1000,6 +1337,22 @@ mod tests {
         }
     }
 
+    /// Learn one source on `src_h` with a static unicast destination on
+    /// `dst_h`, then drain the resulting copy so queue counts do not obscure
+    /// FDB assertions.
+    fn learn_via_static(c: &mut Core, src_h: PortHandle, dst_h: PortHandle, src: Mac, dst: Mac) {
+        c.ingress(src_h, &frame(src.0, dst.0)).unwrap();
+        while dequeue_owned(c, dst_h).is_some() {}
+    }
+
+    /// Learn one source on `src_h` with a broadcast destination (flooded to
+    /// `dst_h`), draining the copy so queue counts do not obscure FDB
+    /// assertions. Leaves no static entry behind.
+    fn learn_broadcast(c: &mut Core, src_h: PortHandle, dst_h: PortHandle, src: Mac) {
+        c.ingress(src_h, &frame(src.0, Mac::BROADCAST.0)).unwrap();
+        while dequeue_owned(c, dst_h).is_some() {}
+    }
+
     fn policy(max_fdb: u32, max_macs_per_port: Option<u32>) -> Policy {
         Policy {
             max_segments: 8,
@@ -1007,6 +1360,7 @@ mod tests {
             max_ports_per_segment: None,
             max_fdb,
             max_macs_per_port,
+            max_fdb_per_segment: None,
             dynamic_timeout: 60,
             max_frame_len: 1514,
             per_port_max_frames: 64,
@@ -1121,7 +1475,7 @@ mod tests {
         let (mut c, _clock) = core(policy(8, Some(2)));
         c.add_segment(SegmentId(1)).unwrap();
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
-        c.add_static(SegmentId(1), mac(0x30), PortId(1)).unwrap();
+        c.add_static(h1, SegmentId(1), mac(0x30)).unwrap();
         assert!(matches!(
             c.ingress(h1, &frame(mac(0x30).0, [0xff; 6])).unwrap(),
             IngressOutcome::StaticProtected { .. }
@@ -1141,12 +1495,12 @@ mod tests {
                 ..
             }
         ));
-        c.add_static(SegmentId(1), mac(0x31), PortId(1)).unwrap();
+        c.add_static(h1, SegmentId(1), mac(0x31)).unwrap();
         assert_eq!(c.snapshot().static_entries, 2);
         assert_eq!(c.snapshot().dynamic_entries, 2);
-        c.add_static(SegmentId(1), mac(0x30), PortId(1)).unwrap();
+        c.add_static(h1, SegmentId(1), mac(0x30)).unwrap();
         assert_eq!(
-            c.add_static(SegmentId(1), mac(1), PortId(1)).unwrap_err(),
+            c.add_static(h1, SegmentId(1), mac(1)).unwrap_err(),
             CoreError::StaticConflict
         );
     }
@@ -1156,7 +1510,7 @@ mod tests {
         let (mut c, clock) = core(policy(16, None));
         c.add_segment(SegmentId(1)).unwrap();
         let h = c.add_port(PortId(1), SegmentId(1)).unwrap();
-        c.add_static(SegmentId(1), mac(0x40), PortId(1)).unwrap();
+        c.add_static(h, SegmentId(1), mac(0x40)).unwrap();
         assert!(matches!(
             c.ingress(h, &frame(mac(1).0, [0xff; 6])).unwrap(),
             IngressOutcome::Learned { .. }
@@ -1232,6 +1586,7 @@ mod tests {
             max_ports_per_segment: None,
             max_fdb: 16,
             max_macs_per_port: None,
+            max_fdb_per_segment: None,
             dynamic_timeout: 60,
             max_frame_len: 1514,
             per_port_max_frames: 64,
@@ -1480,17 +1835,16 @@ mod tests {
         c.add_segment(SegmentId(1)).unwrap();
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
-        c.add_static(SegmentId(1), mac(0x30), PortId(1)).unwrap();
-        c.add_static(SegmentId(1), mac(0x30), PortId(1)).unwrap();
+        c.add_static(h1, SegmentId(1), mac(0x30)).unwrap();
+        c.add_static(h1, SegmentId(1), mac(0x30)).unwrap();
         assert_eq!(
-            c.add_static(SegmentId(1), mac(0x30), PortId(2))
-                .unwrap_err(),
+            c.add_static(h2, SegmentId(1), mac(0x30)).unwrap_err(),
             CoreError::StaticConflict
         );
         assert_eq!(c.lookup(SegmentId(1), mac(0x30)).unwrap().port, PortId(1));
         // Detach reclaims the static entry; a new generation on P2 may use it.
         c.remove_port(h1).unwrap();
-        c.add_static(SegmentId(1), mac(0x30), PortId(2)).unwrap();
+        c.add_static(h2, SegmentId(1), mac(0x30)).unwrap();
         assert_eq!(c.lookup(SegmentId(1), mac(0x30)).unwrap().port, PortId(2));
         assert_eq!(
             c.lookup(SegmentId(1), mac(0x30)).unwrap().generation,
@@ -1646,8 +2000,8 @@ mod tests {
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let _h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
         let _h3 = c.add_port(PortId(3), SegmentId(1)).unwrap();
-        c.add_static(SegmentId(1), mac(2), PortId(2)).unwrap();
-        c.add_static(SegmentId(1), mac(3), PortId(3)).unwrap();
+        c.add_static(_h2, SegmentId(1), mac(2)).unwrap();
+        c.add_static(_h3, SegmentId(1), mac(3)).unwrap();
         c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"1"))
             .unwrap();
         c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"2"))
@@ -1674,8 +2028,8 @@ mod tests {
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let _h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
         let _h3 = c.add_port(PortId(3), SegmentId(1)).unwrap();
-        c.add_static(SegmentId(1), mac(2), PortId(2)).unwrap();
-        c.add_static(SegmentId(1), mac(3), PortId(3)).unwrap();
+        c.add_static(_h2, SegmentId(1), mac(2)).unwrap();
+        c.add_static(_h3, SegmentId(1), mac(3)).unwrap();
         // Fill P2 with one 16-byte frame (14 + 2).
         c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"12"))
             .unwrap();
@@ -1700,8 +2054,8 @@ mod tests {
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let _h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
         let _h3 = c.add_port(PortId(3), SegmentId(1)).unwrap();
-        c.add_static(SegmentId(1), mac(2), PortId(2)).unwrap();
-        c.add_static(SegmentId(1), mac(3), PortId(3)).unwrap();
+        c.add_static(_h2, SegmentId(1), mac(2)).unwrap();
+        c.add_static(_h3, SegmentId(1), mac(3)).unwrap();
         c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"1"))
             .unwrap();
         c.ingress(h1, &frame_payload(mac(1).0, mac(3).0, b"2"))
@@ -1723,7 +2077,7 @@ mod tests {
         c.add_segment(SegmentId(1)).unwrap();
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let _h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
-        c.add_static(SegmentId(1), mac(2), PortId(2)).unwrap();
+        c.add_static(_h2, SegmentId(1), mac(2)).unwrap();
         let oversized = frame_payload(mac(1).0, mac(2).0, &[9u8; 30]);
         assert_eq!(oversized.len(), 44);
         assert_eq!(
@@ -1745,7 +2099,7 @@ mod tests {
         c.add_segment(SegmentId(1)).unwrap();
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
-        c.add_static(SegmentId(1), mac(2), PortId(2)).unwrap();
+        c.add_static(h2, SegmentId(1), mac(2)).unwrap();
         for i in 0..4u8 {
             c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, &[i, i + 1, i + 2]))
                 .unwrap();
@@ -1767,7 +2121,7 @@ mod tests {
         c.add_segment(SegmentId(1)).unwrap();
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
-        c.add_static(SegmentId(1), mac(2), PortId(2)).unwrap();
+        c.add_static(h2, SegmentId(1), mac(2)).unwrap();
         c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"one"))
             .unwrap();
         assert_eq!(c.snapshot().queue_frames, 1);
@@ -1794,8 +2148,8 @@ mod tests {
         let _h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
         let h3 = c.add_port(PortId(3), SegmentId(2)).unwrap();
         let h4 = c.add_port(PortId(4), SegmentId(2)).unwrap();
-        c.add_static(SegmentId(1), mac(2), PortId(2)).unwrap();
-        c.add_static(SegmentId(2), mac(4), PortId(3)).unwrap();
+        c.add_static(_h2, SegmentId(1), mac(2)).unwrap();
+        c.add_static(h3, SegmentId(2), mac(4)).unwrap();
         c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"x"))
             .unwrap();
         c.ingress(h4, &frame_payload(mac(5).0, mac(4).0, b"y"))
@@ -1809,5 +2163,599 @@ mod tests {
         assert!(dequeue_owned(&mut c, h3).is_some());
         assert!(dequeue_owned(&mut c, h1).is_none());
         assert!(dequeue_owned(&mut c, h4).is_none());
+    }
+
+    #[test]
+    fn r3c_global_frame_cap_applies_per_copy_not_per_batch() {
+        let mut p = policy(64, None);
+        p.global_max_frames = 1;
+        p.per_port_max_frames = 64;
+        p.global_max_bytes = 1048576;
+        let (mut c, _clock) = core(p);
+        c.add_segment(SegmentId(1)).unwrap();
+        let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
+        let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
+        let h3 = c.add_port(PortId(3), SegmentId(1)).unwrap();
+        let h4 = c.add_port(PortId(4), SegmentId(1)).unwrap();
+
+        // Unknown dst floods to P2/P3/P4 while the global frame budget is
+        // one: exactly one copy must be accepted, not all three.
+        c.ingress(h1, &frame(mac(1).0, mac(9).0)).unwrap();
+        let s = c.snapshot();
+        assert_eq!(s.queue_frames, 1);
+        assert_eq!(s.stats.queue_drop_copies, 2);
+        assert_eq!(s.stats.frame_dropped_all_copies, 0);
+        assert_eq!(s.port_queue_frames.values().sum::<u32>(), s.queue_frames);
+
+        let mut accepted = 0;
+        for h in [h2, h3, h4] {
+            if dequeue_owned(&mut c, h).is_some() {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, 1);
+        assert_eq!(c.snapshot().queue_frames, 0);
+
+        // The freed global slot is reusable after dequeue.
+        c.ingress(h1, &frame(mac(1).0, mac(9).0)).unwrap();
+        let s = c.snapshot();
+        assert_eq!(s.queue_frames, 1);
+        assert_eq!(s.stats.queue_drop_copies, 4);
+        assert_eq!(s.port_queue_frames.values().sum::<u32>(), s.queue_frames);
+    }
+
+    #[test]
+    fn r3c_global_byte_cap_applies_per_copy() {
+        let mut p = policy(64, None);
+        p.global_max_bytes = 24; // exactly one 24-byte frame
+        p.global_max_frames = 1024;
+        p.per_port_max_bytes = 1048576;
+        p.per_port_max_frames = 1024;
+        let (mut c, _clock) = core(p);
+        c.add_segment(SegmentId(1)).unwrap();
+        let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
+        let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
+        let h3 = c.add_port(PortId(3), SegmentId(1)).unwrap();
+        let h4 = c.add_port(PortId(4), SegmentId(1)).unwrap();
+
+        let f = frame_payload(mac(1).0, mac(9).0, &[7u8; 10]);
+        assert_eq!(f.len(), 24);
+        c.ingress(h1, &f).unwrap();
+        let s = c.snapshot();
+        assert_eq!(s.queue_frames, 1);
+        assert_eq!(s.queue_bytes, 24);
+        assert_eq!(s.stats.queue_drop_copies, 2);
+        assert_eq!(s.stats.frame_dropped_all_copies, 0);
+        assert_eq!(s.port_queue_bytes.values().sum::<u64>(), s.queue_bytes);
+
+        let mut accepted = 0;
+        for h in [h2, h3, h4] {
+            if dequeue_owned(&mut c, h).is_some() {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, 1);
+        assert_eq!(c.snapshot().queue_frames, 0);
+
+        c.ingress(h1, &f).unwrap();
+        let s = c.snapshot();
+        assert_eq!(s.queue_frames, 1);
+        assert_eq!(s.queue_bytes, 24);
+        assert_eq!(s.stats.queue_drop_copies, 4);
+    }
+
+    #[test]
+    fn r3c_ingress_report_separates_learning_and_forward() {
+        let mut p = policy(64, None);
+        p.global_max_frames = 1;
+        p.per_port_max_frames = 64;
+        let (mut c, _clock) = core(p);
+        c.add_segment(SegmentId(1)).unwrap();
+        let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
+        let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
+        let h3 = c.add_port(PortId(3), SegmentId(1)).unwrap();
+        let h4 = c.add_port(PortId(4), SegmentId(1)).unwrap();
+
+        let report = c.ingress_report(h1, &frame(mac(1).0, mac(9).0)).unwrap();
+        assert!(matches!(
+            report.learning,
+            IngressOutcome::Learned {
+                action: LearnAction::Added,
+                ..
+            }
+        ));
+        assert_eq!(report.forward.egress_ports, 3);
+        assert_eq!(report.forward.accepted_copies, 1);
+        assert_eq!(report.forward.dropped_copies, 2);
+        assert!(!report.forward.no_egress);
+        assert!(!report.forward.hairpin_dropped);
+        assert!(!report.forward.all_copies_dropped);
+
+        // Exactly one of the three egress ports received the frame.
+        let mut accepted = 0;
+        for h in [h2, h3, h4] {
+            if c.dequeue(h).unwrap().is_some() {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, 1);
+        assert_eq!(c.snapshot().queue_frames, 0);
+
+        // A no-egress frame and a hairpin are reported with their own
+        // reasons, not as generic drops.
+        let (mut c2, _clock2) = core(policy(64, None));
+        c2.add_segment(SegmentId(1)).unwrap();
+        let h1b = c2.add_port(PortId(1), SegmentId(1)).unwrap();
+        let h2b = c2.add_port(PortId(2), SegmentId(1)).unwrap();
+        let report = c2
+            .ingress_report(h1b, &frame(mac(1).0, [0, 0, 0, 0, 0, 0]))
+            .unwrap();
+        assert!(matches!(report.learning, IngressOutcome::Learned { .. }));
+        assert_eq!(report.forward.egress_ports, 0);
+        assert_eq!(report.forward.accepted_copies, 0);
+        assert!(report.forward.no_egress);
+        assert!(!report.forward.all_copies_dropped);
+
+        // Hairpin: the destination is the ingress port itself.
+        c2.add_static(h2b, SegmentId(1), mac(2)).unwrap();
+        let report = c2.ingress_report(h2b, &frame(mac(3).0, mac(2).0)).unwrap();
+        assert!(matches!(report.learning, IngressOutcome::Learned { .. }));
+        assert!(report.forward.hairpin_dropped);
+        assert_eq!(report.forward.accepted_copies, 0);
+        assert_eq!(report.forward.egress_ports, 0);
+        assert!(!report.forward.no_egress);
+    }
+
+    #[test]
+    fn r3c_per_port_full_drops_only_that_copy() {
+        let mut p = policy(64, None);
+        p.per_port_max_frames = 2;
+        p.global_max_frames = 1024;
+        p.global_max_bytes = 1048576;
+        p.per_port_max_bytes = 1048576;
+        let (mut c, _clock) = core(p);
+        c.add_segment(SegmentId(1)).unwrap();
+        let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
+        let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
+        let _h3 = c.add_port(PortId(3), SegmentId(1)).unwrap();
+        let _h4 = c.add_port(PortId(4), SegmentId(1)).unwrap();
+        c.add_static(h2, SegmentId(1), mac(2)).unwrap();
+
+        c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"12"))
+            .unwrap();
+        c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"34"))
+            .unwrap();
+        assert_eq!(c.snapshot().port_queue_frames[&PortId(2)], 2);
+
+        // Flood to P2..P4: the full P2 drops only its copy.
+        c.ingress(h1, &frame(mac(1).0, mac(9).0)).unwrap();
+        let s = c.snapshot();
+        assert_eq!(s.port_queue_frames[&PortId(2)], 2);
+        assert_eq!(s.port_queue_frames[&PortId(3)], 1);
+        assert_eq!(s.port_queue_frames[&PortId(4)], 1);
+        assert_eq!(s.queue_frames, 4);
+        assert_eq!(s.stats.queue_drop_copies, 1);
+        assert_eq!(s.port_queue_frames.values().sum::<u32>(), s.queue_frames);
+
+        // Free P2; a later flood must accept its copy again.
+        assert!(dequeue_owned(&mut c, h2).is_some());
+        assert!(dequeue_owned(&mut c, h2).is_some());
+        let s = c.snapshot();
+        assert_eq!(s.port_queue_frames[&PortId(2)], 0);
+        assert_eq!(s.queue_frames, 2);
+        c.ingress(h1, &frame(mac(1).0, mac(9).0)).unwrap();
+        let s = c.snapshot();
+        assert_eq!(s.port_queue_frames[&PortId(2)], 1);
+        assert_eq!(s.port_queue_frames[&PortId(3)], 2);
+        assert_eq!(s.port_queue_frames[&PortId(4)], 2);
+        assert_eq!(s.queue_frames, 5);
+        assert_eq!(s.stats.queue_drop_copies, 1);
+    }
+
+    #[test]
+    fn r3c_detach_reclaims_queue_fdb_and_global_counts() {
+        let mut p = policy(64, None);
+        p.global_max_frames = 1024;
+        p.per_port_max_frames = 1024;
+        p.global_max_bytes = 1048576;
+        p.per_port_max_bytes = 1048576;
+        let (mut c, _clock) = core(p);
+        c.add_segment(SegmentId(1)).unwrap();
+        let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
+        let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
+        let h3 = c.add_port(PortId(3), SegmentId(1)).unwrap();
+        c.add_static(h2, SegmentId(1), mac(2)).unwrap();
+        c.add_static(h3, SegmentId(1), mac(3)).unwrap();
+
+        c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"12"))
+            .unwrap();
+        c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"34"))
+            .unwrap();
+        c.ingress(h1, &frame_payload(mac(1).0, mac(3).0, b"56"))
+            .unwrap();
+        assert_eq!(c.snapshot().queue_frames, 3);
+        assert_eq!(c.snapshot().queue_bytes, 48);
+
+        // Learn one dynamic entry on P2, then detach P2: queue and FDB
+        // entries are reclaimed together and all totals stay consistent.
+        c.ingress(h2, &frame(mac(4).0, mac(3).0)).unwrap();
+        assert_eq!(c.snapshot().fdb_entries, 4);
+        // mac1 dynamic (learned from P1), mac2/mac3 static, mac4 dynamic.
+        assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 4);
+
+        let before = c.snapshot();
+        c.remove_port(h2).unwrap();
+        let after = c.snapshot();
+        assert_eq!(after.queue_frames, before.queue_frames - 2);
+        assert_eq!(after.queue_bytes, before.queue_bytes - 32);
+        assert_eq!(after.stats.reclaimed_queue_frames, 2);
+        assert_eq!(after.stats.reclaimed_queue_bytes, 32);
+        assert_eq!(after.fdb_entries, before.fdb_entries - 2);
+        assert_eq!(
+            after.fdb_entries_per_segment[&SegmentId(1)],
+            before.fdb_entries_per_segment[&SegmentId(1)] - 2
+        );
+        assert_eq!(after.port_queue_frames.get(&PortId(2)), None);
+        assert_eq!(
+            after.port_queue_frames.values().sum::<u32>(),
+            after.queue_frames
+        );
+        assert_eq!(
+            after.port_queue_bytes.values().sum::<u64>(),
+            after.queue_bytes
+        );
+
+        while dequeue_owned(&mut c, h3).is_some() {}
+        assert_eq!(c.snapshot().queue_frames, 0);
+        assert_eq!(c.snapshot().queue_bytes, 0);
+    }
+
+    #[test]
+    fn r3c_fdb_counts_incremental_move_expiry_and_relearn() {
+        let mut p = policy(256, None);
+        p.dynamic_timeout = 100;
+        let (mut c, clock) = core(p);
+        c.add_segment(SegmentId(1)).unwrap();
+        let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
+        let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
+
+        for i in 1..=64u8 {
+            learn_broadcast(&mut c, h1, h2, mac(i));
+        }
+        assert_eq!(c.snapshot().dynamic_macs_per_port[&PortId(1)], 64);
+        assert_eq!(c.snapshot().dynamic_macs_per_port[&PortId(2)], 0);
+        assert_eq!(c.snapshot().fdb_entries, 64);
+        assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 64);
+
+        // Moves update old/new port counts without an FDB rescan.
+        for i in 1..=10u8 {
+            let out = c.ingress(h2, &frame(mac(i).0, Mac::BROADCAST.0)).unwrap();
+            assert!(matches!(
+                out,
+                IngressOutcome::Learned {
+                    action: LearnAction::Moved,
+                    ..
+                }
+            ));
+            while dequeue_owned(&mut c, h1).is_some() {}
+        }
+        assert_eq!(c.snapshot().dynamic_macs_per_port[&PortId(1)], 54);
+        assert_eq!(c.snapshot().dynamic_macs_per_port[&PortId(2)], 10);
+        assert_eq!(c.snapshot().fdb_entries, 64);
+        assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 64);
+
+        // Refreshes do not change counts.
+        for i in 11..=15u8 {
+            let out = c.ingress(h1, &frame(mac(i).0, Mac::BROADCAST.0)).unwrap();
+            assert!(matches!(
+                out,
+                IngressOutcome::Learned {
+                    action: LearnAction::Refreshed,
+                    ..
+                }
+            ));
+            while dequeue_owned(&mut c, h2).is_some() {}
+        }
+        assert_eq!(c.snapshot().dynamic_macs_per_port[&PortId(1)], 54);
+        assert_eq!(c.snapshot().dynamic_macs_per_port[&PortId(2)], 10);
+
+        // Expiry decrements port and segment counts in the same scan.
+        clock.advance(101);
+        assert_eq!(c.expire(), 64);
+        let s = c.snapshot();
+        assert_eq!(s.fdb_entries, 0);
+        assert_eq!(s.fdb_raw_entries, 0);
+        assert_eq!(s.expired_entries, 0);
+        assert_eq!(s.dynamic_macs_per_port[&PortId(1)], 0);
+        assert_eq!(s.dynamic_macs_per_port[&PortId(2)], 0);
+        assert_eq!(s.fdb_entries_per_segment.get(&SegmentId(1)), None);
+
+        // Slots are reusable after collection.
+        learn_broadcast(&mut c, h1, h2, mac(7));
+        assert_eq!(c.snapshot().dynamic_macs_per_port[&PortId(1)], 1);
+        assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 1);
+    }
+
+    #[test]
+    fn r3c_segment_fdb_limit_boundary_and_management() {
+        let mut p = policy(64, None);
+        p.max_fdb_per_segment = Some(4);
+        p.dynamic_timeout = 100;
+        let (mut c, clock) = core(p);
+        c.add_segment(SegmentId(1)).unwrap();
+        c.add_segment(SegmentId(2)).unwrap();
+        let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
+        let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
+        let _h3 = c.add_port(PortId(3), SegmentId(2)).unwrap();
+
+        for i in 1..=4u8 {
+            learn_broadcast(&mut c, h1, h2, mac(i));
+        }
+        assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 4);
+        assert_eq!(c.snapshot().fdb_entries, 4);
+
+        // The fifth dynamic entry is rejected by the segment cap, not the
+        // global cap (max_fdb is 64).
+        let out = c.ingress(h1, &frame(mac(5).0, Mac::BROADCAST.0)).unwrap();
+        assert!(matches!(
+            out,
+            IngressOutcome::NotLearned {
+                reason: SourceReject::SegmentFdbFull,
+                ..
+            }
+        ));
+        assert_eq!(c.snapshot().stats.dropped_segment_full, 1);
+        assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 4);
+
+        // Static entries are capped per segment too.
+        assert_eq!(
+            c.add_static(h2, SegmentId(1), mac(0x50)),
+            Err(CoreError::SegmentFdbFull)
+        );
+
+        // A move does not need a segment slot and succeeds while full.
+        let out = c.ingress(h2, &frame(mac(1).0, Mac::BROADCAST.0)).unwrap();
+        assert!(matches!(
+            out,
+            IngressOutcome::Learned {
+                action: LearnAction::Moved,
+                ..
+            }
+        ));
+        while dequeue_owned(&mut c, h1).is_some() {}
+        assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 4);
+        assert_eq!(c.snapshot().dynamic_macs_per_port[&PortId(1)], 3);
+        assert_eq!(c.snapshot().dynamic_macs_per_port[&PortId(2)], 1);
+
+        // Expiry frees the whole segment (no static entries yet).
+        clock.advance(101);
+        assert_eq!(c.expire(), 4);
+        assert_eq!(
+            c.snapshot().fdb_entries_per_segment.get(&SegmentId(1)),
+            None
+        );
+        assert_eq!(c.snapshot().fdb_entries, 0);
+
+        // remove_dynamic frees exactly one slot; static registration then
+        // fits, and the next one is rejected again.
+        for i in 6..=9u8 {
+            learn_broadcast(&mut c, h1, h2, mac(i));
+        }
+        assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 4);
+        assert_eq!(c.remove_dynamic(h1, SegmentId(1), mac(6)), Ok(true));
+        assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 3);
+        assert_eq!(c.snapshot().dynamic_macs_per_port[&PortId(1)], 3);
+        assert_eq!(c.add_static(h2, SegmentId(1), mac(0x50)), Ok(()));
+        assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 4);
+        assert_eq!(c.snapshot().static_entries, 1);
+        assert_eq!(
+            c.add_static(h2, SegmentId(1), mac(0x51)),
+            Err(CoreError::SegmentFdbFull)
+        );
+
+        // remove_dynamic frees a slot for a static entry again.
+        assert_eq!(c.remove_dynamic(h1, SegmentId(1), mac(7)), Ok(true));
+        assert_eq!(c.add_static(h2, SegmentId(1), mac(0x51)), Ok(()));
+        assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 4);
+        assert_eq!(c.snapshot().static_entries, 2);
+
+        // Segment removal reclaims all of its entries and counters.
+        c.remove_segment(SegmentId(1)).unwrap();
+        assert_eq!(c.snapshot().fdb_entries, 0);
+        assert_eq!(
+            c.snapshot().fdb_entries_per_segment.get(&SegmentId(1)),
+            None
+        );
+        assert_eq!(c.snapshot().ports, 1); // h3 in segment 2 remains
+        assert_eq!(c.snapshot().dynamic_macs_per_port.get(&PortId(1)), None);
+    }
+
+    #[test]
+    fn r3c_static_management_handle_generation_flush_and_counts() {
+        let p = policy(32, None);
+        let (mut c, _clock) = core(p);
+        c.add_segment(SegmentId(1)).unwrap();
+        c.add_segment(SegmentId(2)).unwrap();
+        let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
+        let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
+        let _h3 = c.add_port(PortId(3), SegmentId(2)).unwrap();
+
+        c.add_static(h1, SegmentId(1), mac(0x30)).unwrap();
+        c.add_static(h1, SegmentId(1), mac(0x30)).unwrap(); // idempotent
+        assert_eq!(c.snapshot().fdb_entries, 1);
+        assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 1);
+        assert_eq!(
+            c.add_static(h2, SegmentId(1), mac(0x30)),
+            Err(CoreError::StaticConflict)
+        );
+        assert_eq!(c.remove_static(h2, SegmentId(1), mac(0x30)), Ok(false));
+        assert_eq!(c.snapshot().fdb_entries, 1);
+        assert_eq!(c.remove_static(h1, SegmentId(1), mac(0x30)), Ok(true));
+        assert_eq!(c.snapshot().fdb_entries, 0);
+        assert_eq!(
+            c.snapshot().fdb_entries_per_segment.get(&SegmentId(1)),
+            None
+        );
+
+        // Dynamic individual removal and flush keep static entries and counts.
+        c.add_static(h2, SegmentId(1), mac(0x40)).unwrap();
+        learn_via_static(&mut c, h1, h2, mac(1), mac(0x40));
+        learn_via_static(&mut c, h1, h2, mac(2), mac(0x40));
+        c.ingress(h2, &frame(mac(3).0, mac(0x40).0)).unwrap(); // hairpin, learns only
+        assert_eq!(c.snapshot().dynamic_macs_per_port[&PortId(1)], 2);
+        assert_eq!(c.snapshot().dynamic_macs_per_port[&PortId(2)], 1);
+        assert_eq!(c.snapshot().static_entries, 1);
+        assert_eq!(c.snapshot().fdb_entries, 4);
+        assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 4);
+
+        assert_eq!(c.flush_dynamic(h1), Ok(2));
+        assert_eq!(c.snapshot().dynamic_macs_per_port[&PortId(1)], 0);
+        assert_eq!(c.snapshot().dynamic_macs_per_port[&PortId(2)], 1);
+        assert_eq!(c.snapshot().fdb_entries, 2); // 0x40 static + mac3 dynamic
+        assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 2);
+
+        assert_eq!(c.remove_dynamic(h2, SegmentId(1), mac(3)), Ok(true));
+        assert_eq!(c.snapshot().fdb_entries, 1);
+        assert_eq!(c.snapshot().dynamic_macs_per_port[&PortId(2)], 0);
+        assert_eq!(c.remove_dynamic(h2, SegmentId(1), mac(99)), Ok(false));
+        assert_eq!(c.remove_dynamic(h1, SegmentId(1), mac(3)), Ok(false)); // not owned
+        assert_eq!(c.remove_static(h2, SegmentId(1), mac(0x40)), Ok(true));
+        assert_eq!(c.snapshot().fdb_entries, 0);
+        assert_eq!(
+            c.snapshot().fdb_entries_per_segment.get(&SegmentId(1)),
+            None
+        );
+
+        // A wrong segment is rejected without touching the entry.
+        c.add_static(h1, SegmentId(1), mac(0x31)).unwrap();
+        assert_eq!(
+            c.remove_static(h1, SegmentId(2), mac(0x31)),
+            Err(CoreError::PortNotFound)
+        );
+        assert_eq!(c.snapshot().fdb_entries, 1);
+
+        // Stale handle after detach and id reuse; the new generation works.
+        c.remove_port(h1).unwrap();
+        let h1b = c.add_port(PortId(1), SegmentId(1)).unwrap();
+        assert_ne!(h1.generation(), h1b.generation());
+        assert_eq!(
+            c.add_static(h1, SegmentId(1), mac(0x32)),
+            Err(CoreError::StaleHandle)
+        );
+        assert_eq!(
+            c.remove_static(h1, SegmentId(1), mac(0x31)),
+            Err(CoreError::StaleHandle)
+        );
+        assert_eq!(c.flush_dynamic(h1), Err(CoreError::StaleHandle));
+        c.add_static(h1b, SegmentId(1), mac(0x32)).unwrap();
+        assert_eq!(c.snapshot().fdb_entries, 1);
+        c.remove_port(h1b).unwrap();
+        assert_eq!(c.snapshot().fdb_entries, 0);
+        assert_eq!(
+            c.snapshot().fdb_entries_per_segment.get(&SegmentId(1)),
+            None
+        );
+        assert_eq!(c.snapshot().ports, 2); // h2 and h3 remain; h1b was detached
+    }
+
+    #[test]
+    fn r3c_snapshot_shows_raw_full_and_expired_entries() {
+        let mut p = policy(3, None); // global max_fdb = 3: static + 2 dynamic
+        p.dynamic_timeout = 60;
+        let (mut c, clock) = core(p);
+        c.add_segment(SegmentId(1)).unwrap();
+        let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
+        let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
+        c.add_static(h2, SegmentId(1), mac(0xEE)).unwrap();
+
+        learn_via_static(&mut c, h1, h2, mac(1), mac(0xEE));
+        learn_via_static(&mut c, h1, h2, mac(2), mac(0xEE));
+        assert_eq!(c.snapshot().fdb_raw_entries, 3);
+        assert_eq!(c.snapshot().fdb_entries, 3);
+        assert_eq!(c.snapshot().dynamic_entries, 2);
+
+        clock.advance(61);
+        let s = c.snapshot();
+        assert_eq!(s.fdb_entries, 1); // static only
+        assert_eq!(s.fdb_raw_entries, 3);
+        assert_eq!(s.expired_entries, 2);
+        assert_eq!(s.dynamic_entries, 0);
+        assert_eq!(s.dynamic_macs_per_port[&PortId(1)], 0);
+        assert_eq!(s.allocated_dynamic_macs_per_port[&PortId(1)], 2);
+        assert_eq!(s.fdb_entries_per_segment[&SegmentId(1)], 3);
+
+        // Raw capacity is still full: new learning is rejected even though
+        // the active count is zero.
+        let out = c.ingress(h1, &frame(mac(3).0, mac(0xEE).0)).unwrap();
+        assert!(matches!(
+            out,
+            IngressOutcome::NotLearned {
+                reason: SourceReject::FdbFull,
+                ..
+            }
+        ));
+        assert_eq!(c.snapshot().stats.dropped_full, 1);
+
+        // expire collects the raw entries and frees the slots.
+        assert_eq!(c.expire(), 2);
+        let s = c.snapshot();
+        assert_eq!(s.fdb_raw_entries, 1);
+        assert_eq!(s.expired_entries, 0);
+        assert_eq!(s.fdb_entries, 1); // static remains
+        assert_eq!(s.fdb_entries_per_segment[&SegmentId(1)], 1);
+        learn_via_static(&mut c, h1, h2, mac(3), mac(0xEE));
+        assert_eq!(c.snapshot().fdb_entries, 2);
+        assert_eq!(c.snapshot().dynamic_entries, 1);
+    }
+
+    #[test]
+    fn r3c_expired_source_relearn_counts_expired() {
+        let mut p = policy(16, None);
+        p.dynamic_timeout = 60;
+        let (mut c, clock) = core(p);
+        c.add_segment(SegmentId(1)).unwrap();
+        let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
+        let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
+
+        c.ingress(h1, &frame(mac(1).0, Mac::BROADCAST.0)).unwrap();
+        while dequeue_owned(&mut c, h2).is_some() {}
+        clock.advance(61);
+        let out = c.ingress(h1, &frame(mac(1).0, Mac::BROADCAST.0)).unwrap();
+        assert!(matches!(
+            out,
+            IngressOutcome::Learned {
+                action: LearnAction::Added,
+                ..
+            }
+        ));
+        assert_eq!(c.snapshot().stats.expired, 1);
+        assert_eq!(c.snapshot().dynamic_macs_per_port[&PortId(1)], 1);
+        assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 1);
+        assert_eq!(c.snapshot().fdb_raw_entries, 1);
+    }
+
+    #[test]
+    fn r3c_policy_invalid_values_are_rejected() {
+        let clock = Arc::new(VirtualClock::new());
+        let mut p = policy(16, None);
+        p.max_fdb = 0;
+        assert_eq!(
+            Core::new(p, clock.clone() as Arc<dyn Clock>).err(),
+            Some(CoreError::InvalidPolicy)
+        );
+
+        let mut p = policy(16, None);
+        p.max_fdb_per_segment = Some(0);
+        assert_eq!(
+            Core::new(p, clock.clone() as Arc<dyn Clock>).err(),
+            Some(CoreError::InvalidPolicy)
+        );
+
+        let mut p = policy(16, None);
+        p.dynamic_timeout = 0;
+        assert_eq!(
+            Core::new(p, clock.clone() as Arc<dyn Clock>).err(),
+            Some(CoreError::InvalidPolicy)
+        );
     }
 }
