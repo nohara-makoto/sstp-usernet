@@ -113,3 +113,4 @@ pub mod l2_runtime;
 /// In-memory Ethernet L2 port model (v0.2.0 U4 first unit,
 /// docs/V0_2_0_USERNET_INTEGRATION.md §2).
 pub mod l2;
+pub mod l2_core;

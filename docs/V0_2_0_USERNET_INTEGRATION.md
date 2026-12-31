@@ -65,3 +65,11 @@ GWを次ホップにした外部通信で宛先を127.0.0.1に書き換えない
 ## 追加仕様（U3 ローカル SOCKS5 入口、2026-12-29）
 
 U3 の OCI 内アプリケーション用ローカル SOCKS5 CONNECT 入口（既定無効、loopback 限定、既存 IPAM/認可/ACL を再利用）の具体化は [OCI_LOCAL_SOCKS5.md](OCI_LOCAL_SOCKS5.md) に分離した。本仕様は必須要求の親として有効で、追補が必須要求を削減しない。実装・実経路は未実施（unit33/34 はメモリ内の信頼済み部品と通常 CONNECT 契約の確認まで）。
+
+## 追加仕様（U4 内部L2SW再設計、2026-12-31 / pin 863fa6c47ec9c3f6618a6a87b221797602074fd7）
+
+- 正式設計/ロードマップ/親仕様の取り込み: 本ブランチに `docs/V0_2_0_L2SW_REDESIGN.md`（blob `2f1363e1992c4dc893dfdee46a0e5c1c9782c838`）と `docs/V0_2_0_ROADMAP.md`（blob `4b9bbbe1dced751169a56352d0d85e41484ff62f`）をpinと同一内容で追加し、親仕様 `docs/V0_2_0_USERNET_INTEGRATION.md` には本節を追補した（既存の U0〜U5 履歴/LOC/旧phase記録は削除・上書きしない）。仕様branchの旧trackerは開発trackerへ丸ごと転記しない。
+- 規範のU4追加（pinの親仕様より）: 静的MAC登録前提の既存L2実装の互換性・完成を優先せず、ポートとMAC/FDB資源を独立させる汎用ユーザー空間L2SWを必須とする。U4-R0〜R6の順で開発し、L2-00〜11を適用する。先にコネクタ非依存のL2SWコア契約を監査し、Ethernetフレームとポートだけで単体受入が成立してからadapter統合に進む。旧L2証跡は保全するが新設計の合格には転用しない。従来のL3・SSTP/WSTP/SOCKS5・LOC要件、非特権・設定/認可・最終リリースゲートは維持する。
+- 実装順の更新: U4の行は「固定VXLAN対向を接続」から「汎用内部L2SWの再設計・実装（U4-R0〜R6）＋固定VXLAN対向接続（Dave往復、ARP、MTU境界、戻り経路、VNI分離）」に更新する。旧静的MAC前提の追加実装/試験は停止し、旧成果は履歴として保全する。U4-R0/R1/R2は設計成果（`docs/results/R42/U4_R0_R1_R2_DESIGN_AUDIT.md`）、R3aはコネクタ非依存の最小FDB/port/segment core、R3bは実Ethernet転送（既知/UU/BC/MC）と有限port queue、以降は任意source制限/adapter、R4〜R6でL2-00〜11と実VTEP/OCI。
+- R0の事実訂正: 実配線は `[l2_lifecycle]`（実験的・内部TOML、既定無効）指定時のみ、`serve.rs` が `cfg.l2_lifecycle_spec` からownerを作り（`main.rs` の `check_config` も同様にmemory-onlyでbuild+closeし、ソケット/待ち受けは立てない）、`L2Runtime`（ドライバ/ハンドル）まで構築する。実UDP/VTEP/NIC/L3/NATへの接続は未実装/未測定。`[network.vxlan]` はL3アンダーレイで本境界とは別。`l2_lifecycle` 冒頭の「外部I/O/ソケット/VTEP無し」は維持。
+- 未達の保全: U4の旧静的モデル/旧試験は履歴。旧unit47の独立未達（pending high-water/直接reap観測/全件先行abortと同一owner連続TCP）は未解決として残し、R3a/R3bで再測定しない限りPASSにしない。

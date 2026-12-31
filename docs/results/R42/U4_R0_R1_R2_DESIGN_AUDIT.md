@@ -20,7 +20,7 @@
 ### 1.1 現行L2経路（実配線あり/なしの区別）
 
 - `[l2_lifecycle]`（実験的・内部TOML、既定無効）を設定した場合のみ、`src/serve.rs:718`（および `src/main.rs:366`）で `L2Runtime::new(owner)` が構築される。`check-config`/`init` はこれを構築しない（`l2_lifecycle_spec` はserve/run時のみ）。
-- 実配線: 製品`[network.vxlan]`のL3アンダーレイUDP → `L2Runtime`（ドライバタスク）→ `VniLinkBridge`（VNI→segment→明示ポート）→ `EthernetSwitch`（`with_port_delivery_and_broadcast()`）→ ポート別egressチャネル→デバイス（VXLAN/実Ethernet）。`vxlan_link.rs` の受信はVXLANカプセル化解除→内側Ethernetをingressポートへ注入、egressは1ポート1フレームを再カプセル化。
+- 実配線（訂正）: `[l2_lifecycle]`（実験的・内部TOML、既定無効）指定時のみ、`serve.rs` が `cfg.l2_lifecycle_spec` から owner を作り（`main.rs` の `check_config` も memory-only で build+close、ソケット/待ち受けは立てない）、`L2Runtime`（ドライバ/ハンドル）を構築する。`L2Runtime` は `VniLinkBridge`（VNI→segment→明示ポート）→ `EthernetSwitch::with_port_delivery_and_broadcast()` → ポート別egressチャネルというin-memory adapter／driver／handles までを構成する。実UDP/VTEP/NIC/L3/NATへの接続は未実装/未測定。`[network.vxlan]` はL3アンダーレイで本境界とは別。
 - モデル単体（`l2.rs`の38 fixture、`l2_runtime`/`l2_lifecycle`の計12 fixture）はメモリ内・固定フレーム・通常系中心。実NIC/実VTEP/実UDPアンダーレイ/TUN/ルーター/NAT/実SSTP/PPPには未配線。`src/router.rs`・`usernet.rs`・`socks5_internal.rs`・`tcp_bridge.rs`・`wstp/`はL2モデルを参照しない（L2はL3境界に流さない設計のまま）。
 - 注意（訂正）: 過去メモの「`l2`は製品経路0でDCE」は現状では不正確。`[l2_lifecycle]` 有効時は `l2_runtime → vxlan_link → l2` が実際にリンク・実行される（型/定数だけでなくモデル本体）。ただしこのTOMLは実験的・内部で、製品既定は無効。既定ビルドでは未参照。
 
