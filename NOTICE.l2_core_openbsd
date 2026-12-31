@@ -1,0 +1,50 @@
+NOTICE — l2_core OpenBSD modelling / attribution
+
+The Rust implementation in src/l2_core.rs is original code written for
+sstp-usernet (MIT OR Apache-2.0). It is modelled on the algorithms and
+data-structure behaviour of the following OpenBSD sources. No C source,
+headers, or verbatim text from those files is copied into this repository.
+
+Source pins (OpenBSD src, GitHub openbsd/src master, verified with
+git hash-object at R1/R2):
+
+- sys/net/if_etherbridge.c  blob 8159e1acd50a476b1bd0c51a53d52b709eb78fa6
+  Copyright (c) 2018, 2021 David Gwynne
+- sys/net/if_etherbridge.h  blob 6002e72bcce654cdb5584b05a96467d285a09980
+  Copyright (c) 2018, 2021 David Gwynne
+- sys/net/if_veb.c          blob 18124359ad8f1c69e42560c77c05dc89f0a062a0
+  Copyright (c) 2021 David Gwynne
+
+License of the above: ISC License (2-clause), full text below.
+
+ISC License
+Copyright (c) 2018, 2021 David Gwynne
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+Porting mapping (original -> Rust l2_core): see
+docs/results/R42/U4_R0_R1_R2_DESIGN_AUDIT.md section 2.3. Summary:
+etherbridge_map/map_ea -> add_static + ingress learning;
+resolve(_entry/_ea) -> lookup/lookup_active;
+etherbridge_detach_port -> remove_port (generation/queue/FDB reclaim);
+etherbridge_flush -> remove_segment (queue/FDB reclaim);
+set_max/get_max -> Policy limits;
+set_tmo/get_tmo -> Policy.dynamic_timeout + Clock;
+etherbridge_age -> expire (monotonic clock).
+if_veb port add/del -> add_port/remove_port; veb_broadcast/transmit ->
+forward/flood; veb_if_enqueue -> bounded per-port queues; veb_p_take/rele
+-> dequeue ownership.
+
+Because no source text is copied, the above is attribution and record
+keeping, not a copyleft/notice obligation for the Rust file; the Rust code
+remains MIT OR Apache-2.0. No GPL code was used.
