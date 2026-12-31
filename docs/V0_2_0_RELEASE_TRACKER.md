@@ -15,6 +15,13 @@
 - 未達/NOT RUN: C（`l2_core` へのFDB配線）、`if_veb` port policy、実VXLAN/実VTEP/実NIC/実OCI/負荷/musl再ビルド/fuzz/異常系。旧 `l2.rs` 静的モデルは履歴。
 - 証跡: `docs/results/R42/R3d_FIX_KEY_8252215435_EVIDENCE.md`
 
+### R3e (2026-12-31) review 8255108678: `l2_core` C配線 + FDB counter/cap fixtures
+
+- 範囲: `src/l2_core.rs` の旧 `Kind`/`FdbEntry`/`BTreeMap`/per-port `dynamic_macs`/第二mapを削除し、`crate::fdb::Fdb` を唯一のauthorityに。`learn_new(segment,mac,handle,now)` のglobal/segment/port capをFdb raw countで判定、既存keyのrefresh/moveは `Fdb::map`、moveは移動先port dynamic raw確認後、管理系はFdbの所有権/カウンタ/一括削除API。`snapshot`はFdbのentries/mapsからraw/expired/active/allocated、queue budgetは独立。R3e fixture 12（fdb 3 + l2_core 9）。`docs/V0_2_0_FDB_PORT.md` §3/§5.1/§6/§7.1と本trackerを更新。code commit `8d2f6e5e7bb711a56e21798751932df935f4422b`。
+- 実測（debug、toolchain 1.100.1）: `cargo test --lib r3e` 12/12 × 3回、`cargo test --lib fdb` 43/43、`cargo test --lib` 401/0/2、clippy `--lib --no-deps -- -D warnings` exit 0、`check --no-default-features --lib` exit 0、rustfmt check は既存ドリフト（`fdb.rs:469/591`、`l2_core.rs:29/467/586/594/621/629/823/883/893`）で exit 1（追加test blockは整形済み）。RED: 旧 `a454d53` l2_core + 新contract scratch試験は `Learned{Added}`/`expired=1` でFAIL、修正後GREEN。
+- 未達/NOT RUN: `if_veb` port policy、実VXLAN/実VTEP/実NIC/実OCI/負荷/musl再ビルド/fuzz/異常系。旧 `l2.rs` 静的モデルは履歴。CとR3e fixtureは完了、次はport policy。
+- 証跡: `docs/results/R42/R3e_FDB_COUNTERS_EVIDENCE.md`
+
 ## 現在のフェーズ
 
 R42 (relay/transport termination + release prep) 完了 → v0.2.0 共通ユーザーモードネットワーク統合 (U0〜U5) へ移行。
