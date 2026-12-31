@@ -1,4 +1,6 @@
 # sstp-usernet Experimental追加機能仕様書
+
+**2026-12-31 適用範囲明確化:** 本書はWSTPコネクタ自身のL4搬送仕様であり、独立したv0.2.0内部L2SWの設計・移植を制限しない。旧記述の「L2ブリッジ対象外」「改修/部分移植の別承認」等はWSTP自身に適用し、[承認済みU4規範](V0_2_0_L2SW_REDESIGN.md)のOpenBSD移植・旧L2置換を禁止しない。WSTP自体の認証・L4・TUN・既存外部契約は維持する。
 # WSTP — WebSocket Tunnel Protocol（仮称）
 
 | 項目 | 内容 |
