@@ -37,7 +37,7 @@
 | `rustfmt --edition 2021 --check src/fdb.rs` | exit 0 |
 | `cargo check --locked -p sstp-usernet --no-default-features` | exit 0、警告なし |
 
-RED: 新規4 fixtureは旧16bit packing実装では第2のmapが `Moved` になるためRED。本ラウンドは実装を一時差し替えず、旧key式とfixtureの対比で確認した。old blobでのRED実行は必要なら次回、scratch worktree で追加する（未実行であることをPASSに含めない）。
+RED: scratch worktree `/home/makoto/wstp-work/tmp/red-check-8252215435`（`8e0e0e1` の旧 `fdb.rs`、bugあり）に新規4 fixtureを追加して実行。4/4 FAIL: `r3d_key_full_32bit_segment_no_collapse` / `r3d_key_full_operations_isolated_per_segment` / `r3d_key_full_cap_count_and_reclaim` は第2のmapが `Moved`（expected `Created`）、`r3d_invariants_many_keys_including_full_segment_ids` は旧 `check_buckets` の duplicate 判定で panic（src/fdb.rs:214）。GREEN は fixed tree で fdb 39/39、全lib 389/0/2。
 
 ## 4. 未達/NOT RUN（PASSに含めない）
 
