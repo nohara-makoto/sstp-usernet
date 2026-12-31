@@ -121,6 +121,8 @@ pub trait UdpAssociateTransport: Send + 'static {
 pub struct UdpAssociateSupport {
     factory: Arc<dyn UdpAssociateTransportFactory>,
     event_cap: usize,
+    #[cfg(test)]
+    close_seam: Option<Arc<UdpCloseSeam>>,
 }
 
 impl UdpAssociateSupport {
@@ -128,6 +130,8 @@ impl UdpAssociateSupport {
         Self {
             factory,
             event_cap: UDP_FLOW_EVENT_CAP,
+            #[cfg(test)]
+            close_seam: None,
         }
     }
 
@@ -138,6 +142,42 @@ impl UdpAssociateSupport {
     pub fn with_event_cap(mut self, cap: usize) -> Self {
         self.event_cap = cap.max(1);
         self
+    }
+
+    /// Test seam: allow a fixture to close one UDP flow (normal association
+    /// teardown) while the control stays open. Production never sets it.
+    #[cfg(test)]
+    pub(crate) fn with_close_seam(mut self, seam: Arc<UdpCloseSeam>) -> Self {
+        self.close_seam = Some(seam);
+        self
+    }
+}
+
+/// Test-only seam to close one UDP ASSOCIATE flow (association teardown)
+/// while the control stays open, exercising normal exit/reap accounting.
+#[cfg(test)]
+pub(crate) struct UdpCloseSeam {
+    tx: mpsc::Sender<SocketAddr>,
+    rx: tokio::sync::Mutex<Option<mpsc::Receiver<SocketAddr>>>,
+}
+
+#[cfg(test)]
+impl UdpCloseSeam {
+    pub(crate) fn new() -> (Arc<Self>, mpsc::Sender<SocketAddr>) {
+        let (tx, rx) = mpsc::channel::<SocketAddr>(8);
+        let seam = Arc::new(Self {
+            tx: tx.clone(),
+            rx: tokio::sync::Mutex::new(Some(rx)),
+        });
+        (seam, tx)
+    }
+
+    async fn take_rx(&self) -> Option<mpsc::Receiver<SocketAddr>> {
+        self.rx.lock().await.take()
+    }
+
+    pub(crate) fn close(&self, dst: SocketAddr) {
+        let _ = self.tx.try_send(dst);
     }
 }
 
@@ -953,6 +993,8 @@ struct UdpAssociateRelay<'a> {
     events: mpsc::Receiver<UdpFlowEvent>,
     event_tx: mpsc::Sender<UdpFlowEvent>,
     event_park: bool,
+    #[cfg(test)]
+    close_seam: Option<Arc<UdpCloseSeam>>,
 }
 
 /// Create one destination association and its receiver task.
@@ -1058,8 +1100,18 @@ impl<'a> UdpAssociateRelay<'a> {
             mut events,
             event_tx,
             event_park,
+            #[cfg(test)]
+            close_seam,
         } = self;
         let mut result: io::Result<()> = Ok(());
+
+        #[cfg(test)]
+        let mut close_rx = match close_seam.as_ref() {
+            Some(seam) => seam.take_rx().await,
+            None => None,
+        };
+        #[cfg(test)]
+        let mut close_enabled = close_rx.is_some();
 
         loop {
             let control_read = {
@@ -1071,6 +1123,20 @@ impl<'a> UdpAssociateRelay<'a> {
                         Ok(_) => Ok(true),
                         Err(e) => Err(e),
                     }
+                }
+            };
+
+            let close_wait = async {
+                #[cfg(test)]
+                {
+                    match close_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending::<Option<SocketAddr>>().await,
+                    }
+                }
+                #[cfg(not(test))]
+                {
+                    std::future::pending::<Option<SocketAddr>>().await
                 }
             };
 
@@ -1161,6 +1227,23 @@ impl<'a> UdpAssociateRelay<'a> {
                     }
                     None => break,
                 },
+                _close = close_wait => {
+                    #[cfg(test)]
+                    if close_enabled {
+                        match _close {
+                            Some(dst) => {
+                                // Normal association teardown for one flow
+                                // while the control stays open; the receiver
+                                // exits and the usual Exited/shutdown path
+                                // accounts it.
+                                if let Some(flow) = flows.get_mut(&dst) {
+                                    let _ = flow.shutdown.send(true);
+                                }
+                            }
+                            None => close_enabled = false,
+                        }
+                    }
+                }
             }
         }
 
@@ -1464,6 +1547,11 @@ where
         events: event_rx,
         event_tx,
         event_park: park_events,
+        #[cfg(test)]
+        close_seam: ctx
+            .udp_associate
+            .as_ref()
+            .and_then(|support| support.close_seam.clone()),
     };
     relay.run(app).await
 }
