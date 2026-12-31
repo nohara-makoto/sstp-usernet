@@ -58,6 +58,15 @@ struct PortState {
     generation: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct IngressCtx {
+    handle: PortHandle,
+    dst: Mac,
+    src: Mac,
+    now: u64,
+    segment: SegmentId,
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Stats {
     pub learned: u64,
@@ -116,6 +125,7 @@ pub enum CoreError {
     InvalidPolicy,
     InvalidMac,
     StaticConflict,
+    SegmentMismatch,
 }
 
 /// Deterministic, injectable clock. Time only moves forward; the core
@@ -700,6 +710,36 @@ impl Core {
         self.stats.bytes_enqueued = self.stats.bytes_enqueued.saturating_add(len);
     }
 
+    /// Validate and extract one ingress frame's destination/source/segment.
+    /// Both the atomic `ingress_report` and the two-step policy adapter
+    /// (`learn` + `enqueue_to`) use this so they cannot disagree on the
+    /// frame length, destination, source, clock, or port generation.
+    fn ingress_ctx(&self, handle: PortHandle, frame: &[u8]) -> Result<IngressCtx, CoreError> {
+        let state = self
+            .ports
+            .get(&handle.port)
+            .copied()
+            .ok_or(CoreError::PortNotFound)?;
+        if state.generation != handle.generation {
+            return Err(CoreError::StaleHandle);
+        }
+        if frame.len() < ETH_LEN {
+            return Err(CoreError::FrameTooSmall);
+        }
+        if frame.len() > self.policy.max_frame_len {
+            return Err(CoreError::FrameTooLarge);
+        }
+        let dst = Mac([frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]]);
+        let src = Mac([frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]]);
+        Ok(IngressCtx {
+            handle,
+            dst,
+            src,
+            now: self.clock.now(),
+            segment: state.segment,
+        })
+    }
+
     /// Learn/refresh/move the source MAC of one ingress frame, then forward
     /// the frame according to its destination. Frames are parsed as Ethernet
     /// II; the source affects learning and the destination selects egress.
@@ -721,45 +761,135 @@ impl Core {
         handle: PortHandle,
         frame: &[u8],
     ) -> Result<IngressReport, CoreError> {
-        let state = self
-            .ports
-            .get(&handle.port)
-            .copied()
-            .ok_or(CoreError::PortNotFound)?;
-        if state.generation != handle.generation {
-            return Err(CoreError::StaleHandle);
+        let ctx = self.ingress_ctx(handle, frame)?;
+        let learning = self.learn_internal(&ctx)?;
+        let forward = self.forward(ctx.handle, frame, ctx.dst, ctx.segment, ctx.now);
+        Ok(IngressReport { learning, forward })
+    }
+
+    /// Learn/refresh/move the source MAC without delivering a copy. An
+    /// adapter that must apply per-port egress policy first calls this, then
+    /// [`Core::enqueue_to`] with the policy-selected ports. The learning
+    /// result is the same FDB decision as the atomic path.
+    pub fn learn(&mut self, handle: PortHandle, frame: &[u8]) -> Result<IngressOutcome, CoreError> {
+        let ctx = self.ingress_ctx(handle, frame)?;
+        self.learn_internal(&ctx)
+    }
+
+    /// Enqueue one already-validated frame to an explicit egress port list,
+    /// after the adapter has learned/updated the source. Ports must belong to
+    /// the ingress port's segment; the ingress port itself is never reflected.
+    /// This is the per-port policy/flood hook used by the veb port layer; the
+    /// normal segment-wide forwarding remains in [`Core::forward`].
+    pub fn enqueue_to(
+        &mut self,
+        handle: PortHandle,
+        frame: &[u8],
+        egress: &[PortId],
+    ) -> Result<ForwardOutcome, CoreError> {
+        let ctx = self.ingress_ctx(handle, frame)?;
+        Ok(self.forward_explicit(&ctx, frame, egress))
+    }
+
+    /// Enqueue per-port copies with their own bytes (for example, a frame
+    /// tagged differently for each destination PVID). Ports must be in the
+    /// ingress segment; duplicates and the ingress port are excluded, and
+    /// queue-full copies are dropped per copy. Used by the veb port layer.
+    pub fn enqueue_frames(
+        &mut self,
+        handle: PortHandle,
+        frames: &[(PortId, Arc<[u8]>)],
+    ) -> Result<ForwardOutcome, CoreError> {
+        if frames.is_empty() {
+            return Ok(ForwardOutcome {
+                no_egress: true,
+                ..ForwardOutcome::default()
+            });
         }
-        if frame.len() < ETH_LEN {
-            return Err(CoreError::FrameTooSmall);
+        let ctx = self.ingress_ctx(handle, &frames[0].1)?;
+        let mut list: Vec<(PortId, Arc<[u8]>)> = Vec::new();
+        let mut invalid = 0u32;
+        for (port, frame) in frames {
+            if *port == ctx.handle.port {
+                self.stats.hairpin_dropped = self.stats.hairpin_dropped.saturating_add(1);
+                continue;
+            }
+            if self
+                .ports
+                .get(port)
+                .map(|state| state.segment == ctx.segment)
+                .unwrap_or(false)
+            {
+                if !list.iter().any(|(p, _)| p == port) {
+                    list.push((*port, frame.clone()));
+                }
+            } else {
+                invalid = invalid.saturating_add(1);
+            }
         }
-        if frame.len() > self.policy.max_frame_len {
-            return Err(CoreError::FrameTooLarge);
+        if invalid > 0 {
+            self.stats.queue_drop_copies = self
+                .stats
+                .queue_drop_copies
+                .saturating_add(invalid as u64);
         }
-        let dst = Mac([frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]]);
-        let src = Mac([frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]]);
-        let now = self.clock.now();
-        let segment = state.segment;
+        if list.is_empty() {
+            self.stats.frame_dropped_no_egress =
+                self.stats.frame_dropped_no_egress.saturating_add(1);
+            return Ok(ForwardOutcome {
+                egress_ports: 0,
+                dropped_copies: invalid,
+                no_egress: true,
+                all_copies_dropped: invalid > 0,
+                ..ForwardOutcome::default()
+            });
+        }
+        let mut accepted = 0u32;
+        let mut dropped = invalid;
+        for (port, frame) in &list {
+            if self.queue_can_accept(*port, frame.len()) {
+                self.enqueue(*port, frame.clone());
+                accepted = accepted.saturating_add(1);
+            } else {
+                dropped = dropped.saturating_add(1);
+            }
+        }
+        if accepted == 0 {
+            self.stats.frame_dropped_all_copies =
+                self.stats.frame_dropped_all_copies.saturating_add(1);
+        }
+        Ok(ForwardOutcome {
+            egress_ports: list.len() as u32,
+            accepted_copies: accepted,
+            dropped_copies: dropped,
+            all_copies_dropped: accepted == 0,
+            ..ForwardOutcome::default()
+        })
+    }
+
+    fn learn_internal(
+        &mut self,
+        ctx: &IngressCtx,
+    ) -> Result<IngressOutcome, CoreError> {
+        let handle = ctx.handle;
+        let segment = ctx.segment;
+        let src = ctx.src;
+        let now = ctx.now;
 
         if src.is_zero() {
             self.stats.not_learned_source = self.stats.not_learned_source.saturating_add(1);
             self.stats.invalid_source_dropped = self.stats.invalid_source_dropped.saturating_add(1);
-            return Ok(IngressReport {
-                learning: IngressOutcome::NotLearned {
-                    mac: src,
-                    reason: SourceReject::ZeroSource,
-                },
-                forward: ForwardOutcome::default(),
+            return Ok(IngressOutcome::NotLearned {
+                mac: src,
+                reason: SourceReject::ZeroSource,
             });
         }
         if src.is_group() {
             self.stats.not_learned_source = self.stats.not_learned_source.saturating_add(1);
             self.stats.invalid_source_dropped = self.stats.invalid_source_dropped.saturating_add(1);
-            return Ok(IngressReport {
-                learning: IngressOutcome::NotLearned {
-                    mac: src,
-                    reason: SourceReject::GroupSource,
-                },
-                forward: ForwardOutcome::default(),
+            return Ok(IngressOutcome::NotLearned {
+                mac: src,
+                reason: SourceReject::GroupSource,
             });
         }
 
@@ -834,9 +964,87 @@ impl Core {
         } else {
             self.learn_new(segment, src, handle, now)
         };
+        Ok(learning)
+    }
 
-        let forward = self.forward(handle, frame, dst, segment, now);
-        Ok(IngressReport { learning, forward })
+    /// Explicit egress path for policy adapters. The list is filtered to the
+    /// ingress segment, the ingress port is never reflected, duplicates are
+    /// removed, and each accepted copy uses the same queue admission as the
+    /// normal path. Invalid/stale entries count as dropped copies; they are
+    /// never enqueued. A frame with no valid egress is `no_egress`.
+    fn forward_explicit(
+        &mut self,
+        ctx: &IngressCtx,
+        frame: &[u8],
+        egress: &[PortId],
+    ) -> ForwardOutcome {
+        let mut list: Vec<PortId> = Vec::new();
+        let mut invalid = 0u32;
+        for &port in egress {
+            if port == ctx.handle.port {
+                self.stats.hairpin_dropped = self.stats.hairpin_dropped.saturating_add(1);
+                continue;
+            }
+            if self
+                .ports
+                .get(&port)
+                .map(|state| state.segment == ctx.segment)
+                .unwrap_or(false)
+            {
+                if !list.contains(&port) {
+                    list.push(port);
+                }
+            } else {
+                invalid = invalid.saturating_add(1);
+            }
+        }
+        if invalid > 0 {
+            self.stats.queue_drop_copies = self
+                .stats
+                .queue_drop_copies
+                .saturating_add(invalid as u64);
+        }
+        if list.is_empty() {
+            self.stats.frame_dropped_no_egress =
+                self.stats.frame_dropped_no_egress.saturating_add(1);
+            return ForwardOutcome {
+                egress_ports: 0,
+                dropped_copies: invalid,
+                no_egress: true,
+                all_copies_dropped: invalid > 0,
+                ..ForwardOutcome::default()
+            };
+        }
+
+        let mut owned: Option<Arc<[u8]>> = None;
+        let mut accepted = 0u32;
+        let mut dropped_copies = invalid;
+        for &port in &list {
+            if self.queue_can_accept(port, frame.len()) {
+                match owned.as_ref() {
+                    Some(arc) => self.enqueue(port, Arc::clone(arc)),
+                    None => {
+                        let arc: Arc<[u8]> = Arc::from(frame);
+                        self.enqueue(port, arc.clone());
+                        owned = Some(arc);
+                    }
+                }
+                accepted = accepted.saturating_add(1);
+            } else {
+                dropped_copies = dropped_copies.saturating_add(1);
+            }
+        }
+        if accepted == 0 {
+            self.stats.frame_dropped_all_copies =
+                self.stats.frame_dropped_all_copies.saturating_add(1);
+        }
+        ForwardOutcome {
+            egress_ports: list.len() as u32,
+            accepted_copies: accepted,
+            dropped_copies,
+            all_copies_dropped: accepted == 0,
+            ..ForwardOutcome::default()
+        }
     }
 
     /// Add a new dynamic entry. Capacity is the raw FDB view: expired dynamic

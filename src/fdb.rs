@@ -574,7 +574,7 @@ impl Fdb {
             dynamic_total,
             "port dynamic sum != dynamic entries"
         );
-        for (&(segment, mac), _) in &self.entries {
+        for &(segment, mac) in self.entries.keys() {
             assert!(
                 self.entries.contains_key(&(segment, mac)),
                 "key not present under its full pair"
@@ -1069,7 +1069,7 @@ mod tests {
                 1000 + i
             };
             let mac = mac((i % 251) as u8);
-            let port = PortId(1 + (i % 7) as u32);
+            let port = PortId(1 + (i % 7));
             let outcome = fdb.map(i as u64 + 1, port, segment(seg), mac);
             assert!(matches!(
                 outcome,
