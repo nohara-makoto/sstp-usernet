@@ -48,8 +48,22 @@ pub struct SegmentId(pub u32);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub struct Mac(pub [u8; 6]);
 
+impl Mac {
+    pub const ZERO: Mac = Mac([0u8; 6]);
+    pub const BROADCAST: Mac = Mac([0xff; 6]);
+
+    pub fn is_zero(self) -> bool {
+        self.0 == [0u8; 6]
+    }
+
+    /// Group/multicast address (least significant bit of the first octet).
+    pub fn is_group(self) -> bool {
+        self.0[0] & 0x01 != 0
+    }
+}
+
 /// Opaque port identifier owned by the caller/core (not by this module).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub struct PortId(pub u32);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -136,6 +150,13 @@ fn is_any(mac: Mac) -> bool {
 ///   boundary difference is preserved and covered by a test).
 pub struct Fdb {
     entries: BTreeMap<(SegmentId, Mac), Entry>,
+    /// Raw entry count per segment (static + dynamic, including expired
+    /// dynamic entries not yet collected by `age`). Maintained on every
+    /// mutation so normal learn/move/refresh never scans the table.
+    segment_raw: BTreeMap<SegmentId, u32>,
+    /// Raw dynamic entry count per port, including expired dynamic entries
+    /// not yet collected. Maintained on every mutation.
+    port_dynamic_raw: BTreeMap<PortId, u32>,
     num: u32,
     max: u32,
     max_age: u64,
@@ -145,6 +166,8 @@ impl Fdb {
     pub fn new(max: u32, max_age: u64) -> Self {
         Self {
             entries: BTreeMap::new(),
+            segment_raw: BTreeMap::new(),
+            port_dynamic_raw: BTreeMap::new(),
             num: 0,
             max,
             max_age,
@@ -175,15 +198,16 @@ impl Fdb {
 
     /// Learn/refresh/move an address, mirroring `etherbridge_map`.
     ///
-    /// `now` is a monotonic timestamp in the same unit as `max_age`.
+    /// An existing raw entry (including one that has aged past `max_age` but
+    /// has not been swept) is refreshed in place or moved; it is never
+    /// deleted and re-created as a new key. `now` is a monotonic timestamp
+    /// in the same unit as `max_age`.
     pub fn map(&mut self, now: u64, port: PortId, segment: SegmentId, mac: Mac) -> MapOutcome {
         if is_multicast(mac) || is_any(mac) {
             return MapOutcome::Ignored;
         }
         let key = (segment, mac);
-        let existing = self.entries.get(&key).copied();
-
-        let Some(existing) = existing else {
+        let Some(existing) = self.entries.get(&key).copied() else {
             if self.num >= self.max {
                 return MapOutcome::Full;
             }
@@ -197,20 +221,28 @@ impl Fdb {
                 },
             );
             self.num += 1;
+            self.inc_segment_raw(segment);
+            self.inc_port_dynamic(port);
             return MapOutcome::Created;
         };
 
-        if existing.age != now {
-            if let Some(slot) = self.entries.get_mut(&key) {
-                slot.age = now;
+        if existing.kind == EntryType::Static {
+            if existing.port == port {
+                if let Some(slot) = self.entries.get_mut(&key) {
+                    if slot.age != now {
+                        slot.age = now;
+                    }
+                }
+                MapOutcome::Refreshed
+            } else {
+                MapOutcome::StaticKept
             }
-        }
-
-        if existing.kind == EntryType::Dynamic && existing.port != port {
-            // Existing dynamic entry: replace it in place, moving it to the
-            // new port. The C bucket tail placement is a hash-internal detail
-            // and is not observable; the single map keeps the entry key and
-            // updates its value atomically.
+        } else if existing.port != port {
+            // Dynamic move: the single map keeps one key, so the count and
+            // the segment raw count are unchanged; only the owning port and
+            // its per-port dynamic count change.
+            self.dec_port_dynamic(existing.port);
+            self.inc_port_dynamic(port);
             if let Some(slot) = self.entries.get_mut(&key) {
                 *slot = Entry {
                     port,
@@ -219,16 +251,15 @@ impl Fdb {
                     kind: EntryType::Dynamic,
                 };
             }
-            return MapOutcome::Moved;
-        }
-
-        if existing.kind == EntryType::Static {
-            if existing.port == port {
-                MapOutcome::Refreshed
-            } else {
-                MapOutcome::StaticKept
-            }
+            MapOutcome::Moved
         } else {
+            // Same port: refresh the age only. A raw entry that is already
+            // past max_age stays raw and is refreshed rather than removed.
+            if let Some(slot) = self.entries.get_mut(&key) {
+                if slot.age != now {
+                    slot.age = now;
+                }
+            }
             MapOutcome::Refreshed
         }
     }
@@ -246,8 +277,30 @@ impl Fdb {
         Some(entry.port)
     }
 
+    /// Raw entry count per segment, including expired dynamic entries not
+    /// yet collected. O(log n), no scan.
+    pub fn segment_raw(&self, segment: SegmentId) -> u32 {
+        self.segment_raw.get(&segment).copied().unwrap_or(0)
+    }
+
+    /// Raw dynamic entry count per port, including expired entries not yet
+    /// collected. O(log n), no scan.
+    pub fn port_dynamic_raw(&self, port: PortId) -> u32 {
+        self.port_dynamic_raw.get(&port).copied().unwrap_or(0)
+    }
+
+    /// Read-only views of the maintained per-segment/per-port raw counts.
+    pub fn segment_raw_map(&self) -> &BTreeMap<SegmentId, u32> {
+        &self.segment_raw
+    }
+
+    pub fn port_dynamic_raw_map(&self) -> &BTreeMap<PortId, u32> {
+        &self.port_dynamic_raw
+    }
+
     /// Add an explicit/static entry, mirroring `etherbridge_add_addr` with the
     /// project's approved finite-cap adaptation and same-handle idempotence.
+    /// Static entries do not contribute to per-port dynamic counts.
     pub fn add_static(
         &mut self,
         now: u64,
@@ -278,6 +331,7 @@ impl Fdb {
             },
         );
         self.num += 1;
+        self.inc_segment_raw(segment);
         Ok(())
     }
 
@@ -286,36 +340,124 @@ impl Fdb {
         if is_multicast(mac) || is_any(mac) {
             return Err(FdbError::Esrch);
         }
-        if self.entries.remove(&(segment, mac)).is_none() {
+        if self.remove_entry((segment, mac)).is_none() {
             return Err(FdbError::Esrch);
         }
-        self.num -= 1;
         Ok(())
+    }
+
+    /// Remove a static entry explicitly owned by `port`. Returns `Ok(false)`
+    /// when the key is absent or is dynamic / owned by another port; a
+    /// different port never silently deletes an entry. Generation is a
+    /// core/port-handle concern: detaching a port reclaims every entry on it,
+    /// so a reused port id cannot inherit an old entry.
+    pub fn remove_owned(
+        &mut self,
+        port: PortId,
+        segment: SegmentId,
+        mac: Mac,
+    ) -> Result<bool, FdbError> {
+        if is_multicast(mac) || is_any(mac) {
+            return Ok(false);
+        }
+        let Some(entry) = self.entries.get(&(segment, mac)).copied() else {
+            return Ok(false);
+        };
+        if entry.kind != EntryType::Static || entry.port != port {
+            return Ok(false);
+        }
+        self.remove_entry((segment, mac));
+        Ok(true)
+    }
+
+    /// Remove a dynamic entry explicitly owned by `port`, with the same
+    /// ownership rule as [`Fdb::remove_owned`].
+    pub fn remove_dynamic_owned(
+        &mut self,
+        port: PortId,
+        segment: SegmentId,
+        mac: Mac,
+    ) -> Result<bool, FdbError> {
+        if is_multicast(mac) || is_any(mac) {
+            return Ok(false);
+        }
+        let Some(entry) = self.entries.get(&(segment, mac)).copied() else {
+            return Ok(false);
+        };
+        if entry.kind != EntryType::Dynamic || entry.port != port {
+            return Ok(false);
+        }
+        self.remove_entry((segment, mac));
+        Ok(true)
+    }
+
+    /// Remove every dynamic entry owned by `port`, keeping static entries and
+    /// other ports. Returns the number removed. Used by the core's
+    /// per-port dynamic flush; `detach_port` additionally reclaims static
+    /// entries and is used on port removal.
+    pub fn remove_port_dynamic(&mut self, port: PortId) -> u32 {
+        let removed: Vec<(SegmentId, Mac)> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.kind == EntryType::Dynamic && entry.port == port)
+            .map(|(key, _)| *key)
+            .collect();
+        let count = removed.len() as u32;
+        for key in removed {
+            self.remove_entry(key);
+        }
+        count
+    }
+
+    /// Remove every entry in one segment and its segment raw count. Used by
+    /// segment removal; returns the number removed.
+    pub fn remove_segment(&mut self, segment: SegmentId) -> u32 {
+        let removed: Vec<(SegmentId, Mac)> = self
+            .entries
+            .keys()
+            .filter(|(key_segment, _)| *key_segment == segment)
+            .copied()
+            .collect();
+        let count = removed.len() as u32;
+        for key in removed {
+            self.remove_entry(key);
+        }
+        self.segment_raw.remove(&segment);
+        count
     }
 
     /// Remove every entry owned by `port` (dynamic and static), mirroring
     /// `etherbridge_detach_port`. Administrative, not per-frame.
     pub fn detach_port(&mut self, port: PortId) -> u32 {
-        let before = self.num;
-        self.entries.retain(|_, entry| entry.port != port);
-        self.num = self.entries.len() as u32;
-        before - self.num
+        let removed: Vec<(SegmentId, Mac)> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.port == port)
+            .map(|(key, _)| *key)
+            .collect();
+        let count = removed.len() as u32;
+        for key in removed {
+            self.remove_entry(key);
+        }
+        count
     }
 
     /// Flush all entries or dynamic entries only, mirroring `etherbridge_flush`.
     pub fn flush(&mut self, kind: Flush) -> u32 {
-        let before = self.num;
-        match kind {
-            Flush::All => {
-                self.entries.clear();
-            }
-            Flush::Dynamic => {
-                self.entries
-                    .retain(|_, entry| entry.kind == EntryType::Static);
-            }
+        let removed: Vec<(SegmentId, Mac)> = match kind {
+            Flush::All => self.entries.keys().copied().collect(),
+            Flush::Dynamic => self
+                .entries
+                .iter()
+                .filter(|(_, entry)| entry.kind == EntryType::Dynamic)
+                .map(|(key, _)| *key)
+                .collect(),
+        };
+        let count = removed.len() as u32;
+        for key in removed {
+            self.remove_entry(key);
         }
-        self.num = self.entries.len() as u32;
-        before - self.num
+        count
     }
 
     /// Periodic sweep: remove dynamic entries with `now - age >= max_age`,
@@ -323,12 +465,20 @@ impl Fdb {
     /// Returns the number of reclaimed entries.
     pub fn age(&mut self, now: u64) -> u32 {
         let max_age = self.max_age;
-        let before = self.num;
-        self.entries.retain(|_, entry| {
-            entry.kind == EntryType::Static || now.saturating_sub(entry.age) < max_age
-        });
-        self.num = self.entries.len() as u32;
-        before - self.num
+        let removed: Vec<(SegmentId, Mac)> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                entry.kind == EntryType::Dynamic
+                    && now.saturating_sub(entry.age) >= max_age
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        let count = removed.len() as u32;
+        for key in removed {
+            self.remove_entry(key);
+        }
+        count
     }
 
     pub fn stats(&self) -> Stats {
@@ -353,16 +503,72 @@ impl Fdb {
         self.entries.get(&(segment, mac)).copied()
     }
 
+    fn inc_segment_raw(&mut self, segment: SegmentId) {
+        let count = self.segment_raw.entry(segment).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    fn dec_segment_raw(&mut self, segment: SegmentId) {
+        if let Some(count) = self.segment_raw.get_mut(&segment) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.segment_raw.remove(&segment);
+            }
+        }
+    }
+
+    fn inc_port_dynamic(&mut self, port: PortId) {
+        let count = self.port_dynamic_raw.entry(port).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    fn dec_port_dynamic(&mut self, port: PortId) {
+        if let Some(count) = self.port_dynamic_raw.get_mut(&port) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.port_dynamic_raw.remove(&port);
+            }
+        }
+    }
+
+    /// Remove one entry and update every maintained counter atomically with
+    /// the map mutation. Returns the removed entry (if any).
+    fn remove_entry(&mut self, key: (SegmentId, Mac)) -> Option<Entry> {
+        let entry = self.entries.remove(&key)?;
+        self.num = self.num.saturating_sub(1);
+        self.dec_segment_raw(key.0);
+        if entry.kind == EntryType::Dynamic {
+            self.dec_port_dynamic(entry.port);
+        }
+        Some(entry)
+    }
+
     /// Test/diagnostic invariant check (accounting and key integrity).
     ///
     /// The single `BTreeMap` makes key uniqueness and exact membership
     /// structural; this check verifies the maintained `num`, rejects any
-    /// multicast/any key that slipped in, and confirms every key is reachable
-    /// through its full `(SegmentId, Mac)` pair (no packed/truncated key).
+    /// multicast/any key that slipped in, and confirms every counter matches
+    /// the entries. It also enforces the finite capacity.
     #[cfg(test)]
     pub fn check_invariants(&self) {
         assert_eq!(self.entries.len(), self.num as usize, "num != entries");
-        for (&(segment, mac), entry) in &self.entries {
+        assert!(self.num <= self.max, "num exceeds max");
+        assert_eq!(
+            self.segment_raw.values().sum::<u32>(),
+            self.num,
+            "segment raw sum != num"
+        );
+        let dynamic_total = self
+            .entries
+            .values()
+            .filter(|entry| entry.kind == EntryType::Dynamic)
+            .count() as u32;
+        assert_eq!(
+            self.port_dynamic_raw.values().sum::<u32>(),
+            dynamic_total,
+            "port dynamic sum != dynamic entries"
+        );
+        for (&(segment, mac), _) in &self.entries {
             assert!(
                 self.entries.contains_key(&(segment, mac)),
                 "key not present under its full pair"
@@ -371,10 +577,25 @@ impl Fdb {
                 !is_multicast(mac) && !is_any(mac),
                 "multicast/any entry present"
             );
-            // The key pair is the authoritative lookup key. Expiry is a
-            // time-dependent state, not a table invariant, so this check does
-            // not resolve entries against a fabricated "now".
-            let _ = entry;
+            let expected_segment = self.segment_raw(segment);
+            assert_eq!(
+                expected_segment,
+                self.entries
+                    .keys()
+                    .filter(|(key_segment, _)| *key_segment == segment)
+                    .count() as u32,
+                "segment raw count mismatch"
+            );
+        }
+        for (port, count) in &self.port_dynamic_raw {
+            let expected = self
+                .entries
+                .values()
+                .filter(|candidate| {
+                    candidate.kind == EntryType::Dynamic && candidate.port == *port
+                })
+                .count() as u32;
+            assert_eq!(*count, expected, "port dynamic count mismatch");
         }
     }
 }
@@ -876,6 +1097,146 @@ mod tests {
         assert_eq!(fdb.age(10000), 300);
         assert_eq!(fdb.len(), 0);
         assert!(fdb.is_empty());
+        fdb.check_invariants();
+    }
+
+    #[test]
+    fn r3e_counters_track_move_static_del_age_detach_and_segment_removal() {
+        let mut fdb = Fdb::new(8, 100);
+        assert_eq!(fdb.map(1, P1, segment(10), mac(1)), MapOutcome::Created);
+        assert_eq!(fdb.len(), 1);
+        assert_eq!(fdb.segment_raw(segment(10)), 1);
+        assert_eq!(fdb.port_dynamic_raw(P1), 1);
+        assert_eq!(fdb.port_dynamic_raw(P2), 0);
+
+        assert_eq!(fdb.map(2, P2, segment(10), mac(2)), MapOutcome::Created);
+        assert_eq!(fdb.len(), 2);
+        assert_eq!(fdb.segment_raw(segment(10)), 2);
+        assert_eq!(fdb.port_dynamic_raw(P1), 1);
+        assert_eq!(fdb.port_dynamic_raw(P2), 1);
+
+        assert_eq!(fdb.map(3, P2, segment(10), mac(1)), MapOutcome::Moved);
+        assert_eq!(fdb.len(), 2);
+        assert_eq!(fdb.segment_raw(segment(10)), 2);
+        assert_eq!(fdb.port_dynamic_raw(P1), 0);
+        assert_eq!(fdb.port_dynamic_raw(P2), 2);
+
+        assert_eq!(fdb.map(4, P2, segment(10), mac(2)), MapOutcome::Refreshed);
+        assert_eq!(fdb.port_dynamic_raw(P2), 2);
+
+        assert_eq!(fdb.add_static(5, P1, segment(10), mac(3)), Ok(()));
+        assert_eq!(fdb.len(), 3);
+        assert_eq!(fdb.segment_raw(segment(10)), 3);
+        assert_eq!(fdb.port_dynamic_raw(P1), 0, "static on P1 is not dynamic");
+        assert_eq!(fdb.stats().dynamic, 2);
+        assert_eq!(fdb.stats().static_, 1);
+
+        assert_eq!(fdb.del(segment(10), mac(3)), Ok(()));
+        assert_eq!(fdb.len(), 2);
+        assert_eq!(fdb.segment_raw(segment(10)), 2);
+        assert_eq!(fdb.port_dynamic_raw(P1), 0, "removed entry was static");
+
+        // Both dynamic entries are past max_age and still raw; the sweep
+        // reclaims them and updates both per-port and per-segment counts.
+        assert_eq!(fdb.age(104), 2);
+        assert_eq!(fdb.len(), 0);
+        assert_eq!(fdb.segment_raw(segment(10)), 0);
+        assert_eq!(fdb.port_dynamic_raw(P1), 0);
+        assert_eq!(fdb.port_dynamic_raw(P2), 0);
+        assert_eq!(fdb.stats().entries, 0);
+        fdb.check_invariants();
+
+        assert_eq!(fdb.remove_segment(segment(10)), 0);
+        assert_eq!(fdb.segment_raw(segment(10)), 0);
+        fdb.check_invariants();
+
+        // remove_port_dynamic keeps static entries and other ports.
+        assert_eq!(fdb.add_static(6, P1, segment(20), mac(1)), Ok(()));
+        assert_eq!(fdb.map(7, P1, segment(20), mac(2)), MapOutcome::Created);
+        assert_eq!(fdb.map(8, P2, segment(20), mac(3)), MapOutcome::Created);
+        assert_eq!(fdb.remove_port_dynamic(P1), 1);
+        assert_eq!(fdb.len(), 2);
+        assert_eq!(fdb.port_dynamic_raw(P1), 0);
+        assert_eq!(fdb.port_dynamic_raw(P2), 1);
+        assert_eq!(fdb.segment_raw(segment(20)), 2);
+        assert_eq!(fdb.resolve(8, segment(20), mac(1)), Some(P1));
+        assert_eq!(fdb.resolve(8, segment(20), mac(2)), None);
+        assert_eq!(fdb.resolve(8, segment(20), mac(3)), Some(P2));
+        fdb.check_invariants();
+
+        assert_eq!(fdb.remove_segment(segment(20)), 2);
+        assert_eq!(fdb.len(), 0);
+        assert_eq!(fdb.segment_raw(segment(20)), 0);
+        assert_eq!(fdb.port_dynamic_raw(P1), 0);
+        assert_eq!(fdb.port_dynamic_raw(P2), 0);
+        fdb.check_invariants();
+    }
+
+    #[test]
+    fn r3e_expired_raw_refreshes_or_moves_without_delete() {
+        let mut fdb = Fdb::new(4, 100);
+        assert_eq!(fdb.map(0, P1, segment(1), mac(1)), MapOutcome::Created);
+        assert_eq!(fdb.map(0, P1, segment(1), mac(2)), MapOutcome::Created);
+        assert_eq!(fdb.map(0, P2, segment(1), mac(3)), MapOutcome::Created);
+        assert_eq!(fdb.len(), 3);
+
+        // Past max_age but not swept: same-port refresh and cross-port move
+        // keep the same keys and counts, updating created/age/owner.
+        assert_eq!(fdb.map(101, P1, segment(1), mac(1)), MapOutcome::Refreshed);
+        assert_eq!(fdb.map(101, P2, segment(1), mac(2)), MapOutcome::Moved);
+        assert_eq!(fdb.len(), 3);
+        assert_eq!(fdb.segment_raw(segment(1)), 3);
+        assert_eq!(fdb.port_dynamic_raw(P1), 1);
+        assert_eq!(fdb.port_dynamic_raw(P2), 2);
+        assert_eq!(fdb.resolve(101, segment(1), mac(1)), Some(P1));
+        assert_eq!(fdb.resolve(101, segment(1), mac(2)), Some(P2));
+        // mac(3) was not touched and is still past the resolve boundary.
+        assert_eq!(fdb.resolve(101, segment(1), mac(3)), None);
+
+        assert_eq!(fdb.map(102, P2, segment(1), mac(3)), MapOutcome::Refreshed);
+        assert_eq!(fdb.resolve(102, segment(1), mac(3)), Some(P2));
+        assert_eq!(fdb.len(), 3);
+        fdb.check_invariants();
+
+        assert_eq!(fdb.age(202), 3);
+        assert_eq!(fdb.len(), 0);
+        assert_eq!(fdb.segment_raw(segment(1)), 0);
+        assert_eq!(fdb.port_dynamic_raw(P1), 0);
+        assert_eq!(fdb.port_dynamic_raw(P2), 0);
+        fdb.check_invariants();
+    }
+
+    #[test]
+    fn r3e_full_allows_refresh_move_but_new_refused() {
+        let mut fdb = Fdb::new(2, 100);
+        assert_eq!(fdb.map(0, P1, segment(1), mac(1)), MapOutcome::Created);
+        assert_eq!(fdb.map(0, P2, segment(1), mac(2)), MapOutcome::Created);
+        assert_eq!(fdb.len(), 2);
+
+        // Existing keys are refresh/move-able even at the raw cap.
+        assert_eq!(fdb.map(101, P1, segment(1), mac(1)), MapOutcome::Refreshed);
+        assert_eq!(fdb.map(101, P1, segment(1), mac(2)), MapOutcome::Moved);
+        assert_eq!(fdb.len(), 2);
+        assert_eq!(fdb.port_dynamic_raw(P1), 2);
+        assert_eq!(fdb.port_dynamic_raw(P2), 0);
+        assert_eq!(fdb.segment_raw(segment(1)), 2);
+
+        // A new key is refused without mutation.
+        assert_eq!(fdb.map(102, P1, segment(1), mac(3)), MapOutcome::Full);
+        assert_eq!(fdb.len(), 2);
+        assert_eq!(fdb.port_dynamic_raw(P1), 2);
+        assert_eq!(fdb.port_dynamic_raw(P2), 0);
+        assert_eq!(
+            fdb.add_static(103, P3, segment(1), mac(4)),
+            Err(FdbError::Enospc)
+        );
+        assert_eq!(fdb.len(), 2);
+        fdb.check_invariants();
+
+        assert_eq!(fdb.age(202), 2);
+        assert_eq!(fdb.len(), 0);
+        assert_eq!(fdb.segment_raw(segment(1)), 0);
+        assert_eq!(fdb.port_dynamic_raw(P1), 0);
         fdb.check_invariants();
     }
 }

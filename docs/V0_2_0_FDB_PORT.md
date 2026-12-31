@@ -1,6 +1,6 @@
 # U4 R3d: OpenBSD `if_etherbridge` FDB コアのRust移植
 
-- 状態: 実装・単体fixture 完了（`src/fdb.rs`）。review 8252215435 B の24bit key/bucket修正済み。`l2_core` への配線（C）と `if_veb` の port policy は次unit。
+- 状態: 実装・単体fixture 完了（`src/fdb.rs`）。review 8252215435 B の24bit key/bucket修正済み。`l2_core` への配線（C）とR3eの契約fixtureも完了（§7.1）。`if_veb` の port policy は次unit。
 - 対応review: 8250282744（R3d CONTINUE、`report=8250246491`）/ addendum 8247587729・8247749429、および 8252215435（B修正CONTINUE、`report=8252148149`）。
 - 対象: コネクタ非依存の独立FDB（学習/移動/静的pin/容量/削除/離脱/flush/aging）。
 - 無料モデルのみ。新規依存なし。ソケット/待ち受け/認証/ACL/既定値/ホスト設定/特権/実NIC/実VTEP/実OCI/負荷/実VXLANは変更・未実施（NOT RUN）。
@@ -48,19 +48,23 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ## 3. 処理順と不変条件
 
-`Fdb::map` は C と同じ順序:
+`Fdb::map` は C と同じ順序（単一map、バケットなし）:
 
 1. multicast/anyなら `Ignored`（登録なし）。
-2. 既存keyがあれば age を `now` に更新（値が変わる場合のみ）。動的でportが違うなら、bucketから外し同一keyでport/created/ageを更新してbucket尾へ戻す（`Moved`、件数不変）。静的でportが違えば `StaticKept`（非上書き）。静的で同一portなら ageのみ更新（`Refreshed`）。
-3. 既存がなければ `num >= max` なら `Full`（何も変更しない）。新規動的を挿入し `num+1`、bucket尾へ（`Created`）。
+2. 既存keyがあれば:
+   - 動的でportが同じ: ageのみ `now` に更新（`Refreshed`、件数/所有者不変）。期限切れ未sweepでも同じで、削除して再学習しない。
+   - 動的でportが違う: 移動先に動的MAC空きがあれば port/created/age を更新して `Moved`（件数・segment raw 不変、port dynamic カンバンのみ移動）。空きがなければ `MacLimitPerPort` で拒否し、old entry/時刻/会計を保持。
+   - 静的でportが同じ: ageのみ更新（`Refreshed`）。静的でportが違う: `StaticKept`（非上書き）。
+3. 既存がなければ global `num >= max` で `Full`、`max_fdb_per_segment` で segment raw >= limit なら `SegmentFdbFull`、`max_macs_per_port` で port dynamic raw >= limit なら `MacLimitPerPort`。どれも変更しない。新規は `Created`。
 
 不変条件（`check_invariants` で検証）:
 
-- `entries.len() == num <= max`（public mutation後）。
-- キーは `(SegmentId, Mac)` の完全な組。`BTreeMap` の単一キーが重複なし・全key一度を構造的に保証し、16/24bitへの切り詰めや二重索引は存在しない。
-- 静的entryは `map` で移動・上書きされない。`detach_port`/`flush`/明示`del`でのみ消える。
-- `resolve` のunknown境界は `>`、`age` の回収境界は `>=`（Cの差を維持）。
-- `add_static` は同一静的+同一portの冪等再追加以外で既存keyを変更しない。
+- `entries.len() == num <= max`（public mutation後）。segment/portのrawカウンタはentriesと一致し、加算・移動・削除・detach/flush/ageの各1回のmutationで同じ箇所を更新する（segment rawの合計 == num、port dynamic rawの合計 == 動的件数）。
+- キーは `(SegmentId, Mac)` の完全な組。`BTreeMap` の単一キーが重複なし・全key一度を構造的に保証し、16/24bitへの切り詰めや二重索引は存在しない。通常learn/resolveは全FDB scanなし（`map`/`entry`/`segment_raw`/`port_dynamic_raw` はO(log n)）。
+- 静的entryは `map` で移動・上書きされない。`detach_port`/`flush`/明示`del`でのみ消える。`detach_port` はそのportのstatic/dynamicを全て回収し、`flush_dynamic` はstaticを残す。`remove_segment` は当該segmentの全entryとカウンタを消す。
+- `resolve` のunknown境界は `>`、`age` の回収境界は `>=`（Cの差を維持）。期限切れ動的はsweep前でも `resolve`/lookupでunknown、`map`ではrefresh/move対象。
+- `add_static` は同一静的+同一portの冪等再追加以外で既存keyを変更しない。別port/動的keyは `Eaddrinuse`、multicast/anyは `Eaddrnotavail`、容量超過は `Enospc`。
+- Core統合: `l2_core::Core` のFDBは本crateの `crate::fdb::Fdb` のみ。Coreは第二のentry map/per-entry generation/hitsを持たない。`PortHandle`のgenerationはCoreのport寿命管理で、detach時に全entryを回収するため再登録された同一port IDは旧entryを継承しない。`snapshot`のraw/expired/active/allocatedはFdbのカウンタ/entriesから作り、queue予算（frame/byte）はFDBと独立。
 
 ## 4. 意図的な環境差（理由と不変条件）
 
@@ -101,11 +105,30 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 | `r3d_key_full_cap_count_and_reclaim` | cap=maxで新規Full、detach後に新規Created、`stats.entries == len` の一致 |
 | `r3d_invariants_many_keys_including_full_segment_ids` | 300 key（衝突ID含む）の混在操作、`check_invariants`、全ageで0 |
 
-39/39（`fdb` フィルタ、うち `fdb` モジュール25件＝r3d 21件＋review 8252215435 Bの4件と、既存 l2/l2_core/l2_runtime のFDB関連14件）でPASS。全libは 389 passed / 0 failed / 2 ignored。clippy `--no-deps -- -D warnings`、`rustfmt --check src/fdb.rs`、`--no-default-features` check は exit 0。
+43/43（`fdb` フィルタ、R3eのfdb 3件を含む。うち `fdb` モジュール25件＝r3d 21件＋review 8252215435 Bの4件と、既存 l2/l2_core/l2_runtime のFDB関連14件）でPASS。全libは 401 passed / 0 failed / 2 ignored（R3eの12件を含む）。clippy `--no-deps -- -D warnings`、`--no-default-features` check は exit 0。`rustfmt --check` は既存の `src/fdb.rs:469/591` と `src/l2_core.rs:29/467/586/594/621/629/823/883/893` の未整形ドリフトで exit 1（本件で追加したtest blockは整形済み。このドリフトはR3c以前の既存で、本件のdiffには含めない）。
+
+### 5.1 `l2_core` R3e fixtures（C配線の契約）
+
+| fixture | 確認する内容 |
+|---|---|
+| `r3e_counters_track_move_static_del_age_detach_and_segment_removal` | Fdb単体のcounter/所有権/detach/segment removal/age sweepの一致 |
+| `r3e_expired_raw_refreshes_or_moves_without_delete` | 未sweepの期限切れrawをdelete/re-createせずrefresh/move |
+| `r3e_full_allows_refresh_move_but_new_refused` | raw満杯で既存keyのrefresh/moveは可、新規はFullで不変 |
+| `r3e_fdb_counters_and_authority_match_snapshot` | 学習/move/静的追加/削除/age後sweepで、`snapshot`のraw/segment/port/allocated/activeとFdbの`len`/`segment_raw`/`port_dynamic_raw`/invariantsが一致 |
+| `r3e_expired_refresh_move_keeps_counts` | 未sweepの期限切れ動的を同一port refresh・別port moveしてもkey/件数/所有権が維持され、sweep後に0へ |
+| `r3e_full_raw_allows_refresh_move_new_refused` | raw満杯でも既存keyのrefresh/moveは可、新規はFdbFullで不変、sweep後に回収 |
+| `r3e_segment_cap_refuses_new_and_static_but_allows_existing` | segment capは新規/静的追加を拒否し、既存keyのrefresh/moveは可 |
+| `r3e_port_cap_refuses_new_and_move_but_allows_existing` | portの動的MAC capは新規/移動先refusalで不変、空きportへの移動は可 |
+| `r3e_detach_reclaims_all_and_reregister_generation` | detachでstatic/dynamic全回収、port ID再登録のgenerationが新旧で混同せず、old handleはStaleHandle |
+| `r3e_remove_segment_clears_counters_and_keeps_other_segment` | segment除去で当該entry/counterだけ消え、他segment/portは維持 |
+| `r3e_remove_static_dynamic_owner_rules_and_flush` | 静的/動的の所有者規則、別port・静的を動的に削除しない、flush_dynamicはstaticを残す |
+| `r3e_full_segment_ids_no_collapse_and_no_cross_segment_forward` | 1/65537/0xFF0001で同一MACが独立entry、known unicastが別segmentへ転送されない |
+
+RED: 旧 `l2_core`（`a454d53`）に「新規contract: 期限切れ未sweepの同一port refresh、`expired==0`」を追加したscratch試験は `Learned{Added}`/`expired=1` でFAIL。GREEN: 修正後 `r3e` 12/12、全lib 401/0/2（`cargo test -p sstp-usernet --lib`）。
 
 ## 6. 今回の範囲外（次unit）
 
-- review 8252215435 B のkey/bucket修正は完了（本ファイル§7）。`l2_core` へのFDB差し替え/配線（C、未実施）と `if_veb` の port policy は次unit。
+- review 8252215435 B のkey/bucket修正は完了（§7）。`l2_core` へのFDB差し替え/配線（C）とR3eの契約fixtureも完了（§7.1）。次unitは `if_veb` の port policy。
 - `if_veb.c` の port policy: 学習ON/OFF、unknown flood、任意source allow-list/学習上限、LOCKED/egress protection、link-local MAC予約、port単位キュー/順次送信、BC/MCの対象port filter、veb_port_inputの順序。設計は [V0_2_0_L2SW_REDESIGN.md](V0_2_0_L2SW_REDESIGN.md) と C `if_veb.c` 1186–1429/1057-/936–1051 に従い次review。
 - 実VXLAN/実VTEP/実NIC/実OCI/負荷/musl再ビルド/fuzz/異常系（NOT RUN）。
 
@@ -115,3 +138,11 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 - **修正**: キーを neutral の `(SegmentId, Mac)` 組（`BTreeMap`）へ変更し、16bitシフト/バケット/`mix64`/二重索引を削除。`check_buckets` は単一mapの `check_invariants`（`entries.len()==num`、全keyが完全な組で存在、multicast/anyなし）に置換。CのSMR/RBT二重構造は移植しない理由も§4に明記。
 - **RED/GREEN**: 新規4 fixtureは旧packing実装では第2のmapが `Moved` になるためRED。本修正後 `cargo test --lib fdb` は 39/39、全lib 389/0/2。RED実行は別実装への一時差し替えでは行わず、旧コードのkey式と新規fixtureの対比で確認（必要なら次回、old blobでのRED実行を追加）。
 - **配線（C）は未実施**: `l2_core` は独自のFDB/カウントを保持したままで、`crate::fdb::Fdb` への差し替えは次unit。Cを行うまで、新FDBをl2_coreに混在させない。
+
+### 7.1 review 8255108678 C: `l2_core` へのFDB実統合
+
+- **置換**: `l2_core.rs` の `Kind`/`FdbEntry`/`BTreeMap<(SegmentId, Mac), FdbEntry>`/`fdb_segments`/per-port `dynamic_macs`/第二のmapを削除し、`fdb: crate::fdb::Fdb` を唯一のauthorityにした。`Mac`/`SegmentId`/`PortId` は `crate::fdb` から再export。Coreはport/queue/generation/queue budgetのみ保持。
+- **境界**: `learn_new(segment, mac, handle, now)` はglobal/segment/port capをFdbのraw countで判定し、新規のみ `Fdb::map` の `Created` を使う。既存keyのrefresh/moveは `Fdb::map` に委譲（raw満杯でも可）。moveは移動先のport dynamic rawを確認してから `Fdb::map`。`add_static`/`remove_static`/`remove_dynamic`/`flush_dynamic`/`detach_port`/`remove_segment`/`expire` はFdbの所有権/カウンタ/一括削除APIを使い、Coreは `reclaimed_entries` 等の会計だけ加算。`lookup` は `Fdb::entry` + expiry、`snapshot` はFdbのentries/mapsから raw/expired/active/allocated を構築。通常learn/resolveに全FDB scanなし。Fdbとqueueのbudgetは独立。
+- **RED/GREEN**: 旧 `a454d53` のl2_coreに新規contract（期限切れ未sweepの同一port refresh、`expired==0`）を追加したscratch試験は `Learned{Added}`/`expired=1` でFAIL。修正後 `r3e` 12/12、全lib 401/0/2。
+- **検証**: `cargo test -p sstp-usernet --lib` 401/0/2、`cargo clippy -p sstp-usernet --lib --no-deps -- -D warnings` exit 0、`cargo check -p sstp-usernet --no-default-features --lib` exit 0、`rustfmt --check` は既存ドリフト（`fdb.rs:469/591`、`l2_core.rs:29/467/586/594/621/629/823/883/893`）で exit 1（追加test blockは整形済み）。`fdb` 39/39。
+- **証跡**: `docs/results/R42/R3e_FDB_COUNTERS_EVIDENCE.md`。
