@@ -1,5 +1,7 @@
 # U4 内部L2 — メモリ内Ethernetポートモデル（第1〜第14単位）
 
+> **2026-12-31 改定（旧証跡・非規範）:** 本書の第1〜第22単位は、静的MAC登録前提の旧L2モデルと旧試験の履歴である。新設計（[V0_2_0_L2SW_REDESIGN.md](V0_2_0_L2SW_REDESIGN.md) / [V0_2_0_DESIGN_POLICY_AUDIT.md](V0_2_0_DESIGN_POLICY_AUDIT.md) / このファイル冒頭の16:25〜16:30規範）では、ポートとMAC/FDB資源の独立、動的学習・移動・aging・フラッディング、ポート単位キュー、任意ポートポリシーが必須で、旧モデル/旧試験の維持や互換は受入条件ではない。旧証跡はGit履歴に保全し、新設計の合格には転用しない。本書の実測はその時点の旧モデルの記録として維持する。
+
 - 第1単位 review: 8125499151 (dot-review report=8125484343 への CONTINUE)
 - 第2単位 review: 8125870667 (dot-review report=8125853298 への CONTINUE。§8参照)
 - 第3単位 review: 8126137613 (dot-review report=8126123860 への CONTINUE。§10参照。

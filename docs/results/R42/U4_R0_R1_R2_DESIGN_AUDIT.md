@@ -196,3 +196,14 @@ core (l2_core):
 
 - 本ラウンドはコード変更なしのため、R0〜R2の「実測」は基準ビルド/試験（327/0/2, 20.91 s）とpin/ハッシュ/ライセンス確認のみ。R3以降の実装/負荷/実配線/実OCIは未実施（NOT RUN）。性能・サイズ・RSS/FDの測定は行っていない。
 - `docs/V0_2_0_U4_INTERNAL_L2.md` の旧単位記述は履歴。新設計の受入は本文書のL2-00〜11とR3以降の証拠で判定する。
+
+---
+
+## 4. 2026-12-31 改定（R3d: OpenBSD FDB忠実移植、review 8250282744 の継続）
+
+- 2026-12-31 16:25〜16:30の責任者指示（addendum 8247587729 / 8247749429、CONTINUE 8250282744）により、R3の主目的は「独自試作の改良」ではなく、選定済みOpenBSD中核の忠実なRust移植に変更した。`src/l2_core.rs` の既存FDB/学習/転送は置換対象であり、温存・最小差分・旧試験不変は要求しない（AGENTS.md §0.2、L2SW_REDESIGN §2）。
+- 移植元を再GETで固定: `if_etherbridge.c` blob `8159e1acd50a476b1bd0c51a53d52b709eb78fa6`（16,766 B、SHA-1一致確認）、`if_etherbridge.h` blob `6002e72bcce654cdb5584b05a96467d285a09980`（4,081 B）、`if_veb.c` blob `18124359ad8f1c69e42560c77c05dc89f0a062a0`（80,686 B）。ISC許諾全文と著作権（David Gwynne, 2018/2021）をNOTICE/モジュールヘッダに保持する。
+- R3d本体（今回）の範囲: **独立FDBコアの移植と設計同期**。`etherbridge_map/resolve_entry/add_addr/del_addr/age/detach_port/flush` の処理順・資源会計・状態遷移を `src/fdb.rs` へ移し、port/queue/ACL/connectorの知識を持たせない。vebのport policy（学習ON/OFF、unknown flood、任意source allow-list、LOCKED、link-local MAC予約、if_vebの順序）は次reviewに持ち越す。`l2_core` への配線はR3d後段（本unitでは独立コア＋fixture）。
+- 旧制約の撤回: 「旧API/旧試験の不変」「最小差分」「旧静的契約の不変」「R2で旧実装を保持」は現行U4コアに適用しない。旧 `l2.rs` の静的MAC/FDB観測専用モデルは履歴として保全し、新コアの合格証拠にしない。旧試験は新契約へマッピングし、制約固定のものは変更/置換/廃止してよい。
+- 環境依存の差（理由と不変条件）: kernel SMR/mbuf/ifnet/pool/timeoutをRustの所有権・中立Ethernet frame/port FIFO/注入時計へ置換。FDBキーは24bit VNI→中立 `SegmentId` を含む64bit。`add_addr` の C の `num+1 >= max`（ENOSPC）は、既に承認済みの有限cap（同一current handle冪等）を優先し、`num+1 > max` でENOSPCとする意図的適応（off-by-oneを持ち込まない）。`resolve` の `diff > max_age`（unknown）と `age` の `diff >= max_age`（回収）の境界は元実装どおり維持し、fixtureで明示。port参照はRust側ではコアが保持する生きたPortIdで、Cの`eb_port_take`/`ebe_rele`の参照カウントに相当（FDB単体はポートの有効性/ACLを知らない）。
+- 実測/証跡: 本unitのfixture・clippy/fmt・lib回帰と、関数対応表（C行範囲→Rust関数）は `docs/V0_2_0_FDB_PORT.md` と `docs/results/R42/` に記録。実VXLAN/実VTEP/実NIC/実OCI/負荷/musl再ビルドは未実施（NOT RUN）。

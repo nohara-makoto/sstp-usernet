@@ -13,6 +13,9 @@
 /// `phase0-selftest` subcommand and by the `phase0_link` integration test.
 pub mod phase0;
 
+/// U4 R3d: faithful OpenBSD if_etherbridge FDB core (connector-independent).
+pub mod fdb;
+
 /// Phase 1 independent PoC: user-mode NAT without TUN/TAP.
 pub mod poc_phase1;
 

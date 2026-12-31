@@ -1,8 +1,10 @@
 # ユーザーモード仮想 Ethernet・VXLAN 参考文献
 
+**2026-12-31 現行方針との区別:** 本書は記載時点の旧設計/調査/提案/証跡であり、現行実装の規範ではない。v0.2.0の正式要求は [共通仕様](V0_2_0_USERNET_INTEGRATION.md)、[独立汎用L2SW・OpenBSD移植](V0_2_0_L2SW_REDESIGN.md)、[ロードマップ](V0_2_0_ROADMAP.md)。下記の汎用L2対象外・静的MAC維持・U4着手/採用再承認・旧API維持等は現行U4には適用しない。固定VTEP・認可/ACL・非特権・独立L3/コネクタ機能・正式リリースの判断は保持。過去の実測と履歴は改変しない。
+
 - 作成日: 2026-12-15
 - 状態: 将来構想の参考資料（実装承認ではない）
-- 対象: [AGENDA.md §10.1](../AGENDA.md)
+- 対象: [AGENDA.md §10.1](../AGENDA.md#101-ユーザーモードvxlan)
 - レビュー依頼: [REVIEW_USERNET_L2_VXLAN.md](REVIEW_USERNET_L2_VXLAN.md)
 - 現行設計の確認基点: 64b7a0dc0e5037c3f86609b34275b4ba1d3d6c32
 

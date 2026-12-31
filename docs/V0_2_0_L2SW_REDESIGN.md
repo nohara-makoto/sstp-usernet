@@ -47,7 +47,7 @@ L2 の動的学習は、新規 VTEP・利用者・ポート・セグメントを
 
 VXLAN は非特権 UDP ソケットと既存 Ethernet/VXLAN コーデック、明示 VTEP/VNI を再利用する。PPP/TUN は L3、SOCKS5 は TCP/UDP 入口であり Ethernet ポートではない。L3 ルーター、IPAM、ARP/隣接、MTU、仮想 GW/NAT と L2 の境界を明確にし、L3 コネクタへ直接 Ethernet フレームやブロードキャストを流さない。サーバー側 TUN/TAP、カーネル bridge/NAT、ホスト forwarding 設定、追加の特権を要求しない。
 
-参照する一次資料: [Linux Bridge](https://docs.kernel.org/networking/bridge.html)、[Linux VXLAN](https://docs.kernel.org/networking/vxlan.html)、[VirtualSquare VDE](https://github.com/virtualsquare/vde-2)。既存実装、その上流ソースの該当箇所・ライセンスを調べ、設計思想を参考に Rust のユーザー空間向け実装を設計する。コード転用・新依存は別途ライセンスと必要性を確認する。
+一次資料: [Linux Bridge](https://docs.kernel.org/networking/bridge.html)、[Linux VXLAN](https://docs.kernel.org/networking/vxlan.html)、[VirtualSquare VDE](https://github.com/virtualsquare/vde-2)。候補比較の資料であり、選定済みOpenBSD中核の忠実なRust移植を設計参照だけに後退させない。新依存の必要性・許諾を確認する。
 
 ### 実装方式の選択も設計監査の対象
 
@@ -57,13 +57,27 @@ VXLAN は非特権 UDP ソケットと既存 Ethernet/VXLAN コーデック、�
 
 比較の優先軸は、自前の旧実装を温存することではなく、長期間検証されている既存 L2SW のアルゴリズム・コードから必要な中核を Rust へ移植することとする。旧コードを捨てる場合でも、正しい既存実装に立ち戻る方が車輪の再発明・後戻りを減らせるなら、その選択を優先する。全カーネル機能を機械翻訳するわけではなく、ポートと FDB の独立・学習/移動/age/容量・フラッディングを担当する部分を特定して Rust のコアとし、kernel allocator/mbuf/lock/タイマ/ソケット/OS 固有の境界は非特権ユーザー空間向けに置換する。Rust の安全な所有権・有限資源・テスト可能な時間、ポート単位のキューは本プロジェクトの契約として明示する。元実装と新 Rust 版のアルゴリズム・試験の対応を記録し、出典・版・著作権・ライセンスを保持する。
 
-確実な候補として OpenBSD の [if_etherbridge.c](https://github.com/openbsd/src/blob/master/sys/net/if_etherbridge.c) / [if_etherbridge.h](https://github.com/openbsd/src/blob/master/sys/net/if_etherbridge.h)（確認した blob 8159e1acd50a476b1bd0c51a53d52b709eb78fa6 / 6002e72bcce654cdb5584b05a96467d285a09980、ISC 形式の許諾）と、その利用側 [if_veb.c](https://github.com/openbsd/src/blob/master/sys/net/if_veb.c)（blob 18124359ad8f1c69e42560c77c05dc89f0a062a0、ISC 形式）、[veb(4) 公式文書](https://man.openbsd.org/veb) をまず比較調査する。前者には port 操作を callback で抽象化した FDB、segment/VLAN と MAC の lookup、動的学習・移動・静的保護、独立 FDB 上限、aging/port detach があり、後者は port/forward/flood 側の参考になる。**コード移植の候補であって採用結果ではない。** OpenBSD のカーネル依存をそのまま持ち込まない。
+確実な候補として OpenBSD の [if_etherbridge.c](https://github.com/openbsd/src/blob/master/sys/net/if_etherbridge.c) / [if_etherbridge.h](https://github.com/openbsd/src/blob/master/sys/net/if_etherbridge.h)（確認した blob 8159e1acd50a476b1bd0c51a53d52b709eb78fa6 / 6002e72bcce654cdb5584b05a96467d285a09980、ISC 形式の許諾）と、その利用側 [if_veb.c](https://github.com/openbsd/src/blob/master/sys/net/if_veb.c)（blob 18124359ad8f1c69e42560c77c05dc89f0a062a0、ISC 形式）、[veb(4) 公式文書](https://man.openbsd.org/veb) をまず比較調査する。前者には port 操作を callback で抽象化した FDB、segment/VLAN と MAC の lookup、動的学習・移動・静的保護、独立 FDB 上限、aging/port detach があり、後者は port/forward/flood 側の参考になる。**R0〜R2の監査を経て、このOpenBSD中核を移植元として選定済み。** OpenBSD のカーネル依存をそのまま持ち込まない。
 
 Linux Bridge、VDE の直接利用/移植も比較するが、sstp-usernet の現在の Cargo ライセンス表記（MIT OR Apache-2.0）と、各候補のファイル単位の許諾・依存・派生物の配布条件を確認する。GPL のコードを Rust へ書き換えて GPL 条件がなくなるとはみなさない。直接移植の適合性が不明ならライセンス確認を先行し、互換性のある実績コード（ISC/BSD 等）を優先候補とする。採用にプロジェクトのライセンス方針変更が必要な場合は別判断とする。設計・機能の参考とコードの移植/配布は別管理し、現時点でライセンスの法的適合を確定したとは扱わない。
 
+### 忠実な移植の規範と設計差の監査（16:25〜16:30の責任者指示）
+
+移植元の成熟したコアを基準とし、旧コードだけでなく新規Rust試作を捨てる判断も認める。上流にあるロジックを別設計で一から再発明してはならない。Rustの記法・安全な所有権・ユーザー空間境界への変換は許可し、それ以外の意味上の変更は現行要求に必要な場合に限定し、理由と不変条件を記録する。
+
+| 元実装 | 継承する処理・不変条件 | 許容する環境依存の置換 |
+|---|---|---|
+| etherbridge_map / ebl_find / ebt_* | key検索、新規cap判定、登録時の件数更新、既存dynamicの刷新・移動、静的pinの非上書き | Rustの安全なmap/port handle、(SegmentId, MAC)、追加segment/port資源政策 |
+| etherbridge_resolve / add_addr / del_addr / detach_port / age / flush | 有効宛先解決、管理操作、単調時間、定期巡回、削除時の件数・所有権回収 | kernel SMR/pool/timeoutを所有権・時計・スケジューラで置換 |
+| veb_port_input / veb_transmit / veb_broadcast / veb_if_enqueue | ingress validation/学習/宛先決定、折返し・policy、対象portごとの順次処理・キュー投入 | mbuf/ifnetを中立Ethernet frame/port FIFOへ。独立global frame/byte予算は追加し逐次admissionで守る |
+
+単なる「modelled on」と試験合格数は移植完了の証明にならない。元sourceの固定版/関数・行範囲、Rustの対応関数、処理順、状態更新・保全される不変条件、必要な差とその試験を設計レビューに提出する。新規学習ごとのFDB全走査や複数egressの予算未計上の事前一括承認など、上流が避ける方式を独自に加えない。修正を重ねるより移植し直す方が簡潔なら置換を選ぶ。実績ある上流の著作権・ISC全文・派生/変更点を含むNOTICEを保持する。
+
+**旧制約の適用範囲:** v0.1の静的/L3限定条件、旧AGENTS/AGENDA/旧U-NET Draft 2.0/旧U4試験の非配送・互換維持は、現行U4コアに適用しない。製品の新規L2機能は明示設定・認可されたポートだけで有効化し、コア内部の通常の動的学習と既定の外部アクセス範囲を区別する。
+
 ## 3. 互換性と再実装
 
-旧内部 L2SW のコード、API、データ構造、内部設計、旧試験との互換性は必須でない。設計を妨げる箇所は大幅な改修、部分破棄、コア全面再実装が可能。旧制約を固定化する試験は、新要件に対する等価・代替範囲を説明して変更または廃止する。旧コードと試験記録は Git 履歴で追跡可能な状態にする。
+旧内部 L2SW と新規自作試作のコード、API、データ構造、内部設計、旧試験との互換性は必須でない。設計を妨げる箇所は大幅な改修、部分破棄、コア全面再実装が可能。旧制約を固定化する試験は、新要件に対する等価・代替範囲を説明して変更または廃止する。旧コードと試験記録は Git 履歴で追跡可能な状態にする。
 
 既存実行時基盤、VXLAN コーデック、ポート抽象化、有限キュー、ライフサイクル管理で再利用可能な部分は合理的に再利用する。既存 SSTP/WSTP/SOCKS5 の独立成果・L3 所有権やフロー管理を不必要に再実装しない。互換 API を維持するためだけに誤った内部モデルを残さない。
 
@@ -72,9 +86,9 @@ Linux Bridge、VDE の直接利用/移植も比較するが、sstp-usernet の�
 | 段階 | 開発内容 | 出口 |
 |---|---|---|
 | U4-R0 | 現行コード・API・呼出し元・データ構造・試験・結合点の調査 | 具体的なファイル/型/関数、旧制約、実経路と fixture の区別 |
-| U4-R1 | 汎用 L2SW 基本設計 | ポート/FDB/セグメント/キュー/ライフサイクル/資源上限/転送規則、信頼境界、同時実行/回収、構成値と満杯時ポリシーを確定。Linux Bridge/VDE 比較・adapter → core の依存方向と責任境界 |
+| U4-R1 | 汎用 L2SW 基本設計 | ポート/FDB/セグメント/キュー/ライフサイクル/資源上限/転送規則、信頼境界、同時実行/回収、構成値と満杯時ポリシーを確定。OpenBSD元コードとの対応・差分の監査、adapter → core の依存方向と責任境界 |
 | U4-R2 | 再利用・改修・置換・廃止の仕分け | 対象ファイルと API、既存成果の保全、旧試験と新受入項目の対応表 |
-| U4-R3 | 新設計に従う内部 L2SW 実装 | コネクタ非依存のフレーム処理を小単位で実装し、旧静的登録前提から分離 |
+| U4-R3 | 新設計に従う内部 L2SW 実装 | 選定済み上流の中核を忠実に移植し、必要な環境差のみ説明、コネクタ非依存で成立 |
 | U4-R4 | 決定的な L2 コア単体 fixture | L2-00〜L2-10、有限資源と分離を個別確認 |
 | U4-R5 | VXLAN と各コネクタ連携 | 実 VTEP/多 MAC の L2 と L3 接続境界、既存 SSTP/WSTP/SOCKS5 の回帰・統合 |
 | U4-R6 | 非特権 OCI 総合受入 | L2-11、既存 U0〜U5/LOC-01〜09 統合要件の検証とリリーストラッカー反映 |

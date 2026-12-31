@@ -1,5 +1,7 @@
 # V0.2.0 Release Tracker
 
+**2026-12-31 16:30 方針更新（R3d OpenBSD FDB忠実移植開始）:** U4の新規L2SWは、選定済みのOpenBSD `if_etherbridge.c/h`（blob `8159e1acd50a476b1bd0c51a53d52b709eb78fa6` / `6002e72bcce654cdb5584b05a96467d285a09980`）と `if_veb.c`（blob `18124359ad8f1c69e42560c77c05dc89f0a062a0`、ISC許諾）のアルゴリズム・状態遷移・資源会計を忠実にRustへ移植する。旧静的実装・新規自作試作・旧試験の維持は受入条件としない。`src/l2_core.rs` の学習/転送/資源会計は次段階でこのFDBコアへ移す（R3d本体では独立FDBモジュールと対応表・fixtureを先に確立）。vebのport policy（学習ON/OFF、unknown flood、任意source allow-list、LOCKED等）は次review。旧R3cの修正は維持し、本節は履歴を上書きしない。詳細は [V0_2_0_L2SW_REDESIGN.md](V0_2_0_L2SW_REDESIGN.md) と [V0_2_0_DESIGN_POLICY_AUDIT.md](V0_2_0_DESIGN_POLICY_AUDIT.md)。
+
 ## 現在のフェーズ
 
 R42 (relay/transport termination + release prep) 完了 → v0.2.0 共通ユーザーモードネットワーク統合 (U0〜U5) へ移行。

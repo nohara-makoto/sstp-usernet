@@ -1,5 +1,7 @@
 # U-NET 開発計画（フェーズ/作業/試験）
 
+**2026-12-31 現行方針との区別:** 本書は記載時点の旧設計/調査/提案/証跡であり、現行実装の規範ではない。v0.2.0の正式要求は [共通仕様](V0_2_0_USERNET_INTEGRATION.md)、[独立汎用L2SW・OpenBSD移植](V0_2_0_L2SW_REDESIGN.md)、[ロードマップ](V0_2_0_ROADMAP.md)。下記の汎用L2対象外・静的MAC維持・U4着手/採用再承認・旧API維持等は現行U4には適用しない。固定VTEP・認可/ACL・非特権・独立L3/コネクタ機能・正式リリースの判断は保持。過去の実測と履歴は改変しない。
+
 - 正本: `docs/UNIFIED_USERNET_PLAN.md` Draft 2.0（`eb53834`）
 - 基準: `integration/sstp-wstp @ 9c3c4a1`
 - 日付: 2026-12-17

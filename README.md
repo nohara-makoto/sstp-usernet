@@ -8,7 +8,7 @@ Minimal, unprivileged, fully userspace SSTP VPN server.
 - External TCP/UDP relay (userspace NAT), optional unprivileged ICMP Echo relay.
 - No TUN/TAP, no kernel PPP, no raw sockets, no added capabilities.
 
-See `AGENDA.md` (principles) and `AGENTS.md` (v0.1 spec) for the full design.
+See `AGENDA.md` and `AGENTS.md` for the design principles and v0.1 baseline. The v0.2.0 development requirements add an independent general-purpose L2 switch, VXLAN integration and local SOCKS5 (see [current design](docs/V0_2_0_USERNET_INTEGRATION.md), [L2 porting policy](docs/V0_2_0_L2SW_REDESIGN.md), and [roadmap](docs/V0_2_0_ROADMAP.md)). This is an in-development scope, not a claim of released or accepted functionality.
 
 ## Quick start
 
