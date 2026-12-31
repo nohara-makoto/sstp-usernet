@@ -828,10 +828,8 @@ impl Core {
             }
         }
         if invalid > 0 {
-            self.stats.queue_drop_copies = self
-                .stats
-                .queue_drop_copies
-                .saturating_add(invalid as u64);
+            self.stats.queue_drop_copies =
+                self.stats.queue_drop_copies.saturating_add(invalid as u64);
         }
         if list.is_empty() {
             self.stats.frame_dropped_no_egress =
@@ -867,10 +865,7 @@ impl Core {
         })
     }
 
-    fn learn_internal(
-        &mut self,
-        ctx: &IngressCtx,
-    ) -> Result<IngressOutcome, CoreError> {
+    fn learn_internal(&mut self, ctx: &IngressCtx) -> Result<IngressOutcome, CoreError> {
         let handle = ctx.handle;
         let segment = ctx.segment;
         let src = ctx.src;
@@ -999,10 +994,8 @@ impl Core {
             }
         }
         if invalid > 0 {
-            self.stats.queue_drop_copies = self
-                .stats
-                .queue_drop_copies
-                .saturating_add(invalid as u64);
+            self.stats.queue_drop_copies =
+                self.stats.queue_drop_copies.saturating_add(invalid as u64);
         }
         if list.is_empty() {
             self.stats.frame_dropped_no_egress =
