@@ -1763,3 +1763,81 @@ mod perf_bench {
         }
     }
 }
+
+/// Generic borrowed raw-Ethernet-in-VXLAN codec tests (R5 C):
+/// arbitrary EtherType, byte-exact inner bytes, all 24-bit VNIs, and the
+/// RFC 7348 reserved-bit/I-flag rules. No MAC/ethertype/payload split.
+#[cfg(test)]
+mod eth_vxlan_codec_tests {
+    use super::*;
+
+    fn eth_frame(ethertype: u16, payload: &[u8]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(ETH_LEN + payload.len());
+        v.extend_from_slice(&[0x02, 0, 0, 0, 0, 1]); // dst
+        v.extend_from_slice(&[0x02, 0, 0, 0, 0, 2]); // src
+        v.extend_from_slice(&ethertype.to_be_bytes());
+        v.extend_from_slice(payload);
+        v
+    }
+
+    #[test]
+    fn eth_codec_ipv6_byte_exact_all_vni() {
+        // IPv6 EtherType with a full-ish header and payload, opaque to the
+        // L3 parser but exact for the generic codec.
+        let mut payload = vec![0x60, 0, 0, 0, 0, 0, 0, 0];
+        payload.extend_from_slice(&[0xAA; 40]);
+        let eth = eth_frame(0x86dd, &payload);
+        for &vni in &[0u32, 1, 0x0000ff, 0x010203, 0xffffff] {
+            let outer = encapsulate_eth_vxlan(vni, &eth).expect("encap");
+            assert_eq!(&outer[..8], &vxlan_header(vni));
+            assert_eq!(outer.len(), VXLAN_LEN + eth.len());
+            assert_eq!(outer[1..4], [0u8, 0, 0], "reserved bits sent zero");
+            assert_eq!(outer[7], 0, "flags octet sent zero");
+            let parsed = parse_eth_vxlan(&outer, vni).expect("parse");
+            assert_eq!(parsed.vni, vni);
+            assert_eq!(parsed.frame, &eth[..], "inner bytes byte-exact");
+        }
+    }
+
+    #[test]
+    fn eth_codec_reserved_bits_ignored_on_receive() {
+        let eth = eth_frame(0x88b8, &[1, 2, 3, 4, 5]);
+        let mut outer = encapsulate_eth_vxlan(0x010203, &eth).expect("encap");
+        // RFC 7348 §5: reserved bits and the non-I flag bits are ignored.
+        outer[1] = 0xaa;
+        outer[2] = 0x55;
+        outer[3] = 0x0f;
+        outer[7] = 0xff;
+        let parsed = parse_eth_vxlan(&outer, 0x010203).expect("reserved ignored");
+        assert_eq!(parsed.vni, 0x010203);
+        assert_eq!(parsed.frame, &eth[..]);
+    }
+
+    #[test]
+    fn eth_codec_rejects_short_and_mismatched() {
+        let eth = eth_frame(0x0800, &[1, 2, 3]);
+        let outer = encapsulate_eth_vxlan(7, &eth).expect("encap");
+
+        assert!(parse_eth_vxlan(&outer[..VXLAN_LEN - 1], 7).is_err());
+        let mut no_i = outer.clone();
+        no_i[0] &= !VXLAN_I_FLAG;
+        assert!(parse_eth_vxlan(&no_i, 7).is_err());
+        assert!(parse_eth_vxlan(&outer, 8).is_err());
+        let mut short_inner = outer.clone();
+        short_inner.truncate(VXLAN_LEN + ETH_LEN - 1);
+        assert!(parse_eth_vxlan(&short_inner, 7).is_err());
+        assert!(encapsulate_eth_vxlan(7, &[0u8; ETH_LEN - 1]).is_none());
+    }
+
+    #[test]
+    fn eth_codec_preserves_multicast_and_broadcast_macs() {
+        // The codec must not normalize/group/reorder MACs; the L2 policy
+        // owns group/broadcast semantics.
+        let mut eth = eth_frame(0x0806, &[0x11; 28]);
+        eth[0..3].copy_from_slice(&[0xff, 0xff, 0xff]);
+        let outer = encapsulate_eth_vxlan(99, &eth).expect("encap");
+        let parsed = parse_eth_vxlan(&outer, 99).expect("parse");
+        assert_eq!(&parsed.frame[..3], &[0xff, 0xff, 0xff]);
+        assert_eq!(parsed.frame, &eth[..]);
+    }
+}
