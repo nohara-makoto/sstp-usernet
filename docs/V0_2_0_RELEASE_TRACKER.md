@@ -418,3 +418,12 @@ R41: 異常終了・再接続・リソース解放試験
 - 検証（実測）: `cargo test -p sstp-usernet --lib` 418/0/2、`cargo test -p sstp-usernet --test r4_core_ingress_regressions` 6/0、`cargo clippy --locked --all-targets -- -D warnings` exit 0、`cargo fmt --all -- --check` exit 0。musl release/fuzz/OCI/real adapter/VXLAN/perf/異常系は NOT RUN（R5/別工程）。
 - Not claimed: adapter/VXLAN実接続、musl release/fuzz/perf/異常系、PVLAN/ARP/tag変換、実NIC/VTEP/OCI、merge/tag/release/public化、PR #1。Free model only.
 - Commit/push: `3db96ed70abf149ee2f2fabf9f212dbbf6ce1ba9`（push後 `origin/fix/r41-abnormal-close-reconnect` と一致）。docs（`docs/V0_2_0_FDB_PORT.md` のR4 follow-up節、tracker本節）は同一commit。
+
+## U4-R5 Core-backed VniLinkBridge boundary (review 8279388547)
+
+- 位置づけ: R5のB（Core-backed `VniLinkBridge` への実置換）とC（実Core queue経由のL2フレーム境界の局所統合試験）を実施。旧 `L2Network`/`EthernetSwitch` 保持の `VniLinkBridge` は置換し、第二switchは作らない。codec試験追加だけでは終えない、というreview指示に沿う。
+- B: `src/vxlan_link.rs` を単一 `Core` 所有の実装に置換（`1b68015`）。explicit `attach_port`（MAC登録不要のlearning-only）、`register_port`/`add_terminal`（static management entry）、`add_static`/`remove_static`、`set_block_nonip`/`set_source_allow`/`set_learning`/`set_flood_unknown`、`detach_port`/`remove_link`（FIFO/terminals/FDB/generation解放）。adapter `LinkBoundary` は VNI→SegmentId/role→current PortHandle 対応のみで、candidate/delivery を再計算せず実 `dequeue` を配送根拠にする。VXLAN outer は generic codec で decap/encap、VNI 24bit 範囲は adapter/helper で明示拒否（legacy builder の互換は維持）。単一 clock/expire（60s, >=）、static は期限切れしない。ソケット/認証/権限/ACL/default 変更なし。
+- C: `src/vxlan_link.rs` の `core_boundary_tests` に実Core queue経由の局所試験を追加（`0075dda`）: (1) VNI 1/65537 同一MAC分離、未知source学習・逆方向known・unknown unicast flood、(2) `block_nonip` off で IPv6 0x86dd / 0x88b8 が byte-exact、on で非IP drop・IP-like は継続、(3) role mismatch（Ethernet on VXLAN port / VXLAN ingress on Ethernet port）と wrong-VNI decap が fail closed。VLAN/trunk/PVLAN/実VTEP/実socketは未実施。
+- 検証（実測）: `cargo test --locked --lib` 426 passed / 0 failed / 2 ignored（21.18 s）、`cargo clippy --locked --all-targets -- -D warnings` exit 0、`cargo fmt --all -- --check` exit 0。`cargo test --locked` の長時間target（idle_long/120s/100MiB等）は600 s上限で未完了のため再実行せず、PASS/FAILを主張しない。
+- Commit/push: `1b68015`（Core置換）と `0075dda`（boundary tests）を `fix/r41-abnormal-close-reconnect` に push、push後に `origin/...` と一致確認。merge/tag/release/public化/PR #1なし。Free model only.
+- 未達/次: runtime/lifecycleの実経路接続（`L2Runtime`/`L2Lifecycle` からの実adapter使用）と、有限queueの部分accept/dropが他portを妨げない試験は本runでは追加していない（次のruntime接続段階で対象）。実VTEP/NIC/OCI/perf/異常系/fuzzは NOT RUN。
