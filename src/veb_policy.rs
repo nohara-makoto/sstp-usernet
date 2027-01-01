@@ -519,6 +519,9 @@ mod tests {
             max_segments: 4,
             max_ports: 8,
             max_ports_per_segment: None,
+            max_rules_per_port: 8,
+            max_source_macs_per_port: 16,
+            max_protected_domains_per_port: 8,
             max_fdb: 256,
             max_macs_per_port: None,
             max_fdb_per_segment: None,
@@ -636,17 +639,18 @@ mod tests {
         let h2 = add(&mut veb, 2, plain(1));
 
         // PVID is a policy VID, not a tag mode: 0/0xfffe/0xffff are invalid.
-        assert!(veb.set_pvid(PortId(1), 0).is_err());
-        assert!(veb.set_pvid(PortId(1), 0xfffe).is_err());
-        assert!(veb.set_pvid(PortId(1), 0xffff).is_err());
-        assert!(veb.set_pvid(PortId(1), PVID_MAX).is_ok());
-        assert!(veb.set_pvid(PortId(1), 1).is_ok());
+        assert!(veb.set_pvid(h1a, 0).is_err());
+        assert!(veb.set_pvid(h1a, 0xfffe).is_err());
+        assert!(veb.set_pvid(h1a, 0xffff).is_err());
+        assert!(veb.set_pvid(h1a, PVID_MAX).is_ok());
+        assert!(veb.set_pvid(h1a, 1).is_ok());
 
         // A stale handle must not remove the current port config or ingress
         // with the old generation, even with learning disabled.
         assert!(veb.remove_port(h1a).is_ok());
         let h1b = add(&mut veb, 1, plain(1));
         assert!(matches!(veb.remove_port(h1a), Err(CoreError::StaleHandle)));
+        assert!(matches!(veb.set_pvid(h1a, 2), Err(CoreError::StaleHandle)));
         assert!(veb.remove_port(h1b).is_ok());
 
         // Old handle is rejected before policy; the re-added port still works
@@ -808,7 +812,7 @@ mod tests {
 
         // Lock port 2: a foreign source (learned on 3) is rejected, while the
         // port's own learned source is still accepted.
-        veb.set_locked(PortId(2), true);
+        veb.set_locked(h2, true).unwrap();
         let r = veb
             .ingress(
                 h2,
@@ -1080,8 +1084,8 @@ mod tests {
         veb.ingress(h2, &frame(h1mac, dynamic_src, b"prelearn"))
             .unwrap();
 
-        veb.set_locked(PortId(2), true);
-        veb.set_learning(PortId(2), false);
+        veb.set_locked(h2, true).unwrap();
+        veb.set_learning(h2, false).unwrap();
 
         // LEARNING off but LOCKED with a same-port static/dynamic entry:
         // the frame is accepted and forwarded, but not re-learned.
@@ -1121,7 +1125,7 @@ mod tests {
         veb.add_static(h2, dst).unwrap();
         let mut allowed = BTreeSet::new();
         allowed.insert(src);
-        veb.set_source_allow(PortId(1), Some(allowed.clone()));
+        veb.set_source_allow(h1, Some(allowed.clone())).unwrap();
 
         let r = veb
             .ingress(h1, &frame(dst, src, b"allowed-static"))
@@ -1134,7 +1138,7 @@ mod tests {
         // drops even though the destination is statically pinned.
         allowed.clear();
         allowed.insert(mac(22, 0, 0, 0, 0, 22));
-        veb.set_source_allow(PortId(1), Some(allowed));
+        veb.set_source_allow(h1, Some(allowed)).unwrap();
         let r = veb.ingress(h1, &frame(dst, src, b"denied-static")).unwrap();
         assert_eq!(r.dropped, Some(DropCounter::SourceDenied));
         assert_eq!(ctr(&veb, 1).unwrap().source_denied, 1);
@@ -1157,7 +1161,7 @@ mod tests {
         assert!(veb.dequeue(h1).unwrap().is_some());
         assert!(veb.dequeue(h3).unwrap().is_some());
 
-        veb.set_flood_unknown(PortId(2), false);
+        veb.set_flood_unknown(h2, false).unwrap();
 
         // Known unicast still delivers even with flood_unknown=false.
         let r = veb.ingress(h1, &frame(h2mac, h1mac, b"known")).unwrap();

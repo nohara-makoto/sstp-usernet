@@ -61,9 +61,10 @@ struct PortState {
     segment: SegmentId,
     generation: u64,
     /// Per-port policy moved here from the old Veb facade so the core is the
-    /// single L2 switch: one config, one counter set, one generation.
+    /// single L2 switch: one config, one generation. Counters live in a
+    /// separate map so ingress can hold the config immutable while updating
+    /// that port's counters/queues/stats for one frame.
     config: PortConfig,
-    counters: PortCounters,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -119,6 +120,7 @@ pub enum CoreError {
     SegmentNotFound,
     PortExists,
     PortFull,
+    PolicyFull,
     PortNotFound,
     FdbFull,
     SegmentFdbFull,
@@ -216,6 +218,12 @@ pub struct Policy {
     pub max_segments: u32,
     pub max_ports: u32,
     pub max_ports_per_segment: Option<u32>,
+    /// Maximum rule entries per ingress/egress direction on one port.
+    pub max_rules_per_port: usize,
+    /// Maximum entries in an explicit per-port source allow-list.
+    pub max_source_macs_per_port: usize,
+    /// Maximum protected-domain IDs on one port.
+    pub max_protected_domains_per_port: usize,
     pub max_fdb: u32,
     pub max_macs_per_port: Option<u32>,
     /// Maximum number of FDB entries (static and dynamic, including expired
@@ -374,15 +382,199 @@ pub struct Core {
     /// Core keeps no second entry map or per-entry generation/hits state.
     fdb: crate::fdb::Fdb,
     queues: BTreeMap<PortId, PortQueue>,
+    /// Per-port drop counters, kept apart from `ports` so ingress can hold a
+    /// port config immutable while updating that port's counters for one
+    /// frame (no config clone, no per-frame allocation).
+    port_counters: BTreeMap<PortId, PortCounters>,
     queue_frames: u32,
     queue_bytes: u64,
     stats: Stats,
     next_generation: u64,
 }
 
+/// PVLAN/protected domain for a VID, defaulting to a primary domain.
+fn pvlan_for(pvlans: &BTreeMap<u16, Pvlan>, vid: u16) -> Pvlan {
+    pvlans
+        .get(&vid)
+        .copied()
+        .unwrap_or_else(|| Pvlan::primary(vid))
+}
+
+/// Per-egress-port policy for one candidate, pure over the two port configs
+/// and the PVLAN definitions. No core state is read or mutated here.
+#[allow(clippy::too_many_arguments)]
+fn egress_allowed_cfg(
+    ingress_port: PortId,
+    ingress_cfg: &PortConfig,
+    ingress_pvlan: Pvlan,
+    tp: PortId,
+    tp_cfg: &PortConfig,
+    pvlans: &BTreeMap<u16, Pvlan>,
+    parsed: &ParsedFrame,
+    raw: &[u8],
+) -> Result<(), DropCounter> {
+    if ingress_port == tp {
+        return Err(DropCounter::Hairpin);
+    }
+    if !tp_cfg.running {
+        return Err(DropCounter::PortDown);
+    }
+    if ingress_cfg
+        .protected
+        .iter()
+        .any(|domain| tp_cfg.protected.contains(domain))
+    {
+        return Err(DropCounter::Protected);
+    }
+    let dest = pvlan_for(pvlans, tp_cfg.pvid);
+    // Neutral frames carry the ingress port PVID as their effective VID;
+    // VLAN tag conversion is deferred, so this is the policy VID only.
+    if pvlan_filter(ingress_pvlan, ingress_cfg.pvid, tp_cfg.pvid, dest) {
+        return Err(DropCounter::Pvlan);
+    }
+    if rule_block(
+        &tp_cfg.rules_out,
+        parsed,
+        raw,
+        parsed.src,
+        parsed.dst,
+        parsed.vid,
+    ) {
+        return Err(DropCounter::RuleOut);
+    }
+    if tp_cfg.block_nonip && !is_ip_like(parsed.ethertype) {
+        return Err(DropCounter::BlockNonipOut);
+    }
+    Ok(())
+}
+
+/// Per-copy queue admission + enqueue with one shared Arc. Mirrors the old
+/// per-copy check/enqueue pair; the caller must enqueue immediately after a
+/// successful check so global counters cannot be bypassed by batching.
+#[allow(clippy::too_many_arguments)]
+fn enqueue_copy(
+    queues: &mut BTreeMap<PortId, PortQueue>,
+    queue_frames: &mut u32,
+    queue_bytes: &mut u64,
+    stats: &mut Stats,
+    policy: &Policy,
+    port: PortId,
+    frame: &[u8],
+    owned: &mut Option<Arc<[u8]>>,
+) -> bool {
+    let Some(q) = queues.get(&port) else {
+        return false;
+    };
+    let len = frame.len() as u64;
+    if q.frame_count >= policy.per_port_max_frames {
+        return false;
+    }
+    let Some(room) = policy.per_port_max_bytes.checked_sub(q.bytes) else {
+        return false;
+    };
+    if len > room {
+        return false;
+    }
+    if *queue_frames >= policy.global_max_frames {
+        return false;
+    }
+    let Some(room) = policy.global_max_bytes.checked_sub(*queue_bytes) else {
+        return false;
+    };
+    if len > room {
+        return false;
+    }
+    let arc = match owned {
+        Some(arc) => Arc::clone(arc),
+        None => {
+            let arc: Arc<[u8]> = Arc::from(frame);
+            *owned = Some(arc.clone());
+            arc
+        }
+    };
+    if let Some(q) = queues.get_mut(&port) {
+        q.frames.push_back(arc);
+        q.frame_count = q.frame_count.saturating_add(1);
+        q.bytes = q.bytes.saturating_add(len);
+    }
+    *queue_frames = queue_frames.saturating_add(1);
+    *queue_bytes = queue_bytes.saturating_add(len);
+    stats.frames_enqueued = stats.frames_enqueued.saturating_add(1);
+    stats.bytes_enqueued = stats.bytes_enqueued.saturating_add(len);
+    true
+}
+
+enum DispatchOutcome {
+    Delivered,
+    QueueFull,
+    PolicyDenied(DropCounter),
+}
+
+/// Policy check, queue admission, counter update and enqueue for one
+/// candidate. A policy denial never attempts a queue allocation; a queue-full
+/// copy never blocks other candidates.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_candidate(
+    ingress_port: PortId,
+    ingress_cfg: &PortConfig,
+    ingress_pvlan: Pvlan,
+    tp: PortId,
+    tp_cfg: &PortConfig,
+    pvlans: &BTreeMap<u16, Pvlan>,
+    parsed: &ParsedFrame,
+    frame: &[u8],
+    queues: &mut BTreeMap<PortId, PortQueue>,
+    counters: &mut BTreeMap<PortId, PortCounters>,
+    queue_frames: &mut u32,
+    queue_bytes: &mut u64,
+    stats: &mut Stats,
+    policy: &Policy,
+    owned: &mut Option<Arc<[u8]>>,
+) -> DispatchOutcome {
+    match egress_allowed_cfg(
+        ingress_port,
+        ingress_cfg,
+        ingress_pvlan,
+        tp,
+        tp_cfg,
+        pvlans,
+        parsed,
+        frame,
+    ) {
+        Ok(()) => {
+            if enqueue_copy(
+                queues,
+                queue_frames,
+                queue_bytes,
+                stats,
+                policy,
+                tp,
+                frame,
+                owned,
+            ) {
+                DispatchOutcome::Delivered
+            } else {
+                DispatchOutcome::QueueFull
+            }
+        }
+        Err(counter) => {
+            if let Some(slot) = counters.get_mut(&tp) {
+                slot.bump(counter);
+            }
+            DispatchOutcome::PolicyDenied(counter)
+        }
+    }
+}
+
 impl Core {
     pub fn new(policy: Policy, clock: Arc<dyn Clock>) -> Result<Self, CoreError> {
         if policy.max_segments == 0 || policy.max_ports == 0 || policy.max_fdb == 0 {
+            return Err(CoreError::InvalidPolicy);
+        }
+        if policy.max_rules_per_port == 0
+            || policy.max_source_macs_per_port == 0
+            || policy.max_protected_domains_per_port == 0
+        {
             return Err(CoreError::InvalidPolicy);
         }
         if policy.dynamic_timeout == 0 {
@@ -419,6 +611,7 @@ impl Core {
             pvlans: BTreeMap::new(),
             fdb: crate::fdb::Fdb::new(policy.max_fdb, policy.dynamic_timeout),
             queues: BTreeMap::new(),
+            port_counters: BTreeMap::new(),
             queue_frames: 0,
             queue_bytes: 0,
             stats: Stats::default(),
@@ -477,6 +670,16 @@ impl Core {
                 return Err(CoreError::PortFull);
             }
         }
+        if config.rules_in.len() > self.policy.max_rules_per_port
+            || config.rules_out.len() > self.policy.max_rules_per_port
+            || config
+                .source_allow
+                .as_ref()
+                .is_some_and(|allowed| allowed.len() > self.policy.max_source_macs_per_port)
+            || config.protected.len() > self.policy.max_protected_domains_per_port
+        {
+            return Err(CoreError::PolicyFull);
+        }
         if !(PVID_MIN..=PVID_MAX).contains(&config.pvid) {
             return Err(CoreError::InvalidPolicy);
         }
@@ -492,10 +695,10 @@ impl Core {
                 segment,
                 generation,
                 config,
-                counters: PortCounters::default(),
             },
         );
         self.queues.insert(port, PortQueue::default());
+        self.port_counters.insert(port, PortCounters::default());
         if let Some(used) = self.segments.get_mut(&segment) {
             *used += 1;
         }
@@ -516,6 +719,7 @@ impl Core {
             return Err(CoreError::StaleHandle);
         }
         self.ports.remove(&handle.port);
+        self.port_counters.remove(&handle.port);
         if let Some(used) = self.segments.get_mut(&segment) {
             *used = used.saturating_sub(1);
         }
@@ -539,67 +743,90 @@ impl Core {
         }
     }
 
-    fn config_mut(&mut self, port: PortId) -> Result<&mut PortConfig, CoreError> {
-        let state = self.ports.get_mut(&port).ok_or(CoreError::PortNotFound)?;
+    fn config_mut_handle(&mut self, handle: PortHandle) -> Result<&mut PortConfig, CoreError> {
+        let state = self
+            .ports
+            .get_mut(&handle.port)
+            .ok_or(CoreError::PortNotFound)?;
+        if state.generation != handle.generation() {
+            return Err(CoreError::StaleHandle);
+        }
         Ok(&mut state.config)
     }
 
-    /// Per-port policy setters. A stale port id is `PortNotFound`; the
-    /// generation remains valid because the port itself is not recreated.
-    pub fn set_pvid(&mut self, port: PortId, pvid: u16) -> Result<(), CoreError> {
+    /// Per-port policy setters. The handle must be current (generation
+    /// checked) and every add/update is validated against the finite policy
+    /// limits; overflow returns `PolicyFull` instead of growing without bound.
+    pub fn set_pvid(&mut self, handle: PortHandle, pvid: u16) -> Result<(), CoreError> {
         if !(PVID_MIN..=PVID_MAX).contains(&pvid) {
             return Err(CoreError::InvalidPolicy);
         }
-        self.config_mut(port)?.pvid = pvid;
+        self.config_mut_handle(handle)?.pvid = pvid;
         Ok(())
     }
 
-    pub fn set_rule_in(&mut self, port: PortId, rule: Rule) {
-        if let Ok(config) = self.config_mut(port) {
-            config.rules_in.push(rule);
+    pub fn set_rule_in(&mut self, handle: PortHandle, rule: Rule) -> Result<(), CoreError> {
+        let max = self.policy.max_rules_per_port;
+        let config = self.config_mut_handle(handle)?;
+        if config.rules_in.len() >= max {
+            return Err(CoreError::PolicyFull);
         }
+        config.rules_in.push(rule);
+        Ok(())
     }
 
-    pub fn set_rule_out(&mut self, port: PortId, rule: Rule) {
-        if let Ok(config) = self.config_mut(port) {
-            config.rules_out.push(rule);
+    pub fn set_rule_out(&mut self, handle: PortHandle, rule: Rule) -> Result<(), CoreError> {
+        let max = self.policy.max_rules_per_port;
+        let config = self.config_mut_handle(handle)?;
+        if config.rules_out.len() >= max {
+            return Err(CoreError::PolicyFull);
         }
+        config.rules_out.push(rule);
+        Ok(())
     }
 
-    pub fn set_locked(&mut self, port: PortId, locked: bool) {
-        if let Ok(config) = self.config_mut(port) {
-            config.locked = locked;
-        }
+    pub fn set_locked(&mut self, handle: PortHandle, locked: bool) -> Result<(), CoreError> {
+        self.config_mut_handle(handle)?.locked = locked;
+        Ok(())
     }
 
-    pub fn set_block_nonip(&mut self, port: PortId, enabled: bool) {
-        if let Ok(config) = self.config_mut(port) {
-            config.block_nonip = enabled;
-        }
+    pub fn set_block_nonip(&mut self, handle: PortHandle, enabled: bool) -> Result<(), CoreError> {
+        self.config_mut_handle(handle)?.block_nonip = enabled;
+        Ok(())
     }
 
-    pub fn set_flood_unknown(&mut self, port: PortId, enabled: bool) {
-        if let Ok(config) = self.config_mut(port) {
-            config.flood_unknown = enabled;
-        }
+    pub fn set_flood_unknown(
+        &mut self,
+        handle: PortHandle,
+        enabled: bool,
+    ) -> Result<(), CoreError> {
+        self.config_mut_handle(handle)?.flood_unknown = enabled;
+        Ok(())
     }
 
-    pub fn set_learning(&mut self, port: PortId, enabled: bool) {
-        if let Ok(config) = self.config_mut(port) {
-            config.learning = enabled;
-        }
+    pub fn set_learning(&mut self, handle: PortHandle, enabled: bool) -> Result<(), CoreError> {
+        self.config_mut_handle(handle)?.learning = enabled;
+        Ok(())
     }
 
-    pub fn set_source_allow(&mut self, port: PortId, allowed: Option<BTreeSet<Mac>>) {
-        if let Ok(config) = self.config_mut(port) {
-            config.source_allow = allowed;
+    pub fn set_source_allow(
+        &mut self,
+        handle: PortHandle,
+        allowed: Option<BTreeSet<Mac>>,
+    ) -> Result<(), CoreError> {
+        let max = self.policy.max_source_macs_per_port;
+        if let Some(allowed) = &allowed {
+            if allowed.len() > max {
+                return Err(CoreError::PolicyFull);
+            }
         }
+        self.config_mut_handle(handle)?.source_allow = allowed;
+        Ok(())
     }
 
-    pub fn set_running(&mut self, port: PortId, running: bool) {
-        if let Ok(config) = self.config_mut(port) {
-            config.running = running;
-        }
+    pub fn set_running(&mut self, handle: PortHandle, running: bool) -> Result<(), CoreError> {
+        self.config_mut_handle(handle)?.running = running;
+        Ok(())
     }
 
     /// Register a PVLAN/protected domain. The port's PVID selects its own
@@ -608,33 +835,15 @@ impl Core {
         self.pvlans.insert(vid, Pvlan { primary, kind });
     }
 
-    fn pvlan_for(&self, vid: u16) -> Pvlan {
-        self.pvlans
-            .get(&vid)
-            .copied()
-            .unwrap_or_else(|| Pvlan::primary(vid))
-    }
-
     /// Per-port counters, or `None` when the port does not exist.
     pub fn counters(&self, port: PortId) -> Option<PortCounters> {
-        self.ports.get(&port).map(|state| state.counters)
+        self.port_counters.get(&port).copied()
     }
 
-    /// Lookup across all segments. Multi-segment callers that need segment
-    /// isolation must use [`Core::lookup`] with the explicit segment; this
-    /// convenience returns the first active entry for a MAC.
+    /// Segment-explicit lookup. Multi-segment callers must pass the segment;
+    /// there is deliberately no segment-crossing "first match" convenience.
     pub fn lookup_port(&self, segment: SegmentId, mac: Mac) -> Option<PortId> {
         self.lookup(segment, mac).map(|entry| entry.port)
-    }
-
-    pub fn lookup_mac(&self, mac: Mac) -> Option<PortId> {
-        let now = self.clock.now();
-        for segment in self.segments.keys() {
-            if let Some(entry) = self.fdb.active_entry(now, *segment, mac) {
-                return Some(entry.port);
-            }
-        }
-        None
     }
 
     pub fn remove_segment(&mut self, segment: SegmentId) -> Result<(), CoreError> {
@@ -650,6 +859,8 @@ impl Core {
         let port_count = removed_ports.len() as u64;
         let removed = self.fdb.remove_segment(segment);
         self.ports.retain(|_, state| state.segment != segment);
+        self.port_counters
+            .retain(|port, _| !removed_ports.contains(port));
         self.segments.remove(&segment);
         for port in removed_ports {
             self.reclaim_queue(port);
@@ -785,95 +996,32 @@ impl Core {
         self.fdb.active_entry(now, segment, mac)
     }
 
-    /// Per-copy admission check against the current counters. Uses checked
-    /// subtraction so an impossible over-budget state fails closed instead of
-    /// wrapping or saturating into "room". The caller must enqueue immediately
-    /// after a successful check so the global counters cannot be bypassed by
-    /// batching several copies against one reservation.
-    fn queue_can_accept(&self, port: PortId, len: usize) -> bool {
-        let Some(q) = self.queues.get(&port) else {
-            return false;
-        };
-        let len = len as u64;
-        if q.frame_count >= self.policy.per_port_max_frames {
-            return false;
-        }
-        let Some(room) = self.policy.per_port_max_bytes.checked_sub(q.bytes) else {
-            return false;
-        };
-        if len > room {
-            return false;
-        }
-        if self.queue_frames >= self.policy.global_max_frames {
-            return false;
-        }
-        let Some(room) = self.policy.global_max_bytes.checked_sub(self.queue_bytes) else {
-            return false;
-        };
-        len <= room
-    }
-
-    fn enqueue(&mut self, port: PortId, frame: Arc<[u8]>) {
-        let len = frame.len() as u64;
-        if let Some(q) = self.queues.get_mut(&port) {
-            q.frames.push_back(frame);
-            q.frame_count = q.frame_count.saturating_add(1);
-            q.bytes = q.bytes.saturating_add(len);
-        }
-        self.queue_frames = self.queue_frames.saturating_add(1);
-        self.queue_bytes = self.queue_bytes.saturating_add(len);
-        self.stats.frames_enqueued = self.stats.frames_enqueued.saturating_add(1);
-        self.stats.bytes_enqueued = self.stats.bytes_enqueued.saturating_add(len);
-    }
-
-    /// Validate and extract one ingress frame's destination/source/segment.
-    /// Both the atomic `ingress_report` and the two-step policy adapter
-    /// (`learn` + `enqueue_to`) use this so they cannot disagree on the
-    /// frame length, destination, source, clock, or port generation.
-    fn ingress_ctx(&self, handle: PortHandle, frame: &[u8]) -> Result<IngressCtx, CoreError> {
-        let state = self
-            .ports
-            .get(&handle.port)
-            .ok_or(CoreError::PortNotFound)?;
-        if state.generation != handle.generation {
-            return Err(CoreError::StaleHandle);
-        }
-        if frame.len() < ETH_LEN {
-            return Err(CoreError::FrameTooSmall);
-        }
-        if frame.len() > self.policy.max_frame_len {
-            return Err(CoreError::FrameTooLarge);
-        }
-        let src = Mac([frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]]);
-        Ok(IngressCtx {
-            handle,
-            src,
-            now: self.clock.now(),
-            segment: state.segment,
-        })
-    }
-
-    /// The single ingress path. Resolves the current port generation/config,
-    /// validates the frame, applies per-port ingress policy, learns when the
-    /// port enables it, resolves the destination, applies per-egress-port
-    /// policy, and enqueues allowed copies with one shared frame allocation.
-    /// There is no second policy/forward entry point for an adapter to call.
+    /// The single ingress path. Resolves the current port generation, validates
+    /// the frame, applies per-port ingress policy, learns when the port
+    /// enables it, resolves the destination, applies per-egress-port policy,
+    /// and enqueues allowed copies with one shared frame allocation in one
+    /// pass over the candidate ports. There is no second policy/forward entry
+    /// point for an adapter to call and no per-frame allocation or config
+    /// clone on this path.
     pub fn ingress(
         &mut self,
         handle: PortHandle,
         frame: &[u8],
     ) -> Result<IngressDecision, CoreError> {
-        let (segment, cfg) = {
+        let now = self.clock.now();
+
+        // Resolve generation/segment/running without cloning the config.
+        let (segment, running) = {
             let state = self
                 .ports
-                .get(&handle.port())
+                .get(&handle.port)
                 .ok_or(CoreError::PortNotFound)?;
             if state.generation != handle.generation() {
                 return Err(CoreError::StaleHandle);
             }
-            (state.segment, state.config.clone())
+            (state.segment, state.config.running)
         };
-        if !cfg.running {
+        if !running {
             return Ok(self.ingress_drop(handle.port(), DropCounter::PortDown, None));
         }
         if frame.len() < ETH_LEN {
@@ -882,43 +1030,85 @@ impl Core {
         if frame.len() > self.policy.max_frame_len {
             return Err(CoreError::FrameTooLarge);
         }
-        let parsed = match parse_veb_frame(frame, &cfg) {
+
+        let parsed = {
+            let state = self
+                .ports
+                .get(&handle.port)
+                .ok_or(CoreError::PortNotFound)?;
+            if state.generation != handle.generation() {
+                return Err(CoreError::StaleHandle);
+            }
+            parse_veb_frame(frame, &state.config)
+        };
+        let parsed = match parsed {
             Ok(parsed) => parsed,
             Err(counter) => return Ok(self.ingress_drop(handle.port(), counter, None)),
         };
-        if is_8021_reserved(parsed.dst) && !cfg.allow_reserved_dst {
-            return Ok(self.ingress_drop(handle.port(), DropCounter::ReservedDst, None));
-        }
-        if cfg.locked {
-            match self.lookup_active(segment, parsed.src, self.clock.now()) {
-                Some(entry) if entry.port == handle.port() => {}
-                _ => return Ok(self.ingress_drop(handle.port(), DropCounter::Locked, None)),
+
+        // Ingress policy checks. The config borrow ends before any counter
+        // update; one clock read (`now`) serves LOCKED and learning.
+        let check: Option<DropCounter> = {
+            let state = self
+                .ports
+                .get(&handle.port)
+                .ok_or(CoreError::PortNotFound)?;
+            if state.generation != handle.generation() {
+                return Err(CoreError::StaleHandle);
             }
-        }
-        if cfg.block_nonip && !is_ip_like(parsed.ethertype) {
-            return Ok(self.ingress_drop(handle.port(), DropCounter::BlockNonipIn, None));
-        }
-        if rule_block(
-            &cfg.rules_in,
-            &parsed,
-            frame,
-            parsed.src,
-            parsed.dst,
-            parsed.vid,
-        ) {
-            return Ok(self.ingress_drop(handle.port(), DropCounter::RuleIn, None));
-        }
-        if let Some(allowed) = &cfg.source_allow {
-            if !allowed.contains(&parsed.src) {
-                return Ok(self.ingress_drop(handle.port(), DropCounter::SourceDenied, None));
+            let cfg = &state.config;
+            let mut counter: Option<DropCounter> = None;
+            if is_8021_reserved(parsed.dst) && !cfg.allow_reserved_dst {
+                counter = Some(DropCounter::ReservedDst);
+            } else if cfg.locked {
+                match self.lookup_active(segment, parsed.src, now) {
+                    Some(entry) if entry.port == handle.port() => {}
+                    _ => counter = Some(DropCounter::Locked),
+                }
+            } else if cfg.block_nonip && !is_ip_like(parsed.ethertype) {
+                counter = Some(DropCounter::BlockNonipIn);
+            } else if rule_block(
+                &cfg.rules_in,
+                &parsed,
+                frame,
+                parsed.src,
+                parsed.dst,
+                parsed.vid,
+            ) {
+                counter = Some(DropCounter::RuleIn);
+            } else if let Some(allowed) = &cfg.source_allow {
+                if !allowed.contains(&parsed.src) {
+                    counter = Some(DropCounter::SourceDenied);
+                }
             }
+            counter
+        };
+        if let Some(counter) = check {
+            return Ok(self.ingress_drop(handle.port(), counter, None));
         }
-        let ctx = self.ingress_ctx(handle, frame)?;
-        let learning = if cfg.learning {
+
+        let learning_enabled = {
+            let state = self
+                .ports
+                .get(&handle.port)
+                .ok_or(CoreError::PortNotFound)?;
+            if state.generation != handle.generation() {
+                return Err(CoreError::StaleHandle);
+            }
+            state.config.learning
+        };
+        let learning = if learning_enabled {
+            let ctx = IngressCtx {
+                handle,
+                src: parsed.src,
+                now,
+                segment,
+            };
             Some(self.learn_internal(&ctx)?)
         } else {
             None
         };
+
         // A zero/group source is never learned and never delivered. When
         // learning is enabled the decision is reported as NotLearned with the
         // specific reason; when it is disabled the drop counter is the only
@@ -937,26 +1127,18 @@ impl Core {
             // frame must still not be delivered.
             return Ok(self.ingress_drop(handle.port(), DropCounter::InvalidSource, learning));
         }
-        let ingress_pvlan = self.pvlan_for(cfg.pvid);
-        let candidates: Vec<PortId> = if parsed.dst.is_zero() {
-            // Unspecified destination: no egress, same as the legacy
-            // segment-wide path.
-            Vec::new()
-        } else if parsed.dst.is_group() {
-            self.ports
-                .keys()
-                .copied()
-                .filter(|port| {
-                    *port != handle.port()
-                        && self
-                            .ports
-                            .get(port)
-                            .map(|s| s.segment == segment && s.config.running)
-                            .unwrap_or(false)
-                })
-                .collect()
-        } else if let Some(entry) = self.lookup_active(segment, parsed.dst, ctx.now) {
-            if entry.port == handle.port() {
+
+        // Known unicast is a single port (or hairpin). Broadcast/multicast
+        // and unknown unicast are one pass over the port table below, with
+        // no candidate/egress Vec and no per-port dedup.
+        let known = if parsed.dst.is_zero() || parsed.dst.is_group() {
+            None
+        } else {
+            self.lookup_active(segment, parsed.dst, now)
+                .map(|entry| entry.port)
+        };
+        if let Some(port) = known {
+            if port == handle.port() {
                 // Hairpin: the owning port is the ingress port. Report the
                 // dedicated reason (not a generic no-egress) and count it.
                 self.stats.hairpin_dropped = self.stats.hairpin_dropped.saturating_add(1);
@@ -969,70 +1151,149 @@ impl Core {
                     dropped: Some(DropCounter::Hairpin),
                 });
             }
-            vec![entry.port]
-        } else {
-            let flood: Vec<PortId> = self
+        }
+
+        let ingress_cfg = {
+            let state = self
                 .ports
-                .keys()
-                .copied()
-                .filter(|port| {
-                    *port != handle.port()
-                        && self
-                            .ports
-                            .get(port)
-                            .map(|s| {
-                                s.segment == segment && s.config.running && s.config.flood_unknown
-                            })
-                            .unwrap_or(false)
-                })
-                .collect();
-            if flood.is_empty() {
-                return Ok(self.ingress_drop(handle.port(), DropCounter::UnknownNoFlood, learning));
+                .get(&handle.port)
+                .ok_or(CoreError::PortNotFound)?;
+            if state.generation != handle.generation() {
+                return Err(CoreError::StaleHandle);
             }
-            flood
+            &state.config
+        };
+        let ingress_pvlan = pvlan_for(&self.pvlans, ingress_cfg.pvid);
+
+        // Disjoint field borrows: immutable port configs/pvlans/policy and
+        // mutable counters/queues/stats. One pass over the port table per
+        // frame; no config clone, no per-frame Vec, no dedup scan.
+        let ports = &self.ports;
+        let counters = &mut self.port_counters;
+        let queues = &mut self.queues;
+        let queue_frames = &mut self.queue_frames;
+        let queue_bytes = &mut self.queue_bytes;
+        let stats = &mut self.stats;
+        let pvlans = &self.pvlans;
+        let policy = self.policy;
+
+        let mut considered: u32 = 0;
+        let mut policy_allowed: u32 = 0;
+        let mut accepted: u32 = 0;
+        let mut queue_full: u32 = 0;
+        let mut last_drop: Option<DropCounter> = None;
+        let mut owned: Option<Arc<[u8]>> = None;
+
+        let mut consider = |tp: PortId, tp_cfg: &PortConfig| {
+            considered += 1;
+            match dispatch_candidate(
+                handle.port(),
+                ingress_cfg,
+                ingress_pvlan,
+                tp,
+                tp_cfg,
+                pvlans,
+                &parsed,
+                frame,
+                queues,
+                counters,
+                queue_frames,
+                queue_bytes,
+                stats,
+                &policy,
+                &mut owned,
+            ) {
+                DispatchOutcome::Delivered => {
+                    policy_allowed += 1;
+                    accepted += 1;
+                }
+                DispatchOutcome::QueueFull => {
+                    policy_allowed += 1;
+                    queue_full += 1;
+                }
+                DispatchOutcome::PolicyDenied(counter) => {
+                    last_drop = Some(counter);
+                }
+            }
         };
 
-        let mut egress: Vec<PortId> = Vec::new();
-        let mut last_drop: Option<(DropCounter, PortId)> = None;
-        for tp in candidates {
-            match self.egress_allowed(handle.port(), &cfg, ingress_pvlan, tp, &parsed, frame) {
-                Ok(()) => egress.push(tp),
-                Err((counter, port)) => {
-                    if let Some(state) = self.ports.get_mut(&port) {
-                        state.counters.bump(counter);
+        match known {
+            Some(port) => {
+                let tp_cfg = &ports.get(&port).ok_or(CoreError::PortNotFound)?.config;
+                consider(port, tp_cfg);
+            }
+            None => {
+                if !parsed.dst.is_zero() {
+                    for (tp, state) in ports.iter() {
+                        let tp = *tp;
+                        if tp == handle.port() {
+                            continue;
+                        }
+                        if state.segment != segment || !state.config.running {
+                            continue;
+                        }
+                        if parsed.dst.is_group() {
+                            // Broadcast/multicast: every other running port in
+                            // the ingress segment.
+                        } else if !state.config.flood_unknown {
+                            // Unknown unicast: only flood-enabled ports.
+                            continue;
+                        }
+                        consider(tp, &state.config);
                     }
-                    last_drop = Some((counter, port));
                 }
             }
         }
-        if egress.is_empty() {
-            let counter = last_drop
-                .map(|(counter, _)| counter)
-                .unwrap_or(DropCounter::UnknownNoFlood);
-            return Ok(IngressDecision {
-                learning,
-                forward: ForwardOutcome {
-                    no_egress: true,
-                    ..ForwardOutcome::default()
-                },
-                dropped: Some(counter),
-            });
+
+        drop(consider);
+
+        if queue_full > 0 {
+            stats.queue_drop_copies = stats.queue_drop_copies.saturating_add(queue_full as u64);
         }
-        // One enqueue implementation: per-copy admission with a single shared
-        // Arc, never a per-port frame clone or a second forwarding path.
-        let forward = self.send_egress(handle, frame, &egress);
+        let forward = if considered == 0 || policy_allowed == 0 {
+            ForwardOutcome {
+                no_egress: true,
+                ..ForwardOutcome::default()
+            }
+        } else if accepted == 0 {
+            stats.frame_dropped_all_copies = stats.frame_dropped_all_copies.saturating_add(1);
+            ForwardOutcome {
+                egress_ports: policy_allowed,
+                accepted_copies: 0,
+                dropped_copies: queue_full,
+                no_egress: false,
+                all_copies_dropped: true,
+                ..ForwardOutcome::default()
+            }
+        } else {
+            ForwardOutcome {
+                egress_ports: policy_allowed,
+                accepted_copies: accepted,
+                dropped_copies: queue_full,
+                no_egress: false,
+                all_copies_dropped: false,
+                ..ForwardOutcome::default()
+            }
+        };
+        let dropped = if considered == 0 || policy_allowed == 0 {
+            Some(last_drop.unwrap_or(DropCounter::UnknownNoFlood))
+        } else {
+            None
+        };
         Ok(IngressDecision {
             learning,
             forward,
-            dropped: None,
+            dropped,
         })
     }
 
-    /// Learning view of the single ingress path. Forwards the frame exactly
-    /// like [`Core::ingress`] and returns its learning decision; `Err` only
-    /// when the ingress port has learning disabled (the caller should use
-    /// [`Core::ingress`] for that case).
-    pub fn ingress_learn(
+    /// Diagnostic/test wrapper around the single ingress path: returns only the
+    /// learning decision and still performs the same forwarding. It is
+    /// `pub(crate)` so the product adapter entry point remains [`Core::ingress`]
+    /// (which reports the full forwarding result) and external callers cannot
+    /// drop the delivery half by accident.
+    #[cfg(test)]
+    pub(crate) fn ingress_learn(
         &mut self,
         handle: PortHandle,
         frame: &[u8],
@@ -1062,8 +1323,8 @@ impl Core {
         counter: DropCounter,
         learning: Option<IngressOutcome>,
     ) -> IngressDecision {
-        if let Some(state) = self.ports.get_mut(&port) {
-            state.counters.bump(counter);
+        if let Some(counters) = self.port_counters.get_mut(&port) {
+            counters.bump(counter);
         }
         IngressDecision {
             learning,
@@ -1073,55 +1334,6 @@ impl Core {
             },
             dropped: Some(counter),
         }
-    }
-
-    /// Per-egress-port policy for one candidate. The candidate list was built
-    /// from the core's own port table, so a missing port is a stale entry and
-    /// is dropped rather than delivered.
-    fn egress_allowed(
-        &self,
-        ingress_port: PortId,
-        ingress_cfg: &PortConfig,
-        ingress_pvlan: Pvlan,
-        tp: PortId,
-        parsed: &ParsedFrame,
-        raw: &[u8],
-    ) -> Result<(), (DropCounter, PortId)> {
-        let tp_state = self.ports.get(&tp).ok_or((DropCounter::PortDown, tp))?;
-        let tp_cfg = &tp_state.config;
-        if ingress_port == tp {
-            return Err((DropCounter::Hairpin, tp));
-        }
-        if !tp_cfg.running {
-            return Err((DropCounter::PortDown, tp));
-        }
-        if ingress_cfg
-            .protected
-            .iter()
-            .any(|domain| tp_cfg.protected.contains(domain))
-        {
-            return Err((DropCounter::Protected, tp));
-        }
-        let dest = self.pvlan_for(tp_cfg.pvid);
-        // Neutral frames carry the ingress port PVID as their effective VID;
-        // VLAN tag conversion is deferred, so this is the policy VID only.
-        if pvlan_filter(ingress_pvlan, ingress_cfg.pvid, tp_cfg.pvid, dest) {
-            return Err((DropCounter::Pvlan, tp));
-        }
-        if rule_block(
-            &tp_cfg.rules_out,
-            parsed,
-            raw,
-            parsed.src,
-            parsed.dst,
-            parsed.vid,
-        ) {
-            return Err((DropCounter::RuleOut, tp));
-        }
-        if tp_cfg.block_nonip && !is_ip_like(parsed.ethertype) {
-            return Err((DropCounter::BlockNonipOut, tp));
-        }
-        Ok(())
     }
 
     fn learn_internal(&mut self, ctx: &IngressCtx) -> Result<IngressOutcome, CoreError> {
@@ -1219,96 +1431,6 @@ impl Core {
             self.learn_new(segment, src, handle, now)
         };
         Ok(learning)
-    }
-
-    /// Deliver one frame to explicit egress queues, already filtered and
-    /// policy-checked by [`Core::ingress`]. Duplicates are removed, the
-    /// ingress port is never reflected, and each accepted copy uses the same
-    /// queue admission as every other path. Invalid/stale entries count as
-    /// dropped copies; they are never enqueued. A frame with no valid egress
-    /// is `no_egress`.
-    fn send_egress(
-        &mut self,
-        handle: PortHandle,
-        frame: &[u8],
-        egress: &[PortId],
-    ) -> ForwardOutcome {
-        let mut list: Vec<PortId> = Vec::new();
-        let mut invalid = 0u32;
-        for &port in egress {
-            if port == handle.port {
-                self.stats.hairpin_dropped = self.stats.hairpin_dropped.saturating_add(1);
-                continue;
-            }
-            if self
-                .ports
-                .get(&port)
-                .map(|state| state.segment == self.current_segment_for(handle))
-                .unwrap_or(false)
-            {
-                if !list.contains(&port) {
-                    list.push(port);
-                }
-            } else {
-                invalid = invalid.saturating_add(1);
-            }
-        }
-        if list.is_empty() {
-            self.stats.queue_drop_copies =
-                self.stats.queue_drop_copies.saturating_add(invalid as u64);
-            self.stats.frame_dropped_no_egress =
-                self.stats.frame_dropped_no_egress.saturating_add(1);
-            return ForwardOutcome {
-                egress_ports: 0,
-                dropped_copies: invalid,
-                no_egress: true,
-                all_copies_dropped: invalid > 0,
-                ..ForwardOutcome::default()
-            };
-        }
-
-        let mut owned: Option<Arc<[u8]>> = None;
-        let mut accepted = 0u32;
-        let mut dropped_copies = invalid;
-        for &port in &list {
-            if self.queue_can_accept(port, frame.len()) {
-                match owned.as_ref() {
-                    Some(arc) => self.enqueue(port, Arc::clone(arc)),
-                    None => {
-                        let arc: Arc<[u8]> = Arc::from(frame);
-                        self.enqueue(port, arc.clone());
-                        owned = Some(arc);
-                    }
-                }
-                accepted = accepted.saturating_add(1);
-            } else {
-                dropped_copies = dropped_copies.saturating_add(1);
-            }
-        }
-        if accepted == 0 {
-            self.stats.frame_dropped_all_copies =
-                self.stats.frame_dropped_all_copies.saturating_add(1);
-        }
-        if dropped_copies > 0 {
-            self.stats.queue_drop_copies = self
-                .stats
-                .queue_drop_copies
-                .saturating_add(dropped_copies as u64);
-        }
-        ForwardOutcome {
-            egress_ports: list.len() as u32,
-            accepted_copies: accepted,
-            dropped_copies,
-            all_copies_dropped: accepted == 0,
-            ..ForwardOutcome::default()
-        }
-    }
-
-    fn current_segment_for(&self, handle: PortHandle) -> SegmentId {
-        self.ports
-            .get(&handle.port)
-            .map(|state| state.segment)
-            .unwrap_or(SegmentId(0))
     }
 
     /// Add a new dynamic entry. Capacity is the raw FDB view: expired dynamic
@@ -1535,6 +1657,9 @@ mod tests {
             max_segments: 8,
             max_ports: 8,
             max_ports_per_segment: None,
+            max_rules_per_port: 8,
+            max_source_macs_per_port: 16,
+            max_protected_domains_per_port: 8,
             max_fdb,
             max_macs_per_port,
             max_fdb_per_segment: None,
@@ -1759,6 +1884,9 @@ mod tests {
             max_segments: 2,
             max_ports: 2,
             max_ports_per_segment: None,
+            max_rules_per_port: 8,
+            max_source_macs_per_port: 16,
+            max_protected_domains_per_port: 8,
             max_fdb: 16,
             max_macs_per_port: None,
             max_fdb_per_segment: None,

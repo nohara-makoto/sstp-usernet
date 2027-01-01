@@ -8,8 +8,10 @@
 // directly with per-port policy stored in Core's PortState.
 use std::sync::Arc;
 
-use sstp_usernet::l2_core::{Core, Mac, Policy, PortHandle, PortId, SegmentId, VirtualClock};
-use sstp_usernet::veb_policy::{DropCounter, PortConfig};
+use sstp_usernet::l2_core::{
+    Core, CoreError, Mac, Policy, PortHandle, PortId, SegmentId, VirtualClock,
+};
+use sstp_usernet::veb_policy::{DropCounter, PortConfig, Rule};
 
 fn mac(n: u8) -> Mac {
     Mac([0x02, 0, 0, 0, 0, n])
@@ -28,6 +30,9 @@ fn policy() -> Policy {
         max_segments: 4,
         max_ports: 8,
         max_ports_per_segment: None,
+        max_rules_per_port: 8,
+        max_source_macs_per_port: 16,
+        max_protected_domains_per_port: 8,
         max_fdb: 256,
         max_macs_per_port: None,
         max_fdb_per_segment: None,
@@ -56,50 +61,166 @@ fn port_in(core: &mut Core, n: u32, segment: SegmentId, cfg: PortConfig) -> Port
 }
 
 #[test]
-fn core_multi_segment_same_mac_is_isolated() {
-    // Review 8269499945: one Core must hold multiple segments with the same
-    // MAC and keep policy/forwarding per segment. There is no second port
-    // table or fixed segment to drift apart.
+fn core_multi_segment_known_unicast_is_isolated() {
+    // Review 8272870575: the previous frame used mac8/mac7 as unknown
+    // destinations, so it checked flood + MAC move, not known unicast.
+    // Learn mac9 on one port per segment, then verify known unicast reaches
+    // only the owner in the same segment, never another segment, and never
+    // floods to a same-segment idle port.
     let mut core = core();
     core.add_segment(SegmentId(65537)).unwrap();
-    let h1 = port(&mut core, 1, PortConfig::default()); // seg 1
-    let h2 = port(&mut core, 2, PortConfig::default()); // seg 1
+    let h1 = port(&mut core, 1, PortConfig::default()); // seg1
+    let h2 = port(&mut core, 2, PortConfig::default()); // seg1
+    let h5 = port(&mut core, 5, PortConfig::default()); // seg1 idle (no flood)
     let h3 = port_in(&mut core, 3, SegmentId(65537), PortConfig::default());
     let h4 = port_in(&mut core, 4, SegmentId(65537), PortConfig::default());
 
-    // Same MAC learned in both segments.
-    core.ingress_learn(h1, &frame(mac(9).0, [0xff; 6])).unwrap();
-    core.ingress_learn(h3, &frame(mac(9).0, [0xff; 6])).unwrap();
+    // Learn mac9 in both segments with a broadcast from the intended owner.
+    core.ingress(h1, &frame(mac(9).0, [0xff; 6])).unwrap();
+    core.ingress(h3, &frame(mac(9).0, [0xff; 6])).unwrap();
     assert_eq!(core.lookup_port(SegmentId(1), mac(9)), Some(PortId(1)));
     assert_eq!(core.lookup_port(SegmentId(65537), mac(9)), Some(PortId(3)));
-
-    // Drain the learning floods so the delivery assertions are unambiguous.
-    for h in [h1, h2, h3, h4] {
+    // Drain the learning floods so delivery assertions are unambiguous.
+    for h in [h1, h2, h3, h4, h5] {
         while core.dequeue(h).unwrap().is_some() {}
     }
 
-    // Seg 1 delivery must not cross into seg 65537.
-    let r = core.ingress(h2, &frame(mac(9).0, mac(8).0)).unwrap();
+    // Known unicast in seg1: h2 -> mac9 reaches h1 only, not h5 (no flood)
+    // and not the segB owners h3/h4.
+    let r = core.ingress(h2, &frame(mac(8).0, mac(9).0)).unwrap();
     assert_eq!(r.forward.accepted_copies, 1);
     assert!(core.dequeue(h1).unwrap().is_some());
+    assert!(core.dequeue(h5).unwrap().is_none());
     assert!(core.dequeue(h3).unwrap().is_none());
     assert!(core.dequeue(h4).unwrap().is_none());
 
-    // Seg 65537 delivery must not cross into seg 1.
-    let r = core.ingress(h4, &frame(mac(9).0, mac(7).0)).unwrap();
+    // Known unicast in segB: h4 -> mac9 reaches h3 only, not seg1.
+    let r = core.ingress(h4, &frame(mac(7).0, mac(9).0)).unwrap();
     assert_eq!(r.forward.accepted_copies, 1);
     assert!(core.dequeue(h3).unwrap().is_some());
     assert!(core.dequeue(h1).unwrap().is_none());
     assert!(core.dequeue(h2).unwrap().is_none());
+    assert!(core.dequeue(h5).unwrap().is_none());
 
-    // Stale handle: detach/reuse port 1 in seg 1; the old handle must be
-    // rejected and the new generation still works in its own segment.
+    // MAC move: mac9 moves from h1 to h5; the next known unicast follows it.
+    core.ingress(h5, &frame(mac(9).0, [0xff; 6])).unwrap();
+    for h in [h1, h2, h3, h4, h5] {
+        while core.dequeue(h).unwrap().is_some() {}
+    }
+    let r = core.ingress(h2, &frame(mac(8).0, mac(9).0)).unwrap();
+    assert_eq!(r.forward.accepted_copies, 1);
+    assert!(core.dequeue(h5).unwrap().is_some());
+    assert!(core.dequeue(h1).unwrap().is_none());
+
+    // Stale handle after detach/reuse: old handle rejected; the new port 1
+    // does not inherit mac9 and does not receive it.
     core.remove_port(h1).unwrap();
     let h1b = port(&mut core, 1, PortConfig::default());
     assert!(core.ingress(h1, &frame(mac(9).0, mac(6).0)).is_err());
-    let r = core.ingress(h1b, &frame(mac(9).0, mac(6).0)).unwrap();
+    let r = core.ingress(h2, &frame(mac(8).0, mac(9).0)).unwrap();
     assert_eq!(r.forward.accepted_copies, 1);
-    assert!(core.dequeue(h2).unwrap().is_some());
+    assert!(core.dequeue(h5).unwrap().is_some());
+    assert!(core.dequeue(h1b).unwrap().is_none());
+
+    // New generation on h1b learns and forwards its own MAC (mac10).
+    core.ingress(h1b, &frame(mac(10).0, [0xff; 6])).unwrap();
+    for h in [h2, h5] {
+        while core.dequeue(h).unwrap().is_some() {}
+    }
+    let r = core.ingress(h2, &frame(mac(8).0, mac(10).0)).unwrap();
+    assert_eq!(r.forward.accepted_copies, 1);
+    assert!(core.dequeue(h1b).unwrap().is_some());
+}
+
+#[test]
+fn core_known_unicast_policy_deny_does_not_flood() {
+    let mut core = core();
+    let h1 = port(&mut core, 1, PortConfig::default());
+    let h2 = port(&mut core, 2, PortConfig::default());
+    let h3 = port(&mut core, 3, PortConfig::default());
+
+    // Learn mac2 on h2.
+    core.ingress(h2, &frame(mac(2).0, [0xff; 6])).unwrap();
+    for h in [h1, h2, h3] {
+        while core.dequeue(h).unwrap().is_some() {}
+    }
+
+    // Deny the known destination on its owner port. Known unicast must not
+    // fall back to flooding the segment to h3.
+    core.set_rule_out(h2, Rule::block_dst(mac(2))).unwrap();
+    let r = core.ingress(h1, &frame(mac(1).0, mac(2).0)).unwrap();
+    assert_eq!(r.forward.accepted_copies, 0);
+    assert_eq!(r.dropped, Some(DropCounter::RuleOut));
+    assert!(r.forward.no_egress);
+    assert!(core.dequeue(h2).unwrap().is_none());
+    assert!(core.dequeue(h3).unwrap().is_none());
+}
+
+#[test]
+fn core_finite_policy_limits_and_stale_setter() {
+    let mut p = policy();
+    p.max_rules_per_port = 1;
+    p.max_source_macs_per_port = 1;
+    p.max_protected_domains_per_port = 1;
+    let mut core = Core::new(p, Arc::new(VirtualClock::new())).unwrap();
+    core.add_segment(SegmentId(1)).unwrap();
+
+    // add_port_config enforces the finite limits.
+    let cfg = PortConfig {
+        rules_in: vec![Rule::default(), Rule::default()],
+        ..PortConfig::default()
+    };
+    assert_eq!(
+        core.add_port_config(PortId(1), SegmentId(1), cfg)
+            .unwrap_err(),
+        CoreError::PolicyFull
+    );
+
+    let cfg = PortConfig {
+        source_allow: Some([mac(1), mac(2)].into_iter().collect()),
+        ..PortConfig::default()
+    };
+    assert_eq!(
+        core.add_port_config(PortId(1), SegmentId(1), cfg)
+            .unwrap_err(),
+        CoreError::PolicyFull
+    );
+
+    let cfg = PortConfig {
+        protected: [1, 2].into_iter().collect(),
+        ..PortConfig::default()
+    };
+    assert_eq!(
+        core.add_port_config(PortId(1), SegmentId(1), cfg)
+            .unwrap_err(),
+        CoreError::PolicyFull
+    );
+
+    // Updates enforce the same limits; a stale handle is rejected.
+    let h1 = port(&mut core, 1, PortConfig::default());
+    assert!(core.set_rule_in(h1, Rule::default()).is_ok());
+    assert_eq!(
+        core.set_rule_in(h1, Rule::default()).unwrap_err(),
+        CoreError::PolicyFull
+    );
+    assert!(core.set_rule_out(h1, Rule::default()).is_ok());
+    assert_eq!(
+        core.set_rule_out(h1, Rule::default()).unwrap_err(),
+        CoreError::PolicyFull
+    );
+    assert_eq!(
+        core.set_source_allow(h1, Some([mac(1), mac(2)].into_iter().collect()))
+            .unwrap_err(),
+        CoreError::PolicyFull
+    );
+
+    core.remove_port(h1).unwrap();
+    let h1b = port(&mut core, 1, PortConfig::default());
+    assert_eq!(
+        core.set_locked(h1, true).unwrap_err(),
+        CoreError::StaleHandle
+    );
+    assert!(core.set_locked(h1b, true).is_ok());
 }
 
 #[test]
