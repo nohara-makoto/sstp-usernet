@@ -164,7 +164,7 @@ RED: 旧 `l2_core`（`a454d53`）に「新規contract: 期限切れ未sweepの�
 - **削除した別経路**: `Core::enqueue_to`（public policy抜け道）、`Core::forward`（segment-wide別forward）、public `Core::learn`（learn+enqueueの2段構え）、`forward_explicit`、dead `enqueue_frames`。`ingress_report`/`ingress_learn` は同じ `ingress` 決定のラッパーで、別policy/forwardを持たない。管理API（add_port_config/set_*/add_static/remove_static/remove_dynamic/flush_dynamic/expire/counters/lookup_port）はport identityを一つに保つ。
 - **複数segment**: 1つのCoreに 1/65537 等の複数segmentと同一MACを保持でき、FDB/queue/port policyはsegment単位。`lookup_port(segment, mac)` でsegment明示、`lookup_mac` は全segmentの便宜。テスト `core_multi_segment_same_mac_is_isolated` が同一MACのseg1/seg65537で相互転送しないこと、detach/reuse後のstale handle拒否と新generationの動作を確認。
 - **検証（この変更、実測）**: `cargo test -p sstp-usernet --lib` 418/0/2、`cargo test --test r4_core_ingress_regressions` 4/0（multi-segment追加）、`cargo clippy --locked --all-targets -- -D warnings` exit 0、`cargo fmt --all -- --check` exit 0、`cargo check --no-default-features --lib` exit 0。lib 418は既存のR3/R4 fixtureを含む。musl release/fuzz/OCI/real adapter/VXLAN/perfは NOT RUN。
-- **証跡**: 本節、`docs/results/R42/` の当該run記録。commit: この節の追記時に記録（push後の `git rev-parse HEAD`）。
+- **証跡**: 本節、`docs/results/R42/` の当該run記録。code commit: `1bb3315564b49884b8b6b54ded9efb6da84121f8`（docs追記後のHEADは親）。push後 `origin/fix/r41-abnormal-close-reconnect` と一致を確認。
 
 ## 8. review 8264061416: R4 core acceptance（single Core enqueue path / port policy fixes）
 
