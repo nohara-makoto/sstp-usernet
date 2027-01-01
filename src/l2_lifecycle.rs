@@ -307,6 +307,16 @@ impl L2Lifecycle {
             .map_err(L2LifecycleError::Bridge)
     }
 
+    /// Attach a link port without a static terminal entry: the port learns
+    /// source MACs dynamically and has no static delivery pin. Use this for
+    /// learning-only ports; explicit terminals that must be reachable without
+    /// a prior frame use `register_port`/`add_terminal` instead.
+    pub fn attach_port(&mut self, vni: u32, port: u32) -> Result<(), L2LifecycleError> {
+        self.bridge
+            .attach_port(vni, port)
+            .map_err(L2LifecycleError::Bridge)
+    }
+
     /// Normal leave of one link port, releasing terminals, ownership, FDB
     /// entries and the port FIFO together (existing `unregister` contract).
     pub fn detach_port(&mut self, vni: u32, port: u32) -> Result<(), L2LifecycleError> {

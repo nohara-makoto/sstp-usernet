@@ -1,6 +1,6 @@
 //! Product-side, non-socket data boundary: the shipped RFC 7348 VXLAN
-//! codec (`crate::vxlan`) and the explicit port-delivery L2 model
-//! (`crate::l2`), Phase 10a / AGENTS.md §15.3.
+//! codec (`crate::vxlan`) and the explicit port-delivery L2 model built on
+//! the connector-independent `crate::l2_core` (Phase 10a / AGENTS.md §15.3).
 //!
 //! The boundary is deliberately narrow and explicit:
 //!
@@ -10,14 +10,23 @@
 //!   link/segment, so the same physical port cannot be silently
 //!   reinterpreted in another VNI. A link may not exceed the L2
 //!   per-segment port cap (`l2::PORT_CAP`), and every bridge operation
-//!   that names a port (`register_port`, `add_terminal`, `detach_port`,
-//!   `receive`, `port_queued_frames`, `send`) must use a port present
-//!   in that link's explicit table.
+//!   that names a port (`attach_port`, `register_port`, `add_terminal`,
+//!   `detach_port`, `receive`, `port_queued_frames`, `send`) must use a
+//!   port present in that link's explicit table.
+//! * The bridge owns one [`Core`] per bridge (all links share its finite
+//!   policy/clock/queue budgets) and is the only caller of the core's
+//!   ingress/dequeue paths. The core is the sole FDB/source policy/learning/
+//!   move/flood/queue/expire authority: the adapter never scans the FDB,
+//!   never re-derives an egress candidate, and never uses
+//!   `static_macs`/`is_registered` per frame. After an ingress the adapter
+//!   uses the core's reported `egress_ports` (accepted copies) as the
+//!   delivery basis; `send`/`send_ethernet` pops the real per-port queue and
+//!   re-encapsulates exactly that frame.
 //! * input boundary [`VniLinkBridge::receive`]: one ordinary underlay
-//!   frame -> VXLAN decap with the shipped codec -> inner Ethernet
-//!   injection on the link's ingress port -> the copies the switch queued
-//!   on the egress ports (verified, one per egress port, tail frames;
-//!   existing per-port queues are not required to be empty);
+//!   frame -> generic VXLAN decap (raw inner Ethernet, any EtherType) ->
+//!   core ingress on the link's ingress port -> the copies the core accepted
+//!   on egress ports (reported, one per port, in ascending port-id order;
+//!   existing per-port queues are not required to be empty).
 //! * output boundary [`VniLinkBridge::send`]: pop exactly one frame from a
 //!   named egress port and re-encapsulate it with the same VNI. Frames
 //!   drain in FIFO order, so continuous reception can be sent one copy
@@ -28,38 +37,54 @@
 //!   through an Ethernet port and leaves through an Ethernet port (plain
 //!   bytes) or a VXLAN port (re-encapsulated with the link VNI); a VXLAN
 //!   frame enters through a VXLAN port and leaves through either. The
-//!   same L2 model, terminal ownership, learning, finite FIFOs and shared
+//!   same core, terminal/static ownership, learning, finite FIFOs and shared
 //!   payload budget are reused; no second delivery path or codec is added.
+//!
+//! Ports are attached explicitly (`attach_port`) without a MAC: a plain
+//! attached port learns sources dynamically. Explicit static terminals are
+//! added separately (`register_port`/`add_terminal` = attach + static pin,
+//! or `add_static`); a static pin is never overwritten by dynamic learning
+//! and is not required for a port to forward. `set_block_nonip`,
+//! `set_source_allow` and the core policy setters are the management API for
+//! the per-port policy; they are never invoked per frame by the adapter.
 //!
 //! No socket, VTEP, underlay network, TUN/TAP, router, or NAT is involved;
 //! `src/router.rs` and `src/usernet.rs` stay unwired. Intra-link
 //! (same-port) frames are out of scope: the port-level contract delivers
-//! between ports only. The finite per-port FIFOs and the shared per-segment
+//! between ports only. The finite per-port FIFOs and the shared per-bridge
 //! payload budget are the only queue constraints; a non-empty segment is
 //! not an error by itself.
 //!
-//! Switches are built with the explicit `with_port_delivery_and_broadcast()`
-//! selection, so ARP-equivalent broadcasts learn their source and
-//! unlearned/expired unicast is not delivered (the unit 12 correction).
-//! Other switches, the default non-broadcast/static contracts, and every
-//! configuration default are untouched.
+//! Switches are built with the core's default port policy (learning on,
+//! unknown-unicast flooding on, PVID 1, running), which is the Core's
+//! dynamic-FDB model: after a source is learned (or statically pinned) its
+//! unicast is delivered, and group-addressed frames are flooded to every
+//! other running port of the segment. The old static-ownership
+//! "unlearned unicast is not delivered" rule belonged to the replaced
+//! `crate::l2` switch and is not carried over. Other switches, the default
+//! non-broadcast/static contracts of `crate::l2`, and every configuration
+//! default are untouched.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use crate::l2::{EthernetSwitch, L2Error, L2Network, Mac, PortForwardOutcome, PORT_CAP};
-use crate::vxlan::{build_packet, parse_packet, ParsedPacket, ETH_LEN};
+use crate::l2::{Mac, PortForwardOutcome, PORT_CAP};
+use crate::l2_core::{
+    Core, CoreError, IngressDecision, Policy, PortHandle, PortId, SegmentId, VirtualClock,
+};
+use crate::vxlan::{parse_eth_vxlan, try_build_packet, ETH_LEN};
 
 /// One explicit VNI -> segment -> multi-port link mapping.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VniLinkSpec {
-    /// VNI carried in the VXLAN header (RFC 7348).
+    /// VNI carried in the VXLAN header (RFC 7348, 24-bit: 1..=0x00FF_FFFF).
     pub vni: u32,
-    /// L2 segment id the inner Ethernet frames are switched in.
+    /// L2 segment id the inner Ethernet frames are switched in (non-zero).
     pub segment: u32,
     /// The link's Ethernet port ids (two or more, distinct, unique
     /// across the whole bridge, and at most [`PORT_CAP`]). A frame
-    /// arriving on one is injected there; the switch queues one copy on
-    /// each other port it forwards to. Same-port (intra-link) frames are
+    /// arriving on one is injected there; the core queues one copy on
+    /// each egress port it forwards to. Same-port (intra-link) frames are
     /// out of scope.
     pub link_ports: Vec<u32>,
 }
@@ -81,15 +106,22 @@ pub enum BridgeError {
     TooManyPorts,
     /// A port id appears in more than one link/segment.
     DuplicatePort,
+    /// The VNI is outside the 24-bit RFC 7348 range (1..=0x00FF_FFFF);
+    /// accepting it would truncate/alias the header.
+    InvalidVni,
+    /// The segment id is zero (the core rejects segment 0).
+    InvalidSegment,
     /// The VNI is not in the explicit link table.
     UnknownVni,
     /// The segment disappeared (defensive; the bridge owns it).
     SegmentMissing,
-    /// The link port is not registered.
+    /// The link port is not attached to the core.
     PortNotRegistered,
     /// The port is not one of the link's ports (the port table is the
     /// explicit configuration; no other port is silently accepted).
     NotALinkPort,
+    /// The port is already attached to this link.
+    PortAlreadyAttached,
     /// Port roles do not cover the link's ports exactly once (missing,
     /// duplicated, or extra role entries).
     RoleCoverage,
@@ -97,60 +129,108 @@ pub enum BridgeError {
     /// plain Ethernet ingress/egress on a VXLAN port).
     RoleMismatch,
     /// The VXLAN payload could not be decoded (wrong VNI, truncated, or an
-    /// unsupported inner ethertype). Never reported as delivery.
+    /// inner frame shorter than the Ethernet II header). Never reported as
+    /// delivery.
     Decap,
-    /// The switch state contradicted the forwarding outcome (invariant
-    /// violation). Never reported as delivery.
-    Invariant,
+    /// The core rejected the operation (finite policy, stale handle,
+    /// static conflict, and so on). Never a silent fallback.
+    Core(CoreError),
     /// A queued frame was shorter than the Ethernet II header.
     InnerTooShort,
-    /// The underlying L2 model rejected a registration or ingress.
-    L2(L2Error),
 }
 
 /// Result of the input boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkIn {
-    /// The port-forwarding outcome of the ingress port.
+    /// The port-forwarding summary of the ingress: one learned unicast
+    /// destination, a group flood to the reported recipients, or the drop
+    /// reason. The authoritative per-copy result is
+    /// [`LinkIn::egress_ports`] plus the core's counts exposed through the
+    /// decision at the call site.
     pub outcome: PortForwardOutcome,
     /// The inner Ethernet frame the ingress queued (the same bytes on every
-    /// egress port), or `None` when the switch dropped it. Not consumed;
+    /// egress port), or `None` when the core dropped it. Not consumed;
     /// `send` pops the actual queue FIFO.
     pub inner: Option<Vec<u8>>,
-    /// The egress ports that received a copy (one per port; broadcast is
-    /// every registered non-ingress port). Empty when nothing was queued.
+    /// The egress ports that accepted a copy (one per port; empty when
+    /// nothing was queued). Reported by the core in ascending port-id
+    /// order; the adapter does not recompute this list.
     pub egress_ports: Vec<u32>,
 }
 
-/// Explicit VNI/segment/link-port table over the in-memory L2 model.
+/// Explicit VNI/segment/link-port table over the in-memory L2 core.
 ///
-/// The bridge owns the segments and the switches; it does not perform any
-/// I/O and does not choose ports per call. Registration helpers attach
-/// normal terminals to link ports, and detach/remove release them with
-/// their FDB entries and port FIFOs (the existing L2 contracts). All
-/// port-bearing operations are constrained to the link's explicit port
-/// table: a port that is not in that table is a configuration error
-/// (`NotALinkPort`), never an implicit registration or delivery.
+/// The bridge owns the core, the segments and the current port handles; it
+/// does not perform any I/O and does not choose ports per call. The
+/// explicit attach/registration helpers attach ports to the link's segment
+/// and add optional static terminal pins; detach/remove release them with
+/// their FDB entries and port queues (the core's generation-tagged handles
+/// make a stale handle an error, never a reuse). All port-bearing
+/// operations are constrained to the link's explicit port table: a port
+/// that is not in that table is a configuration error (`NotALinkPort`),
+/// never an implicit registration or delivery.
 pub struct VniLinkBridge {
-    network: L2Network,
-    links: BTreeMap<u32, VniLinkSpec>,
+    core: Core,
+    clock: Arc<VirtualClock>,
+    links: BTreeMap<u32, LinkState>,
+}
+
+/// One explicit link's core segment and current port handles.
+struct LinkState {
+    spec: VniLinkSpec,
+    segment: SegmentId,
+    ports: BTreeMap<u32, PortHandle>,
+}
+
+/// Finite, explicit core policy for the bridge. No product default is
+/// hidden: every bound is written here and enforced by the core before any
+/// allocation. `max_frame_len` is the largest Ethernet II frame (header
+/// included) accepted, preserving the replaced model's 16 KiB frame bound;
+/// larger frames are rejected by the core before allocation. The dynamic
+/// FDB observation window is 60 s, matching the replaced model.
+fn bridge_policy() -> Policy {
+    Policy {
+        max_segments: 256,
+        max_ports: 1024,
+        max_ports_per_segment: None,
+        max_rules_per_port: 16,
+        max_source_macs_per_port: 256,
+        max_protected_domains_per_port: 8,
+        max_fdb: 8192,
+        max_macs_per_port: Some(256),
+        max_fdb_per_segment: None,
+        dynamic_timeout: 60,
+        max_frame_len: 16 * 1024,
+        per_port_max_frames: 256,
+        per_port_max_bytes: 256 * 1024,
+        global_max_frames: 4096,
+        global_max_bytes: 4 * 1024 * 1024,
+    }
 }
 
 impl VniLinkBridge {
-    /// Build the explicit link table and one port-delivery+BC switch per
-    /// segment. Duplicate VNI/segment ids, a link with fewer than two
+    /// Build the explicit link table, one segment and one port per link
+    /// port on the bridge's single core. Duplicate VNI/segment ids, a VNI
+    /// outside the 24-bit range, a zero segment, a link with fewer than two
     /// ports, a link exceeding the L2 port cap, a repeated port within a
     /// link, and a port id shared by two links are rejected before any
-    /// segment is inserted.
+    /// segment/port is inserted.
     pub fn new(specs: &[VniLinkSpec]) -> Result<Self, BridgeError> {
         if specs.is_empty() {
             return Err(BridgeError::EmptySpecs);
         }
-        let mut links = BTreeMap::new();
+        let mut spec_map: BTreeMap<u32, VniLinkSpec> = BTreeMap::new();
+        let mut links: BTreeMap<u32, LinkState> = BTreeMap::new();
         let mut segments = BTreeSet::new();
         let mut ports = BTreeSet::new();
         for spec in specs {
-            if links.contains_key(&spec.vni) {
+            if spec.vni == 0 || spec.vni > 0x00FF_FFFF {
+                return Err(BridgeError::InvalidVni);
+            }
+            if spec.segment == 0 {
+                return Err(BridgeError::InvalidSegment);
+            }
+            if spec_map.contains_key(&spec.vni) {
                 return Err(BridgeError::DuplicateVni);
             }
             if !segments.insert(spec.segment) {
@@ -171,23 +251,55 @@ impl VniLinkBridge {
                     return Err(BridgeError::DuplicatePort);
                 }
             }
-            links.insert(spec.vni, spec.clone());
+            spec_map.insert(spec.vni, spec.clone());
         }
-        let mut network = L2Network::new();
-        for spec in links.values() {
-            network
-                .add_segment_with(
-                    spec.segment,
-                    EthernetSwitch::with_port_delivery_and_broadcast(),
-                )
-                .map_err(BridgeError::L2)?;
+
+        let clock = Arc::new(VirtualClock::new());
+        let mut core = Core::new(bridge_policy(), clock.clone()).map_err(BridgeError::Core)?;
+        for spec in spec_map.values() {
+            core.add_segment(SegmentId(spec.segment))
+                .map_err(BridgeError::Core)?;
+            // Ports are not attached here: attachment is explicit
+            // (attach_port/register_port) so a link can declare its port
+            // table without creating live core ports or static terminals.
+            links.insert(
+                spec.vni,
+                LinkState {
+                    spec: spec.clone(),
+                    segment: SegmentId(spec.segment),
+                    ports: BTreeMap::new(),
+                },
+            );
         }
-        Ok(Self { network, links })
+        Ok(Self { core, clock, links })
+    }
+
+    /// Attach one port of `vni` to the link's segment without a MAC
+    /// registration. The port is usable immediately: it learns dynamic
+    /// sources and forwards known/group traffic. Returns
+    /// [`BridgeError::PortAlreadyAttached`] if the port is already attached
+    /// and [`BridgeError::NotALinkPort`] if the port is not in the link's
+    /// explicit table. This is the explicit attach API required by R5; no
+    /// static terminal is created.
+    pub fn attach_port(&mut self, vni: u32, port: u32) -> Result<(), BridgeError> {
+        let state = self.links.get_mut(&vni).ok_or(BridgeError::UnknownVni)?;
+        if !state.spec.link_ports.contains(&port) {
+            return Err(BridgeError::NotALinkPort);
+        }
+        if state.ports.contains_key(&port) {
+            return Err(BridgeError::PortAlreadyAttached);
+        }
+        let handle = self
+            .core
+            .add_port(PortId(port), state.segment)
+            .map_err(BridgeError::Core)?;
+        state.ports.insert(port, handle);
+        Ok(())
     }
 
     /// The explicit mapping for a VNI, if present.
     pub fn link_spec(&self, vni: u32) -> Option<VniLinkSpec> {
-        self.links.get(&vni).cloned()
+        self.links.get(&vni).map(|state| state.spec.clone())
     }
 
     /// Number of explicit links.
@@ -197,111 +309,208 @@ impl VniLinkBridge {
 
     /// Snapshot of the explicit link table (read-only, cloned).
     pub fn link_specs(&self) -> Vec<VniLinkSpec> {
-        self.links.values().cloned().collect()
+        self.links
+            .values()
+            .map(|state| state.spec.clone())
+            .collect()
     }
 
     /// Number of L2 segments (one per link).
     pub fn segment_count(&self) -> usize {
-        self.network.segment_count()
+        self.core.snapshot().segments as usize
     }
 
-    /// Frames currently queued in the link's segment (terminal inboxes and
-    /// port FIFOs combined). This is an observation for teardown/tests; the
-    /// boundary does not require an idle segment between hops.
+    /// Frames currently queued in the link's segment (the link's port FIFOs
+    /// combined). This is a management/teardown observation; the boundary
+    /// does not require an idle segment between hops and never reads this
+    /// per frame.
     pub fn segment_queued_frames(&mut self, vni: u32) -> Result<usize, BridgeError> {
         let spec = self.lookup(vni)?;
-        Ok(self.segment_mut(&spec)?.queued_frames())
+        Ok(link_port_queue_frames(&self.core, &spec))
     }
 
-    /// Frames currently queued on one link port's unit 12 port FIFO (0 when
-    /// the port is unregistered or idle). Per-port counterpart of
-    /// [`VniLinkBridge::segment_queued_frames`]; no whole-segment idle is
-    /// required. The port must be in the link's explicit table.
+    /// Frames currently queued on one link port's queue (0 when the port is
+    /// not attached or idle). Per-port counterpart of
+    /// [`VniLinkBridge::segment_queued_frames`]; a management observation.
+    /// The port must be in the link's explicit table.
     pub fn port_queued_frames(&mut self, vni: u32, port: u32) -> Result<usize, BridgeError> {
         let spec = self.lookup(vni)?;
         if !spec.link_ports.contains(&port) {
             return Err(BridgeError::NotALinkPort);
         }
-        Ok(self.segment_mut(&spec)?.port_queued_frames(port))
+        Ok(self
+            .core
+            .snapshot()
+            .port_queue_frames
+            .get(&PortId(port))
+            .copied()
+            .unwrap_or(0) as usize)
     }
 
-    /// Advance the link's segment virtual time and return the number of FDB
-    /// entries that expired (existing `EthernetSwitch::advance_time`).
+    /// Advance the bridge's single virtual clock and expire FDB entries.
+    /// The clock is shared by every link (one clock/expire per the R5
+    /// boundary), so this advances all links and returns the total number
+    /// of expired entries across the bridge, not a per-link count. Used by
+    /// management/lifecycle callers; delivery never reads the clock.
     pub fn advance(&mut self, vni: u32, delta_secs: u64) -> Result<usize, BridgeError> {
-        let spec = self.lookup(vni)?;
-        Ok(self.segment_mut(&spec)?.advance_time(delta_secs))
+        let _spec = self.lookup(vni)?;
+        self.clock.advance(delta_secs);
+        Ok(self.core.expire())
     }
 
-    /// Register the first terminal MAC behind a link port
-    /// (`EthernetSwitch::register`: one port/one MAC for the static
-    /// ownership table). The port must be in the link's explicit table.
+    /// Explicitly attach a port and add one static terminal MAC behind it
+    /// (`attach_port` + core static entry). This is the explicit
+    /// administrator-configured terminal path: static pins are never
+    /// overwritten by dynamic learning. A port need not be static to learn
+    /// or forward; use [`VniLinkBridge::attach_port`] for that. The port
+    /// must be in the link's explicit table; a MAC owned by another port
+    /// or a group/zero MAC is rejected by the core.
     pub fn register_port(&mut self, vni: u32, port: u32, mac: Mac) -> Result<(), BridgeError> {
-        let spec = self.lookup(vni)?;
-        if !spec.link_ports.contains(&port) {
-            return Err(BridgeError::NotALinkPort);
-        }
-        self.segment_mut(&spec)?
-            .register(port, mac)
-            .map_err(BridgeError::L2)
+        self.attach_port(vni, port)?;
+        self.add_static(vni, port, mac)
     }
 
-    /// Add another normal terminal MAC behind an already registered link
-    /// port (`EthernetSwitch::add_terminal`, unit 11). The port must be in
-    /// the link's explicit table and already registered.
+    /// Add another explicit static terminal MAC behind an attached port.
+    /// Unlike the old switch, this does not create a per-terminal inbox:
+    /// the core keeps one queue per port and one static FDB entry per MAC.
+    /// The port must be attached (use `attach_port` first) and in the
+    /// link's explicit table.
     pub fn add_terminal(&mut self, vni: u32, port: u32, mac: Mac) -> Result<(), BridgeError> {
-        let spec = self.lookup(vni)?;
-        if !spec.link_ports.contains(&port) {
-            return Err(BridgeError::NotALinkPort);
-        }
-        self.segment_mut(&spec)?
-            .add_terminal(port, mac)
-            .map_err(BridgeError::L2)
+        self.add_static(vni, port, mac)
     }
 
-    /// Normal leave of one link port: releases its terminals, static
-    /// ownership, FDB entries and the port FIFO together, so no stale
-    /// frame or learning entry survives (existing `unregister` contract).
-    /// The port must be in the link's explicit table.
+    /// Add one static terminal MAC to an attached port of `vni`. Returns
+    /// [`BridgeError::PortNotRegistered`] when the port is not attached.
+    pub fn add_static(&mut self, vni: u32, port: u32, mac: Mac) -> Result<(), BridgeError> {
+        let state = self.links.get_mut(&vni).ok_or(BridgeError::UnknownVni)?;
+        if !state.spec.link_ports.contains(&port) {
+            return Err(BridgeError::NotALinkPort);
+        }
+        let handle = *state
+            .ports
+            .get(&port)
+            .ok_or(BridgeError::PortNotRegistered)?;
+        self.core
+            .add_static(handle, crate::l2_core::Mac(mac))
+            .map_err(BridgeError::Core)
+    }
+
+    /// Remove one static terminal MAC from an attached port, keeping the
+    /// port and its dynamic entries. Returns `Ok(false)` when the MAC is
+    /// not a static entry of that port. Management only.
+    pub fn remove_static(&mut self, vni: u32, port: u32, mac: Mac) -> Result<bool, BridgeError> {
+        let state = self.links.get_mut(&vni).ok_or(BridgeError::UnknownVni)?;
+        if !state.spec.link_ports.contains(&port) {
+            return Err(BridgeError::NotALinkPort);
+        }
+        let handle = *state
+            .ports
+            .get(&port)
+            .ok_or(BridgeError::PortNotRegistered)?;
+        let removed = self
+            .core
+            .remove_static(handle, crate::l2_core::Mac(mac))
+            .map_err(BridgeError::Core)?;
+        Ok(removed)
+    }
+
+    /// Enable/disable per-port non-IP blocking (`block_nonip`) on an attached
+    /// port. Management API used by tests/adapter configuration; never called
+    /// per frame by the bridge itself.
+    pub fn set_block_nonip(
+        &mut self,
+        vni: u32,
+        port: u32,
+        enabled: bool,
+    ) -> Result<(), BridgeError> {
+        let handle = self.current_handle(vni, port)?;
+        self.core
+            .set_block_nonip(handle, enabled)
+            .map_err(BridgeError::Core)
+    }
+
+    /// Replace an attached port's explicit source allow-list (`None` clears
+    /// it). Management only; an empty list denies every source.
+    pub fn set_source_allow(
+        &mut self,
+        vni: u32,
+        port: u32,
+        allowed: Option<Vec<Mac>>,
+    ) -> Result<(), BridgeError> {
+        let handle = self.current_handle(vni, port)?;
+        let set = allowed.map(|macs| macs.into_iter().map(crate::l2_core::Mac).collect());
+        self.core
+            .set_source_allow(handle, set)
+            .map_err(BridgeError::Core)
+    }
+
+    /// Enable/disable dynamic learning on an attached port. Management
+    /// only; the bridge never changes it per frame.
+    pub fn set_learning(&mut self, vni: u32, port: u32, enabled: bool) -> Result<(), BridgeError> {
+        let handle = self.current_handle(vni, port)?;
+        self.core
+            .set_learning(handle, enabled)
+            .map_err(BridgeError::Core)
+    }
+
+    /// Enable/disable unknown-unicast flooding on an attached port.
+    /// Management only.
+    pub fn set_flood_unknown(
+        &mut self,
+        vni: u32,
+        port: u32,
+        enabled: bool,
+    ) -> Result<(), BridgeError> {
+        let handle = self.current_handle(vni, port)?;
+        self.core
+            .set_flood_unknown(handle, enabled)
+            .map_err(BridgeError::Core)
+    }
+
+    /// Normal leave of one link port: removes the core port (reclaiming its
+    /// static/dynamic FDB entries and queue) and its handle, so a stale
+    /// handle is rejected and a reused port id starts a new generation.
+    /// The port must be in the link's explicit table and attached.
     pub fn detach_port(&mut self, vni: u32, port: u32) -> Result<(), BridgeError> {
-        let spec = self.lookup(vni)?;
-        if !spec.link_ports.contains(&port) {
+        let state = self.links.get_mut(&vni).ok_or(BridgeError::UnknownVni)?;
+        if !state.spec.link_ports.contains(&port) {
             return Err(BridgeError::NotALinkPort);
         }
-        let sw = self.segment_mut(&spec)?;
-        if sw.unregister(port) {
-            Ok(())
-        } else {
-            Err(BridgeError::PortNotRegistered)
-        }
+        let handle = state
+            .ports
+            .remove(&port)
+            .ok_or(BridgeError::PortNotRegistered)?;
+        self.core.remove_port(handle).map_err(BridgeError::Core)?;
+        Ok(())
     }
 
-    /// Normal leave of the whole link: removes the segment (all ports,
-    /// terminals, FDB entries and port FIFOs) and the explicit mapping.
+    /// Normal leave of the whole link: removes the segment (ports, static/
+    /// dynamic FDB entries and port queues) and the explicit mapping.
     /// Other links are untouched.
     pub fn remove_link(&mut self, vni: u32) -> Result<(), BridgeError> {
         let spec = self.lookup(vni)?;
-        if !self.network.remove_segment(spec.segment) {
-            return Err(BridgeError::SegmentMissing);
-        }
+        self.core
+            .remove_segment(SegmentId(spec.segment))
+            .map_err(BridgeError::Core)?;
         self.links.remove(&vni);
         Ok(())
     }
 
     /// Input boundary: one ordinary underlay frame for `vni`.
     ///
-    /// `ingress_port` must be one of the link's ports. The frame is
-    /// decapsulated with the shipped VXLAN codec, injected on that port by
-    /// the corrected port-delivery model, and the copies the switch queued
-    /// on the egress ports are verified (one per egress port, tail frame
-    /// byte-exact). Existing per-port queues are not required to be empty,
-    /// so ordinary continuous frames can be queued and drained in FIFO
-    /// order with [`VniLinkBridge::send`]; only the finite per-port bounds
-    /// and the shared segment budget apply. `inner` is the frame queued by
-    /// this ingress (the same bytes on every egress port), `None` when the
-    /// switch dropped it; `egress_ports` identifies the copies for the
-    /// output boundary. A drop is never reported as a delivery and no
-    /// frame is fabricated. A port outside the link's explicit table is
-    /// `NotALinkPort` before any decapsulation or queueing.
+    /// `ingress_port` must be one of the link's ports and attached. The
+    /// frame is decapsulated with the shipped generic codec (raw inner
+    /// Ethernet, any EtherType; the IPv4/ARP-only L3 parser is not used on
+    /// this boundary), injected on that port through the core's single
+    /// ingress path, and the ports the core accepted are reported (one per
+    /// port, ascending id). `inner` is the frame the core queued (the same
+    /// bytes on every egress port), `None` when the core dropped it;
+    /// `egress_ports` identifies the copies for the output boundary. A drop
+    /// is never reported as a delivery and no frame is fabricated. The
+    /// adapter does not re-derive egress candidates or re-read the FDB; the
+    /// reported list is the delivery basis. A port outside the link's
+    /// explicit table is `NotALinkPort` before any decapsulation or
+    /// queueing; an unattached link port is `PortNotRegistered`.
     pub fn receive(
         &mut self,
         vni: u32,
@@ -312,90 +521,65 @@ impl VniLinkBridge {
         if !spec.link_ports.contains(&ingress_port) {
             return Err(BridgeError::NotALinkPort);
         }
-        let parsed = parse_packet(outer, spec.vni).map_err(|_| BridgeError::Decap)?;
-        let inner = inner_ethernet(&parsed);
-        self.receive_inner(vni, ingress_port, &inner)
+        let parsed = parse_eth_vxlan(outer, spec.vni).map_err(|_| BridgeError::Decap)?;
+        self.receive_inner(vni, ingress_port, parsed.frame)
     }
 
     /// Ingress with an already-decapsulated ordinary Ethernet frame; the
     /// shared body of [`VniLinkBridge::receive`] and the Ethernet side of
     /// [`LinkBoundary::receive_ethernet`]. The frame is injected on the
-    /// link's ingress port with the same verification and queue accounting
-    /// as the VXLAN ingress.
+    /// link's ingress port through the core's single ingress path with the
+    /// same reported delivery basis.
     fn receive_inner(
         &mut self,
         vni: u32,
         ingress_port: u32,
         inner: &[u8],
     ) -> Result<LinkIn, BridgeError> {
-        let spec = self.lookup(vni)?;
-        if !spec.link_ports.contains(&ingress_port) {
+        let state = self.link(vni).ok_or(BridgeError::UnknownVni)?;
+        if !state.spec.link_ports.contains(&ingress_port) {
             return Err(BridgeError::NotALinkPort);
         }
-        let sw = self.segment_mut(&spec)?;
-        let before_total = sw.queued_frames();
-        let before_ports: BTreeMap<u32, usize> = spec
-            .link_ports
-            .iter()
-            .map(|&port| (port, sw.port_queued_frames(port)))
-            .collect();
-
-        let outcome = sw
-            .ingress_port(ingress_port, inner)
-            .map_err(BridgeError::L2)?;
-
-        let egress_ports: Vec<u32> = match &outcome {
-            PortForwardOutcome::DeliveredLearned { to } => vec![*to],
-            PortForwardOutcome::Broadcasted { .. } => spec
-                .link_ports
-                .iter()
-                .copied()
-                .filter(|&port| port != ingress_port && sw.is_registered(port))
-                .collect(),
-            _ => Vec::new(),
-        };
-        let delivered = !egress_ports.is_empty();
-
-        if delivered {
-            for &port in &egress_ports {
-                let before = before_ports.get(&port).copied().unwrap_or(0);
-                if sw.port_queued_frames(port) != before + 1
-                    || sw.peek_last_port(port).as_deref() != Some(inner)
-                {
-                    return Err(BridgeError::Invariant);
-                }
-            }
-        }
-        if sw.queued_frames() != before_total + egress_ports.len() {
-            return Err(BridgeError::Invariant);
-        }
-
+        let handle = *state
+            .ports
+            .get(&ingress_port)
+            .ok_or(BridgeError::PortNotRegistered)?;
+        let decision = self
+            .core
+            .ingress(handle, inner)
+            .map_err(BridgeError::Core)?;
         Ok(LinkIn {
-            outcome,
-            inner: if delivered {
-                Some(inner.to_vec())
-            } else {
+            outcome: outcome_summary(&decision, inner),
+            inner: if decision.egress_ports.is_empty() {
                 None
+            } else {
+                Some(inner.to_vec())
             },
-            egress_ports,
+            egress_ports: decision.egress_ports,
         })
     }
 
     /// Output boundary: pop exactly one frame queued on `egress_port` and
-    /// re-encapsulate it with the same VNI. `None` when that port's FIFO
+    /// re-encapsulate it with the same VNI. `None` when that port's queue
     /// is idle; the caller uses the `egress_ports` reported by
     /// [`VniLinkBridge::receive`] to choose the port. Frames drain in FIFO
     /// order, so continuous reception can be sent one copy per port without
     /// a whole-segment idle requirement. The port must be in the link's
-    /// explicit table.
+    /// explicit table and attached. The dequeued frame, not a recomputed
+    /// candidate, is what gets encapsulated.
     pub fn send(&mut self, vni: u32, egress_port: u32) -> Result<Option<Vec<u8>>, BridgeError> {
-        let spec = self.lookup(vni)?;
-        if !spec.link_ports.contains(&egress_port) {
+        let state = self.link(vni).ok_or(BridgeError::UnknownVni)?;
+        if !state.spec.link_ports.contains(&egress_port) {
             return Err(BridgeError::NotALinkPort);
         }
-        let frame = self.recv_inner(vni, egress_port)?;
+        let handle = *state
+            .ports
+            .get(&egress_port)
+            .ok_or(BridgeError::PortNotRegistered)?;
+        let vni = state.spec.vni;
+        let frame = self.core.dequeue(handle).map_err(BridgeError::Core)?;
         match frame {
-            Some(frame) => encapsulate(spec.vni, &frame)
+            Some(frame) => encapsulate_inner(vni, &frame.frame)
                 .map(Some)
                 .ok_or(BridgeError::InnerTooShort),
             None => Ok(None),
@@ -405,33 +589,115 @@ impl VniLinkBridge {
     /// Pop exactly one plain Ethernet frame from `egress_port` without
     /// re-encapsulation; the body shared with [`VniLinkBridge::send`] and
     /// the Ethernet egress side of [`LinkBoundary::send_ethernet`].
-    /// `None` when the FIFO is idle.
+    /// `None` when the queue is idle.
     fn recv_inner(&mut self, vni: u32, egress_port: u32) -> Result<Option<Vec<u8>>, BridgeError> {
-        let spec = self.lookup(vni)?;
-        if !spec.link_ports.contains(&egress_port) {
+        let state = self.link(vni).ok_or(BridgeError::UnknownVni)?;
+        if !state.spec.link_ports.contains(&egress_port) {
             return Err(BridgeError::NotALinkPort);
         }
-        let sw = self.segment_mut(&spec)?;
-        if !sw.is_registered(egress_port) {
-            return Err(BridgeError::PortNotRegistered);
+        let handle = *state
+            .ports
+            .get(&egress_port)
+            .ok_or(BridgeError::PortNotRegistered)?;
+        match self.core.dequeue(handle).map_err(BridgeError::Core)? {
+            Some(frame) => Ok(Some(frame.frame.to_vec())),
+            None => Ok(None),
         }
-        if sw.port_queued_frames(egress_port) == 0 {
-            return Ok(None);
+    }
+
+    fn current_handle(&mut self, vni: u32, port: u32) -> Result<PortHandle, BridgeError> {
+        let state = self.links.get_mut(&vni).ok_or(BridgeError::UnknownVni)?;
+        if !state.spec.link_ports.contains(&port) {
+            return Err(BridgeError::NotALinkPort);
         }
-        sw.recv_port(egress_port)
-            .ok_or(BridgeError::Invariant)
-            .map(Some)
+        state
+            .ports
+            .get(&port)
+            .copied()
+            .ok_or(BridgeError::PortNotRegistered)
     }
 
     fn lookup(&self, vni: u32) -> Result<VniLinkSpec, BridgeError> {
-        self.links.get(&vni).cloned().ok_or(BridgeError::UnknownVni)
+        self.links
+            .get(&vni)
+            .map(|state| state.spec.clone())
+            .ok_or(BridgeError::UnknownVni)
     }
 
-    fn segment_mut(&mut self, spec: &VniLinkSpec) -> Result<&mut EthernetSwitch, BridgeError> {
-        self.network
-            .segment(spec.segment)
-            .ok_or(BridgeError::SegmentMissing)
+    fn link(&self, vni: u32) -> Option<&LinkState> {
+        self.links.get(&vni)
     }
+}
+
+/// Management observation: sum the per-port queue counts of one link's
+/// attached ports from a single core snapshot. Not used per frame.
+fn link_port_queue_frames(core: &Core, spec: &VniLinkSpec) -> usize {
+    let snapshot = core.snapshot();
+    spec.link_ports
+        .iter()
+        .map(|port| {
+            snapshot
+                .port_queue_frames
+                .get(&crate::l2_core::PortId(*port))
+                .copied()
+                .unwrap_or(0) as usize
+        })
+        .sum()
+}
+
+/// Summary mapping from the core's per-copy decision to the boundary's
+/// [`PortForwardOutcome`]. The decision's `egress_ports` is the delivery
+/// basis; this only classifies the frame (group vs unicast) and whether any
+/// copy was accepted, without recomputing candidates or destinations.
+fn outcome_summary(decision: &IngressDecision, inner: &[u8]) -> PortForwardOutcome {
+    if decision.forward.hairpin_dropped {
+        return PortForwardOutcome::DroppedFoldback;
+    }
+    if decision.forward.accepted_copies == 0 {
+        return if decision.forward.egress_ports > 0 {
+            // Policy allowed copies but every one was refused by a finite
+            // queue bound (or a per-port limit).
+            PortForwardOutcome::DroppedInboxFull
+        } else if decision.dropped == Some(crate::veb_policy::DropCounter::Hairpin) {
+            PortForwardOutcome::DroppedFoldback
+        } else {
+            PortForwardOutcome::DroppedUnknown
+        };
+    }
+    if is_group_dst(inner) {
+        PortForwardOutcome::Broadcasted {
+            recipients: decision.forward.egress_ports as usize,
+        }
+    } else if decision.egress_ports.len() == 1 {
+        PortForwardOutcome::DeliveredLearned {
+            to: decision.egress_ports[0],
+        }
+    } else {
+        // Unicast with multiple accepted copies is not produced by the core;
+        // report the first accepted port rather than inventing a destination.
+        PortForwardOutcome::DeliveredLearned {
+            to: decision.egress_ports[0],
+        }
+    }
+}
+
+/// Group/multicast destination bit of an Ethernet frame (frame >= 14 bytes
+/// is guaranteed by the core ingress path).
+fn is_group_dst(frame: &[u8]) -> bool {
+    frame.first().is_some_and(|first| first & 0x01 != 0)
+}
+
+/// Re-encapsulate an inner Ethernet frame with the checked 24-bit VNI path.
+/// `None` when the frame is shorter than the Ethernet II header; the VNI is
+/// already validated by the link table, so this only guards the helper.
+fn encapsulate_inner(vni: u32, frame: &[u8]) -> Option<Vec<u8>> {
+    if frame.len() < ETH_LEN {
+        return None;
+    }
+    let dst: [u8; 6] = frame[0..6].try_into().ok()?;
+    let src: [u8; 6] = frame[6..12].try_into().ok()?;
+    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    try_build_packet(vni, src, dst, ethertype, &frame[14..])
 }
 
 /// Role of one link port at the Ethernet/VXLAN boundary.
@@ -447,16 +713,17 @@ pub enum PortRole {
 
 /// Explicit Ethernet-vs-VXLAN boundary for one link.
 ///
-/// The boundary owns a complete per-port role assignment (every link port
-/// exactly one role) and validates every ingress/egress operation against
-/// it. It does not add a socket, VTEP, TUN/NIC, or a new L2/L3 path: it
-/// delegates to the same [`VniLinkBridge`] L2 model and shipped VXLAN
-/// codec. A plain Ethernet frame enters through an Ethernet port and leaves
-/// through an Ethernet port (plain bytes) or a VXLAN port (re-encapsulated
-/// with the link VNI); a VXLAN frame enters through a VXLAN port and
-/// leaves through either. Role mismatches are errors, never silent
-/// conversions. Link removal/detach still goes through the bridge's port
-/// table, and no unregistered MAC is accepted or trusted here.
+/// The boundary owns the per-port role assignment (every link port exactly
+/// one role) and validates every ingress/egress operation against it. It
+/// does not add a socket, VTEP, TUN/NIC, or a new L2/L3 path: it delegates
+/// to the same [`VniLinkBridge`] (one core) and the shipped VXLAN codec. A
+/// plain Ethernet frame enters through an Ethernet port and leaves through
+/// an Ethernet port (plain bytes) or a VXLAN port (re-encapsulated with the
+/// link VNI); a VXLAN frame enters through a VXLAN port and leaves through
+/// either. Role mismatches are errors, never silent conversions. Link
+/// removal/detach still goes through the bridge's port table, and no
+/// unregistered MAC is accepted or trusted here beyond the core's own
+/// explicit attach/static management.
 pub struct LinkBoundary<'a> {
     bridge: &'a mut VniLinkBridge,
     spec: VniLinkSpec,
@@ -518,7 +785,8 @@ impl<'a> LinkBoundary<'a> {
     }
 
     /// Ingress from an ordinary local Ethernet link on an Ethernet port.
-    /// The frame is plain Ethernet bytes (no VXLAN header).
+    /// The frame is plain Ethernet bytes (no VXLAN header), passed to the
+    /// core unchanged; the core owns parsing/learning/forwarding.
     pub fn receive_ethernet(
         &mut self,
         ingress_port: u32,
@@ -529,7 +797,9 @@ impl<'a> LinkBoundary<'a> {
     }
 
     /// Ingress from the fixed managed VXLAN underlay on a VXLAN port.
-    /// The frame is an RFC 7348 encapsulated frame for this link's VNI.
+    /// The frame is an RFC 7348 encapsulated frame for this link's VNI,
+    /// decapsulated by the shipped generic codec into raw inner Ethernet
+    /// before the core ingress.
     pub fn receive_vxlans(
         &mut self,
         ingress_port: u32,
@@ -540,70 +810,53 @@ impl<'a> LinkBoundary<'a> {
     }
 
     /// Egress to an ordinary local Ethernet link: pop one plain Ethernet
-    /// frame from the port FIFO. `None` when idle.
+    /// frame from the port queue. `None` when idle.
     pub fn send_ethernet(&mut self, egress_port: u32) -> Result<Option<Vec<u8>>, BridgeError> {
         self.require_role(egress_port, PortRole::Ethernet)?;
         self.bridge.recv_inner(self.vni(), egress_port)
     }
 
-    /// Egress to the fixed managed VXLAN underlay: pop one frame and
-    /// re-encapsulate it with this link's VNI. `None` when idle.
+    /// Egress to the fixed managed VXLAN underlay: pop one frame from the
+    /// port queue and re-encapsulate it with this link's VNI (checked
+    /// 24-bit path). `None` when idle.
     pub fn send_vxlans(&mut self, egress_port: u32) -> Result<Option<Vec<u8>>, BridgeError> {
         self.require_role(egress_port, PortRole::Vxlans)?;
         self.bridge.send(self.vni(), egress_port)
     }
 
-    /// Register a terminal behind a link port (same table constraint as
-    /// the bridge). Role-independent: a port is a link port before its
-    /// role is used for ingress/egress.
+    /// Attach a port without a MAC (dynamic learning) or add a static
+    /// terminal behind it. Role-independent: a port is a link port before
+    /// its role is used for ingress/egress.
+    pub fn attach_port(&mut self, port: u32) -> Result<(), BridgeError> {
+        self.bridge.attach_port(self.spec.vni, port)
+    }
+
+    /// Register a static terminal behind an attached link port (attach +
+    /// static pin). Same table constraint as the bridge.
     pub fn register_port(&mut self, port: u32, mac: Mac) -> Result<(), BridgeError> {
         self.bridge.register_port(self.spec.vni, port, mac)
     }
 
-    /// Add a terminal behind an already registered link port.
+    /// Add another static terminal behind an attached link port.
     pub fn add_terminal(&mut self, port: u32, mac: Mac) -> Result<(), BridgeError> {
         self.bridge.add_terminal(self.spec.vni, port, mac)
     }
 
-    /// Normal leave of one link port, releasing terminals, ownership, FDB
-    /// entries and the port FIFO together (existing `unregister` contract).
+    /// Normal leave of one link port, releasing its static/dynamic FDB
+    /// entries and port FIFO together (core detach with generation check).
     pub fn detach_port(&mut self, port: u32) -> Result<(), BridgeError> {
         self.bridge.detach_port(self.spec.vni, port)
     }
 
-    /// Frames currently queued in this boundary's segment (combined
+    /// Frames currently queued in this boundary's segment (management
     /// observation; no whole-segment idle requirement).
     pub fn segment_queued_frames(&mut self) -> Result<usize, BridgeError> {
         self.bridge.segment_queued_frames(self.spec.vni)
     }
 
-    /// Frames currently queued on one link port's port FIFO (0 when
-    /// unregistered/idle).
+    /// Frames currently queued on one link port's queue (0 when detached or
+    /// idle).
     pub fn port_queued_frames(&mut self, port: u32) -> Result<usize, BridgeError> {
         self.bridge.port_queued_frames(self.spec.vni, port)
     }
-}
-
-/// Rebuild the inner Ethernet II frame from the parsed VXLAN payload
-/// (the codec is not reinvented; only the fixed 14-byte header is
-/// reassembled from the parsed MACs/EtherType).
-fn inner_ethernet(parsed: &ParsedPacket) -> Vec<u8> {
-    let mut out = Vec::with_capacity(ETH_LEN + parsed.payload.len());
-    out.extend_from_slice(&parsed.dst_mac);
-    out.extend_from_slice(&parsed.src_mac);
-    out.extend_from_slice(&parsed.ethertype.to_be_bytes());
-    out.extend_from_slice(&parsed.payload);
-    out
-}
-
-/// Re-encapsulate an inner Ethernet frame with the shipped codec. `None`
-/// when the frame is shorter than the Ethernet II header.
-fn encapsulate(vni: u32, frame: &[u8]) -> Option<Vec<u8>> {
-    if frame.len() < ETH_LEN {
-        return None;
-    }
-    let dst: [u8; 6] = frame[0..6].try_into().ok()?;
-    let src: [u8; 6] = frame[6..12].try_into().ok()?;
-    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-    Some(build_packet(vni, src, dst, ethertype, &frame[14..]))
 }

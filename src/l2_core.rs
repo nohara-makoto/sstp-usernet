@@ -308,14 +308,20 @@ pub struct IngressReport {
     pub forward: ForwardOutcome,
 }
 
-/// Result of one ingress frame: learning decision (`None` when the ingress
-/// port has learning disabled), per-copy forwarding result, and the ingress
-/// drop counter when the frame was not delivered.
+/// Result of one ingress call: learning decision (`None` when the ingress
+/// port has learning disabled), per-copy forwarding result, the ingress
+/// drop counter when the frame was not delivered, and the explicit port ids
+/// that accepted a copy. The adapter must use these ids as the delivery
+/// basis (it must not re-derive candidates or destinations); the list is in
+/// ascending port-id order because the core scans its port table in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngressDecision {
     pub learning: Option<IngressOutcome>,
     pub forward: ForwardOutcome,
     pub dropped: Option<DropCounter>,
+    /// Ports that accepted exactly one copy of this frame. Empty when the
+    /// frame was not delivered (no egress, hairpin, or every copy dropped).
+    pub egress_ports: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1019,8 +1025,9 @@ impl Core {
     /// enables it, resolves the destination, applies per-egress-port policy,
     /// and enqueues allowed copies with one shared frame allocation in one
     /// pass over the candidate ports. There is no second policy/forward entry
-    /// point for an adapter to call and no per-frame allocation or config
-    /// clone on this path.
+    /// point for an adapter to call and no config clone, per-frame FDB scan,
+    /// or candidate re-computation; the only per-frame allocation is the
+    /// accepted egress port-id list the adapter needs as the delivery basis.
     pub fn ingress(
         &mut self,
         handle: PortHandle,
@@ -1184,6 +1191,7 @@ impl Core {
                         ..ForwardOutcome::default()
                     },
                     dropped: Some(DropCounter::Hairpin),
+                    egress_ports: Vec::new(),
                 });
             }
         }
@@ -1218,6 +1226,10 @@ impl Core {
         let mut queue_full: u32 = 0;
         let mut last_drop: Option<DropCounter> = None;
         let mut owned: Option<Arc<[u8]>> = None;
+        // Ports that accepted a copy, in ascending port-id order (the port
+        // table is scanned in that order). The adapter uses this list as the
+        // delivery basis and does not re-derive egress candidates.
+        let mut egress_ports: Vec<u32> = Vec::new();
 
         let mut consider = |tp: PortId, tp_cfg: &PortConfig| {
             considered += 1;
@@ -1241,6 +1253,7 @@ impl Core {
                 DispatchOutcome::Delivered => {
                     policy_allowed += 1;
                     accepted += 1;
+                    egress_ports.push(tp.0);
                 }
                 DispatchOutcome::QueueFull => {
                     policy_allowed += 1;
@@ -1319,6 +1332,7 @@ impl Core {
             learning,
             forward,
             dropped,
+            egress_ports,
         })
     }
 
@@ -1368,6 +1382,7 @@ impl Core {
                 ..ForwardOutcome::default()
             },
             dropped: Some(counter),
+            egress_ports: Vec::new(),
         }
     }
 

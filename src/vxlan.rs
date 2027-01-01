@@ -62,6 +62,27 @@ pub fn build_packet_into(
     out.extend_from_slice(payload);
 }
 
+/// Build an RFC 7348 VXLAN frame, refusing a VNI that does not fit the
+/// 24-bit VNI field instead of silently truncating it. A truncated header
+/// would alias a different VNI (for example `0x01000001` to `1`), so the
+/// checked path is the one the L2 adapter and configuration use. The
+/// unchecked `build_packet`/`build_packet_into` remain available for
+/// legacy callers that already validated their VNI.
+pub fn try_build_packet(
+    vni: u32,
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    ethertype: u16,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    if vni > 0x00FF_FFFF {
+        return None;
+    }
+    let mut out = Vec::with_capacity(VXLAN_LEN + ETH_LEN + payload.len());
+    build_packet_into(&mut out, vni, src_mac, dst_mac, ethertype, payload);
+    Some(out)
+}
+
 /// A parsed VXLAN/Ethernet frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedPacket {
@@ -175,15 +196,20 @@ pub fn parse_eth_vxlan(frame: &[u8], expected_vni: u32) -> Result<ParsedEthVxlan
 
 /// Encapsulate an arbitrary Ethernet II frame (>= ETH_LEN) with `vni`,
 /// copying the inner bytes verbatim (no MAC/ethertype/payload split).
-/// `None` when the inner frame is shorter than the Ethernet II header.
+/// `None` when the inner frame is shorter than the Ethernet II header or
+/// when `vni` does not fit the 24-bit VNI field (a truncated header would
+/// alias a different VNI; this helper never does that).
 pub fn encapsulate_eth_vxlan(vni: u32, frame: &[u8]) -> Option<Vec<u8>> {
     if frame.len() < ETH_LEN {
         return None;
     }
-    let mut out = Vec::with_capacity(VXLAN_LEN + frame.len());
-    out.extend_from_slice(&vxlan_header(vni));
-    out.extend_from_slice(frame);
-    Some(out)
+    if vni > 0x00FF_FFFF {
+        return None;
+    }
+    let dst: [u8; 6] = frame[0..6].try_into().ok()?;
+    let src: [u8; 6] = frame[6..12].try_into().ok()?;
+    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    try_build_packet(vni, src, dst, ethertype, &frame[14..])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1827,6 +1853,30 @@ mod eth_vxlan_codec_tests {
         short_inner.truncate(VXLAN_LEN + ETH_LEN - 1);
         assert!(parse_eth_vxlan(&short_inner, 7).is_err());
         assert!(encapsulate_eth_vxlan(7, &[0u8; ETH_LEN - 1]).is_none());
+    }
+
+    #[test]
+    fn eth_codec_rejects_non_24_bit_vni_without_alias() {
+        // VNI 0x01000001 must not truncate to 1 (or any other 24-bit value).
+        let eth = eth_frame(0x86dd, &[1, 2, 3, 4, 5]);
+        assert!(encapsulate_eth_vxlan(0x0100_0001, &eth).is_none());
+        assert!(try_build_packet(
+            0x0100_0001,
+            [0x02, 0, 0, 0, 0, 2],
+            [0x02, 0, 0, 0, 0, 1],
+            0x86dd,
+            &[1, 2, 3, 4, 5]
+        )
+        .is_none());
+        // The full 24-bit range is accepted and round-trips.
+        for &vni in &[0x00FF_FFFFu32, 0x00FF_FFFE, 1] {
+            let outer = encapsulate_eth_vxlan(vni, &eth).expect("full-range encap");
+            assert_eq!(
+                outer[4..7],
+                [(vni >> 16) as u8, (vni >> 8) as u8, vni as u8]
+            );
+            assert_eq!(parse_eth_vxlan(&outer, vni).expect("parse").frame, &eth[..]);
+        }
     }
 
     #[test]

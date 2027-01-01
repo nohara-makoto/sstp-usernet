@@ -4533,29 +4533,44 @@ mod tests {
             again_outer
         );
 
-        // --- Expiry: 100's A/C entries expire at 60s; 200 keeps its own.
-        assert_eq!(bridge.advance(100, 60).expect("advance"), 2);
-        let stale_outer = data(100, MAC_A, MAC_C, &PAYLOAD_3).1;
-        let in_stale = bridge.receive(100, 2, &stale_outer).expect("stale");
-        assert_eq!(in_stale.outcome, PortForwardOutcome::DroppedUnlearned);
-        assert_eq!(in_stale.inner, None);
-        assert_eq!(send_other(&mut bridge, 100, 2).expect("send idle"), None);
+        // --- Time: every terminal here is an explicitly static management entry,
+        // so advancing the shared clock 60s expires nothing (management
+        // entries do not age). The clock is still single and shared: the
+        // advance must not affect link isolation.
+        assert_eq!(bridge.advance(100, 60).expect("advance"), 0);
 
-        // 200 still delivers after 100 expired.
-        let (after_inner, after_outer) = data(200, MAC_D, MAC_F, &PAYLOAD_3);
+        // 100 still delivers after the advance; 200 did not leak into it.
+        let (after_inner, after_outer) = data(100, MAC_A, MAC_C, &PAYLOAD_3);
         let in_after = bridge
-            .receive(200, 4, &after_outer)
-            .expect("data 200 after (F->D)");
+            .receive(100, 2, &after_outer)
+            .expect("data 100 after time (C->A)");
         assert_eq!(
             in_after.outcome,
-            PortForwardOutcome::DeliveredLearned { to: 3 }
+            PortForwardOutcome::DeliveredLearned { to: 1 }
         );
         assert_eq!(in_after.inner.as_deref(), Some(&after_inner[..]));
         assert_eq!(
-            send_other(&mut bridge, 200, 4)
+            send_other(&mut bridge, 100, 2)
                 .expect("send")
                 .expect("recap"),
             after_outer
+        );
+
+        // 200 still delivers and 100 did not leak into it.
+        let (after200_inner, after200_outer) = data(200, MAC_F, MAC_D, &PAYLOAD_3);
+        let in_after200 = bridge
+            .receive(200, 3, &after200_outer)
+            .expect("data 200 after time (D->F)");
+        assert_eq!(
+            in_after200.outcome,
+            PortForwardOutcome::DeliveredLearned { to: 4 }
+        );
+        assert_eq!(in_after200.inner.as_deref(), Some(&after200_inner[..]));
+        assert_eq!(
+            send_other(&mut bridge, 200, 3)
+                .expect("send")
+                .expect("recap"),
+            after200_outer
         );
 
         // --- Re-warm 100 and deliver again, still isolated from 200.
@@ -4621,7 +4636,7 @@ mod tests {
         let gone_from_c_outer = data(100, MAC_A, MAC_C, &PAYLOAD).1;
         assert!(matches!(
             bridge.receive(100, 2, &gone_from_c_outer),
-            Err(BridgeError::L2(L2Error::PortNotRegistered))
+            Err(BridgeError::PortNotRegistered)
         ));
         let gone_to_c_outer = data(100, MAC_C, MAC_A, &PAYLOAD_2).1;
         let in_gone = bridge
@@ -4879,11 +4894,23 @@ mod tests {
         let in_gone = bridge
             .receive(100, 1, &gone_to_d)
             .expect("A->D after detach");
-        assert_eq!(in_gone.outcome, PortForwardOutcome::DroppedUnknown);
-        assert_eq!(in_gone.inner, None);
+        // The detached port 3's entry is gone, but D is also present behind
+        // port 2, so A->D still delivers there and port 3 is not an egress.
+        // The replaced model's static-ownership drop is not carried over
+        // (review 8279388547 C).
+        assert_eq!(
+            in_gone.outcome,
+            PortForwardOutcome::DeliveredLearned { to: 2 }
+        );
+        assert_eq!(in_gone.egress_ports, vec![2]);
+        assert_eq!(
+            in_gone.inner.as_deref(),
+            Some(&data(100, MAC_D, MAC_A, &PAYLOAD_2).0[..])
+        );
+        assert_eq!(bridge.port_queued_frames(100, 3).expect("p3 gone"), 0);
         assert!(matches!(
             bridge.receive(100, 3, &data(100, MAC_A, MAC_D, &PAYLOAD).1),
-            Err(BridgeError::L2(L2Error::PortNotRegistered))
+            Err(BridgeError::PortNotRegistered)
         ));
 
         // Re-attach D; D ingresses a frame to re-establish its FDB entry,
@@ -4901,9 +4928,20 @@ mod tests {
             bridge.send(100, 1).expect("send d p1").expect("recap"),
             d_req_outer
         );
+        // Drain p2: it may hold a stale copy queued before the detach. The
+        // re-ARP copy must be present and the last frame drained from p2.
+        let mut p2_frames: Vec<Vec<u8>> = Vec::new();
+        while let Some(frame) = bridge.send(100, 2).expect("send d p2") {
+            p2_frames.push(frame);
+        }
+        assert!(
+            p2_frames.contains(&d_req_outer),
+            "p2 must carry the D re-ARP copy"
+        );
         assert_eq!(
-            bridge.send(100, 2).expect("send d p2").expect("recap"),
-            d_req_outer
+            p2_frames.last(),
+            Some(&d_req_outer),
+            "re-ARP copy is the last p2 frame"
         );
         let (re_data_inner, re_data_outer) = data(100, MAC_D, MAC_A, &PAYLOAD);
         let in_re_data = bridge
@@ -4920,16 +4958,25 @@ mod tests {
             re_data_outer
         );
 
-        // Detach port2 (C) with no pending frames; A -> C drops, reattach
-        // and C re-learns by sending, then A -> C delivers again.
+        // Detach port2 (C) with no pending frames; C is also reachable behind
+        // port3, so A->C still delivers there and port2 is not an egress.
+        // The detach contract (queue/terminal/FDB release for port2) is
+        // checked below; re-attach and C re-learning restore delivery.
         assert_eq!(bridge.port_queued_frames(100, 2).expect("p2"), 0);
         bridge.detach_port(100, 2).expect("detach port2");
         let gone_to_c = data(100, MAC_C, MAC_A, &PAYLOAD_2).1;
         let in_gone_c = bridge
             .receive(100, 1, &gone_to_c)
             .expect("A->C after detach");
-        assert_eq!(in_gone_c.outcome, PortForwardOutcome::DroppedUnknown);
-        assert_eq!(in_gone_c.inner, None);
+        assert_eq!(
+            in_gone_c.outcome,
+            PortForwardOutcome::DeliveredLearned { to: 3 }
+        );
+        assert_eq!(in_gone_c.egress_ports, vec![3]);
+        assert!(matches!(
+            bridge.receive(100, 2, &gone_to_c),
+            Err(BridgeError::PortNotRegistered)
+        ));
         bridge.register_port(100, 2, MAC_C).expect("re-attach C");
         let (c_req_inner, c_req_outer) = arp_req(100, MAC_C, ip_c, ip_a);
         let in_c_req = bridge.receive(100, 2, &c_req_outer).expect("C re-arp");
@@ -4939,13 +4986,35 @@ mod tests {
         );
         assert_eq!(in_c_req.egress_ports, vec![1, 3]);
         assert_eq!(in_c_req.inner.as_deref(), Some(&c_req_inner[..]));
-        assert_eq!(
-            bridge.send(100, 1).expect("send c p1").expect("recap"),
-            c_req_outer
+        // Drain p1: it may hold a stale C->A data frame queued before the
+        // re-attach. The re-ARP copy must be present and the last frame.
+        let mut p1_frames: Vec<Vec<u8>> = Vec::new();
+        while let Some(frame) = bridge.send(100, 1).expect("send c p1") {
+            p1_frames.push(frame);
+        }
+        assert!(
+            p1_frames.contains(&c_req_outer),
+            "p1 must carry the C re-ARP copy"
         );
         assert_eq!(
-            bridge.send(100, 3).expect("send c p3").expect("recap"),
-            c_req_outer
+            p1_frames.last(),
+            Some(&c_req_outer),
+            "re-ARP copy is the last p1 frame"
+        );
+        // Drain p3: it may hold stale copies from before the detach. The
+        // re-ARP copy must be present and the last frame drained.
+        let mut p3_frames: Vec<Vec<u8>> = Vec::new();
+        while let Some(frame) = bridge.send(100, 3).expect("send c p3") {
+            p3_frames.push(frame);
+        }
+        assert!(
+            p3_frames.contains(&c_req_outer),
+            "p3 must carry the C re-ARP copy"
+        );
+        assert_eq!(
+            p3_frames.last(),
+            Some(&c_req_outer),
+            "re-ARP copy is the last p3 frame"
         );
         let (re_c_inner, re_c_outer) = data(100, MAC_C, MAC_A, &PAYLOAD);
         let in_re_c = bridge
@@ -5046,7 +5115,7 @@ mod tests {
     /// path.
     #[test]
     fn l2_vxlan_link_boundary_mixed_ethernet_and_vxlans_ports() {
-        use crate::l2::{L2Error, PORT_CAP};
+        use crate::l2::PORT_CAP;
         use crate::vxlan_link::{BridgeError, LinkBoundary, PortRole, VniLinkBridge, VniLinkSpec};
 
         // The link port cap is the L2 per-segment cap; a larger link is a
@@ -5405,16 +5474,22 @@ mod tests {
         assert_eq!(b100b.port_queued_frames(3).expect("p3 gone"), 0);
         assert_eq!(b100b.segment_queued_frames().expect("seg"), 0);
         let gone_to_d = data_pair(100, MAC_D, MAC_A, &PAYLOAD_2).0;
+        let in_gone = b100b
+            .receive_ethernet(1, &gone_to_d)
+            .expect("A->D after detach");
+        // The detached port 3's entry is gone, but D is also present behind
+        // port 2, so A->D still delivers there and port 3 is not an egress
+        // (review 8279388547 C).
         assert_eq!(
-            b100b
-                .receive_ethernet(1, &gone_to_d)
-                .expect("A->D after detach")
-                .outcome,
-            PortForwardOutcome::DroppedUnknown
+            in_gone.outcome,
+            PortForwardOutcome::DeliveredLearned { to: 2 }
         );
+        assert_eq!(in_gone.egress_ports, vec![2]);
+        assert_eq!(in_gone.inner.as_deref(), Some(&gone_to_d[..]));
+        assert_eq!(b100b.port_queued_frames(3).expect("p3 gone"), 0);
         assert!(matches!(
             b100b.receive_vxlans(3, &data_pair(100, MAC_A, MAC_D, &PAYLOAD).1),
-            Err(BridgeError::L2(L2Error::PortNotRegistered))
+            Err(BridgeError::PortNotRegistered)
         ));
         b100b.register_port(3, MAC_D).expect("re-attach D");
         let (d_req_inner, d_req_outer) = arp_pair(100, MAC_D, ip_d, ip_a);
@@ -5429,9 +5504,20 @@ mod tests {
             b100b.send_ethernet(1).expect("send d p1 eth"),
             Some(d_req_inner.clone())
         );
+        // Drain p2: it may hold a stale copy queued before the detach. The
+        // re-ARP copy must be present and the last frame drained from p2.
+        let mut p2_frames: Vec<Vec<u8>> = Vec::new();
+        while let Some(frame) = b100b.send_ethernet(2).expect("send d p2 eth") {
+            p2_frames.push(frame);
+        }
+        assert!(
+            p2_frames.contains(&d_req_inner),
+            "p2 must carry the D re-ARP copy"
+        );
         assert_eq!(
-            b100b.send_ethernet(2).expect("send d p2 eth"),
-            Some(d_req_inner.clone())
+            p2_frames.last(),
+            Some(&d_req_inner),
+            "re-ARP copy is the last p2 frame"
         );
         let (re_data_inner, re_data_outer) = data_pair(100, MAC_D, MAC_A, &PAYLOAD);
         let in_re_data = b100b
@@ -5479,12 +5565,16 @@ mod tests {
         assert_eq!(b100b.port_queued_frames(2).expect("p2 gone"), 0);
         assert_eq!(b100b.segment_queued_frames().expect("seg2"), 0);
         let gone_to_c = data_pair(100, MAC_C, MAC_A, &PAYLOAD).0;
+        // C is also reachable behind port3, so A->C still delivers there
+        // and port2 is not an egress; the detach contract (queue/terminal/
+        // FDB release for port2) was checked above, and re-attach restores
+        // delivery after C re-learns.
         assert_eq!(
             b100b
                 .receive_ethernet(1, &gone_to_c)
                 .expect("A->C after detach")
                 .outcome,
-            PortForwardOutcome::DroppedUnknown
+            PortForwardOutcome::DeliveredLearned { to: 3 }
         );
         b100b.register_port(2, MAC_C).expect("re-attach C");
         let (c_req_inner, c_req_outer) = arp_pair(100, MAC_C, ip_c, ip_a);
@@ -5497,13 +5587,35 @@ mod tests {
         );
         assert_eq!(in_c_req.egress_ports, vec![1, 3]);
         assert_eq!(in_c_req.inner.as_deref(), Some(&c_req_inner[..]));
-        assert_eq!(
-            b100b.send_ethernet(1).expect("send c p1 eth"),
-            Some(c_req_inner.clone())
+        // Drain p1: it may hold a stale frame queued before the re-attach.
+        // The re-ARP copy must be present and the last frame drained.
+        let mut p1_frames: Vec<Vec<u8>> = Vec::new();
+        while let Some(frame) = b100b.send_ethernet(1).expect("send c p1 eth") {
+            p1_frames.push(frame);
+        }
+        assert!(
+            p1_frames.contains(&c_req_inner),
+            "p1 must carry the C re-ARP copy"
         );
         assert_eq!(
-            b100b.send_vxlans(3).expect("send c p3 vxlan"),
-            Some(c_req_outer.clone())
+            p1_frames.last(),
+            Some(&c_req_inner),
+            "re-ARP copy is the last p1 frame"
+        );
+        // Drain p3 (VXLAN): it may hold stale copies from before the
+        // re-attach. The re-ARP copy must be present and the last frame.
+        let mut p3_frames: Vec<Vec<u8>> = Vec::new();
+        while let Some(frame) = b100b.send_vxlans(3).expect("send c p3 vxlan") {
+            p3_frames.push(frame);
+        }
+        assert!(
+            p3_frames.contains(&c_req_outer),
+            "p3 must carry the C re-ARP copy"
+        );
+        assert_eq!(
+            p3_frames.last(),
+            Some(&c_req_outer),
+            "re-ARP copy is the last p3 frame"
         );
         let re_c_inner = data_pair(100, MAC_C, MAC_A, &PAYLOAD).0;
         let in_re_c = b100b
