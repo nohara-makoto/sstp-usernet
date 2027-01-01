@@ -763,7 +763,23 @@ impl Core {
     ) -> Result<IngressReport, CoreError> {
         let ctx = self.ingress_ctx(handle, frame)?;
         let learning = self.learn_internal(&ctx)?;
-        let forward = self.forward(ctx.handle, frame, ctx.dst, ctx.segment, ctx.now);
+        let forward = if matches!(
+            learning,
+            IngressOutcome::NotLearned {
+                reason: SourceReject::ZeroSource | SourceReject::GroupSource,
+                ..
+            }
+        ) {
+            // A zero/group source is not learned and must not be delivered:
+            // this is the invalid-source drop, not a learning-capacity refusal.
+            // Other NotLearned reasons (FDB/MAC capacity) still forward.
+            ForwardOutcome {
+                no_egress: true,
+                ..ForwardOutcome::default()
+            }
+        } else {
+            self.forward(&ctx, frame, ctx.dst)
+        };
         Ok(IngressReport { learning, forward })
     }
 
@@ -789,80 +805,6 @@ impl Core {
     ) -> Result<ForwardOutcome, CoreError> {
         let ctx = self.ingress_ctx(handle, frame)?;
         Ok(self.forward_explicit(&ctx, frame, egress))
-    }
-
-    /// Enqueue per-port copies with their own bytes (for example, a frame
-    /// tagged differently for each destination PVID). Ports must be in the
-    /// ingress segment; duplicates and the ingress port are excluded, and
-    /// queue-full copies are dropped per copy. Used by the veb port layer.
-    pub fn enqueue_frames(
-        &mut self,
-        handle: PortHandle,
-        frames: &[(PortId, Arc<[u8]>)],
-    ) -> Result<ForwardOutcome, CoreError> {
-        if frames.is_empty() {
-            return Ok(ForwardOutcome {
-                no_egress: true,
-                ..ForwardOutcome::default()
-            });
-        }
-        let ctx = self.ingress_ctx(handle, &frames[0].1)?;
-        let mut list: Vec<(PortId, Arc<[u8]>)> = Vec::new();
-        let mut invalid = 0u32;
-        for (port, frame) in frames {
-            if *port == ctx.handle.port {
-                self.stats.hairpin_dropped = self.stats.hairpin_dropped.saturating_add(1);
-                continue;
-            }
-            if self
-                .ports
-                .get(port)
-                .map(|state| state.segment == ctx.segment)
-                .unwrap_or(false)
-            {
-                if !list.iter().any(|(p, _)| p == port) {
-                    list.push((*port, frame.clone()));
-                }
-            } else {
-                invalid = invalid.saturating_add(1);
-            }
-        }
-        if invalid > 0 {
-            self.stats.queue_drop_copies =
-                self.stats.queue_drop_copies.saturating_add(invalid as u64);
-        }
-        if list.is_empty() {
-            self.stats.frame_dropped_no_egress =
-                self.stats.frame_dropped_no_egress.saturating_add(1);
-            return Ok(ForwardOutcome {
-                egress_ports: 0,
-                dropped_copies: invalid,
-                no_egress: true,
-                all_copies_dropped: invalid > 0,
-                ..ForwardOutcome::default()
-            });
-        }
-        let mut accepted = 0u32;
-        let mut dropped = invalid;
-        for (port, frame) in &list {
-            if self.queue_can_accept(*port, frame.len()) {
-                self.enqueue(*port, frame.clone());
-                accepted = accepted.saturating_add(1);
-            } else {
-                dropped = dropped.saturating_add(1);
-            }
-        }
-        if accepted == 0 {
-            self.stats.frame_dropped_all_copies =
-                self.stats.frame_dropped_all_copies.saturating_add(1);
-        }
-        Ok(ForwardOutcome {
-            egress_ports: list.len() as u32,
-            accepted_copies: accepted,
-            dropped_copies: dropped,
-            all_copies_dropped: accepted == 0,
-            ..ForwardOutcome::default()
-        })
     }
 
     fn learn_internal(&mut self, ctx: &IngressCtx) -> Result<IngressOutcome, CoreError> {
@@ -973,17 +915,31 @@ impl Core {
         frame: &[u8],
         egress: &[PortId],
     ) -> ForwardOutcome {
+        self.send_egress(ctx.handle, frame, egress)
+    }
+
+    /// Single enqueue/delivery implementation used by both the wildcard
+    /// [`Core::forward`] path and the explicit policy path: filter/dedupe the
+    /// egress list, then admit and enqueue each copy immediately with one
+    /// shared `Arc<[u8]>` for the frame. Per-port/global queue capacity is
+    /// checked per copy, never batched ahead of the enqueue.
+    fn send_egress(
+        &mut self,
+        handle: PortHandle,
+        frame: &[u8],
+        egress: &[PortId],
+    ) -> ForwardOutcome {
         let mut list: Vec<PortId> = Vec::new();
         let mut invalid = 0u32;
         for &port in egress {
-            if port == ctx.handle.port {
+            if port == handle.port {
                 self.stats.hairpin_dropped = self.stats.hairpin_dropped.saturating_add(1);
                 continue;
             }
             if self
                 .ports
                 .get(&port)
-                .map(|state| state.segment == ctx.segment)
+                .map(|state| state.segment == self.current_segment_for(handle))
                 .unwrap_or(false)
             {
                 if !list.contains(&port) {
@@ -993,11 +949,9 @@ impl Core {
                 invalid = invalid.saturating_add(1);
             }
         }
-        if invalid > 0 {
+        if list.is_empty() {
             self.stats.queue_drop_copies =
                 self.stats.queue_drop_copies.saturating_add(invalid as u64);
-        }
-        if list.is_empty() {
             self.stats.frame_dropped_no_egress =
                 self.stats.frame_dropped_no_egress.saturating_add(1);
             return ForwardOutcome {
@@ -1031,6 +985,12 @@ impl Core {
             self.stats.frame_dropped_all_copies =
                 self.stats.frame_dropped_all_copies.saturating_add(1);
         }
+        if dropped_copies > 0 {
+            self.stats.queue_drop_copies = self
+                .stats
+                .queue_drop_copies
+                .saturating_add(dropped_copies as u64);
+        }
         ForwardOutcome {
             egress_ports: list.len() as u32,
             accepted_copies: accepted,
@@ -1038,6 +998,13 @@ impl Core {
             all_copies_dropped: accepted == 0,
             ..ForwardOutcome::default()
         }
+    }
+
+    fn current_segment_for(&self, handle: PortHandle) -> SegmentId {
+        self.ports
+            .get(&handle.port)
+            .map(|state| state.segment)
+            .unwrap_or(SegmentId(0))
     }
 
     /// Add a new dynamic entry. Capacity is the raw FDB view: expired dynamic
@@ -1106,14 +1073,9 @@ impl Core {
     /// allocator/Arc overhead; `max_frame_len` bounds each frame and the
     /// number of copies is bounded by the port count, so memory overhead is
     /// O(copies) and is not presented as part of the byte budget.
-    fn forward(
-        &mut self,
-        handle: PortHandle,
-        frame: &[u8],
-        dst: Mac,
-        segment: SegmentId,
-        now: u64,
-    ) -> ForwardOutcome {
+    fn forward(&mut self, ctx: &IngressCtx, frame: &[u8], dst: Mac) -> ForwardOutcome {
+        let handle = ctx.handle;
+        let segment = ctx.segment;
         if dst.is_zero() {
             self.stats.frame_dropped_no_egress =
                 self.stats.frame_dropped_no_egress.saturating_add(1);
@@ -1129,7 +1091,7 @@ impl Core {
                     egress.push(*port);
                 }
             }
-        } else if let Some(entry) = self.lookup_active(segment, dst, now) {
+        } else if let Some(entry) = self.lookup_active(segment, dst, ctx.now) {
             if entry.port == handle.port {
                 self.stats.hairpin_dropped = self.stats.hairpin_dropped.saturating_add(1);
                 return ForwardOutcome {
@@ -1168,41 +1130,7 @@ impl Core {
             };
         }
 
-        let mut owned: Option<Arc<[u8]>> = None;
-        let mut accepted = 0u32;
-        let mut dropped_copies = 0u32;
-        for &port in &egress {
-            if self.queue_can_accept(port, frame.len()) {
-                match owned.as_ref() {
-                    Some(arc) => self.enqueue(port, Arc::clone(arc)),
-                    None => {
-                        let arc: Arc<[u8]> = Arc::from(frame);
-                        self.enqueue(port, arc.clone());
-                        owned = Some(arc);
-                    }
-                }
-                accepted = accepted.saturating_add(1);
-            } else {
-                dropped_copies = dropped_copies.saturating_add(1);
-            }
-        }
-        if accepted == 0 {
-            self.stats.frame_dropped_all_copies =
-                self.stats.frame_dropped_all_copies.saturating_add(1);
-        }
-        if dropped_copies > 0 {
-            self.stats.queue_drop_copies = self
-                .stats
-                .queue_drop_copies
-                .saturating_add(dropped_copies as u64);
-        }
-        ForwardOutcome {
-            egress_ports: egress.len() as u32,
-            accepted_copies: accepted,
-            dropped_copies,
-            all_copies_dropped: accepted == 0,
-            ..ForwardOutcome::default()
-        }
+        self.send_egress(handle, frame, &egress)
     }
 
     /// Remove one queued frame and hand ownership to the adapter. The port
@@ -1671,6 +1599,55 @@ mod tests {
         ));
         assert_eq!(c.snapshot().fdb_entries, 0);
         assert_eq!(c.snapshot().stats.not_learned_source, 2);
+    }
+
+    #[test]
+    fn r3a_invalid_source_is_not_forwarded() {
+        let (mut c, _clock) = core(policy(16, None));
+        c.add_segment(SegmentId(1)).unwrap();
+        let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
+        let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
+
+        // Learn mac(2) on h2 with a normal broadcast from h2.
+        c.ingress(h2, &frame_payload(mac(2).0, mac(3).0, b"learn"))
+            .unwrap();
+        assert!(dequeue_owned(&mut c, h1).is_some());
+
+        // A zero source must not learn and must not deliver to the known
+        // destination; the old unconditional forward was the defect.
+        let report = c
+            .ingress_report(
+                h1,
+                &frame_payload([0x00, 0, 0, 0, 0, 0], mac(2).0, b"invalid"),
+            )
+            .unwrap();
+        assert!(matches!(
+            report.learning,
+            IngressOutcome::NotLearned {
+                reason: SourceReject::ZeroSource,
+                ..
+            }
+        ));
+        assert!(report.forward.no_egress);
+        assert_eq!(report.forward.accepted_copies, 0);
+        assert!(dequeue_owned(&mut c, h2).is_none());
+        assert_eq!(c.snapshot().stats.invalid_source_dropped, 1);
+
+        // Group source is likewise dropped without delivery.
+        let group = [0x01u8, 0, 0, 0, 0, 0x09];
+        let report = c
+            .ingress_report(h1, &frame_payload(group, mac(2).0, b"invalid-group"))
+            .unwrap();
+        assert!(matches!(
+            report.learning,
+            IngressOutcome::NotLearned {
+                reason: SourceReject::GroupSource,
+                ..
+            }
+        ));
+        assert!(report.forward.no_egress);
+        assert!(dequeue_owned(&mut c, h2).is_none());
+        assert_eq!(c.snapshot().stats.invalid_source_dropped, 2);
     }
 
     #[test]

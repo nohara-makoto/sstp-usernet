@@ -128,8 +128,10 @@ RED: 旧 `l2_core`（`a454d53`）に「新規contract: 期限切れ未sweepの�
 
 ## 6. 今回の範囲外（次unit）
 
-- review 8252215435 B のkey/bucket修正は完了（§7）。`l2_core` へのFDB差し替え/配線（C）とR3eの契約fixtureも完了（§7.1）。次unitは `if_veb` の port policy。
-- `if_veb.c` の port policy: 学習ON/OFF、unknown flood、任意source allow-list/学習上限、LOCKED/egress protection、link-local MAC予約、port単位キュー/順次送信、BC/MCの対象port filter、veb_port_inputの順序。設計は [V0_2_0_L2SW_REDESIGN.md](V0_2_0_L2SW_REDESIGN.md) と C `if_veb.c` 1186–1429/1057-/936–1051 に従い次review。
+> 文書ステータス: §5/§7 の 389/402 などの件数は R3e 時点の歴史値。R4 後は `cargo test -p sstp-usernet --lib` 418/0/2 に、`tests/r4_core_ingress_regressions.rs` の 3/0 を加えた 421 件が対象（別 `CARGO_TARGET_DIR` で実測）。旧「次unitは port policy」は §8 で R4 完了に更新する。
+
+- review 8252215435 B のkey/bucket修正は完了（§7）。`l2_core` へのFDB差し替え/配線（C）とR3eの契約fixtureも完了（§7.1）。R4で `if_veb` の port policy を `src/veb_policy.rs` に実装し、`Core::enqueue_to` → `Core::send_egress` の単一delivery経路へ接続（§8）。次unitは R5: runtime/adapter/VXLAN 実接続とVNI/neutral segmentの独立。
+- `if_veb.c` の port policy のうち、学習ON/OFF、unknown flood、source allow-list、LOCKED/egress protection、link-local MAC予約、port単位queue、BC/MC対象port filter、veb_port_inputの順序は R4 で実装（§8）。VLAN/PVIDタグ変換、VID-aware FDB key、QINQ/802.1ad、802.1p PCP mapping、PF/BPF/vport/spans/kernel ifnet/mbuf/SMR/offload は今回の範囲外・延期（§8 C）。中断したタグ変換を本命に組み込まず、通常Ethernet IIとport policy/fwd中核に限定する。
 - 実VXLAN/実VTEP/実NIC/実OCI/負荷/musl再ビルド/fuzz/異常系（NOT RUN）。
 
 ## 7. review 8252215435 B の修正（key/bucket）
@@ -143,9 +145,11 @@ RED: 旧 `l2_core`（`a454d53`）に「新規contract: 期限切れ未sweepの�
 
 - **置換**: `l2_core.rs` の `Kind`/`FdbEntry`/`BTreeMap<(SegmentId, Mac), FdbEntry>`/`fdb_segments`/per-port `dynamic_macs`/第二のmapを削除し、`fdb: crate::fdb::Fdb` を唯一のauthorityにした。`Mac`/`SegmentId`/`PortId` は `crate::fdb` から再export。Coreはport/queue/generation/queue budgetのみ保持。
 - **境界（現在）**: `learn_new(segment, mac, handle, now)` はglobal/segment/port capをFdbのraw countで判定し、新規のみ `Fdb::map` の `Created` を使う。既存keyのrefresh/moveは `Fdb::map` に委譲（raw満杯でも可）。moveは移動先のport dynamic rawを確認してから `Fdb::map`。`add_static`/`remove_static`/`remove_dynamic`/`flush_dynamic`/`detach_port`/`remove_segment`/`expire` はFdbの所有権/カウンタ/一括削除APIを使い、Coreは `reclaimed_entries` 等の会計だけ加算。`lookup`/`lookup_active`/`snapshot` は `Fdb::active_entry`（single judgment）を使い、通常learn/resolveに全FDB scanなし。Fdbとqueueのbudgetは独立。
-- **RED/GREEN**: 旧 `a454d53` のl2_coreに新規contract（期限切れ未sweepの同一port refresh、`expired==0`）を追加したscratch試験は `Learned{Added}`/`expired=1` でFAIL。修正後 `r3e` 12/12、全lib 402/0/2。
-- **検証**: `cargo test -p sstp-usernet --lib` 402/0/2、`cargo clippy -p sstp-usernet --lib --no-deps -- -D warnings` exit 0、`cargo check -p sstp-usernet --no-default-features --lib` exit 0、`rustfmt --edition 2021 --check src/fdb.rs src/l2_core.rs` exit 0（2ファイルを一度整形、製品動作不変）。`fdb` 44/44。
+- **RED/GREEN**: 旧 `a454d53` のl2_coreに新規contract（期限切れ未sweepの同一port refresh、`expired==0`）を追加したscratch試験は `Learned{Added}`/`expired=1` でFAIL。修正後 `r3e` 12/12、全lib 402/0/2（R3e時点。R4後は §8/文書ステータスの 418 lib + 3 integration）。
+- **検証（R3e時点）**: `cargo test -p sstp-usernet --lib` 402/0/2、`cargo clippy -p sstp-usernet --lib --no-deps -- -D warnings` exit 0、`cargo check -p sstp-usernet --no-default-features --lib` exit 0、`rustfmt --edition 2021 --check src/fdb.rs src/l2_core.rs` exit 0（2ファイルを一度整形、製品動作不変）。`fdb` 44/44。R4の追加検証は §8。
 - **証跡**: `docs/results/R42/R3e_FDB_COUNTERS_EVIDENCE.md`。
+
+
 
 ### 7.2 review 8260477648 B: 単一のactive-entry判定（exact timeout）
 
@@ -153,3 +157,32 @@ RED: 旧 `l2_core`（`a454d53`）に「新規contract: 期限切れ未sweepの�
 - **修正**: `Fdb::active_entry(now, segment, mac)` を追加し、動的は `> max_age` のみunknown、staticは年齢非依存でknown。`Fdb::resolve` は `active_entry` に委譲。`Core::lookup`/`lookup_active`/`snapshot` はFdbの `active_entry` だけを使い、`Core::entry_expired`（`>=`）を削除。`snapshot`のexpired/active/allocatedも同じ判定。exact timeoutの未sweepはknown、同時刻の `age()`/sweep後はunknown。旧 `r3b_lookup_and_forward_treat_expired_as_unknown` の「exact timeoutで即unknown」を「known→`expire()`後にunknown」へ置換。`r3e_active_entry_matches_resolve_and_exact_timeout`（fdb）でresolve/active_entry一致とage後のunknownを固定。
 - **検証**: `cargo test --lib` 402/0/2、`fdb` 44/44、clippy/`--no-default-features` exit 0、`rustfmt --check` 2ファイル exit 0（一度のrustfmt、製品動作不変）。RED/GREENはBの境界テスト置換前後で、既存の期限切れunknown試験が新contract（exactはknown、sweep後はunknown）に適合。
 - **証跡**: 本ファイル§7.2、`docs/results/R42/R3e_FDB_COUNTERS_EVIDENCE.md` のB節（commit後に追記）。
+
+## 8. review 8264061416: R4 core acceptance（single Core enqueue path / port policy fixes）
+
+- 位置づけ: R4本体受入は本節で完了。R5は runtime/adapter/VXLAN 実接続。R4 PASSの範囲は「Veb port policy + Core の単一 enqueue/accounting/管理/aging/静的add-del-detach/expire」で、adapter実接続、VXLAN/VNI実接続、OCI、fuzz、perf、musl releaseは NOT RUN。
+- B: 唯一のCore ingress/forward delivery
+  - `Veb::ingress`: neutral Ethernet II parse（802.1Q taggedはTaggedUnsupportedでfail-closed、tag strip/add/rewrite/VID-aware FDBなし）→ port policy（PVID/PVLAN/rules/LOCKED/learning/source allow/reserved dst/egress）→ egress候補list → `egress_check`（policy + queue admission per candidate）→ `Core::enqueue_to` → `Core::forward_explicit` → `Core::send_egress`（1 frame/1 Arc、per-copy queue admission/enqueue/accounting）。
+  - `Core::ingress_report` は通常の単一入口として `ingress_ctx` → `learn_internal` → `forward` → `send_egress` を共有し、Veb policyをバイパスしない通常Core経路。`Core::forward` はsegment-wide forwarding/legacy caller用に残すが、deliveryは同じ `send_egress`。`enqueue_frames`（per-copy frame Vec、O(n²) dedup、事前Arc）はcallerなしのdead codeだったため削除。Veb/adapterは `handle+frame` で正規policy/明示egress経路を通る。
+  - Core単体: 1つの `Fdb`、full-width neutral `SegmentId` の複数segment、port generation、`add_static/remove_static/remove_dynamic/flush_dynamic/detach/remove_segment/expire`、per-port/global queue budget。Vebは1 segmentのpolicy facadeで、multi-segment Veb一般化はR5。Coreのmulti-segment/one-FDB/aging/staticはr3d/r3eで既存カバレッジ。
+- C: VLAN/PVLANの扱い（本命に不完全変換を入れない）
+  - `veb_policy` はneutral Ethernet IIのみ。802.1Q taggedは拒否、PVIDはPVLAN/protected policyのみ、VIDをFDB keyにしない、QINQ/802.1ad/802.1p PCP mapping/tag strip/add/rewritingなし。Cのincomplete parse/with_vlan_tag相当は本unitに含めない（Git履歴に旧版が残る）。VLAN/PVID/VID-aware FDB/access-trunk/source-VLAN契約は将来独立unit。ARP/PF等の追加scopeも保留。VLAN/PVLAN tag conversionをPASSに数えない。
+- D: 本体不具合の修正
+  1. `Core::ingress_report`: ZeroSource/GroupSourceのNotLearnedはforwardせずinvalid-source drop（no_egress）。FDB/MAC capacity等のNotLearnedは従来通りforward。Veb ingressはpolicy前/学習前にinvalid sourceをdrop。
+  2. `Veb::ingress`: policy/learning/egressの前にhandle generationを検証（learning offでも）。`Veb::remove_port`: ports mapのcurrent generationとCore entryを検証してからconfigをremove。stale handleで再利用port idのcurrent configを消さない。admin/queue/agingのgenerationもCoreで一貫。
+  3. `is_8021_reserved`: 最後octet <=0x0fかつ 0x00/0x0b/0x0c/0x0d/0x0f のみreserved。0x10-0xffはreservedでなく通常flood/forward。
+  4. `Core::send_egress`: invalid/explicit no-egressとqueue-full copyを1回だけaccounting。queue-fullはper-copyで他port配送を妨げない。dead `enqueue_frames`の重複accounting/O(n²)/事前Arcを削除。
+  5. `Veb::add_static/remove_static/remove_dynamic/flush_dynamic/expire`を追加し、Core/FDB経由でtest。static pinとsource allow-listの独立、LOCKED pre-learning、DISCOVER=falseのunknown flood vs known配送、static+多MAC dynamic port共存、queue partialの他port配送/bytes/同一segment、exact timeout known→sweep unknown、stale detach/ingress（learning off）、invalid source queue0をfixture化。
+- Fixtures: `r42_veb_static_plus_dynamic_multi_mac_port`, `..._locked_prelearning_static_learning_off`, `..._source_allow_vs_static_pin`, `..._unknown_flood_flag_known_still_delivers`, `..._queue_partial_other_port_delivers`, `..._static_and_expire_through_veb`, `..._reserved_last_octet_range`, `..._tagged_frame_refused_fail_closed`, `..._pvid_range_and_stale_handle`, integration `r4_core_ingress_regressions`（3 tests）。
+- RED/GREEN: 旧2dc10d0で `tests/r4_core_ingress_regressions.rs`（別CARGO_TARGET_DIR）: invalid source FAIL（forwarded 1 vs expected 0）、reserved :10 FAIL（0 vs 1）、stale handleは旧でもCore enqueue generationで拒否（old FAILではない）。新tree 3/3 PASS。旧FAILの2件が修正対象、staleは既にCore enqueueで拒否されていたがVeb ingressでも明示検証。
+- 検証（実測、target `builds/target-r4-new`）:
+  - `cargo test -p sstp-usernet --lib`: 418 passed/0 failed/2 ignored
+  - `cargo test -p sstp-usernet --test r4_core_ingress_regressions`: 3/0
+  - `cargo test -p wstp-experimental --lib`: 35/0
+  - `cargo test -p wstp-experimental --test gateway_relay`: 7/0
+  - `cargo clippy --locked -p sstp-usernet --lib --no-deps -- -D warnings`: exit 0
+  - `cargo clippy --locked -p wstp-experimental --lib`: exit 0（無関係なwstp-experimental側の既存warning 2件、exit 0）
+  - `cargo check -p sstp-usernet --no-default-features --lib`: exit 0（`--lib` test buildのtcp_bridge feature-gated helperは既存E0405でcompile不可のためcheckで確認）
+  - `rustfmt --edition 2021 --check src/l2_core.rs src/veb_policy.rs tests/r4_core_ingress_regressions.rs`: exit 0
+  - musl release/fuzz/OCI/real adapter/VXLAN/perf: NOT RUN
+- 証跡: `docs/results/R42/R4_CORE_ACCEPTANCE.md`。commit: push後に `git rev-parse HEAD` を本節/報告に記録。

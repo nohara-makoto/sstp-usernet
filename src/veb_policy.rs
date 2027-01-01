@@ -1,20 +1,49 @@
 //! Port policy for the selected OpenBSD `if_veb.c` (blob
-//! `18124359ad8f1c69e42560c77c05dc89f0a062a0`, ISC 2-clause, Copyright
-//! (c) 2021 David Gwynne).
+//! `18124359ad8f1c69e42560c77c05dc89f0a062a0`) port/forward core.
 //!
-//! This module is the U4-R4 port policy layer: VLAN/PVID handling, PVLAN
-//! filtering, vid maps, protected domains, per-port input/output rules,
-//! LOCKED, non-IP blocking, QinQ rejection, learning enable/disable, source
-//! allow-lists, and per-port counters. It feeds the existing `Core` FDB and
-//! bounded queues through the explicit `learn` + `enqueue_frames` path, so
-//! the FDB/queue authority remains `Core`/`Fdb`.
+//! ISC 2-Clause License
+//!
+//! Copyright (c) 2021 David Gwynne
+//!
+//! Permission to use, copy, modify, and/or distribute this software for any
+//! purpose with or without fee is hereby granted, provided that the above
+//! copyright notice and this permission notice appear in all copies.
+//!
+//! THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+//! WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+//! MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+//! ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+//! WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+//! ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+//! OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+//!
+//! Derived from `sys/net/if_veb.c` in the OpenBSD source tree. The port
+//! policy below is a user-space, neutral-segment Rust port; the original
+//! kernel ifnet/mbuf/SMR/PF/BPF/offload code is not part of this unit.
+//!
+//! This module is the U4-R4 port policy layer for the selected OpenBSD
+//! `if_veb.c` port/forward core: PVLAN/protected-domain filtering, per-port
+//! input/output rules, LOCKED, non-IP blocking, learning
+//! enable/disable, source allow-lists, and per-port counters. Frames are
+//! neutral Ethernet II frames: no VLAN tag parsing, stripping, or rewriting
+//! happens here. VLAN/PVID tag conversion and a VID-aware FDB key are
+//! deferred to a later unit (see docs/V0_2_0_FDB_PORT.md §8); the port's
+//! PVID is used only for PVLAN/protected policy, and tagged 802.1Q frames
+//! are refused fail-closed until that unit lands.
+//!
+//! All delivery goes through the single `Core` enqueue implementation
+//! (`Core::enqueue_to` -> `Core::send_egress`): this module only resolves
+//! the egress port candidates and applies per-port policy, then hands the
+//! original frame to Core. It no longer builds per-port copies or has a
+//! second forwarding path.
 //!
 //! The C functions mapped here are `veb_port_input` (C 1186-1429),
 //! `veb_transmit` (C 1057-1153), `veb_broadcast` (C 936-1054),
 //! `veb_pvlan_filter` (C 882-914), `veb_rule_list_test`
-//! (C 735-764), and `veb_vid_map_filter` (C 665-681). PF/BPF, vport
-//! passthrough, spans, and kernel ifnet/mbuf constructs are deliberately
-//! not part of this user-space policy unit; see `docs/V0_2_0_FDB_PORT.md`.
+//! (C 735-764), and `veb_vid_map_filter` (C 665-681, vid-map/tag
+//! conversion deferred). PF/BPF, vport passthrough, spans, and kernel
+//! ifnet/mbuf constructs are deliberately not part of this user-space
+//! policy unit; see `docs/V0_2_0_FDB_PORT.md`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -24,15 +53,12 @@ use crate::l2_core::{
 };
 
 const VLAN_8021Q: u16 = 0x8100;
-const ETHERTYPE_QINQ: u16 = 0x8942;
 const ETHERTYPE_IP: u16 = 0x0800;
 const ETHERTYPE_ARP: u16 = 0x0806;
 const ETHERTYPE_REVARP: u16 = 0x8035;
 const ETHERTYPE_IPV6: u16 = 0x86DD;
 const PVID_MIN: u16 = 1;
 const PVID_MAX: u16 = 4094;
-const PVID_NONE: u16 = 0xffff;
-const PVID_DECLINE: u16 = 0xfffe;
 
 const ARP_REQUEST: u16 = 0x0001;
 const ARP_REPLY: u16 = 0x0002;
@@ -134,11 +160,11 @@ impl Rule {
 
 #[derive(Debug, Clone)]
 pub struct PortConfig {
+    /// Neutral-port VID used for PVLAN/protected policy only. Frames are
+    /// not tagged or rewritten; VLAN tag conversion is deferred.
     pub pvid: u16,
     /// Protected domain IDs; two ports sharing any ID cannot exchange frames.
     pub protected: BTreeSet<u16>,
-    /// None means all VIDs; Some is the port's explicit 802.1Q map.
-    pub vid_map: Option<BTreeSet<u16>>,
     pub rules_in: Vec<Rule>,
     pub rules_out: Vec<Rule>,
     pub learning: bool,
@@ -147,10 +173,7 @@ pub struct PortConfig {
     pub locked: bool,
     pub block_nonip: bool,
     pub flood_unknown: bool,
-    /// IfBifPVLanPtags: only the ingress primary VID may be tagged on output.
-    pub pvid_tags: bool,
     pub allow_reserved_dst: bool,
-    pub allow_qinq: bool,
     pub running: bool,
 }
 
@@ -159,7 +182,6 @@ impl Default for PortConfig {
         Self {
             pvid: 1,
             protected: BTreeSet::new(),
-            vid_map: None,
             rules_in: Vec::new(),
             rules_out: Vec::new(),
             learning: true,
@@ -167,9 +189,7 @@ impl Default for PortConfig {
             locked: false,
             block_nonip: false,
             flood_unknown: true,
-            pvid_tags: false,
             allow_reserved_dst: false,
-            allow_qinq: false,
             running: true,
         }
     }
@@ -177,6 +197,8 @@ impl Default for PortConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropCounter {
+    FrameTooSmall,
+    TaggedUnsupported,
     DoubleTag,
     TaggedFilterIn,
     UntaggedNone,
@@ -203,6 +225,8 @@ pub enum DropCounter {
 impl DropCounter {
     fn bump(self, counters: &mut PortCounters) {
         match self {
+            DropCounter::FrameTooSmall => counters.frame_too_small += 1,
+            DropCounter::TaggedUnsupported => counters.tagged_unsupported += 1,
             DropCounter::DoubleTag => counters.double_tag += 1,
             DropCounter::TaggedFilterIn => counters.tagged_filter_in += 1,
             DropCounter::UntaggedNone => counters.untagged_none += 1,
@@ -236,6 +260,8 @@ impl PortCounters {
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PortCounters {
+    pub frame_too_small: u64,
+    pub tagged_unsupported: u64,
     pub double_tag: u64,
     pub tagged_filter_in: u64,
     pub untagged_none: u64,
@@ -263,74 +289,39 @@ pub struct PortCounters {
 struct PortState {
     config: PortConfig,
     counters: PortCounters,
+    generation: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct ParsedFrame {
-    /// Ethernet II bytes with one 802.1Q header removed when present.
-    bytes: Vec<u8>,
     dst: Mac,
     src: Mac,
-    /// Effective VID: the tag VID, or the ingress PVID for untagged/VID 0.
+    /// Effective VID: the port PVID for neutral frames. Tagged frames are
+    /// rejected before this point; VLAN tag conversion is deferred.
     vid: u16,
-    tagged: bool,
-    untagged: bool,
-    /// Inner EtherType after any tag removal.
     ethertype: u16,
 }
 
-/// Parse an ingress frame the way `veb_port_input` starts: reject a second
-/// 802.1Q label, strip one label, and resolve the effective VID.
+/// Parse one ingress Ethernet II frame for the neutral path. A single
+/// 802.1Q tag is not converted or stripped here: it is refused
+/// fail-closed until the deferred VLAN unit provides the VID-aware FDB
+/// and access/trunk contract.
 fn parse_veb_frame(frame: &[u8], cfg: &PortConfig) -> Result<ParsedFrame, DropCounter> {
     if frame.len() < ETH_HEADER_LEN {
-        return Err(DropCounter::DoubleTag); // caller maps small frames separately
+        return Err(DropCounter::FrameTooSmall);
     }
     let dst = Mac([frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]]);
     let src = Mac([frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]]);
     let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-
     if ethertype == VLAN_8021Q {
-        if frame.len() < ETH_HEADER_LEN + 4 {
-            return Err(DropCounter::DoubleTag);
-        }
-        let tag_tci = u16::from_be_bytes([frame[14], frame[15]]);
-        let inner = u16::from_be_bytes([frame[16], frame[17]]);
-        if inner == VLAN_8021Q {
-            return Err(DropCounter::DoubleTag);
-        }
-        // veb_port_input removes the 4-byte 802.1Q header before bridging.
-        let mut bytes = Vec::with_capacity(frame.len() - 4);
-        bytes.extend_from_slice(&frame[..ETH_HEADER_LEN]);
-        bytes.extend_from_slice(&frame[ETH_HEADER_LEN + 4..]);
-        let vid = if tag_tci == 0 {
-            cfg.pvid
-        } else {
-            tag_tci & 0x0fff
-        };
-        let tagged = tag_tci != 0;
-        Ok(ParsedFrame {
-            bytes,
-            dst,
-            src,
-            vid,
-            tagged,
-            untagged: !tagged,
-            ethertype: inner,
-        })
-    } else {
-        if ethertype == ETHERTYPE_QINQ && !cfg.allow_qinq {
-            return Err(DropCounter::Svlan);
-        }
-        Ok(ParsedFrame {
-            bytes: frame.to_vec(),
-            dst,
-            src,
-            vid: cfg.pvid,
-            tagged: false,
-            untagged: true,
-            ethertype,
-        })
+        return Err(DropCounter::TaggedUnsupported);
     }
+    Ok(ParsedFrame {
+        dst,
+        src,
+        vid: cfg.pvid,
+        ethertype,
+    })
 }
 
 fn is_ip_like(ethertype: u16) -> bool {
@@ -349,39 +340,39 @@ struct ArpFields {
     tpa: [u8; 4],
 }
 
-fn parse_arp(frame: &ParsedFrame) -> Option<ArpFields> {
-    if frame.ethertype != ETHERTYPE_ARP || frame.bytes.len() < ETH_HEADER_LEN + ARP_LEN {
+fn parse_arp(raw: &[u8], ethertype: u16) -> Option<ArpFields> {
+    if ethertype != ETHERTYPE_ARP || raw.len() < ETH_HEADER_LEN + ARP_LEN {
         return None;
     }
     let p = ETH_HEADER_LEN;
-    let hrd = u16::from_be_bytes([frame.bytes[p], frame.bytes[p + 1]]);
-    let prot = u16::from_be_bytes([frame.bytes[p + 2], frame.bytes[p + 3]]);
-    let hln = frame.bytes[p + 4];
-    let pln = frame.bytes[p + 5];
-    let op = u16::from_be_bytes([frame.bytes[p + 6], frame.bytes[p + 7]]);
+    let hrd = u16::from_be_bytes([raw[p], raw[p + 1]]);
+    let prot = u16::from_be_bytes([raw[p + 2], raw[p + 3]]);
+    let hln = raw[p + 4];
+    let pln = raw[p + 5];
+    let op = u16::from_be_bytes([raw[p + 6], raw[p + 7]]);
     if hrd != 1 || prot != ETHERTYPE_IP || hln != 6 || pln != 4 {
         return None;
     }
     let sha = Mac([
-        frame.bytes[p + 8],
-        frame.bytes[p + 9],
-        frame.bytes[p + 10],
-        frame.bytes[p + 11],
-        frame.bytes[p + 12],
-        frame.bytes[p + 13],
+        raw[p + 8],
+        raw[p + 9],
+        raw[p + 10],
+        raw[p + 11],
+        raw[p + 12],
+        raw[p + 13],
     ]);
     let tha = Mac([
-        frame.bytes[p + 14],
-        frame.bytes[p + 15],
-        frame.bytes[p + 16],
-        frame.bytes[p + 17],
-        frame.bytes[p + 18],
-        frame.bytes[p + 19],
+        raw[p + 14],
+        raw[p + 15],
+        raw[p + 16],
+        raw[p + 17],
+        raw[p + 18],
+        raw[p + 19],
     ]);
     let mut spa = [0u8; 4];
-    spa.copy_from_slice(&frame.bytes[p + 20..p + 24]);
+    spa.copy_from_slice(&raw[p + 20..p + 24]);
     let mut tpa = [0u8; 4];
-    tpa.copy_from_slice(&frame.bytes[p + 24..p + 28]);
+    tpa.copy_from_slice(&raw[p + 24..p + 28]);
     Some(ArpFields {
         op,
         sha,
@@ -391,12 +382,19 @@ fn parse_arp(frame: &ParsedFrame) -> Option<ArpFields> {
     })
 }
 
-fn rule_matches(rule: &Rule, frame: &ParsedFrame, src: Mac, dst: Mac, vid: u16) -> bool {
+fn rule_matches(
+    rule: &Rule,
+    frame: &ParsedFrame,
+    raw: &[u8],
+    src: Mac,
+    dst: Mac,
+    vid: u16,
+) -> bool {
     let arp = if rule.arp.arp || rule.arp.rarp {
         if frame.ethertype != ETHERTYPE_ARP {
             return false;
         }
-        match parse_arp(frame) {
+        match parse_arp(raw, frame.ethertype) {
             Some(arp) => Some(arp),
             None => return false,
         }
@@ -454,9 +452,16 @@ fn rule_matches(rule: &Rule, frame: &ParsedFrame, src: Mac, dst: Mac, vid: u16) 
     true
 }
 
-fn rule_block(rules: &[Rule], frame: &ParsedFrame, src: Mac, dst: Mac, vid: u16) -> bool {
+fn rule_block(
+    rules: &[Rule],
+    frame: &ParsedFrame,
+    raw: &[u8],
+    src: Mac,
+    dst: Mac,
+    vid: u16,
+) -> bool {
     for rule in rules {
-        if rule_matches(rule, frame, src, dst, vid) {
+        if rule_matches(rule, frame, raw, src, dst, vid) {
             return rule.action == RuleAction::Block;
         }
     }
@@ -478,19 +483,6 @@ fn pvlan_filter(ingress: Pvlan, ingress_original: u16, dest_vid: u16, dest: Pvla
     }
 }
 
-fn with_vlan_tag(bytes: &[u8], vid: u16, pvid: u16, prio: u8) -> Vec<u8> {
-    if vid == pvid {
-        return bytes.to_vec();
-    }
-    let tci = (u16::from(prio) << 13) | (vid & 0x0fff);
-    let mut out = Vec::with_capacity(bytes.len() + 4);
-    out.extend_from_slice(&bytes[..ETH_HEADER_LEN]);
-    out.extend_from_slice(&VLAN_8021Q.to_be_bytes());
-    out.extend_from_slice(&tci.to_be_bytes());
-    out.extend_from_slice(&bytes[ETH_HEADER_LEN..]);
-    out
-}
-
 /// Result of one veb ingress policy decision.
 #[derive(Debug, Clone)]
 pub struct VebIngress {
@@ -508,7 +500,6 @@ pub struct Veb {
     segment: SegmentId,
     ports: BTreeMap<PortId, PortState>,
     pvlans: BTreeMap<u16, Pvlan>,
-    tx_prio: u8,
 }
 
 impl Veb {
@@ -524,15 +515,11 @@ impl Veb {
             segment,
             ports: BTreeMap::new(),
             pvlans: BTreeMap::new(),
-            tx_prio: 0,
         })
     }
 
     pub fn add_port(&mut self, port: PortId, config: PortConfig) -> Result<PortHandle, CoreError> {
-        if config.pvid != PVID_NONE
-            && config.pvid != PVID_DECLINE
-            && (config.pvid < PVID_MIN || config.pvid > PVID_MAX)
-        {
+        if !(PVID_MIN..=PVID_MAX).contains(&config.pvid) {
             return Err(CoreError::InvalidPolicy);
         }
         let handle = self.core.add_port(port, self.segment)?;
@@ -541,14 +528,26 @@ impl Veb {
             PortState {
                 config,
                 counters: PortCounters::default(),
+                generation: handle.generation(),
             },
         );
         Ok(handle)
     }
 
     pub fn remove_port(&mut self, handle: PortHandle) -> Result<(), CoreError> {
+        // Validate the current generation and the Core entry before touching
+        // either table. A stale handle must not remove the current config of
+        // a reused port id.
+        let state = self
+            .ports
+            .get(&handle.port())
+            .ok_or(CoreError::PortNotFound)?;
+        if state.generation != handle.generation() {
+            return Err(CoreError::StaleHandle);
+        }
+        self.core.remove_port(handle)?;
         self.ports.remove(&handle.port());
-        self.core.remove_port(handle)
+        Ok(())
     }
 
     pub fn dequeue(
@@ -566,19 +565,36 @@ impl Veb {
         self.ports.get(&port).map(|state| state.counters)
     }
 
+    /// Static management operations routed through the same Core/FDB the
+    /// port policy uses. Handles must be current; a stale handle is
+    /// rejected before any entry is changed.
+    pub fn add_static(&mut self, handle: PortHandle, mac: Mac) -> Result<(), CoreError> {
+        self.core.add_static(handle, self.segment, mac)
+    }
+
+    pub fn remove_static(&mut self, handle: PortHandle, mac: Mac) -> Result<bool, CoreError> {
+        self.core.remove_static(handle, self.segment, mac)
+    }
+
+    pub fn remove_dynamic(&mut self, handle: PortHandle, mac: Mac) -> Result<bool, CoreError> {
+        self.core.remove_dynamic(handle, self.segment, mac)
+    }
+
+    pub fn flush_dynamic(&mut self, handle: PortHandle) -> Result<u32, CoreError> {
+        self.core.flush_dynamic(handle)
+    }
+
+    pub fn expire(&mut self) -> usize {
+        self.core.expire()
+    }
+
     pub fn set_pvid(&mut self, port: PortId, pvid: u16) -> Result<(), CoreError> {
-        if pvid != PVID_NONE && pvid != PVID_DECLINE && !(PVID_MIN..=PVID_MAX).contains(&pvid) {
+        if !(PVID_MIN..=PVID_MAX).contains(&pvid) {
             return Err(CoreError::InvalidPolicy);
         }
         let state = self.ports.get_mut(&port).ok_or(CoreError::PortNotFound)?;
         state.config.pvid = pvid;
         Ok(())
-    }
-
-    pub fn set_pvid_map(&mut self, port: PortId, vid_map: Option<BTreeSet<u16>>) {
-        if let Some(state) = self.ports.get_mut(&port) {
-            state.config.vid_map = vid_map;
-        }
     }
 
     pub fn set_rule_in(&mut self, port: PortId, rule: Rule) {
@@ -590,12 +606,6 @@ impl Veb {
     pub fn set_rule_out(&mut self, port: PortId, rule: Rule) {
         if let Some(state) = self.ports.get_mut(&port) {
             state.config.rules_out.push(rule);
-        }
-    }
-
-    pub fn set_pvid_tags(&mut self, port: PortId, enabled: bool) {
-        if let Some(state) = self.ports.get_mut(&port) {
-            state.config.pvid_tags = enabled;
         }
     }
 
@@ -661,21 +671,22 @@ impl Veb {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn egress_copy(
+    /// Per-port egress policy check without building a copy. Returns the
+    /// drop counter/port for this candidate, or `Ok` when the original
+    /// frame may be shared and queued to this port. Policy is checked
+    /// before any queue admission; Core::send_egress then admits each
+    /// allowed copy immediately with one shared Arc.
+    fn egress_check(
         &self,
         ingress_port: PortId,
         ingress_cfg: &PortConfig,
         ingress_pvlan: Pvlan,
-        ingress_original: u16,
         tp: PortId,
         parsed: &ParsedFrame,
-    ) -> Result<Vec<u8>, (DropCounter, PortId)> {
-        let tp_cfg = self
-            .ports
-            .get(&tp)
-            .ok_or((DropCounter::PortDown, tp))?
-            .config
-            .clone();
+        raw: &[u8],
+    ) -> Result<(), (DropCounter, PortId)> {
+        let tp_state = self.ports.get(&tp).ok_or((DropCounter::PortDown, tp))?;
+        let tp_cfg = &tp_state.config;
         if ingress_port == tp {
             return Err((DropCounter::Hairpin, tp));
         }
@@ -690,45 +701,25 @@ impl Veb {
             return Err((DropCounter::Protected, tp));
         }
         let dest = self.pvlan_for(tp_cfg.pvid);
-        if pvlan_filter(ingress_pvlan, ingress_original, tp_cfg.pvid, dest) {
+        // Neutral frames carry the ingress port PVID as their effective VID;
+        // VLAN tag conversion is deferred, so this is the policy VID only.
+        if pvlan_filter(ingress_pvlan, ingress_cfg.pvid, tp_cfg.pvid, dest) {
             return Err((DropCounter::Pvlan, tp));
-        }
-
-        let vid_for_map = if tp_cfg.pvid == parsed.vid {
-            parsed.vid
-        } else {
-            if tp_cfg.pvid_tags && parsed.vid != ingress_pvlan.primary {
-                return Err((DropCounter::PvptagsOut, tp));
-            }
-            ingress_original
-        };
-        if let Some(map) = &tp_cfg.vid_map {
-            if !map.contains(&vid_for_map) {
-                return Err((DropCounter::TaggedFilterOut, tp));
-            }
         }
         if rule_block(
             &tp_cfg.rules_out,
             parsed,
+            raw,
             parsed.src,
             parsed.dst,
-            vid_for_map,
+            parsed.vid,
         ) {
             return Err((DropCounter::RuleOut, tp));
         }
         if tp_cfg.block_nonip && !is_ip_like(parsed.ethertype) {
             return Err((DropCounter::BlockNonipOut, tp));
         }
-        if tp_cfg.pvid == vid_for_map {
-            Ok(parsed.bytes.clone())
-        } else {
-            Ok(with_vlan_tag(
-                &parsed.bytes,
-                vid_for_map,
-                tp_cfg.pvid,
-                self.tx_prio,
-            ))
-        }
+        Ok(())
     }
 
     pub fn ingress(&mut self, handle: PortHandle, frame: &[u8]) -> Result<VebIngress, CoreError> {
@@ -736,6 +727,9 @@ impl Veb {
             .ports
             .get(&handle.port())
             .ok_or(CoreError::PortNotFound)?;
+        if state.generation != handle.generation() {
+            return Err(CoreError::StaleHandle);
+        }
         let cfg = state.config.clone();
         if !cfg.running {
             return Ok(self.ingress_drop(handle.port(), DropCounter::PortDown));
@@ -753,28 +747,12 @@ impl Veb {
         if parsed.src.is_zero() || parsed.src.is_group() {
             return Ok(self.ingress_drop(handle.port(), DropCounter::InvalidSource));
         }
-        if parsed.untagged && (cfg.pvid == PVID_NONE || cfg.pvid == PVID_DECLINE) {
-            let counter = if cfg.pvid == PVID_NONE {
-                DropCounter::UntaggedNone
-            } else {
-                DropCounter::PvidDecline
-            };
-            return Ok(self.ingress_drop(handle.port(), counter));
-        }
-        if parsed.vid < PVID_MIN || parsed.vid > PVID_MAX {
-            return Ok(self.ingress_drop(handle.port(), DropCounter::TaggedFilterIn));
-        }
-        let ingress_pvlan = self.pvlan_for(parsed.vid);
-        if cfg.pvid_tags && parsed.tagged && ingress_pvlan.kind != PvlanKind::Primary {
-            return Ok(self.ingress_drop(handle.port(), DropCounter::PpvptagsIn));
-        }
-        // 802.1 reserved destination: only the documented last-nibble set is
-        // accepted; the bridge refuses all other 802.1/MAC-local addresses.
-        if is_8021_reserved(parsed.dst) {
-            let valid = matches!(parsed.dst.0[5] & 0x0f, 0x0 | 0xb | 0xc | 0xd | 0xf);
-            if !cfg.allow_reserved_dst || !valid {
-                return Ok(self.ingress_drop(handle.port(), DropCounter::ReservedDst));
-            }
+        let ingress_pvlan = self.pvlan_for(cfg.pvid);
+        // 802.1 reserved destination: 01:80:c2:00:00:00-0f is refused unless
+        // the administrator explicitly allows it. The last octet is part of
+        // the range, not just the first five octets.
+        if is_8021_reserved(parsed.dst) && !cfg.allow_reserved_dst {
+            return Ok(self.ingress_drop(handle.port(), DropCounter::ReservedDst));
         }
         if cfg.locked {
             match self.core.lookup(self.segment, parsed.src) {
@@ -785,7 +763,14 @@ impl Veb {
         if cfg.block_nonip && !is_ip_like(parsed.ethertype) {
             return Ok(self.ingress_drop(handle.port(), DropCounter::BlockNonipIn));
         }
-        if rule_block(&cfg.rules_in, &parsed, parsed.src, parsed.dst, parsed.vid) {
+        if rule_block(
+            &cfg.rules_in,
+            &parsed,
+            frame,
+            parsed.src,
+            parsed.dst,
+            parsed.vid,
+        ) {
             return Ok(self.ingress_drop(handle.port(), DropCounter::RuleIn));
         }
         if let Some(allowed) = &cfg.source_allow {
@@ -795,7 +780,7 @@ impl Veb {
         }
 
         let learning = if cfg.learning {
-            Some(self.core.learn(handle, &parsed.bytes)?)
+            Some(self.core.learn(handle, frame)?)
         } else {
             None
         };
@@ -843,11 +828,11 @@ impl Veb {
             flood
         };
 
-        let mut frames: Vec<(PortId, Arc<[u8]>)> = Vec::new();
+        let mut egress: Vec<PortId> = Vec::new();
         let mut last_drop: Option<(DropCounter, PortId)> = None;
         for tp in candidates {
-            match self.egress_copy(handle.port(), &cfg, ingress_pvlan, parsed.vid, tp, &parsed) {
-                Ok(bytes) => frames.push((tp, Arc::from(bytes))),
+            match self.egress_check(handle.port(), &cfg, ingress_pvlan, tp, &parsed, frame) {
+                Ok(()) => egress.push(tp),
                 Err((counter, port)) => {
                     if let Some(state) = self.ports.get_mut(&port) {
                         state.counters.bump(counter);
@@ -856,7 +841,7 @@ impl Veb {
                 }
             }
         }
-        if frames.is_empty() {
+        if egress.is_empty() {
             let counter = last_drop
                 .map(|(counter, _)| counter)
                 .unwrap_or(DropCounter::UnknownNoFlood);
@@ -870,7 +855,9 @@ impl Veb {
                 dropped: Some(counter),
             });
         }
-        let forward = self.core.enqueue_frames(handle, &frames)?;
+        // Single Core enqueue path: one shared Arc per frame, per-copy queue
+        // admission inside Core::send_egress. No per-port frames/clones here.
+        let forward = self.core.enqueue_to(handle, frame, &egress)?;
         Ok(VebIngress {
             learning,
             forward,
@@ -880,7 +867,9 @@ impl Veb {
 }
 
 fn is_8021_reserved(mac: Mac) -> bool {
-    mac.0[0] == 0x01 && mac.0[1] == 0x80 && mac.0[2] == 0xc2 && mac.0[3] == 0x00 && mac.0[4] == 0x00
+    // 01:80:c2:00:00:00 - 01:80:c2:00:00:0f. The last octet is part of the
+    // range; checking only the first five octets would reject all 256.
+    mac.0[..5] == [0x01, 0x80, 0xc2, 0x00, 0x00] && mac.0[5] <= 0x0f
 }
 #[cfg(test)]
 mod tests {
@@ -911,17 +900,6 @@ mod tests {
 
     fn frame(dst: Mac, src: Mac, payload: &[u8]) -> Vec<u8> {
         eth(dst, src, 0x0800, payload)
-    }
-
-    fn tagged(dst: Mac, src: Mac, vid: u16, inner_ethertype: u16, payload: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(18 + payload.len());
-        out.extend_from_slice(&dst.0);
-        out.extend_from_slice(&src.0);
-        out.extend_from_slice(&VLAN_8021Q.to_be_bytes());
-        out.extend_from_slice(&(vid & 0x0fff).to_be_bytes());
-        out.extend_from_slice(&inner_ethertype.to_be_bytes());
-        out.extend_from_slice(payload);
-        out
     }
 
     fn test_policy() -> Policy {
@@ -993,114 +971,80 @@ mod tests {
     }
 
     #[test]
-    fn r40_veb_ingress_vid_map_and_double_tag() {
+    fn r42_veb_tagged_frame_refused_fail_closed() {
         let clock = Arc::new(crate::l2_core::VirtualClock::new());
         let mut veb = Veb::new(test_policy(), clock, SegmentId(1)).unwrap();
-        veb.add_pvlan(20, 1, PvlanKind::Primary);
-        veb.add_pvlan(10, 1, PvlanKind::Primary);
         let h1 = add(&mut veb, 1, plain(1));
-        let mut map_cfg = plain(1);
-        map_cfg.vid_map = Some([10u16].into_iter().collect());
-        let _h2 = add(&mut veb, 2, map_cfg);
+        let h2 = add(&mut veb, 2, plain(1));
 
-        // Egress-side VID 20 is not in port 2's map: the only copy drops.
-        let r = veb
-            .ingress(
-                h1,
-                &tagged(
-                    mac(2, 0, 0, 0, 0, 2),
-                    mac(1, 0, 0, 0, 0, 1),
-                    20,
-                    0x0800,
-                    b"x",
-                ),
-            )
-            .unwrap();
-        assert_eq!(r.dropped, Some(DropCounter::TaggedFilterOut));
-        assert_eq!(ctr(&veb, 2).unwrap().tagged_filter_out, 1);
-
-        // A double tag is rejected even when the outer VID is allowed.
-        let double = tagged(
+        // A tagged frame is not silently converted: fail closed with a
+        // dedicated counter and no enqueue.
+        let mut tagged = eth(
             mac(2, 0, 0, 0, 0, 2),
             mac(1, 0, 0, 0, 0, 1),
-            10,
             VLAN_8021Q,
-            b"double",
+            b"",
         );
-        let r = veb.ingress(h1, &double).unwrap();
-        assert_eq!(r.dropped, Some(DropCounter::DoubleTag));
-        assert_eq!(ctr(&veb, 1).unwrap().double_tag, 1);
+        tagged.extend_from_slice(&10u16.to_be_bytes());
+        tagged.extend_from_slice(&0x0800u16.to_be_bytes());
+        tagged.extend_from_slice(b"tagged");
+        let r = veb.ingress(h1, &tagged).unwrap();
+        assert_eq!(r.dropped, Some(DropCounter::TaggedUnsupported));
+        assert_eq!(r.forward.accepted_copies, 0);
+        assert_eq!(ctr(&veb, 1).unwrap().tagged_unsupported, 1);
+        assert!(veb.dequeue(h2).unwrap().is_none());
 
-        // An allowed VID (10) is forwarded to the mapped port.
-        let r = veb
+        // Normal Ethernet frames are unaffected by the deferral.
+        let ok = veb
             .ingress(
                 h1,
-                &tagged(
-                    mac(2, 0, 0, 0, 0, 2),
-                    mac(1, 0, 0, 0, 0, 1),
-                    10,
-                    0x0800,
-                    b"ok",
-                ),
+                &frame(mac(2, 0, 0, 0, 0, 2), mac(1, 0, 0, 0, 0, 1), b"ok"),
             )
             .unwrap();
-        assert_eq!(r.dropped, None);
-        assert_eq!(r.forward.accepted_copies, 1);
+        assert_eq!(ok.dropped, None);
+        assert_eq!(ok.forward.accepted_copies, 1);
+        let _ = h2;
     }
 
     #[test]
-    fn r40_veb_pvid_none_and_decline() {
+    fn r42_veb_pvid_range_and_stale_handle() {
         let clock = Arc::new(crate::l2_core::VirtualClock::new());
         let mut veb = Veb::new(test_policy(), clock, SegmentId(1)).unwrap();
-        let h1 = add(&mut veb, 1, {
-            let mut c = plain(1);
-            c.pvid = PVID_NONE;
-            c
-        });
-        let r = veb
-            .ingress(
-                h1,
-                &frame(mac(2, 0, 0, 0, 0, 2), mac(1, 0, 0, 0, 0, 1), b"x"),
-            )
-            .unwrap();
-        assert_eq!(r.dropped, Some(DropCounter::UntaggedNone));
-        assert_eq!(ctr(&veb, 1).unwrap().untagged_none, 1);
+        let h1a = add(&mut veb, 1, plain(1));
+        let h2 = add(&mut veb, 2, plain(1));
 
-        let h2 = add(&mut veb, 2, {
-            let mut c = plain(1);
-            c.pvid = PVID_DECLINE;
-            c
-        });
-        let r = veb
-            .ingress(
-                h2,
-                &frame(mac(3, 0, 0, 0, 0, 3), mac(2, 0, 0, 0, 0, 2), b"x"),
-            )
-            .unwrap();
-        assert_eq!(r.dropped, Some(DropCounter::PvidDecline));
-        assert_eq!(ctr(&veb, 2).unwrap().pvid_decline, 1);
+        // PVID is a policy VID, not a tag mode: 0/0xfffe/0xffff are invalid.
+        assert!(veb.set_pvid(PortId(1), 0).is_err());
+        assert!(veb.set_pvid(PortId(1), 0xfffe).is_err());
+        assert!(veb.set_pvid(PortId(1), 0xffff).is_err());
+        assert!(veb.set_pvid(PortId(1), PVID_MAX).is_ok());
+        assert!(veb.set_pvid(PortId(1), 1).is_ok());
 
-        // A tagged frame with a valid VID is accepted on a NONE PVID port.
-        let h3 = add(&mut veb, 3, {
-            let mut c = plain(1);
-            c.pvid = PVID_NONE;
-            c
-        });
-        let _h4 = add(&mut veb, 4, plain(100));
-        let r = veb
+        // A stale handle must not remove the current port config or ingress
+        // with the old generation, even with learning disabled.
+        assert!(veb.remove_port(h1a).is_ok());
+        let h1b = add(&mut veb, 1, plain(1));
+        assert!(matches!(veb.remove_port(h1a), Err(CoreError::StaleHandle)));
+        assert!(veb.remove_port(h1b).is_ok());
+
+        // Old handle is rejected before policy; the re-added port still works
+        // with its own current handle.
+        let h1c = add(&mut veb, 1, plain(1));
+        let r = veb.ingress(
+            h1a,
+            &frame(mac(2, 0, 0, 0, 0, 2), mac(1, 0, 0, 0, 0, 1), b"old"),
+        );
+        assert!(r.is_err());
+        let ok = veb
             .ingress(
-                h3,
-                &tagged(
-                    mac(4, 0, 0, 0, 0, 4),
-                    mac(3, 0, 0, 0, 0, 3),
-                    100,
-                    0x0800,
-                    b"tagged",
-                ),
+                h1c,
+                &frame(mac(2, 0, 0, 0, 0, 2), mac(1, 0, 0, 0, 0, 1), b"new"),
             )
             .unwrap();
-        assert_eq!(r.dropped, None);
-        assert_eq!(r.forward.accepted_copies, 1); // port 4, the only matching VID
+        assert_eq!(ok.dropped, None);
+        assert_eq!(ok.forward.accepted_copies, 1);
+        assert!(veb.dequeue(h2).unwrap().is_some());
+        let _ = h1b;
     }
 
     #[test]
@@ -1356,5 +1300,275 @@ mod tests {
         assert_eq!(r.dropped, Some(DropCounter::BlockNonipOut));
         assert_eq!(ctr(&veb, 3).unwrap().blocknonip_out, 1);
         let _ = h3;
+    }
+
+    #[test]
+    fn r42_veb_reserved_last_octet_range() {
+        let clock = Arc::new(crate::l2_core::VirtualClock::new());
+        let mut veb = Veb::new(test_policy(), clock, SegmentId(1)).unwrap();
+        let h1 = add(&mut veb, 1, plain(1));
+        let h2 = add(&mut veb, 2, plain(1));
+        let h1mac = mac(1, 0, 0, 0, 0, 1);
+
+        // 01:80:c2:00:00:10 is outside the reserved range and must forward
+        // to its learned port (this failed with the old five-octet check).
+        let ten = raw_mac(0x01, 0x80, 0xc2, 0x00, 0x00, 0x10);
+        veb.ingress(h2, &frame(h1mac, ten, b"learn-ten")).unwrap();
+        let r = veb.ingress(h1, &frame(ten, h1mac, b"data")).unwrap();
+        assert_eq!(r.dropped, None);
+        assert_eq!(r.forward.accepted_copies, 1);
+        let out = veb.dequeue(h2).unwrap().expect("ten egress");
+        assert_eq!(&out.frame[14..], b"data");
+
+        // 01:80:c2:00:00:0f is still inside the reserved range.
+        let zero_f = raw_mac(0x01, 0x80, 0xc2, 0x00, 0x00, 0x0f);
+        let r = veb.ingress(h1, &frame(zero_f, h1mac, b"reserved")).unwrap();
+        assert_eq!(r.dropped, Some(DropCounter::ReservedDst));
+        assert_eq!(ctr(&veb, 1).unwrap().reserved_dst, 1);
+        let _ = h2;
+    }
+
+    #[test]
+    fn r42_veb_queue_partial_other_port_delivers() {
+        let clock = Arc::new(crate::l2_core::VirtualClock::new());
+        let mut veb = Veb::new(queue_policy(), clock, SegmentId(1)).unwrap();
+        let h1 = add(&mut veb, 1, plain(1));
+        let h2 = add(&mut veb, 2, plain(1));
+        let h3 = add(&mut veb, 3, plain(1));
+        let h1mac = mac(1, 0, 0, 0, 0, 1);
+        let h2mac = mac(2, 0, 0, 0, 0, 2);
+        let h3mac = mac(3, 0, 0, 0, 0, 3);
+        let broadcast = mac(0xff, 0xff, 0xff, 0xff, 0xff, 0xff);
+
+        // Learn 2 on h2 (flood fills/drains h1/h3), then drain.
+        veb.ingress(h2, &frame(h3mac, h2mac, b"learn")).unwrap();
+        assert!(veb.dequeue(h1).unwrap().is_some());
+        assert!(veb.dequeue(h3).unwrap().is_some());
+
+        // Fill h2's single-frame queue with a known unicast.
+        let r = veb.ingress(h1, &frame(h2mac, h1mac, b"fill")).unwrap();
+        assert_eq!(r.forward.accepted_copies, 1);
+
+        // Broadcast: h2's queue is full, h3 must still receive its copy.
+        let r = veb.ingress(h1, &frame(broadcast, h1mac, b"bc2")).unwrap();
+        assert_eq!(r.forward.accepted_copies, 1);
+        assert_eq!(r.forward.dropped_copies, 1);
+        assert!(!r.forward.all_copies_dropped);
+        let out = veb.dequeue(h3).unwrap().expect("h3 copy");
+        assert_eq!(&out.frame[14..], b"bc2");
+        // h2 still holds the old fill frame; the broadcast was not appended.
+        assert_eq!(&veb.dequeue(h2).unwrap().unwrap().frame[14..], b"fill");
+        assert!(veb.dequeue(h2).unwrap().is_none());
+        let _ = (h1, h2mac);
+    }
+
+    #[test]
+    fn r42_veb_static_and_expire_through_veb() {
+        let clock = Arc::new(crate::l2_core::VirtualClock::new());
+        let mut veb = Veb::new(test_policy(), clock.clone(), SegmentId(1)).unwrap();
+        let h1 = add(&mut veb, 1, plain(1));
+        let h2 = add(&mut veb, 2, plain(1));
+        let h3 = add(&mut veb, 3, plain(1));
+        let h2mac = mac(2, 0, 0, 0, 0, 2);
+        let static_mac = mac(9, 0, 0, 0, 0, 9);
+        veb.add_static(h2, mac(5, 0, 0, 0, 0, 5)).unwrap();
+
+        veb.add_static(h1, static_mac).unwrap();
+        assert_eq!(veb.lookup(static_mac), Some(PortId(1)));
+
+        // Static pin forwards without learning on the ingress port.
+        let r = veb
+            .ingress(h2, &frame(static_mac, h2mac, b"static"))
+            .unwrap();
+        assert_eq!(r.dropped, None);
+        assert_eq!(r.forward.accepted_copies, 1);
+        assert!(veb.dequeue(h1).unwrap().is_some());
+
+        // Remove through Veb, then the same destination floods normally.
+        assert!(veb.remove_static(h1, static_mac).unwrap());
+        let r = veb
+            .ingress(h2, &frame(static_mac, h2mac, b"flood"))
+            .unwrap();
+        assert_eq!(r.forward.accepted_copies, 2); // h1 and h3
+
+        // Dynamic expiry via Veb::expire, with a static pin surviving.
+        veb.add_static(h3, mac(7, 0, 0, 0, 0, 7)).unwrap();
+        veb.ingress(
+            h3,
+            &frame(mac(1, 0, 0, 0, 0, 1), mac(8, 0, 0, 0, 0, 8), b"dyn"),
+        )
+        .unwrap();
+        assert_eq!(veb.lookup(mac(8, 0, 0, 0, 0, 8)), Some(PortId(3)));
+        clock.advance(61);
+        // Both dynamic entries (h2mac from the post-removal flood and
+        // mac8) are past the 60s timeout; the static mac7 survives.
+        assert_eq!(veb.expire(), 2);
+        assert_eq!(veb.lookup(mac(8, 0, 0, 0, 0, 8)), None);
+        assert_eq!(veb.lookup(mac(2, 0, 0, 0, 0, 2)), None);
+        assert_eq!(veb.lookup(mac(7, 0, 0, 0, 0, 7)), Some(PortId(3)));
+
+        // Stale static removal uses the old generation and changes nothing.
+        assert!(veb.remove_port(h1).is_ok());
+        let h1b = add(&mut veb, 1, plain(1));
+        assert!(matches!(
+            veb.remove_static(h1, static_mac),
+            Err(CoreError::StaleHandle)
+        ));
+        assert!(veb.remove_static(h3, mac(7, 0, 0, 0, 0, 7)).is_ok());
+        // The re-added port is still current and usable after the stale
+        // static-removal attempt.
+        while veb.dequeue(h2).unwrap().is_some() {}
+        let ok = veb
+            .ingress(
+                h1b,
+                &frame(mac(5, 0, 0, 0, 0, 5), mac(1, 0, 0, 0, 0, 1), b"current"),
+            )
+            .unwrap();
+        assert_eq!(ok.dropped, None);
+        assert_eq!(ok.forward.accepted_copies, 1);
+        let out = veb.dequeue(h2).unwrap().expect("current static egress");
+        assert_eq!(&out.frame[14..], b"current");
+    }
+
+    #[test]
+    fn r42_veb_locked_prelearning_static_learning_off() {
+        let clock = Arc::new(crate::l2_core::VirtualClock::new());
+        let mut veb = Veb::new(test_policy(), clock, SegmentId(1)).unwrap();
+        let h1 = add(&mut veb, 1, plain(1));
+        let h2 = add(&mut veb, 2, plain(1));
+        let h1mac = mac(1, 0, 0, 0, 0, 1);
+        let static_src = mac(10, 0, 0, 0, 0, 10);
+        let dynamic_src = mac(11, 0, 0, 0, 0, 11);
+        let foreign_src = mac(12, 0, 0, 0, 0, 12);
+
+        // Static and dynamic entries pre-exist on the locked port.
+        veb.add_static(h2, static_src).unwrap();
+        veb.ingress(h2, &frame(h1mac, dynamic_src, b"prelearn"))
+            .unwrap();
+
+        veb.set_locked(PortId(2), true);
+        veb.set_learning(PortId(2), false);
+
+        // LEARNING off but LOCKED with a same-port static/dynamic entry:
+        // the frame is accepted and forwarded, but not re-learned.
+        let r = veb
+            .ingress(h2, &frame(h1mac, static_src, b"static-locked"))
+            .unwrap();
+        assert_eq!(r.dropped, None);
+        assert!(r.learning.is_none());
+        assert_eq!(r.forward.accepted_copies, 1);
+        let r = veb
+            .ingress(h2, &frame(h1mac, dynamic_src, b"dyn-locked"))
+            .unwrap();
+        assert_eq!(r.dropped, None);
+        assert!(r.learning.is_none());
+        assert_eq!(r.forward.accepted_copies, 1);
+
+        // A foreign source is still rejected even with learning off.
+        let r = veb
+            .ingress(h2, &frame(h1mac, foreign_src, b"foreign"))
+            .unwrap();
+        assert_eq!(r.dropped, Some(DropCounter::Locked));
+        let _ = h1;
+    }
+
+    #[test]
+    fn r42_veb_source_allow_vs_static_pin() {
+        let clock = Arc::new(crate::l2_core::VirtualClock::new());
+        let mut veb = Veb::new(test_policy(), clock, SegmentId(1)).unwrap();
+        let h1 = add(&mut veb, 1, plain(1));
+        let mut h2cfg = plain(1);
+        h2cfg.learning = false;
+        let h2 = add(&mut veb, 2, h2cfg);
+        let src = mac(20, 0, 0, 0, 0, 20);
+        let dst = mac(21, 0, 0, 0, 0, 21);
+
+        // Static destination pin on h2 (learning off) is authoritative.
+        veb.add_static(h2, dst).unwrap();
+        let mut allowed = BTreeSet::new();
+        allowed.insert(src);
+        veb.set_source_allow(PortId(1), Some(allowed.clone()));
+
+        let r = veb
+            .ingress(h1, &frame(dst, src, b"allowed-static"))
+            .unwrap();
+        assert_eq!(r.dropped, None);
+        assert_eq!(r.forward.accepted_copies, 1);
+        assert!(veb.dequeue(h2).unwrap().is_some());
+
+        // Source policy is independent of the static pin: denying the source
+        // drops even though the destination is statically pinned.
+        allowed.clear();
+        allowed.insert(mac(22, 0, 0, 0, 0, 22));
+        veb.set_source_allow(PortId(1), Some(allowed));
+        let r = veb.ingress(h1, &frame(dst, src, b"denied-static")).unwrap();
+        assert_eq!(r.dropped, Some(DropCounter::SourceDenied));
+        assert_eq!(ctr(&veb, 1).unwrap().source_denied, 1);
+    }
+
+    #[test]
+    fn r42_veb_unknown_flood_flag_known_still_delivers() {
+        let clock = Arc::new(crate::l2_core::VirtualClock::new());
+        let mut veb = Veb::new(test_policy(), clock, SegmentId(1)).unwrap();
+        let h1 = add(&mut veb, 1, plain(1));
+        let h2 = add(&mut veb, 2, plain(1));
+        let h3 = add(&mut veb, 3, plain(1));
+        let h1mac = mac(1, 0, 0, 0, 0, 1);
+        let h2mac = mac(2, 0, 0, 0, 0, 2);
+        let h3mac = mac(3, 0, 0, 0, 0, 3);
+        let unknown = mac(30, 0, 0, 0, 0, 30);
+        let broadcast = mac(0xff, 0xff, 0xff, 0xff, 0xff, 0xff);
+
+        veb.ingress(h2, &frame(h3mac, h2mac, b"learn")).unwrap();
+        assert!(veb.dequeue(h1).unwrap().is_some());
+        assert!(veb.dequeue(h3).unwrap().is_some());
+
+        veb.set_flood_unknown(PortId(2), false);
+
+        // Known unicast still delivers even with flood_unknown=false.
+        let r = veb.ingress(h1, &frame(h2mac, h1mac, b"known")).unwrap();
+        assert_eq!(r.dropped, None);
+        assert_eq!(r.forward.accepted_copies, 1);
+        assert!(veb.dequeue(h2).unwrap().is_some());
+
+        // Unknown unicast uses only flood-enabled ports (h3; h2 excluded).
+        let r = veb.ingress(h1, &frame(unknown, h1mac, b"unknown")).unwrap();
+        assert_eq!(r.forward.accepted_copies, 1);
+        assert!(veb.dequeue(h3).unwrap().is_some());
+        assert!(veb.dequeue(h2).unwrap().is_none());
+
+        // Broadcast ignores flood_unknown and still reaches h2.
+        let r = veb.ingress(h1, &frame(broadcast, h1mac, b"bc")).unwrap();
+        assert_eq!(r.forward.accepted_copies, 2);
+        assert!(veb.dequeue(h2).unwrap().is_some());
+        assert!(veb.dequeue(h3).unwrap().is_some());
+    }
+
+    #[test]
+    fn r42_veb_static_plus_dynamic_multi_mac_port() {
+        let clock = Arc::new(crate::l2_core::VirtualClock::new());
+        let mut veb = Veb::new(test_policy(), clock, SegmentId(1)).unwrap();
+        let h1 = add(&mut veb, 1, plain(1));
+        let h2 = add(&mut veb, 2, plain(1));
+        let h1mac = mac(1, 0, 0, 0, 0, 1);
+        let static_mac = mac(40, 0, 0, 0, 0, 40);
+        let dynamic_mac = mac(41, 0, 0, 0, 0, 41);
+
+        veb.add_static(h2, static_mac).unwrap();
+        // Learn a second MAC on the same port alongside the static pin.
+        veb.ingress(h2, &frame(h1mac, dynamic_mac, b"multi"))
+            .unwrap();
+
+        let r = veb
+            .ingress(h1, &frame(static_mac, h1mac, b"to-static"))
+            .unwrap();
+        assert_eq!(r.forward.accepted_copies, 1);
+        assert!(veb.dequeue(h2).unwrap().is_some());
+        let r = veb
+            .ingress(h1, &frame(dynamic_mac, h1mac, b"to-dynamic"))
+            .unwrap();
+        assert_eq!(r.forward.accepted_copies, 1);
+        assert!(veb.dequeue(h2).unwrap().is_some());
+        let _ = h1;
     }
 }
