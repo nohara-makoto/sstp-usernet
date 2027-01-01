@@ -22,7 +22,7 @@
 //! and the porting mapping in
 //! `docs/results/R42/U4_R0_R1_R2_DESIGN_AUDIT.md` §2.3.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -33,6 +33,10 @@ use crate::fdb::{Entry, EntryType, FdbError, MapOutcome};
 /// Re-export the shared neutral key/port types so the core and the FDB
 /// cannot drift into two definitions of `(SegmentId, Mac)` / `PortId`.
 pub use crate::fdb::{Mac, PortId, SegmentId};
+use crate::veb_policy::{
+    is_8021_reserved, is_ip_like, parse_veb_frame, pvlan_filter, rule_block, DropCounter,
+    ParsedFrame, PortConfig, PortCounters, Pvlan, PvlanKind, Rule, PVID_MAX, PVID_MIN,
+};
 
 /// Generation-tagged handle returned when a port is created. An old handle
 /// stops being valid if the port id is reused after a detach.
@@ -52,16 +56,19 @@ impl PortHandle {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct PortState {
     segment: SegmentId,
     generation: u64,
+    /// Per-port policy moved here from the old Veb facade so the core is the
+    /// single L2 switch: one config, one counter set, one generation.
+    config: PortConfig,
+    counters: PortCounters,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct IngressCtx {
     handle: PortHandle,
-    dst: Mac,
     src: Mac,
     now: u64,
     segment: SegmentId,
@@ -120,6 +127,7 @@ pub enum CoreError {
     GenerationExhausted,
     InvalidSegmentId,
     InvalidPortId,
+    LearningDisabled,
     FrameTooSmall,
     FrameTooLarge,
     InvalidPolicy,
@@ -282,12 +290,24 @@ pub struct ForwardOutcome {
 }
 
 /// Result of one ingress call: the FDB/learning decision plus the delivery
-/// result for the same frame. This is the explicit separation the adapter
-/// should consume; [`Core::ingress`] returns only the learning part.
+/// result for the same frame. `learning` is `None` when the ingress port has
+/// learning disabled; the forwarding result is always present. This is the
+/// explicit separation the adapter should consume; [`Core::ingress`] returns
+/// the same decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngressReport {
-    pub learning: IngressOutcome,
+    pub learning: Option<IngressOutcome>,
     pub forward: ForwardOutcome,
+}
+
+/// Result of one ingress frame: learning decision (`None` when the ingress
+/// port has learning disabled), per-copy forwarding result, and the ingress
+/// drop counter when the frame was not delivered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngressDecision {
+    pub learning: Option<IngressOutcome>,
+    pub forward: ForwardOutcome,
+    pub dropped: Option<DropCounter>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -346,6 +366,9 @@ pub struct Core {
     clock: Arc<dyn Clock>,
     segments: BTreeMap<SegmentId, u32>,
     ports: BTreeMap<PortId, PortState>,
+    /// PVLAN/protected-domain definitions, owned by the core so no second
+    /// port table or fixed segment exists beside it.
+    pvlans: BTreeMap<u16, Pvlan>,
     /// Single forwarding database authority: learning, static pins, lookup,
     /// deletion, detach/flush and aging all go through `crate::fdb::Fdb`.
     /// Core keeps no second entry map or per-entry generation/hits state.
@@ -393,6 +416,7 @@ impl Core {
             clock,
             segments: BTreeMap::new(),
             ports: BTreeMap::new(),
+            pvlans: BTreeMap::new(),
             fdb: crate::fdb::Fdb::new(policy.max_fdb, policy.dynamic_timeout),
             queues: BTreeMap::new(),
             queue_frames: 0,
@@ -420,7 +444,21 @@ impl Core {
         Ok(())
     }
 
+    /// Add a port with the default policy (learning on, flood unknown on,
+    /// PVID 1, running, no rules/source allow-list/protected domains).
     pub fn add_port(&mut self, port: PortId, segment: SegmentId) -> Result<PortHandle, CoreError> {
+        self.add_port_config(port, segment, PortConfig::default())
+    }
+
+    /// Add a port with an explicit policy. The PVID must be in 1..=4094;
+    /// the config is stored per port and the counters start at zero. A
+    /// stale/removed port id is always a new generation.
+    pub fn add_port_config(
+        &mut self,
+        port: PortId,
+        segment: SegmentId,
+        config: PortConfig,
+    ) -> Result<PortHandle, CoreError> {
         if port.0 == 0 {
             return Err(CoreError::InvalidPortId);
         }
@@ -439,6 +477,9 @@ impl Core {
                 return Err(CoreError::PortFull);
             }
         }
+        if !(PVID_MIN..=PVID_MAX).contains(&config.pvid) {
+            return Err(CoreError::InvalidPolicy);
+        }
         let generation = match self.next_generation.checked_add(1) {
             Some(g) => g,
             None => return Err(CoreError::GenerationExhausted),
@@ -450,6 +491,8 @@ impl Core {
             PortState {
                 segment,
                 generation,
+                config,
+                counters: PortCounters::default(),
             },
         );
         self.queues.insert(port, PortQueue::default());
@@ -464,16 +507,16 @@ impl Core {
     /// The generation is not reused for the same id; a later `add_port`
     /// returns a new generation.
     pub fn remove_port(&mut self, handle: PortHandle) -> Result<(), CoreError> {
-        let state = self
+        let (segment, generation) = self
             .ports
             .get(&handle.port)
-            .copied()
+            .map(|state| (state.segment, state.generation))
             .ok_or(CoreError::PortNotFound)?;
-        if state.generation != handle.generation {
+        if generation != handle.generation {
             return Err(CoreError::StaleHandle);
         }
         self.ports.remove(&handle.port);
-        if let Some(used) = self.segments.get_mut(&state.segment) {
+        if let Some(used) = self.segments.get_mut(&segment) {
             *used = used.saturating_sub(1);
         }
         let removed = self.fdb.detach_port(handle.port);
@@ -494,6 +537,104 @@ impl Core {
             self.stats.reclaimed_queue_bytes =
                 self.stats.reclaimed_queue_bytes.saturating_add(q.bytes);
         }
+    }
+
+    fn config_mut(&mut self, port: PortId) -> Result<&mut PortConfig, CoreError> {
+        let state = self.ports.get_mut(&port).ok_or(CoreError::PortNotFound)?;
+        Ok(&mut state.config)
+    }
+
+    /// Per-port policy setters. A stale port id is `PortNotFound`; the
+    /// generation remains valid because the port itself is not recreated.
+    pub fn set_pvid(&mut self, port: PortId, pvid: u16) -> Result<(), CoreError> {
+        if !(PVID_MIN..=PVID_MAX).contains(&pvid) {
+            return Err(CoreError::InvalidPolicy);
+        }
+        self.config_mut(port)?.pvid = pvid;
+        Ok(())
+    }
+
+    pub fn set_rule_in(&mut self, port: PortId, rule: Rule) {
+        if let Ok(config) = self.config_mut(port) {
+            config.rules_in.push(rule);
+        }
+    }
+
+    pub fn set_rule_out(&mut self, port: PortId, rule: Rule) {
+        if let Ok(config) = self.config_mut(port) {
+            config.rules_out.push(rule);
+        }
+    }
+
+    pub fn set_locked(&mut self, port: PortId, locked: bool) {
+        if let Ok(config) = self.config_mut(port) {
+            config.locked = locked;
+        }
+    }
+
+    pub fn set_block_nonip(&mut self, port: PortId, enabled: bool) {
+        if let Ok(config) = self.config_mut(port) {
+            config.block_nonip = enabled;
+        }
+    }
+
+    pub fn set_flood_unknown(&mut self, port: PortId, enabled: bool) {
+        if let Ok(config) = self.config_mut(port) {
+            config.flood_unknown = enabled;
+        }
+    }
+
+    pub fn set_learning(&mut self, port: PortId, enabled: bool) {
+        if let Ok(config) = self.config_mut(port) {
+            config.learning = enabled;
+        }
+    }
+
+    pub fn set_source_allow(&mut self, port: PortId, allowed: Option<BTreeSet<Mac>>) {
+        if let Ok(config) = self.config_mut(port) {
+            config.source_allow = allowed;
+        }
+    }
+
+    pub fn set_running(&mut self, port: PortId, running: bool) {
+        if let Ok(config) = self.config_mut(port) {
+            config.running = running;
+        }
+    }
+
+    /// Register a PVLAN/protected domain. The port's PVID selects its own
+    /// entry; unknown VIDs behave as a primary domain of that VID.
+    pub fn add_pvlan(&mut self, vid: u16, primary: u16, kind: PvlanKind) {
+        self.pvlans.insert(vid, Pvlan { primary, kind });
+    }
+
+    fn pvlan_for(&self, vid: u16) -> Pvlan {
+        self.pvlans
+            .get(&vid)
+            .copied()
+            .unwrap_or_else(|| Pvlan::primary(vid))
+    }
+
+    /// Per-port counters, or `None` when the port does not exist.
+    pub fn counters(&self, port: PortId) -> Option<PortCounters> {
+        self.ports.get(&port).map(|state| state.counters)
+    }
+
+    /// Lookup across all segments. Multi-segment callers that need segment
+    /// isolation must use [`Core::lookup`] with the explicit segment; this
+    /// convenience returns the first active entry for a MAC.
+    pub fn lookup_port(&self, segment: SegmentId, mac: Mac) -> Option<PortId> {
+        self.lookup(segment, mac).map(|entry| entry.port)
+    }
+
+    pub fn lookup_mac(&self, mac: Mac) -> Option<PortId> {
+        let now = self.clock.now();
+        for segment in self.segments.keys() {
+            if let Some(entry) = self.fdb.active_entry(now, *segment, mac) {
+                return Some(entry.port);
+            }
+        }
+        None
     }
 
     pub fn remove_segment(&mut self, segment: SegmentId) -> Result<(), CoreError> {
@@ -524,26 +665,18 @@ impl Core {
     /// is rejected, and only a re-registration on the same current port
     /// generation is idempotent. A different port or a dynamic entry for the
     /// same key is rejected so management moves are never silent.
-    pub fn add_static(
-        &mut self,
-        handle: PortHandle,
-        segment: SegmentId,
-        mac: Mac,
-    ) -> Result<(), CoreError> {
+    pub fn add_static(&mut self, handle: PortHandle, mac: Mac) -> Result<(), CoreError> {
         if mac.is_zero() || mac.is_group() {
             return Err(CoreError::InvalidMac);
         }
         let state = self
             .ports
             .get(&handle.port)
-            .copied()
             .ok_or(CoreError::PortNotFound)?;
         if state.generation != handle.generation {
             return Err(CoreError::StaleHandle);
         }
-        if state.segment != segment {
-            return Err(CoreError::PortNotFound);
-        }
+        let segment = state.segment;
         let existing = self.fdb.entry(segment, mac);
         if let Some(existing) = existing {
             // Idempotent only for the same current port. Detach reclaims
@@ -576,23 +709,15 @@ impl Core {
     /// `Ok(false)` when the key is absent or belongs to another port; the
     /// entry is never silently deleted by a different handle. Removing a
     /// static pin does not require detaching the port.
-    pub fn remove_static(
-        &mut self,
-        handle: PortHandle,
-        segment: SegmentId,
-        mac: Mac,
-    ) -> Result<bool, CoreError> {
+    pub fn remove_static(&mut self, handle: PortHandle, mac: Mac) -> Result<bool, CoreError> {
         let state = self
             .ports
             .get(&handle.port)
-            .copied()
             .ok_or(CoreError::PortNotFound)?;
         if state.generation != handle.generation {
             return Err(CoreError::StaleHandle);
         }
-        if state.segment != segment {
-            return Err(CoreError::PortNotFound);
-        }
+        let segment = state.segment;
         match self.fdb.remove_owned(handle.port, segment, mac) {
             Ok(true) => {
                 self.stats.reclaimed_entries = self.stats.reclaimed_entries.saturating_add(1);
@@ -608,23 +733,15 @@ impl Core {
     /// Remove one dynamic entry owned by the current port handle and
     /// decrement that port's dynamic count and the segment raw count through
     /// the FDB's maintained counters.
-    pub fn remove_dynamic(
-        &mut self,
-        handle: PortHandle,
-        segment: SegmentId,
-        mac: Mac,
-    ) -> Result<bool, CoreError> {
+    pub fn remove_dynamic(&mut self, handle: PortHandle, mac: Mac) -> Result<bool, CoreError> {
         let state = self
             .ports
             .get(&handle.port)
-            .copied()
             .ok_or(CoreError::PortNotFound)?;
         if state.generation != handle.generation {
             return Err(CoreError::StaleHandle);
         }
-        if state.segment != segment {
-            return Err(CoreError::PortNotFound);
-        }
+        let segment = state.segment;
         match self.fdb.remove_dynamic_owned(handle.port, segment, mac) {
             Ok(true) => {
                 self.stats.reclaimed_entries = self.stats.reclaimed_entries.saturating_add(1);
@@ -644,7 +761,6 @@ impl Core {
         let state = self
             .ports
             .get(&handle.port)
-            .copied()
             .ok_or(CoreError::PortNotFound)?;
         if state.generation != handle.generation {
             return Err(CoreError::StaleHandle);
@@ -718,7 +834,6 @@ impl Core {
         let state = self
             .ports
             .get(&handle.port)
-            .copied()
             .ok_or(CoreError::PortNotFound)?;
         if state.generation != handle.generation {
             return Err(CoreError::StaleHandle);
@@ -729,82 +844,284 @@ impl Core {
         if frame.len() > self.policy.max_frame_len {
             return Err(CoreError::FrameTooLarge);
         }
-        let dst = Mac([frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]]);
         let src = Mac([frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]]);
         Ok(IngressCtx {
             handle,
-            dst,
             src,
             now: self.clock.now(),
             segment: state.segment,
         })
     }
 
-    /// Learn/refresh/move the source MAC of one ingress frame, then forward
-    /// the frame according to its destination. Frames are parsed as Ethernet
-    /// II; the source affects learning and the destination selects egress.
-    /// A zero/group source is neither learned nor delivered.
+    /// The single ingress path. Resolves the current port generation/config,
+    /// validates the frame, applies per-port ingress policy, learns when the
+    /// port enables it, resolves the destination, applies per-egress-port
+    /// policy, and enqueues allowed copies with one shared frame allocation.
+    /// There is no second policy/forward entry point for an adapter to call.
     pub fn ingress(
         &mut self,
         handle: PortHandle,
         frame: &[u8],
-    ) -> Result<IngressOutcome, CoreError> {
-        Ok(self.ingress_report(handle, frame)?.learning)
+    ) -> Result<IngressDecision, CoreError> {
+        let (segment, cfg) = {
+            let state = self
+                .ports
+                .get(&handle.port())
+                .ok_or(CoreError::PortNotFound)?;
+            if state.generation != handle.generation() {
+                return Err(CoreError::StaleHandle);
+            }
+            (state.segment, state.config.clone())
+        };
+        if !cfg.running {
+            return Ok(self.ingress_drop(handle.port(), DropCounter::PortDown, None));
+        }
+        if frame.len() < ETH_LEN {
+            return Err(CoreError::FrameTooSmall);
+        }
+        if frame.len() > self.policy.max_frame_len {
+            return Err(CoreError::FrameTooLarge);
+        }
+        let parsed = match parse_veb_frame(frame, &cfg) {
+            Ok(parsed) => parsed,
+            Err(counter) => return Ok(self.ingress_drop(handle.port(), counter, None)),
+        };
+        if is_8021_reserved(parsed.dst) && !cfg.allow_reserved_dst {
+            return Ok(self.ingress_drop(handle.port(), DropCounter::ReservedDst, None));
+        }
+        if cfg.locked {
+            match self.lookup_active(segment, parsed.src, self.clock.now()) {
+                Some(entry) if entry.port == handle.port() => {}
+                _ => return Ok(self.ingress_drop(handle.port(), DropCounter::Locked, None)),
+            }
+        }
+        if cfg.block_nonip && !is_ip_like(parsed.ethertype) {
+            return Ok(self.ingress_drop(handle.port(), DropCounter::BlockNonipIn, None));
+        }
+        if rule_block(
+            &cfg.rules_in,
+            &parsed,
+            frame,
+            parsed.src,
+            parsed.dst,
+            parsed.vid,
+        ) {
+            return Ok(self.ingress_drop(handle.port(), DropCounter::RuleIn, None));
+        }
+        if let Some(allowed) = &cfg.source_allow {
+            if !allowed.contains(&parsed.src) {
+                return Ok(self.ingress_drop(handle.port(), DropCounter::SourceDenied, None));
+            }
+        }
+        let ctx = self.ingress_ctx(handle, frame)?;
+        let learning = if cfg.learning {
+            Some(self.learn_internal(&ctx)?)
+        } else {
+            None
+        };
+        // A zero/group source is never learned and never delivered. When
+        // learning is enabled the decision is reported as NotLearned with the
+        // specific reason; when it is disabled the drop counter is the only
+        // observable result.
+        if matches!(
+            learning,
+            Some(IngressOutcome::NotLearned {
+                reason: SourceReject::ZeroSource | SourceReject::GroupSource,
+                ..
+            })
+        ) {
+            return Ok(self.ingress_drop(handle.port(), DropCounter::InvalidSource, learning));
+        }
+        if parsed.src.is_zero() || parsed.src.is_group() {
+            // Learning disabled: no NotLearned decision exists, but the
+            // frame must still not be delivered.
+            return Ok(self.ingress_drop(handle.port(), DropCounter::InvalidSource, learning));
+        }
+        let ingress_pvlan = self.pvlan_for(cfg.pvid);
+        let candidates: Vec<PortId> = if parsed.dst.is_zero() {
+            // Unspecified destination: no egress, same as the legacy
+            // segment-wide path.
+            Vec::new()
+        } else if parsed.dst.is_group() {
+            self.ports
+                .keys()
+                .copied()
+                .filter(|port| {
+                    *port != handle.port()
+                        && self
+                            .ports
+                            .get(port)
+                            .map(|s| s.segment == segment && s.config.running)
+                            .unwrap_or(false)
+                })
+                .collect()
+        } else if let Some(entry) = self.lookup_active(segment, parsed.dst, ctx.now) {
+            if entry.port == handle.port() {
+                // Hairpin: the owning port is the ingress port. Report the
+                // dedicated reason (not a generic no-egress) and count it.
+                self.stats.hairpin_dropped = self.stats.hairpin_dropped.saturating_add(1);
+                return Ok(IngressDecision {
+                    learning,
+                    forward: ForwardOutcome {
+                        hairpin_dropped: true,
+                        ..ForwardOutcome::default()
+                    },
+                    dropped: Some(DropCounter::Hairpin),
+                });
+            }
+            vec![entry.port]
+        } else {
+            let flood: Vec<PortId> = self
+                .ports
+                .keys()
+                .copied()
+                .filter(|port| {
+                    *port != handle.port()
+                        && self
+                            .ports
+                            .get(port)
+                            .map(|s| {
+                                s.segment == segment && s.config.running && s.config.flood_unknown
+                            })
+                            .unwrap_or(false)
+                })
+                .collect();
+            if flood.is_empty() {
+                return Ok(self.ingress_drop(handle.port(), DropCounter::UnknownNoFlood, learning));
+            }
+            flood
+        };
+
+        let mut egress: Vec<PortId> = Vec::new();
+        let mut last_drop: Option<(DropCounter, PortId)> = None;
+        for tp in candidates {
+            match self.egress_allowed(handle.port(), &cfg, ingress_pvlan, tp, &parsed, frame) {
+                Ok(()) => egress.push(tp),
+                Err((counter, port)) => {
+                    if let Some(state) = self.ports.get_mut(&port) {
+                        state.counters.bump(counter);
+                    }
+                    last_drop = Some((counter, port));
+                }
+            }
+        }
+        if egress.is_empty() {
+            let counter = last_drop
+                .map(|(counter, _)| counter)
+                .unwrap_or(DropCounter::UnknownNoFlood);
+            return Ok(IngressDecision {
+                learning,
+                forward: ForwardOutcome {
+                    no_egress: true,
+                    ..ForwardOutcome::default()
+                },
+                dropped: Some(counter),
+            });
+        }
+        // One enqueue implementation: per-copy admission with a single shared
+        // Arc, never a per-port frame clone or a second forwarding path.
+        let forward = self.send_egress(handle, frame, &egress);
+        Ok(IngressDecision {
+            learning,
+            forward,
+            dropped: None,
+        })
     }
 
-    /// Same as [`Core::ingress`] but also returns the per-frame forwarding
-    /// result, so the learning decision and delivery are reported separately
-    /// instead of being inferred from aggregate stats. Delivery attempts are
-    /// per copy; see [`ForwardOutcome`].
+    /// Learning view of the single ingress path. Forwards the frame exactly
+    /// like [`Core::ingress`] and returns its learning decision; `Err` only
+    /// when the ingress port has learning disabled (the caller should use
+    /// [`Core::ingress`] for that case).
+    pub fn ingress_learn(
+        &mut self,
+        handle: PortHandle,
+        frame: &[u8],
+    ) -> Result<IngressOutcome, CoreError> {
+        self.ingress(handle, frame)?
+            .learning
+            .ok_or(CoreError::LearningDisabled)
+    }
+
+    /// Same decision as [`Core::ingress`] in the report shape, so callers that
+    /// only need learning/forward separation do not fork the path.
     pub fn ingress_report(
         &mut self,
         handle: PortHandle,
         frame: &[u8],
     ) -> Result<IngressReport, CoreError> {
-        let ctx = self.ingress_ctx(handle, frame)?;
-        let learning = self.learn_internal(&ctx)?;
-        let forward = if matches!(
+        let decision = self.ingress(handle, frame)?;
+        Ok(IngressReport {
+            learning: decision.learning,
+            forward: decision.forward,
+        })
+    }
+
+    fn ingress_drop(
+        &mut self,
+        port: PortId,
+        counter: DropCounter,
+        learning: Option<IngressOutcome>,
+    ) -> IngressDecision {
+        if let Some(state) = self.ports.get_mut(&port) {
+            state.counters.bump(counter);
+        }
+        IngressDecision {
             learning,
-            IngressOutcome::NotLearned {
-                reason: SourceReject::ZeroSource | SourceReject::GroupSource,
-                ..
-            }
-        ) {
-            // A zero/group source is not learned and must not be delivered:
-            // this is the invalid-source drop, not a learning-capacity refusal.
-            // Other NotLearned reasons (FDB/MAC capacity) still forward.
-            ForwardOutcome {
+            forward: ForwardOutcome {
                 no_egress: true,
                 ..ForwardOutcome::default()
-            }
-        } else {
-            self.forward(&ctx, frame, ctx.dst)
-        };
-        Ok(IngressReport { learning, forward })
+            },
+            dropped: Some(counter),
+        }
     }
 
-    /// Learn/refresh/move the source MAC without delivering a copy. An
-    /// adapter that must apply per-port egress policy first calls this, then
-    /// [`Core::enqueue_to`] with the policy-selected ports. The learning
-    /// result is the same FDB decision as the atomic path.
-    pub fn learn(&mut self, handle: PortHandle, frame: &[u8]) -> Result<IngressOutcome, CoreError> {
-        let ctx = self.ingress_ctx(handle, frame)?;
-        self.learn_internal(&ctx)
-    }
-
-    /// Enqueue one already-validated frame to an explicit egress port list,
-    /// after the adapter has learned/updated the source. Ports must belong to
-    /// the ingress port's segment; the ingress port itself is never reflected.
-    /// This is the per-port policy/flood hook used by the veb port layer; the
-    /// normal segment-wide forwarding remains in [`Core::forward`].
-    pub fn enqueue_to(
-        &mut self,
-        handle: PortHandle,
-        frame: &[u8],
-        egress: &[PortId],
-    ) -> Result<ForwardOutcome, CoreError> {
-        let ctx = self.ingress_ctx(handle, frame)?;
-        Ok(self.forward_explicit(&ctx, frame, egress))
+    /// Per-egress-port policy for one candidate. The candidate list was built
+    /// from the core's own port table, so a missing port is a stale entry and
+    /// is dropped rather than delivered.
+    fn egress_allowed(
+        &self,
+        ingress_port: PortId,
+        ingress_cfg: &PortConfig,
+        ingress_pvlan: Pvlan,
+        tp: PortId,
+        parsed: &ParsedFrame,
+        raw: &[u8],
+    ) -> Result<(), (DropCounter, PortId)> {
+        let tp_state = self.ports.get(&tp).ok_or((DropCounter::PortDown, tp))?;
+        let tp_cfg = &tp_state.config;
+        if ingress_port == tp {
+            return Err((DropCounter::Hairpin, tp));
+        }
+        if !tp_cfg.running {
+            return Err((DropCounter::PortDown, tp));
+        }
+        if ingress_cfg
+            .protected
+            .iter()
+            .any(|domain| tp_cfg.protected.contains(domain))
+        {
+            return Err((DropCounter::Protected, tp));
+        }
+        let dest = self.pvlan_for(tp_cfg.pvid);
+        // Neutral frames carry the ingress port PVID as their effective VID;
+        // VLAN tag conversion is deferred, so this is the policy VID only.
+        if pvlan_filter(ingress_pvlan, ingress_cfg.pvid, tp_cfg.pvid, dest) {
+            return Err((DropCounter::Pvlan, tp));
+        }
+        if rule_block(
+            &tp_cfg.rules_out,
+            parsed,
+            raw,
+            parsed.src,
+            parsed.dst,
+            parsed.vid,
+        ) {
+            return Err((DropCounter::RuleOut, tp));
+        }
+        if tp_cfg.block_nonip && !is_ip_like(parsed.ethertype) {
+            return Err((DropCounter::BlockNonipOut, tp));
+        }
+        Ok(())
     }
 
     fn learn_internal(&mut self, ctx: &IngressCtx) -> Result<IngressOutcome, CoreError> {
@@ -904,25 +1221,12 @@ impl Core {
         Ok(learning)
     }
 
-    /// Explicit egress path for policy adapters. The list is filtered to the
-    /// ingress segment, the ingress port is never reflected, duplicates are
-    /// removed, and each accepted copy uses the same queue admission as the
-    /// normal path. Invalid/stale entries count as dropped copies; they are
-    /// never enqueued. A frame with no valid egress is `no_egress`.
-    fn forward_explicit(
-        &mut self,
-        ctx: &IngressCtx,
-        frame: &[u8],
-        egress: &[PortId],
-    ) -> ForwardOutcome {
-        self.send_egress(ctx.handle, frame, egress)
-    }
-
-    /// Single enqueue/delivery implementation used by both the wildcard
-    /// [`Core::forward`] path and the explicit policy path: filter/dedupe the
-    /// egress list, then admit and enqueue each copy immediately with one
-    /// shared `Arc<[u8]>` for the frame. Per-port/global queue capacity is
-    /// checked per copy, never batched ahead of the enqueue.
+    /// Deliver one frame to explicit egress queues, already filtered and
+    /// policy-checked by [`Core::ingress`]. Duplicates are removed, the
+    /// ingress port is never reflected, and each accepted copy uses the same
+    /// queue admission as every other path. Invalid/stale entries count as
+    /// dropped copies; they are never enqueued. A frame with no valid egress
+    /// is `no_egress`.
     fn send_egress(
         &mut self,
         handle: PortHandle,
@@ -1059,87 +1363,12 @@ impl Core {
         }
     }
 
-    /// Deliver one frame to its egress queues. Known unicast: exactly one
-    /// copy to the live owning port in the ingress segment. Unknown unicast,
-    /// broadcast and multicast: one copy to every other port in the segment.
-    /// A destination equal to the ingress port is never reflected. Stale or
-    /// foreign entries are not delivered to. Each copy is checked and
-    /// enqueued immediately against the current counters (no batched
-    /// reservation), so the global frame/byte limits cannot be exceeded by
-    /// several destinations; the first accepted copy builds the shared
-    /// `Arc<[u8]>` and later copies clone it. Per-port and global drops are
-    /// per copy; a frame with no accepted copy counts as fully dropped.
-    /// Budgets account for logical payload bytes per queued copy, not
-    /// allocator/Arc overhead; `max_frame_len` bounds each frame and the
-    /// number of copies is bounded by the port count, so memory overhead is
-    /// O(copies) and is not presented as part of the byte budget.
-    fn forward(&mut self, ctx: &IngressCtx, frame: &[u8], dst: Mac) -> ForwardOutcome {
-        let handle = ctx.handle;
-        let segment = ctx.segment;
-        if dst.is_zero() {
-            self.stats.frame_dropped_no_egress =
-                self.stats.frame_dropped_no_egress.saturating_add(1);
-            return ForwardOutcome {
-                no_egress: true,
-                ..ForwardOutcome::default()
-            };
-        }
-        let mut egress: Vec<PortId> = Vec::new();
-        if dst.is_group() {
-            for (port, state) in &self.ports {
-                if state.segment == segment && *port != handle.port {
-                    egress.push(*port);
-                }
-            }
-        } else if let Some(entry) = self.lookup_active(segment, dst, ctx.now) {
-            if entry.port == handle.port {
-                self.stats.hairpin_dropped = self.stats.hairpin_dropped.saturating_add(1);
-                return ForwardOutcome {
-                    hairpin_dropped: true,
-                    ..ForwardOutcome::default()
-                };
-            }
-            match self.ports.get(&entry.port) {
-                Some(state) if state.segment == segment => {
-                    egress.push(entry.port);
-                }
-                _ => {
-                    // Stale/foreign entry: never deliver to it.
-                    self.stats.frame_dropped_no_egress =
-                        self.stats.frame_dropped_no_egress.saturating_add(1);
-                    return ForwardOutcome {
-                        no_egress: true,
-                        ..ForwardOutcome::default()
-                    };
-                }
-            }
-        } else {
-            for (port, state) in &self.ports {
-                if state.segment == segment && *port != handle.port {
-                    egress.push(*port);
-                }
-            }
-        }
-
-        if egress.is_empty() {
-            self.stats.frame_dropped_no_egress =
-                self.stats.frame_dropped_no_egress.saturating_add(1);
-            return ForwardOutcome {
-                no_egress: true,
-                ..ForwardOutcome::default()
-            };
-        }
-
-        self.send_egress(handle, frame, &egress)
-    }
-
     /// Remove one queued frame and hand ownership to the adapter. The port
     /// generation must still be current; an old handle never drains a queue.
     pub fn dequeue(&mut self, handle: PortHandle) -> Result<Option<QueuedFrame>, CoreError> {
         let state = self
             .ports
             .get(&handle.port)
-            .copied()
             .ok_or(CoreError::PortNotFound)?;
         if state.generation != handle.generation {
             return Err(CoreError::StaleHandle);
@@ -1288,7 +1517,7 @@ mod tests {
     /// `dst_h`, then drain the resulting copy so queue counts do not obscure
     /// FDB assertions.
     fn learn_via_static(c: &mut Core, src_h: PortHandle, dst_h: PortHandle, src: Mac, dst: Mac) {
-        c.ingress(src_h, &frame(src.0, dst.0)).unwrap();
+        c.ingress_learn(src_h, &frame(src.0, dst.0)).unwrap();
         while dequeue_owned(c, dst_h).is_some() {}
     }
 
@@ -1296,7 +1525,8 @@ mod tests {
     /// `dst_h`), draining the copy so queue counts do not obscure FDB
     /// assertions. Leaves no static entry behind.
     fn learn_broadcast(c: &mut Core, src_h: PortHandle, dst_h: PortHandle, src: Mac) {
-        c.ingress(src_h, &frame(src.0, Mac::BROADCAST.0)).unwrap();
+        c.ingress_learn(src_h, &frame(src.0, Mac::BROADCAST.0))
+            .unwrap();
         while dequeue_owned(c, dst_h).is_some() {}
     }
 
@@ -1332,7 +1562,7 @@ mod tests {
         assert_eq!(c.snapshot().ports, 2);
         for i in 1..=5u8 {
             assert!(matches!(
-                c.ingress(h1, &frame(mac(i).0, [0xff; 6])).unwrap(),
+                c.ingress_learn(h1, &frame(mac(i).0, [0xff; 6])).unwrap(),
                 IngressOutcome::Learned {
                     action: LearnAction::Added,
                     ..
@@ -1341,7 +1571,7 @@ mod tests {
         }
         for i in 11..=13u8 {
             assert!(matches!(
-                c.ingress(h2, &frame(mac(i).0, [0xff; 6])).unwrap(),
+                c.ingress_learn(h2, &frame(mac(i).0, [0xff; 6])).unwrap(),
                 IngressOutcome::Learned { .. }
             ));
         }
@@ -1362,11 +1592,11 @@ mod tests {
         let h2 = c.add_port(PortId(2), SegmentId(2)).unwrap();
         let m = mac(0x2a);
         assert!(matches!(
-            c.ingress(h1, &frame(m.0, [0xff; 6])).unwrap(),
+            c.ingress_learn(h1, &frame(m.0, [0xff; 6])).unwrap(),
             IngressOutcome::Learned { .. }
         ));
         assert!(matches!(
-            c.ingress(h2, &frame(m.0, [0xff; 6])).unwrap(),
+            c.ingress_learn(h2, &frame(m.0, [0xff; 6])).unwrap(),
             IngressOutcome::Learned { .. }
         ));
         assert_eq!(c.lookup(SegmentId(1), m).unwrap().port, PortId(1));
@@ -1384,19 +1614,19 @@ mod tests {
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
         for i in 1..=4u8 {
             assert!(matches!(
-                c.ingress(h1, &frame(mac(i).0, [0xff; 6])).unwrap(),
+                c.ingress_learn(h1, &frame(mac(i).0, [0xff; 6])).unwrap(),
                 IngressOutcome::Learned { .. }
             ));
         }
         assert!(matches!(
-            c.ingress(h1, &frame(mac(9).0, [0xff; 6])).unwrap(),
+            c.ingress_learn(h1, &frame(mac(9).0, [0xff; 6])).unwrap(),
             IngressOutcome::NotLearned {
                 reason: SourceReject::FdbFull,
                 ..
             }
         ));
         assert!(matches!(
-            c.ingress(h1, &frame(mac(2).0, [0xff; 6])).unwrap(),
+            c.ingress_learn(h1, &frame(mac(2).0, [0xff; 6])).unwrap(),
             IngressOutcome::Learned {
                 action: LearnAction::Refreshed,
                 ..
@@ -1404,7 +1634,7 @@ mod tests {
         ));
         assert_eq!(c.snapshot().fdb_entries, 4);
         assert!(matches!(
-            c.ingress(h2, &frame(mac(3).0, [0xff; 6])).unwrap(),
+            c.ingress_learn(h2, &frame(mac(3).0, [0xff; 6])).unwrap(),
             IngressOutcome::Learned {
                 action: LearnAction::Moved,
                 ..
@@ -1422,32 +1652,32 @@ mod tests {
         let (mut c, _clock) = core(policy(8, Some(2)));
         c.add_segment(SegmentId(1)).unwrap();
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
-        c.add_static(h1, SegmentId(1), mac(0x30)).unwrap();
+        c.add_static(h1, mac(0x30)).unwrap();
         assert!(matches!(
-            c.ingress(h1, &frame(mac(0x30).0, [0xff; 6])).unwrap(),
+            c.ingress_learn(h1, &frame(mac(0x30).0, [0xff; 6])).unwrap(),
             IngressOutcome::StaticProtected { .. }
         ));
         assert!(matches!(
-            c.ingress(h1, &frame(mac(1).0, [0xff; 6])).unwrap(),
+            c.ingress_learn(h1, &frame(mac(1).0, [0xff; 6])).unwrap(),
             IngressOutcome::Learned { .. }
         ));
         assert!(matches!(
-            c.ingress(h1, &frame(mac(2).0, [0xff; 6])).unwrap(),
+            c.ingress_learn(h1, &frame(mac(2).0, [0xff; 6])).unwrap(),
             IngressOutcome::Learned { .. }
         ));
         assert!(matches!(
-            c.ingress(h1, &frame(mac(3).0, [0xff; 6])).unwrap(),
+            c.ingress_learn(h1, &frame(mac(3).0, [0xff; 6])).unwrap(),
             IngressOutcome::NotLearned {
                 reason: SourceReject::MacLimitPerPort,
                 ..
             }
         ));
-        c.add_static(h1, SegmentId(1), mac(0x31)).unwrap();
+        c.add_static(h1, mac(0x31)).unwrap();
         assert_eq!(c.snapshot().static_entries, 2);
         assert_eq!(c.snapshot().dynamic_entries, 2);
-        c.add_static(h1, SegmentId(1), mac(0x30)).unwrap();
+        c.add_static(h1, mac(0x30)).unwrap();
         assert_eq!(
-            c.add_static(h1, SegmentId(1), mac(1)).unwrap_err(),
+            c.add_static(h1, mac(1)).unwrap_err(),
             CoreError::StaticConflict
         );
     }
@@ -1457,9 +1687,9 @@ mod tests {
         let (mut c, clock) = core(policy(16, None));
         c.add_segment(SegmentId(1)).unwrap();
         let h = c.add_port(PortId(1), SegmentId(1)).unwrap();
-        c.add_static(h, SegmentId(1), mac(0x40)).unwrap();
+        c.add_static(h, mac(0x40)).unwrap();
         assert!(matches!(
-            c.ingress(h, &frame(mac(1).0, [0xff; 6])).unwrap(),
+            c.ingress_learn(h, &frame(mac(1).0, [0xff; 6])).unwrap(),
             IngressOutcome::Learned { .. }
         ));
         clock.advance(59);
@@ -1477,7 +1707,7 @@ mod tests {
         c.add_segment(SegmentId(1)).unwrap();
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         assert!(matches!(
-            c.ingress(h1, &frame(mac(1).0, [0xff; 6])).unwrap(),
+            c.ingress_learn(h1, &frame(mac(1).0, [0xff; 6])).unwrap(),
             IngressOutcome::Learned { .. }
         ));
         assert_eq!(c.snapshot().fdb_entries, 1);
@@ -1487,11 +1717,12 @@ mod tests {
         let h2 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         assert_ne!(h1.generation(), h2.generation());
         assert_eq!(
-            c.ingress(h1, &frame(mac(2).0, [0xff; 6])).unwrap_err(),
+            c.ingress_learn(h1, &frame(mac(2).0, [0xff; 6]))
+                .unwrap_err(),
             CoreError::StaleHandle
         );
         assert!(matches!(
-            c.ingress(h2, &frame(mac(2).0, [0xff; 6])).unwrap(),
+            c.ingress_learn(h2, &frame(mac(2).0, [0xff; 6])).unwrap(),
             IngressOutcome::Learned { .. }
         ));
         assert_eq!(c.lookup(SegmentId(1), mac(2)).unwrap().port, h2.port);
@@ -1505,11 +1736,11 @@ mod tests {
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let h2 = c.add_port(PortId(2), SegmentId(2)).unwrap();
         assert!(matches!(
-            c.ingress(h1, &frame(mac(1).0, [0xff; 6])).unwrap(),
+            c.ingress_learn(h1, &frame(mac(1).0, [0xff; 6])).unwrap(),
             IngressOutcome::Learned { .. }
         ));
         assert!(matches!(
-            c.ingress(h2, &frame(mac(2).0, [0xff; 6])).unwrap(),
+            c.ingress_learn(h2, &frame(mac(2).0, [0xff; 6])).unwrap(),
             IngressOutcome::Learned { .. }
         ));
         c.remove_segment(SegmentId(1)).unwrap();
@@ -1517,7 +1748,7 @@ mod tests {
         assert!(c.lookup(SegmentId(1), mac(1)).is_none());
         assert!(c.lookup(SegmentId(2), mac(2)).is_some());
         assert!(matches!(
-            c.ingress(h2, &frame(mac(3).0, [0xff; 6])).unwrap(),
+            c.ingress_learn(h2, &frame(mac(3).0, [0xff; 6])).unwrap(),
             IngressOutcome::Learned { .. }
         ));
     }
@@ -1578,11 +1809,11 @@ mod tests {
         c.add_segment(SegmentId(1)).unwrap();
         let h = c.add_port(PortId(1), SegmentId(1)).unwrap();
         assert_eq!(
-            c.ingress(h, &[0u8; 13]).unwrap_err(),
+            c.ingress_learn(h, &[0u8; 13]).unwrap_err(),
             CoreError::FrameTooSmall
         );
         assert!(matches!(
-            c.ingress(h, &frame([0u8; 6], [0xff; 6])).unwrap(),
+            c.ingress_learn(h, &frame([0u8; 6], [0xff; 6])).unwrap(),
             IngressOutcome::NotLearned {
                 reason: SourceReject::ZeroSource,
                 ..
@@ -1591,7 +1822,7 @@ mod tests {
         let mut group = [0x01u8; 6];
         group[5] = 0x09;
         assert!(matches!(
-            c.ingress(h, &frame(group, [0xff; 6])).unwrap(),
+            c.ingress_learn(h, &frame(group, [0xff; 6])).unwrap(),
             IngressOutcome::NotLearned {
                 reason: SourceReject::GroupSource,
                 ..
@@ -1609,7 +1840,7 @@ mod tests {
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
 
         // Learn mac(2) on h2 with a normal broadcast from h2.
-        c.ingress(h2, &frame_payload(mac(2).0, mac(3).0, b"learn"))
+        c.ingress_learn(h2, &frame_payload(mac(2).0, mac(3).0, b"learn"))
             .unwrap();
         assert!(dequeue_owned(&mut c, h1).is_some());
 
@@ -1622,7 +1853,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            report.learning,
+            report.learning.unwrap(),
             IngressOutcome::NotLearned {
                 reason: SourceReject::ZeroSource,
                 ..
@@ -1639,7 +1870,7 @@ mod tests {
             .ingress_report(h1, &frame_payload(group, mac(2).0, b"invalid-group"))
             .unwrap();
         assert!(matches!(
-            report.learning,
+            report.learning.unwrap(),
             IngressOutcome::NotLearned {
                 reason: SourceReject::GroupSource,
                 ..
@@ -1657,12 +1888,12 @@ mod tests {
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
         assert!(matches!(
-            c.ingress(h1, &frame_payload(mac(1).0, [0xff; 6], b"a"))
+            c.ingress_learn(h1, &frame_payload(mac(1).0, [0xff; 6], b"a"))
                 .unwrap(),
             IngressOutcome::Learned { .. }
         ));
         assert!(matches!(
-            c.ingress(h2, &frame_payload(mac(2).0, [0xff; 6], b"b"))
+            c.ingress_learn(h2, &frame_payload(mac(2).0, [0xff; 6], b"b"))
                 .unwrap(),
             IngressOutcome::Learned { .. }
         ));
@@ -1670,7 +1901,7 @@ mod tests {
         // P2 is full: moving mac(1) there must be rejected without changing
         // the old entry or either per-port counter.
         assert!(matches!(
-            c.ingress(h2, &frame_payload(mac(1).0, mac(2).0, b"x"))
+            c.ingress_learn(h2, &frame_payload(mac(1).0, mac(2).0, b"x"))
                 .unwrap(),
             IngressOutcome::NotLearned {
                 reason: SourceReject::MacLimitPerPort,
@@ -1683,7 +1914,7 @@ mod tests {
         assert_eq!(s.dynamic_macs_per_port.get(&PortId(2)), Some(&1));
         // A same-port refresh is allowed even when the port is full.
         assert!(matches!(
-            c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"refresh"))
+            c.ingress_learn(h1, &frame_payload(mac(1).0, mac(2).0, b"refresh"))
                 .unwrap(),
             IngressOutcome::Learned {
                 action: LearnAction::Refreshed,
@@ -1694,7 +1925,7 @@ mod tests {
         // mac(1) first so it stays active.
         clock.advance(1);
         assert!(matches!(
-            c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"refresh2"))
+            c.ingress_learn(h1, &frame_payload(mac(1).0, mac(2).0, b"refresh2"))
                 .unwrap(),
             IngressOutcome::Learned {
                 action: LearnAction::Refreshed,
@@ -1706,7 +1937,7 @@ mod tests {
         assert_eq!(c.snapshot().dynamic_macs_per_port.get(&PortId(2)), Some(&0));
         // Now the move into the freed port succeeds.
         assert!(matches!(
-            c.ingress(h2, &frame_payload(mac(1).0, mac(2).0, b"moved"))
+            c.ingress_learn(h2, &frame_payload(mac(1).0, mac(2).0, b"moved"))
                 .unwrap(),
             IngressOutcome::Learned {
                 action: LearnAction::Moved,
@@ -1726,19 +1957,19 @@ mod tests {
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
         assert!(matches!(
-            c.ingress(h1, &frame_payload(mac(1).0, [0xff; 6], b"a"))
+            c.ingress_learn(h1, &frame_payload(mac(1).0, [0xff; 6], b"a"))
                 .unwrap(),
             IngressOutcome::Learned { .. }
         ));
         assert!(matches!(
-            c.ingress(h2, &frame_payload(mac(2).0, [0xff; 6], b"b"))
+            c.ingress_learn(h2, &frame_payload(mac(2).0, [0xff; 6], b"b"))
                 .unwrap(),
             IngressOutcome::Learned { .. }
         ));
         assert_eq!(c.snapshot().fdb_entries, 2);
         // Moving an existing key does not allocate a new FDB slot.
         assert!(matches!(
-            c.ingress(h2, &frame_payload(mac(1).0, mac(2).0, b"move"))
+            c.ingress_learn(h2, &frame_payload(mac(1).0, mac(2).0, b"move"))
                 .unwrap(),
             IngressOutcome::Learned {
                 action: LearnAction::Moved,
@@ -1756,12 +1987,12 @@ mod tests {
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
         assert!(matches!(
-            c.ingress(h1, &frame_payload(mac(1).0, [0xff; 6], b"a"))
+            c.ingress_learn(h1, &frame_payload(mac(1).0, [0xff; 6], b"a"))
                 .unwrap(),
             IngressOutcome::Learned { .. }
         ));
         assert!(matches!(
-            c.ingress(h2, &frame_payload(mac(2).0, [0xff; 6], b"b"))
+            c.ingress_learn(h2, &frame_payload(mac(2).0, [0xff; 6], b"b"))
                 .unwrap(),
             IngressOutcome::Learned { .. }
         ));
@@ -1774,7 +2005,7 @@ mod tests {
         assert_eq!(s.dynamic_macs_per_port.get(&PortId(2)), Some(&0));
         // Relearn on a port whose counter used to be stale.
         assert!(matches!(
-            c.ingress(h2, &frame_payload(mac(3).0, [0xff; 6], b"c"))
+            c.ingress_learn(h2, &frame_payload(mac(3).0, [0xff; 6], b"c"))
                 .unwrap(),
             IngressOutcome::Learned { .. }
         ));
@@ -1789,7 +2020,7 @@ mod tests {
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
         assert!(matches!(
-            c.ingress(h1, &frame_payload(mac(1).0, [0xff; 6], b"a"))
+            c.ingress_learn(h1, &frame_payload(mac(1).0, [0xff; 6], b"a"))
                 .unwrap(),
             IngressOutcome::Learned { .. }
         ));
@@ -1804,7 +2035,7 @@ mod tests {
         assert!(c.lookup(SegmentId(1), mac(1)).is_none());
         // Expired destination is unknown: flood from P2 to P1 (not a P2 copy).
         assert!(matches!(
-            c.ingress(h2, &frame_payload(mac(2).0, mac(1).0, b"expired-dst"))
+            c.ingress_learn(h2, &frame_payload(mac(2).0, mac(1).0, b"expired-dst"))
                 .unwrap(),
             IngressOutcome::Learned { .. }
         ));
@@ -1832,16 +2063,16 @@ mod tests {
         c.add_segment(SegmentId(1)).unwrap();
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
-        c.add_static(h1, SegmentId(1), mac(0x30)).unwrap();
-        c.add_static(h1, SegmentId(1), mac(0x30)).unwrap();
+        c.add_static(h1, mac(0x30)).unwrap();
+        c.add_static(h1, mac(0x30)).unwrap();
         assert_eq!(
-            c.add_static(h2, SegmentId(1), mac(0x30)).unwrap_err(),
+            c.add_static(h2, mac(0x30)).unwrap_err(),
             CoreError::StaticConflict
         );
         assert_eq!(c.lookup(SegmentId(1), mac(0x30)).unwrap().port, PortId(1));
         // Detach reclaims the static entry; a new generation on P2 may use it.
         c.remove_port(h1).unwrap();
-        c.add_static(h2, SegmentId(1), mac(0x30)).unwrap();
+        c.add_static(h2, mac(0x30)).unwrap();
         assert_eq!(c.lookup(SegmentId(1), mac(0x30)).unwrap().port, PortId(2));
         assert_eq!(c.lookup(SegmentId(1), mac(0x30)).unwrap().port, PortId(2));
         let _ = h2;
@@ -1854,18 +2085,18 @@ mod tests {
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
         assert!(matches!(
-            c.ingress(h1, &frame_payload(mac(1).0, [0xff; 6], b"a1"))
+            c.ingress_learn(h1, &frame_payload(mac(1).0, [0xff; 6], b"a1"))
                 .unwrap(),
             IngressOutcome::Learned { .. }
         ));
         assert!(matches!(
-            c.ingress(h2, &frame_payload(mac(2).0, [0xff; 6], b"b2"))
+            c.ingress_learn(h2, &frame_payload(mac(2).0, [0xff; 6], b"b2"))
                 .unwrap(),
             IngressOutcome::Learned { .. }
         ));
         drain_both(&mut c, h1, h2);
         // A -> B from P1: exactly one copy to P2, none to P1.
-        c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"payload"))
+        c.ingress_learn(h1, &frame_payload(mac(1).0, mac(2).0, b"payload"))
             .unwrap();
         assert_eq!(c.snapshot().queue_frames, 1);
         let q = dequeue_owned(&mut c, h2).expect("one copy to P2");
@@ -1874,13 +2105,13 @@ mod tests {
         assert_eq!(q.len(), 14 + 7);
         assert!(dequeue_owned(&mut c, h1).is_none());
         // B -> A from P2: one copy to P1.
-        c.ingress(h2, &frame_payload(mac(2).0, mac(1).0, b"back"))
+        c.ingress_learn(h2, &frame_payload(mac(2).0, mac(1).0, b"back"))
             .unwrap();
         let q = dequeue_owned(&mut c, h1).expect("one copy to P1");
         assert_eq!(&q[0..6], mac(1).0);
         // A -> A from P1: hairpin dropped, no queue.
         let before = c.snapshot().queue_frames;
-        c.ingress(h1, &frame_payload(mac(1).0, mac(1).0, b"self"))
+        c.ingress_learn(h1, &frame_payload(mac(1).0, mac(1).0, b"self"))
             .unwrap();
         assert_eq!(c.snapshot().queue_frames, before);
         assert_eq!(c.snapshot().stats.hairpin_dropped, 1);
@@ -1894,7 +2125,7 @@ mod tests {
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
         let h3 = c.add_port(PortId(3), SegmentId(1)).unwrap();
         // Unknown unicast from P1 -> P2 and P3, one copy each, never P1.
-        c.ingress(h1, &frame_payload(mac(1).0, mac(9).0, b"u"))
+        c.ingress_learn(h1, &frame_payload(mac(1).0, mac(9).0, b"u"))
             .unwrap();
         assert_eq!(c.snapshot().queue_frames, 2);
         let q2 = dequeue_owned(&mut c, h2).expect("P2 copy");
@@ -1903,7 +2134,7 @@ mod tests {
         assert_eq!(&q3[0..6], mac(9).0);
         assert!(dequeue_owned(&mut c, h1).is_none());
         // Broadcast from P2 -> P1 and P3.
-        c.ingress(h2, &frame_payload(mac(2).0, [0xff; 6], b"bc"))
+        c.ingress_learn(h2, &frame_payload(mac(2).0, [0xff; 6], b"bc"))
             .unwrap();
         assert_eq!(c.snapshot().queue_frames, 2);
         let q1 = dequeue_owned(&mut c, h1).expect("P1 broadcast copy");
@@ -1923,7 +2154,7 @@ mod tests {
         let h2 = c.add_port(PortId(2), SegmentId(2)).unwrap();
         // Learn A only in segment 2.
         assert!(matches!(
-            c.ingress(h2, &frame_payload(mac(1).0, [0xff; 6], b"a"))
+            c.ingress_learn(h2, &frame_payload(mac(1).0, [0xff; 6], b"a"))
                 .unwrap(),
             IngressOutcome::Learned { .. }
         ));
@@ -1933,7 +2164,7 @@ mod tests {
         assert_eq!(c.lookup(SegmentId(2), mac(1)).unwrap().port, PortId(2));
         // From segment 1, A is unknown: flood within segment 1 only (P3),
         // never to the segment-2 port.
-        c.ingress(h1, &frame_payload(mac(2).0, mac(1).0, b"x"))
+        c.ingress_learn(h1, &frame_payload(mac(2).0, mac(1).0, b"x"))
             .unwrap();
         assert_eq!(c.snapshot().queue_frames, 1);
         let q = dequeue_owned(&mut c, h3).expect("segment-1 flood copy");
@@ -1949,12 +2180,12 @@ mod tests {
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
         let h3 = c.add_port(PortId(3), SegmentId(1)).unwrap();
         assert!(matches!(
-            c.ingress(h1, &frame_payload(mac(1).0, [0xff; 6], b"a"))
+            c.ingress_learn(h1, &frame_payload(mac(1).0, [0xff; 6], b"a"))
                 .unwrap(),
             IngressOutcome::Learned { .. }
         ));
         assert!(matches!(
-            c.ingress(h2, &frame_payload(mac(2).0, [0xff; 6], b"b"))
+            c.ingress_learn(h2, &frame_payload(mac(2).0, [0xff; 6], b"b"))
                 .unwrap(),
             IngressOutcome::Learned { .. }
         ));
@@ -1965,7 +2196,7 @@ mod tests {
         assert_eq!(c.snapshot().queue_frames, 0);
         // Move A to P2 by sending it out of P2 toward known B on P2.
         assert!(matches!(
-            c.ingress(h2, &frame_payload(mac(1).0, mac(2).0, b"move"))
+            c.ingress_learn(h2, &frame_payload(mac(1).0, mac(2).0, b"move"))
                 .unwrap(),
             IngressOutcome::Learned {
                 action: LearnAction::Moved,
@@ -1975,7 +2206,7 @@ mod tests {
         while dequeue_owned(&mut c, h2).is_some() {}
         assert_eq!(c.snapshot().queue_frames, 0);
         // After the move, dst A from P1 goes to P2 only.
-        c.ingress(h1, &frame_payload(mac(3).0, mac(1).0, b"to-a"))
+        c.ingress_learn(h1, &frame_payload(mac(3).0, mac(1).0, b"to-a"))
             .unwrap();
         assert_eq!(c.snapshot().queue_frames, 1);
         let q = dequeue_owned(&mut c, h2).expect("copy to new port");
@@ -1994,18 +2225,18 @@ mod tests {
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let _h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
         let _h3 = c.add_port(PortId(3), SegmentId(1)).unwrap();
-        c.add_static(_h2, SegmentId(1), mac(2)).unwrap();
-        c.add_static(_h3, SegmentId(1), mac(3)).unwrap();
-        c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"1"))
+        c.add_static(_h2, mac(2)).unwrap();
+        c.add_static(_h3, mac(3)).unwrap();
+        c.ingress_learn(h1, &frame_payload(mac(1).0, mac(2).0, b"1"))
             .unwrap();
-        c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"2"))
+        c.ingress_learn(h1, &frame_payload(mac(1).0, mac(2).0, b"2"))
             .unwrap();
-        c.ingress(h1, &frame_payload(mac(1).0, mac(3).0, b"3"))
+        c.ingress_learn(h1, &frame_payload(mac(1).0, mac(3).0, b"3"))
             .unwrap();
         assert_eq!(c.snapshot().port_queue_frames.get(&PortId(2)), Some(&2));
         assert_eq!(c.snapshot().port_queue_frames.get(&PortId(3)), Some(&1));
         // Unknown dst floods: P2 is full and drops only its copy, P3 accepts.
-        c.ingress(h1, &frame_payload(mac(1).0, mac(9).0, b"flood"))
+        c.ingress_learn(h1, &frame_payload(mac(1).0, mac(9).0, b"flood"))
             .unwrap();
         assert_eq!(c.snapshot().port_queue_frames.get(&PortId(2)), Some(&2));
         assert_eq!(c.snapshot().port_queue_frames.get(&PortId(3)), Some(&2));
@@ -2022,14 +2253,14 @@ mod tests {
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let _h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
         let _h3 = c.add_port(PortId(3), SegmentId(1)).unwrap();
-        c.add_static(_h2, SegmentId(1), mac(2)).unwrap();
-        c.add_static(_h3, SegmentId(1), mac(3)).unwrap();
+        c.add_static(_h2, mac(2)).unwrap();
+        c.add_static(_h3, mac(3)).unwrap();
         // Fill P2 with one 16-byte frame (14 + 2).
-        c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"12"))
+        c.ingress_learn(h1, &frame_payload(mac(1).0, mac(2).0, b"12"))
             .unwrap();
         assert_eq!(c.snapshot().port_queue_bytes.get(&PortId(2)), Some(&16));
         // A 24-byte flooded frame: P2 exceeds its byte budget, P3 does not.
-        c.ingress(h1, &frame_payload(mac(1).0, mac(9).0, &[7u8; 10]))
+        c.ingress_learn(h1, &frame_payload(mac(1).0, mac(9).0, &[7u8; 10]))
             .unwrap();
         assert_eq!(c.snapshot().port_queue_frames.get(&PortId(2)), Some(&1));
         assert_eq!(c.snapshot().port_queue_bytes.get(&PortId(2)), Some(&16));
@@ -2048,15 +2279,15 @@ mod tests {
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let _h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
         let _h3 = c.add_port(PortId(3), SegmentId(1)).unwrap();
-        c.add_static(_h2, SegmentId(1), mac(2)).unwrap();
-        c.add_static(_h3, SegmentId(1), mac(3)).unwrap();
-        c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"1"))
+        c.add_static(_h2, mac(2)).unwrap();
+        c.add_static(_h3, mac(3)).unwrap();
+        c.ingress_learn(h1, &frame_payload(mac(1).0, mac(2).0, b"1"))
             .unwrap();
-        c.ingress(h1, &frame_payload(mac(1).0, mac(3).0, b"2"))
+        c.ingress_learn(h1, &frame_payload(mac(1).0, mac(3).0, b"2"))
             .unwrap();
         assert_eq!(c.snapshot().queue_frames, 2);
         // A third single copy cannot be accepted globally.
-        c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"3"))
+        c.ingress_learn(h1, &frame_payload(mac(1).0, mac(2).0, b"3"))
             .unwrap();
         assert_eq!(c.snapshot().queue_frames, 2);
         assert_eq!(c.snapshot().stats.frame_dropped_all_copies, 1);
@@ -2071,11 +2302,11 @@ mod tests {
         c.add_segment(SegmentId(1)).unwrap();
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let _h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
-        c.add_static(_h2, SegmentId(1), mac(2)).unwrap();
+        c.add_static(_h2, mac(2)).unwrap();
         let oversized = frame_payload(mac(1).0, mac(2).0, &[9u8; 30]);
         assert_eq!(oversized.len(), 44);
         assert_eq!(
-            c.ingress(h1, &oversized).unwrap_err(),
+            c.ingress_learn(h1, &oversized).unwrap_err(),
             CoreError::FrameTooLarge
         );
         assert_eq!(c.snapshot().queue_frames, 0);
@@ -2083,7 +2314,7 @@ mod tests {
         // A frame at the limit is accepted.
         let ok = frame_payload(mac(1).0, mac(2).0, &[9u8; 16]);
         assert_eq!(ok.len(), 30);
-        c.ingress(h1, &ok).unwrap();
+        c.ingress_learn(h1, &ok).unwrap();
         assert_eq!(c.snapshot().queue_frames, 1);
     }
 
@@ -2093,9 +2324,9 @@ mod tests {
         c.add_segment(SegmentId(1)).unwrap();
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
-        c.add_static(h2, SegmentId(1), mac(2)).unwrap();
+        c.add_static(h2, mac(2)).unwrap();
         for i in 0..4u8 {
-            c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, &[i, i + 1, i + 2]))
+            c.ingress_learn(h1, &frame_payload(mac(1).0, mac(2).0, &[i, i + 1, i + 2]))
                 .unwrap();
         }
         assert_eq!(c.snapshot().queue_frames, 4);
@@ -2115,8 +2346,8 @@ mod tests {
         c.add_segment(SegmentId(1)).unwrap();
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
-        c.add_static(h2, SegmentId(1), mac(2)).unwrap();
-        c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"one"))
+        c.add_static(h2, mac(2)).unwrap();
+        c.ingress_learn(h1, &frame_payload(mac(1).0, mac(2).0, b"one"))
             .unwrap();
         assert_eq!(c.snapshot().queue_frames, 1);
         assert_eq!(c.snapshot().queue_bytes, 14 + 3);
@@ -2142,11 +2373,11 @@ mod tests {
         let _h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
         let h3 = c.add_port(PortId(3), SegmentId(2)).unwrap();
         let h4 = c.add_port(PortId(4), SegmentId(2)).unwrap();
-        c.add_static(_h2, SegmentId(1), mac(2)).unwrap();
-        c.add_static(h3, SegmentId(2), mac(4)).unwrap();
-        c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"x"))
+        c.add_static(_h2, mac(2)).unwrap();
+        c.add_static(h3, mac(4)).unwrap();
+        c.ingress_learn(h1, &frame_payload(mac(1).0, mac(2).0, b"x"))
             .unwrap();
-        c.ingress(h4, &frame_payload(mac(5).0, mac(4).0, b"y"))
+        c.ingress_learn(h4, &frame_payload(mac(5).0, mac(4).0, b"y"))
             .unwrap();
         assert_eq!(c.snapshot().queue_frames, 2);
         c.remove_segment(SegmentId(1)).unwrap();
@@ -2174,7 +2405,7 @@ mod tests {
 
         // Unknown dst floods to P2/P3/P4 while the global frame budget is
         // one: exactly one copy must be accepted, not all three.
-        c.ingress(h1, &frame(mac(1).0, mac(9).0)).unwrap();
+        c.ingress_learn(h1, &frame(mac(1).0, mac(9).0)).unwrap();
         let s = c.snapshot();
         assert_eq!(s.queue_frames, 1);
         assert_eq!(s.stats.queue_drop_copies, 2);
@@ -2191,7 +2422,7 @@ mod tests {
         assert_eq!(c.snapshot().queue_frames, 0);
 
         // The freed global slot is reusable after dequeue.
-        c.ingress(h1, &frame(mac(1).0, mac(9).0)).unwrap();
+        c.ingress_learn(h1, &frame(mac(1).0, mac(9).0)).unwrap();
         let s = c.snapshot();
         assert_eq!(s.queue_frames, 1);
         assert_eq!(s.stats.queue_drop_copies, 4);
@@ -2214,7 +2445,7 @@ mod tests {
 
         let f = frame_payload(mac(1).0, mac(9).0, &[7u8; 10]);
         assert_eq!(f.len(), 24);
-        c.ingress(h1, &f).unwrap();
+        c.ingress_learn(h1, &f).unwrap();
         let s = c.snapshot();
         assert_eq!(s.queue_frames, 1);
         assert_eq!(s.queue_bytes, 24);
@@ -2231,7 +2462,7 @@ mod tests {
         assert_eq!(accepted, 1);
         assert_eq!(c.snapshot().queue_frames, 0);
 
-        c.ingress(h1, &f).unwrap();
+        c.ingress_learn(h1, &f).unwrap();
         let s = c.snapshot();
         assert_eq!(s.queue_frames, 1);
         assert_eq!(s.queue_bytes, 24);
@@ -2252,7 +2483,7 @@ mod tests {
 
         let report = c.ingress_report(h1, &frame(mac(1).0, mac(9).0)).unwrap();
         assert!(matches!(
-            report.learning,
+            report.learning.unwrap(),
             IngressOutcome::Learned {
                 action: LearnAction::Added,
                 ..
@@ -2284,16 +2515,22 @@ mod tests {
         let report = c2
             .ingress_report(h1b, &frame(mac(1).0, [0, 0, 0, 0, 0, 0]))
             .unwrap();
-        assert!(matches!(report.learning, IngressOutcome::Learned { .. }));
+        assert!(matches!(
+            report.learning.unwrap(),
+            IngressOutcome::Learned { .. }
+        ));
         assert_eq!(report.forward.egress_ports, 0);
         assert_eq!(report.forward.accepted_copies, 0);
         assert!(report.forward.no_egress);
         assert!(!report.forward.all_copies_dropped);
 
         // Hairpin: the destination is the ingress port itself.
-        c2.add_static(h2b, SegmentId(1), mac(2)).unwrap();
+        c2.add_static(h2b, mac(2)).unwrap();
         let report = c2.ingress_report(h2b, &frame(mac(3).0, mac(2).0)).unwrap();
-        assert!(matches!(report.learning, IngressOutcome::Learned { .. }));
+        assert!(matches!(
+            report.learning.unwrap(),
+            IngressOutcome::Learned { .. }
+        ));
         assert!(report.forward.hairpin_dropped);
         assert_eq!(report.forward.accepted_copies, 0);
         assert_eq!(report.forward.egress_ports, 0);
@@ -2313,16 +2550,16 @@ mod tests {
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
         let _h3 = c.add_port(PortId(3), SegmentId(1)).unwrap();
         let _h4 = c.add_port(PortId(4), SegmentId(1)).unwrap();
-        c.add_static(h2, SegmentId(1), mac(2)).unwrap();
+        c.add_static(h2, mac(2)).unwrap();
 
-        c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"12"))
+        c.ingress_learn(h1, &frame_payload(mac(1).0, mac(2).0, b"12"))
             .unwrap();
-        c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"34"))
+        c.ingress_learn(h1, &frame_payload(mac(1).0, mac(2).0, b"34"))
             .unwrap();
         assert_eq!(c.snapshot().port_queue_frames[&PortId(2)], 2);
 
         // Flood to P2..P4: the full P2 drops only its copy.
-        c.ingress(h1, &frame(mac(1).0, mac(9).0)).unwrap();
+        c.ingress_learn(h1, &frame(mac(1).0, mac(9).0)).unwrap();
         let s = c.snapshot();
         assert_eq!(s.port_queue_frames[&PortId(2)], 2);
         assert_eq!(s.port_queue_frames[&PortId(3)], 1);
@@ -2337,7 +2574,7 @@ mod tests {
         let s = c.snapshot();
         assert_eq!(s.port_queue_frames[&PortId(2)], 0);
         assert_eq!(s.queue_frames, 2);
-        c.ingress(h1, &frame(mac(1).0, mac(9).0)).unwrap();
+        c.ingress_learn(h1, &frame(mac(1).0, mac(9).0)).unwrap();
         let s = c.snapshot();
         assert_eq!(s.port_queue_frames[&PortId(2)], 1);
         assert_eq!(s.port_queue_frames[&PortId(3)], 2);
@@ -2358,21 +2595,21 @@ mod tests {
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
         let h3 = c.add_port(PortId(3), SegmentId(1)).unwrap();
-        c.add_static(h2, SegmentId(1), mac(2)).unwrap();
-        c.add_static(h3, SegmentId(1), mac(3)).unwrap();
+        c.add_static(h2, mac(2)).unwrap();
+        c.add_static(h3, mac(3)).unwrap();
 
-        c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"12"))
+        c.ingress_learn(h1, &frame_payload(mac(1).0, mac(2).0, b"12"))
             .unwrap();
-        c.ingress(h1, &frame_payload(mac(1).0, mac(2).0, b"34"))
+        c.ingress_learn(h1, &frame_payload(mac(1).0, mac(2).0, b"34"))
             .unwrap();
-        c.ingress(h1, &frame_payload(mac(1).0, mac(3).0, b"56"))
+        c.ingress_learn(h1, &frame_payload(mac(1).0, mac(3).0, b"56"))
             .unwrap();
         assert_eq!(c.snapshot().queue_frames, 3);
         assert_eq!(c.snapshot().queue_bytes, 48);
 
         // Learn one dynamic entry on P2, then detach P2: queue and FDB
         // entries are reclaimed together and all totals stay consistent.
-        c.ingress(h2, &frame(mac(4).0, mac(3).0)).unwrap();
+        c.ingress_learn(h2, &frame(mac(4).0, mac(3).0)).unwrap();
         assert_eq!(c.snapshot().fdb_entries, 4);
         // mac1 dynamic (learned from P1), mac2/mac3 static, mac4 dynamic.
         assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 4);
@@ -2423,7 +2660,9 @@ mod tests {
 
         // Moves update old/new port counts without an FDB rescan.
         for i in 1..=10u8 {
-            let out = c.ingress(h2, &frame(mac(i).0, Mac::BROADCAST.0)).unwrap();
+            let out = c
+                .ingress_learn(h2, &frame(mac(i).0, Mac::BROADCAST.0))
+                .unwrap();
             assert!(matches!(
                 out,
                 IngressOutcome::Learned {
@@ -2440,7 +2679,9 @@ mod tests {
 
         // Refreshes do not change counts.
         for i in 11..=15u8 {
-            let out = c.ingress(h1, &frame(mac(i).0, Mac::BROADCAST.0)).unwrap();
+            let out = c
+                .ingress_learn(h1, &frame(mac(i).0, Mac::BROADCAST.0))
+                .unwrap();
             assert!(matches!(
                 out,
                 IngressOutcome::Learned {
@@ -2490,7 +2731,9 @@ mod tests {
 
         // The fifth dynamic entry is rejected by the segment cap, not the
         // global cap (max_fdb is 64).
-        let out = c.ingress(h1, &frame(mac(5).0, Mac::BROADCAST.0)).unwrap();
+        let out = c
+            .ingress_learn(h1, &frame(mac(5).0, Mac::BROADCAST.0))
+            .unwrap();
         assert!(matches!(
             out,
             IngressOutcome::NotLearned {
@@ -2502,13 +2745,12 @@ mod tests {
         assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 4);
 
         // Static entries are capped per segment too.
-        assert_eq!(
-            c.add_static(h2, SegmentId(1), mac(0x50)),
-            Err(CoreError::SegmentFdbFull)
-        );
+        assert_eq!(c.add_static(h2, mac(0x50)), Err(CoreError::SegmentFdbFull));
 
         // A move does not need a segment slot and succeeds while full.
-        let out = c.ingress(h2, &frame(mac(1).0, Mac::BROADCAST.0)).unwrap();
+        let out = c
+            .ingress_learn(h2, &frame(mac(1).0, Mac::BROADCAST.0))
+            .unwrap();
         assert!(matches!(
             out,
             IngressOutcome::Learned {
@@ -2536,20 +2778,17 @@ mod tests {
             learn_broadcast(&mut c, h1, h2, mac(i));
         }
         assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 4);
-        assert_eq!(c.remove_dynamic(h1, SegmentId(1), mac(6)), Ok(true));
+        assert_eq!(c.remove_dynamic(h1, mac(6)), Ok(true));
         assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 3);
         assert_eq!(c.snapshot().dynamic_macs_per_port[&PortId(1)], 3);
-        assert_eq!(c.add_static(h2, SegmentId(1), mac(0x50)), Ok(()));
+        assert_eq!(c.add_static(h2, mac(0x50)), Ok(()));
         assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 4);
         assert_eq!(c.snapshot().static_entries, 1);
-        assert_eq!(
-            c.add_static(h2, SegmentId(1), mac(0x51)),
-            Err(CoreError::SegmentFdbFull)
-        );
+        assert_eq!(c.add_static(h2, mac(0x51)), Err(CoreError::SegmentFdbFull));
 
         // remove_dynamic frees a slot for a static entry again.
-        assert_eq!(c.remove_dynamic(h1, SegmentId(1), mac(7)), Ok(true));
-        assert_eq!(c.add_static(h2, SegmentId(1), mac(0x51)), Ok(()));
+        assert_eq!(c.remove_dynamic(h1, mac(7)), Ok(true));
+        assert_eq!(c.add_static(h2, mac(0x51)), Ok(()));
         assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 4);
         assert_eq!(c.snapshot().static_entries, 2);
 
@@ -2574,17 +2813,14 @@ mod tests {
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
         let _h3 = c.add_port(PortId(3), SegmentId(2)).unwrap();
 
-        c.add_static(h1, SegmentId(1), mac(0x30)).unwrap();
-        c.add_static(h1, SegmentId(1), mac(0x30)).unwrap(); // idempotent
+        c.add_static(h1, mac(0x30)).unwrap();
+        c.add_static(h1, mac(0x30)).unwrap(); // idempotent
         assert_eq!(c.snapshot().fdb_entries, 1);
         assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 1);
-        assert_eq!(
-            c.add_static(h2, SegmentId(1), mac(0x30)),
-            Err(CoreError::StaticConflict)
-        );
-        assert_eq!(c.remove_static(h2, SegmentId(1), mac(0x30)), Ok(false));
+        assert_eq!(c.add_static(h2, mac(0x30)), Err(CoreError::StaticConflict));
+        assert_eq!(c.remove_static(h2, mac(0x30)), Ok(false));
         assert_eq!(c.snapshot().fdb_entries, 1);
-        assert_eq!(c.remove_static(h1, SegmentId(1), mac(0x30)), Ok(true));
+        assert_eq!(c.remove_static(h1, mac(0x30)), Ok(true));
         assert_eq!(c.snapshot().fdb_entries, 0);
         assert_eq!(
             c.snapshot().fdb_entries_per_segment.get(&SegmentId(1)),
@@ -2592,10 +2828,10 @@ mod tests {
         );
 
         // Dynamic individual removal and flush keep static entries and counts.
-        c.add_static(h2, SegmentId(1), mac(0x40)).unwrap();
+        c.add_static(h2, mac(0x40)).unwrap();
         learn_via_static(&mut c, h1, h2, mac(1), mac(0x40));
         learn_via_static(&mut c, h1, h2, mac(2), mac(0x40));
-        c.ingress(h2, &frame(mac(3).0, mac(0x40).0)).unwrap(); // hairpin, learns only
+        c.ingress_learn(h2, &frame(mac(3).0, mac(0x40).0)).unwrap(); // hairpin, learns only
         assert_eq!(c.snapshot().dynamic_macs_per_port[&PortId(1)], 2);
         assert_eq!(c.snapshot().dynamic_macs_per_port[&PortId(2)], 1);
         assert_eq!(c.snapshot().static_entries, 1);
@@ -2608,40 +2844,31 @@ mod tests {
         assert_eq!(c.snapshot().fdb_entries, 2); // 0x40 static + mac3 dynamic
         assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 2);
 
-        assert_eq!(c.remove_dynamic(h2, SegmentId(1), mac(3)), Ok(true));
+        assert_eq!(c.remove_dynamic(h2, mac(3)), Ok(true));
         assert_eq!(c.snapshot().fdb_entries, 1);
         assert_eq!(c.snapshot().dynamic_macs_per_port[&PortId(2)], 0);
-        assert_eq!(c.remove_dynamic(h2, SegmentId(1), mac(99)), Ok(false));
-        assert_eq!(c.remove_dynamic(h1, SegmentId(1), mac(3)), Ok(false)); // not owned
-        assert_eq!(c.remove_static(h2, SegmentId(1), mac(0x40)), Ok(true));
+        assert_eq!(c.remove_dynamic(h2, mac(99)), Ok(false));
+        assert_eq!(c.remove_dynamic(h1, mac(3)), Ok(false)); // not owned
+        assert_eq!(c.remove_static(h2, mac(0x40)), Ok(true));
         assert_eq!(c.snapshot().fdb_entries, 0);
         assert_eq!(
             c.snapshot().fdb_entries_per_segment.get(&SegmentId(1)),
             None
         );
 
-        // A wrong segment is rejected without touching the entry.
-        c.add_static(h1, SegmentId(1), mac(0x31)).unwrap();
-        assert_eq!(
-            c.remove_static(h1, SegmentId(2), mac(0x31)),
-            Err(CoreError::PortNotFound)
-        );
+        // A static entry owned by another port is not removed by this handle.
+        c.add_static(h1, mac(0x31)).unwrap();
+        assert_eq!(c.remove_static(h2, mac(0x31)), Ok(false));
         assert_eq!(c.snapshot().fdb_entries, 1);
 
         // Stale handle after detach and id reuse; the new generation works.
         c.remove_port(h1).unwrap();
         let h1b = c.add_port(PortId(1), SegmentId(1)).unwrap();
         assert_ne!(h1.generation(), h1b.generation());
-        assert_eq!(
-            c.add_static(h1, SegmentId(1), mac(0x32)),
-            Err(CoreError::StaleHandle)
-        );
-        assert_eq!(
-            c.remove_static(h1, SegmentId(1), mac(0x31)),
-            Err(CoreError::StaleHandle)
-        );
+        assert_eq!(c.add_static(h1, mac(0x32)), Err(CoreError::StaleHandle));
+        assert_eq!(c.remove_static(h1, mac(0x31)), Err(CoreError::StaleHandle));
         assert_eq!(c.flush_dynamic(h1), Err(CoreError::StaleHandle));
-        c.add_static(h1b, SegmentId(1), mac(0x32)).unwrap();
+        c.add_static(h1b, mac(0x32)).unwrap();
         assert_eq!(c.snapshot().fdb_entries, 1);
         c.remove_port(h1b).unwrap();
         assert_eq!(c.snapshot().fdb_entries, 0);
@@ -2660,7 +2887,7 @@ mod tests {
         c.add_segment(SegmentId(1)).unwrap();
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
-        c.add_static(h2, SegmentId(1), mac(0xEE)).unwrap();
+        c.add_static(h2, mac(0xEE)).unwrap();
 
         learn_via_static(&mut c, h1, h2, mac(1), mac(0xEE));
         learn_via_static(&mut c, h1, h2, mac(2), mac(0xEE));
@@ -2680,7 +2907,7 @@ mod tests {
 
         // Raw capacity is still full: new learning is rejected even though
         // the active count is zero.
-        let out = c.ingress(h1, &frame(mac(3).0, mac(0xEE).0)).unwrap();
+        let out = c.ingress_learn(h1, &frame(mac(3).0, mac(0xEE).0)).unwrap();
         assert!(matches!(
             out,
             IngressOutcome::NotLearned {
@@ -2711,12 +2938,15 @@ mod tests {
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
 
-        c.ingress(h1, &frame(mac(1).0, Mac::BROADCAST.0)).unwrap();
+        c.ingress_learn(h1, &frame(mac(1).0, Mac::BROADCAST.0))
+            .unwrap();
         while dequeue_owned(&mut c, h2).is_some() {}
         clock.advance(61);
         // The raw entry is expired but not swept: C map refreshes it in place
         // rather than deleting and re-creating it as a new key.
-        let out = c.ingress(h1, &frame(mac(1).0, Mac::BROADCAST.0)).unwrap();
+        let out = c
+            .ingress_learn(h1, &frame(mac(1).0, Mac::BROADCAST.0))
+            .unwrap();
         assert!(matches!(
             out,
             IngressOutcome::Learned {
@@ -2764,19 +2994,21 @@ mod tests {
         let h3 = c.add_port(PortId(3), SegmentId(1)).unwrap();
 
         for i in 1..=3u8 {
-            c.ingress(h1, &frame(mac(i).0, Mac::BROADCAST.0)).unwrap();
+            c.ingress_learn(h1, &frame(mac(i).0, Mac::BROADCAST.0))
+                .unwrap();
         }
         // Move one source to p2, add a static pin on p3, then exercise
         // explicit deletion through the FDB-owned counters.
-        c.ingress(h2, &frame(mac(1).0, Mac::BROADCAST.0)).unwrap();
-        c.add_static(h3, SegmentId(1), mac(0x30)).unwrap();
+        c.ingress_learn(h2, &frame(mac(1).0, Mac::BROADCAST.0))
+            .unwrap();
+        c.add_static(h3, mac(0x30)).unwrap();
         assert!(matches!(
-            c.ingress(h1, &frame(mac(0x30).0, Mac::BROADCAST.0))
+            c.ingress_learn(h1, &frame(mac(0x30).0, Mac::BROADCAST.0))
                 .unwrap(),
             IngressOutcome::StaticProtected { .. }
         ));
-        assert_eq!(c.remove_static(h3, SegmentId(1), mac(0x30)), Ok(true));
-        assert_eq!(c.remove_dynamic(h1, SegmentId(1), mac(3)), Ok(true));
+        assert_eq!(c.remove_static(h3, mac(0x30)), Ok(true));
+        assert_eq!(c.remove_dynamic(h1, mac(3)), Ok(true));
 
         let s = c.snapshot();
         assert_eq!(s.fdb_raw_entries, 2);
@@ -2814,23 +3046,28 @@ mod tests {
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
         let h3 = c.add_port(PortId(3), SegmentId(1)).unwrap();
 
-        c.ingress(h1, &frame(mac(1).0, Mac::BROADCAST.0)).unwrap();
-        c.ingress(h1, &frame(mac(2).0, Mac::BROADCAST.0)).unwrap();
-        c.ingress(h2, &frame(mac(3).0, Mac::BROADCAST.0)).unwrap();
+        c.ingress_learn(h1, &frame(mac(1).0, Mac::BROADCAST.0))
+            .unwrap();
+        c.ingress_learn(h1, &frame(mac(2).0, Mac::BROADCAST.0))
+            .unwrap();
+        c.ingress_learn(h2, &frame(mac(3).0, Mac::BROADCAST.0))
+            .unwrap();
         assert_eq!(c.snapshot().fdb_raw_entries, 3);
 
         clock.advance(61);
         // Expired but unswept: same-port refresh and cross-port move do not
         // delete/re-create keys or change the raw count.
         assert!(matches!(
-            c.ingress(h1, &frame(mac(1).0, Mac::BROADCAST.0)).unwrap(),
+            c.ingress_learn(h1, &frame(mac(1).0, Mac::BROADCAST.0))
+                .unwrap(),
             IngressOutcome::Learned {
                 action: LearnAction::Refreshed,
                 ..
             }
         ));
         assert!(matches!(
-            c.ingress(h3, &frame(mac(2).0, Mac::BROADCAST.0)).unwrap(),
+            c.ingress_learn(h3, &frame(mac(2).0, Mac::BROADCAST.0))
+                .unwrap(),
             IngressOutcome::Learned {
                 action: LearnAction::Moved,
                 ..
@@ -2865,22 +3102,26 @@ mod tests {
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
 
-        c.ingress(h1, &frame(mac(1).0, Mac::BROADCAST.0)).unwrap();
-        c.ingress(h2, &frame(mac(2).0, Mac::BROADCAST.0)).unwrap();
+        c.ingress_learn(h1, &frame(mac(1).0, Mac::BROADCAST.0))
+            .unwrap();
+        c.ingress_learn(h2, &frame(mac(2).0, Mac::BROADCAST.0))
+            .unwrap();
         assert_eq!(c.snapshot().fdb_raw_entries, 2);
 
         clock.advance(61);
         // Full raw FDB: existing keys still refresh/move; a new key is
         // refused without touching counts or entries.
         assert!(matches!(
-            c.ingress(h1, &frame(mac(1).0, Mac::BROADCAST.0)).unwrap(),
+            c.ingress_learn(h1, &frame(mac(1).0, Mac::BROADCAST.0))
+                .unwrap(),
             IngressOutcome::Learned {
                 action: LearnAction::Refreshed,
                 ..
             }
         ));
         assert!(matches!(
-            c.ingress(h1, &frame(mac(2).0, Mac::BROADCAST.0)).unwrap(),
+            c.ingress_learn(h1, &frame(mac(2).0, Mac::BROADCAST.0))
+                .unwrap(),
             IngressOutcome::Learned {
                 action: LearnAction::Moved,
                 ..
@@ -2891,7 +3132,8 @@ mod tests {
         assert_eq!(c.snapshot().allocated_dynamic_macs_per_port[&PortId(2)], 0);
 
         assert!(matches!(
-            c.ingress(h1, &frame(mac(3).0, Mac::BROADCAST.0)).unwrap(),
+            c.ingress_learn(h1, &frame(mac(3).0, Mac::BROADCAST.0))
+                .unwrap(),
             IngressOutcome::NotLearned {
                 reason: SourceReject::FdbFull,
                 ..
@@ -2919,42 +3161,45 @@ mod tests {
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
 
-        c.ingress(h1, &frame(mac(1).0, Mac::BROADCAST.0)).unwrap();
-        c.ingress(h1, &frame(mac(2).0, Mac::BROADCAST.0)).unwrap();
+        c.ingress_learn(h1, &frame(mac(1).0, Mac::BROADCAST.0))
+            .unwrap();
+        c.ingress_learn(h1, &frame(mac(2).0, Mac::BROADCAST.0))
+            .unwrap();
         assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 2);
 
         // New keys (dynamic or static) are refused at the segment cap.
         assert!(matches!(
-            c.ingress(h1, &frame(mac(3).0, Mac::BROADCAST.0)).unwrap(),
+            c.ingress_learn(h1, &frame(mac(3).0, Mac::BROADCAST.0))
+                .unwrap(),
             IngressOutcome::NotLearned {
                 reason: SourceReject::SegmentFdbFull,
                 ..
             }
         ));
         assert!(matches!(
-            c.ingress(h2, &frame(mac(4).0, Mac::BROADCAST.0)).unwrap(),
+            c.ingress_learn(h2, &frame(mac(4).0, Mac::BROADCAST.0))
+                .unwrap(),
             IngressOutcome::NotLearned {
                 reason: SourceReject::SegmentFdbFull,
                 ..
             }
         ));
-        assert_eq!(
-            c.add_static(h2, SegmentId(1), mac(5)),
-            Err(CoreError::SegmentFdbFull)
-        );
+        assert_eq!(c.add_static(h2, mac(5)), Err(CoreError::SegmentFdbFull));
         assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 2);
         assert_eq!(c.snapshot().allocated_dynamic_macs_per_port[&PortId(1)], 2);
 
         // Existing keys refresh/move even at the cap.
         assert!(matches!(
-            c.ingress(h1, &frame(mac(1).0, Mac::BROADCAST.0)).unwrap(),
+            c.ingress_learn(h1, &frame(mac(1).0, Mac::BROADCAST.0))
+                .unwrap(),
             IngressOutcome::Learned {
                 action: LearnAction::Refreshed,
                 ..
             }
         ));
         assert!(matches!(
-            c.ingress(h2, &frame(mac(2).0, Mac::BROADCAST.0)).unwrap(),
+            c.ingress_learn(h2, &frame(mac(2).0, Mac::BROADCAST.0))
+                .unwrap(),
             IngressOutcome::Learned {
                 action: LearnAction::Moved,
                 ..
@@ -2975,20 +3220,24 @@ mod tests {
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
 
-        c.ingress(h1, &frame(mac(1).0, Mac::BROADCAST.0)).unwrap();
-        c.ingress(h1, &frame(mac(2).0, Mac::BROADCAST.0)).unwrap();
+        c.ingress_learn(h1, &frame(mac(1).0, Mac::BROADCAST.0))
+            .unwrap();
+        c.ingress_learn(h1, &frame(mac(2).0, Mac::BROADCAST.0))
+            .unwrap();
         assert_eq!(c.snapshot().allocated_dynamic_macs_per_port[&PortId(1)], 2);
 
         // New key on a full port is refused; a different port can learn it.
         assert!(matches!(
-            c.ingress(h1, &frame(mac(3).0, Mac::BROADCAST.0)).unwrap(),
+            c.ingress_learn(h1, &frame(mac(3).0, Mac::BROADCAST.0))
+                .unwrap(),
             IngressOutcome::NotLearned {
                 reason: SourceReject::MacLimitPerPort,
                 ..
             }
         ));
         assert!(matches!(
-            c.ingress(h2, &frame(mac(3).0, Mac::BROADCAST.0)).unwrap(),
+            c.ingress_learn(h2, &frame(mac(3).0, Mac::BROADCAST.0))
+                .unwrap(),
             IngressOutcome::Learned { .. }
         ));
         assert_eq!(c.snapshot().allocated_dynamic_macs_per_port[&PortId(1)], 2);
@@ -2997,7 +3246,8 @@ mod tests {
         // Moving a full-port entry back onto the full port is refused and
         // leaves the old ownership/counters untouched.
         assert!(matches!(
-            c.ingress(h1, &frame(mac(3).0, Mac::BROADCAST.0)).unwrap(),
+            c.ingress_learn(h1, &frame(mac(3).0, Mac::BROADCAST.0))
+                .unwrap(),
             IngressOutcome::NotLearned {
                 reason: SourceReject::MacLimitPerPort,
                 ..
@@ -3009,7 +3259,8 @@ mod tests {
 
         // A move to a port with room is allowed, keeping the raw count fixed.
         assert!(matches!(
-            c.ingress(h2, &frame(mac(1).0, Mac::BROADCAST.0)).unwrap(),
+            c.ingress_learn(h2, &frame(mac(1).0, Mac::BROADCAST.0))
+                .unwrap(),
             IngressOutcome::Learned {
                 action: LearnAction::Moved,
                 ..
@@ -3028,10 +3279,13 @@ mod tests {
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
 
-        c.add_static(h1, SegmentId(1), mac(0x30)).unwrap();
-        c.ingress(h1, &frame(mac(1).0, Mac::BROADCAST.0)).unwrap();
-        c.ingress(h1, &frame(mac(2).0, Mac::BROADCAST.0)).unwrap();
-        c.ingress(h2, &frame(mac(3).0, Mac::BROADCAST.0)).unwrap();
+        c.add_static(h1, mac(0x30)).unwrap();
+        c.ingress_learn(h1, &frame(mac(1).0, Mac::BROADCAST.0))
+            .unwrap();
+        c.ingress_learn(h1, &frame(mac(2).0, Mac::BROADCAST.0))
+            .unwrap();
+        c.ingress_learn(h2, &frame(mac(3).0, Mac::BROADCAST.0))
+            .unwrap();
         assert_eq!(c.snapshot().fdb_raw_entries, 4);
         assert_eq!(c.snapshot().static_entries, 1);
         assert_eq!(c.snapshot().allocated_dynamic_macs_per_port[&PortId(1)], 2);
@@ -3051,14 +3305,12 @@ mod tests {
         // are stale, and the new generation can own the key again.
         let h1b = c.add_port(PortId(1), SegmentId(1)).unwrap();
         assert_ne!(h1.generation(), h1b.generation());
-        c.add_static(h1b, SegmentId(1), mac(0x30)).unwrap();
-        c.ingress(h1b, &frame(mac(2).0, Mac::BROADCAST.0)).unwrap();
+        c.add_static(h1b, mac(0x30)).unwrap();
+        c.ingress_learn(h1b, &frame(mac(2).0, Mac::BROADCAST.0))
+            .unwrap();
         assert_eq!(c.lookup(SegmentId(1), mac(0x30)).unwrap().port, PortId(1));
         assert_eq!(c.lookup(SegmentId(1), mac(2)).unwrap().port, PortId(1));
-        assert_eq!(
-            c.remove_static(h1, SegmentId(1), mac(0x30)),
-            Err(CoreError::StaleHandle)
-        );
+        assert_eq!(c.remove_static(h1, mac(0x30)), Err(CoreError::StaleHandle));
         assert_eq!(c.flush_dynamic(h1), Err(CoreError::StaleHandle));
         assert_eq!(c.flush_dynamic(h1b), Ok(1)); // dynamic only, static remains
         let s = c.snapshot();
@@ -3085,9 +3337,11 @@ mod tests {
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let h3 = c.add_port(PortId(3), SegmentId(2)).unwrap();
 
-        c.ingress(h1, &frame(mac(1).0, Mac::BROADCAST.0)).unwrap();
-        c.add_static(h1, SegmentId(1), mac(2)).unwrap();
-        c.ingress(h3, &frame(mac(3).0, Mac::BROADCAST.0)).unwrap();
+        c.ingress_learn(h1, &frame(mac(1).0, Mac::BROADCAST.0))
+            .unwrap();
+        c.add_static(h1, mac(2)).unwrap();
+        c.ingress_learn(h3, &frame(mac(3).0, Mac::BROADCAST.0))
+            .unwrap();
         assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(1)], 2);
         assert_eq!(c.snapshot().fdb_entries_per_segment[&SegmentId(2)], 1);
 
@@ -3114,9 +3368,11 @@ mod tests {
         let h1 = c.add_port(PortId(1), SegmentId(1)).unwrap();
         let h2 = c.add_port(PortId(2), SegmentId(1)).unwrap();
 
-        c.add_static(h1, SegmentId(1), mac(1)).unwrap();
-        c.ingress(h1, &frame(mac(2).0, Mac::BROADCAST.0)).unwrap();
-        c.ingress(h2, &frame(mac(3).0, Mac::BROADCAST.0)).unwrap();
+        c.add_static(h1, mac(1)).unwrap();
+        c.ingress_learn(h1, &frame(mac(2).0, Mac::BROADCAST.0))
+            .unwrap();
+        c.ingress_learn(h2, &frame(mac(3).0, Mac::BROADCAST.0))
+            .unwrap();
         assert_eq!(c.snapshot().fdb_raw_entries, 3);
         assert_eq!(c.snapshot().static_entries, 1);
         assert_eq!(c.snapshot().allocated_dynamic_macs_per_port[&PortId(1)], 1);
@@ -3124,13 +3380,13 @@ mod tests {
 
         // Static is not dynamic and cannot be removed as dynamic; another
         // port cannot remove it either.
-        assert_eq!(c.remove_dynamic(h1, SegmentId(1), mac(1)), Ok(false));
-        assert_eq!(c.remove_static(h2, SegmentId(1), mac(1)), Ok(false));
+        assert_eq!(c.remove_dynamic(h1, mac(1)), Ok(false));
+        assert_eq!(c.remove_static(h2, mac(1)), Ok(false));
         assert_eq!(c.snapshot().fdb_raw_entries, 3);
 
         // Dynamic ownership rules and the per-port flush.
-        assert_eq!(c.remove_dynamic(h2, SegmentId(1), mac(3)), Ok(true));
-        assert_eq!(c.remove_dynamic(h1, SegmentId(1), mac(3)), Ok(false));
+        assert_eq!(c.remove_dynamic(h2, mac(3)), Ok(true));
+        assert_eq!(c.remove_dynamic(h1, mac(3)), Ok(false));
         assert_eq!(c.snapshot().fdb_raw_entries, 2);
         assert_eq!(c.snapshot().allocated_dynamic_macs_per_port[&PortId(2)], 0);
         assert_eq!(c.flush_dynamic(h1), Ok(1));
@@ -3138,7 +3394,7 @@ mod tests {
         assert_eq!(s.fdb_raw_entries, 1);
         assert_eq!(s.static_entries, 1);
         assert_eq!(s.allocated_dynamic_macs_per_port[&PortId(1)], 0);
-        assert_eq!(c.remove_static(h1, SegmentId(1), mac(1)), Ok(true));
+        assert_eq!(c.remove_static(h1, mac(1)), Ok(true));
         assert_eq!(c.snapshot().fdb_raw_entries, 0);
         c.fdb.check_invariants();
     }
@@ -3157,9 +3413,9 @@ mod tests {
         let h6 = c.add_port(PortId(6), SegmentId(0xFF0001)).unwrap();
 
         let m = mac(0x2A);
-        c.ingress(h1, &frame(m.0, Mac::BROADCAST.0)).unwrap();
-        c.ingress(h3, &frame(m.0, Mac::BROADCAST.0)).unwrap();
-        c.ingress(h5, &frame(m.0, Mac::BROADCAST.0)).unwrap();
+        c.ingress_learn(h1, &frame(m.0, Mac::BROADCAST.0)).unwrap();
+        c.ingress_learn(h3, &frame(m.0, Mac::BROADCAST.0)).unwrap();
+        c.ingress_learn(h5, &frame(m.0, Mac::BROADCAST.0)).unwrap();
         let s = c.snapshot();
         assert_eq!(s.fdb_raw_entries, 3);
         assert_eq!(s.fdb_entries_per_segment[&SegmentId(1)], 1);
@@ -3176,19 +3432,19 @@ mod tests {
 
         // Known unicast in segment 1 must not reach the same MAC in the
         // other two segments (the old 16-bit packing would collapse them).
-        c.ingress(h2, &frame(mac(9).0, m.0)).unwrap();
+        c.ingress_learn(h2, &frame(mac(9).0, m.0)).unwrap();
         assert!(dequeue_owned(&mut c, h1).is_some());
         assert!(dequeue_owned(&mut c, h3).is_none());
         assert!(dequeue_owned(&mut c, h5).is_none());
         assert!(dequeue_owned(&mut c, h4).is_none());
         assert!(dequeue_owned(&mut c, h6).is_none());
 
-        c.ingress(h4, &frame(mac(10).0, m.0)).unwrap();
+        c.ingress_learn(h4, &frame(mac(10).0, m.0)).unwrap();
         assert!(dequeue_owned(&mut c, h3).is_some());
         assert!(dequeue_owned(&mut c, h1).is_none());
         assert!(dequeue_owned(&mut c, h5).is_none());
 
-        c.ingress(h6, &frame(mac(11).0, m.0)).unwrap();
+        c.ingress_learn(h6, &frame(mac(11).0, m.0)).unwrap();
         assert!(dequeue_owned(&mut c, h5).is_some());
         assert!(dequeue_owned(&mut c, h3).is_none());
         assert!(dequeue_owned(&mut c, h1).is_none());

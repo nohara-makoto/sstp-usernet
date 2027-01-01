@@ -1,6 +1,6 @@
 # U4 R3d: OpenBSD `if_etherbridge` FDB コアのRust移植
 
-- 状態: 実装・単体fixture 完了（`src/fdb.rs`）。review 8252215435 B の24bit key/bucket修正済み。`l2_core` への配線（C）とR3eの契約fixtureも完了（§7.1）。`if_veb` の port policy は次unit。
+- 状態: 実装・単体fixture 完了（`src/fdb.rs`）。review 8252215435 B の24bit key/bucket修正済み。`l2_core` への配線（C）とR3eの契約fixtureも完了（§7.1）。R4で `if_veb` の port policy を `src/veb_policy.rs`（純粋なpolicy helper）に実装し、port state/config/counters/学習/転送は `Core` に統合（§8.1）。別Veb本体・ports map・固定segment・別forwardは削除。
 - 対応review: 8250282744（R3d CONTINUE、`report=8250246491`）/ addendum 8247587729・8247749429、および 8252215435（B修正CONTINUE、`report=8252148149`）。
 - 対象: コネクタ非依存の独立FDB（学習/移動/静的pin/容量/削除/離脱/flush/aging）。
 - 無料モデルのみ。新規依存なし。ソケット/待ち受け/認証/ACL/既定値/ホスト設定/特権/実NIC/実VTEP/実OCI/負荷/実VXLANは変更・未実施（NOT RUN）。
@@ -128,9 +128,9 @@ RED: 旧 `l2_core`（`a454d53`）に「新規contract: 期限切れ未sweepの�
 
 ## 6. 今回の範囲外（次unit）
 
-> 文書ステータス: §5/§7 の 389/402 などの件数は R3e 時点の歴史値。R4 後は `cargo test -p sstp-usernet --lib` 418/0/2 に、`tests/r4_core_ingress_regressions.rs` の 3/0 を加えた 421 件が対象（別 `CARGO_TARGET_DIR` で実測）。旧「次unitは port policy」は §8 で R4 完了に更新する。
+> 文書ステータス: §5/§7 の 389/402 などの件数は R3e 時点の歴史値。R4 後は `cargo test -p sstp-usernet --lib` 418/0/2 に、`tests/r4_core_ingress_regressions.rs` の 4/0（multi-segment同一MAC隔離を含む）を加えた 422 件が対象（別 `CARGO_TARGET_DIR` で実測）。port policy のCore統合（R4 simplification）は §8.1 に記録。
 
-- review 8252215435 B のkey/bucket修正は完了（§7）。`l2_core` へのFDB差し替え/配線（C）とR3eの契約fixtureも完了（§7.1）。R4で `if_veb` の port policy を `src/veb_policy.rs` に実装し、`Core::enqueue_to` → `Core::send_egress` の単一delivery経路へ接続（§8）。次unitは R5: runtime/adapter/VXLAN 実接続とVNI/neutral segmentの独立。
+- review 8252215435 B のkey/bucket修正は完了（§7）。`l2_core` へのFDB差し替え/配線（C）とR3eの契約fixtureも完了（§7.1）。R4で `if_veb` の port policy を `src/veb_policy.rs` に実装し、R4 simplification（§8.1）でport policyを `Core::PortState` へ移して `Core::ingress` の単一経路に統合。`Core::enqueue_to`/`Core::forward`/public `learn` のpolicy抜け道は削除。next unitは R5: runtime/adapter/VXLAN 実接続とVNI/neutral segmentの独立。
 - `if_veb.c` の port policy のうち、学習ON/OFF、unknown flood、source allow-list、LOCKED/egress protection、link-local MAC予約、port単位queue、BC/MC対象port filter、veb_port_inputの順序は R4 で実装（§8）。VLAN/PVIDタグ変換、VID-aware FDB key、QINQ/802.1ad、802.1p PCP mapping、PF/BPF/vport/spans/kernel ifnet/mbuf/SMR/offload は今回の範囲外・延期（§8 C）。中断したタグ変換を本命に組み込まず、通常Ethernet IIとport policy/fwd中核に限定する。
 - 実VXLAN/実VTEP/実NIC/実OCI/負荷/musl再ビルド/fuzz/異常系（NOT RUN）。
 
@@ -158,6 +158,14 @@ RED: 旧 `l2_core`（`a454d53`）に「新規contract: 期限切れ未sweepの�
 - **検証**: `cargo test --lib` 402/0/2、`fdb` 44/44、clippy/`--no-default-features` exit 0、`rustfmt --check` 2ファイル exit 0（一度のrustfmt、製品動作不変）。RED/GREENはBの境界テスト置換前後で、既存の期限切れunknown試験が新contract（exactはknown、sweep後はunknown）に適合。
 - **証跡**: 本ファイル§7.2、`docs/results/R42/R3e_FDB_COUNTERS_EVIDENCE.md` のB節（commit後に追記）。
 
+## 8.1 review 8269499945: R4 simplification（Core を唯一の独立L2SWへ）
+
+- **採用**: `Core` を唯一の独立L2SWとする。portのsegment/generation/config/countersは `Core::PortState` が所有し、PVLAN定義も `Core::pvlans` が所有。`src/veb_policy.rs` は `PortConfig`/`ParsedFrame`/parse/PVLAN/rule/DropCounter/PortCounters の純粋なpolicy helperと型のみ（`Veb` 本体・`ports` map・固定segment・`ingress`/`egress_check`/`forward` は削除）。`Core::ingress` が handle/generation → 検証 → ingress policy → learn（port設定に従う）→ 目的地解決 → egress policy → `send_egress`（1 frame/1 Arc、per-copy admission/accounting）までを一手に行う。learning off のportは `learning: None` で転送は継続、locked/source allow/rules/blocked reserved dst は従来通り学習前drop。
+- **削除した別経路**: `Core::enqueue_to`（public policy抜け道）、`Core::forward`（segment-wide別forward）、public `Core::learn`（learn+enqueueの2段構え）、`forward_explicit`、dead `enqueue_frames`。`ingress_report`/`ingress_learn` は同じ `ingress` 決定のラッパーで、別policy/forwardを持たない。管理API（add_port_config/set_*/add_static/remove_static/remove_dynamic/flush_dynamic/expire/counters/lookup_port）はport identityを一つに保つ。
+- **複数segment**: 1つのCoreに 1/65537 等の複数segmentと同一MACを保持でき、FDB/queue/port policyはsegment単位。`lookup_port(segment, mac)` でsegment明示、`lookup_mac` は全segmentの便宜。テスト `core_multi_segment_same_mac_is_isolated` が同一MACのseg1/seg65537で相互転送しないこと、detach/reuse後のstale handle拒否と新generationの動作を確認。
+- **検証（この変更、実測）**: `cargo test -p sstp-usernet --lib` 418/0/2、`cargo test --test r4_core_ingress_regressions` 4/0（multi-segment追加）、`cargo clippy --locked --all-targets -- -D warnings` exit 0、`cargo fmt --all -- --check` exit 0、`cargo check --no-default-features --lib` exit 0。lib 418は既存のR3/R4 fixtureを含む。musl release/fuzz/OCI/real adapter/VXLAN/perfは NOT RUN。
+- **証跡**: 本節、`docs/results/R42/` の当該run記録。commit: この節の追記時に記録（push後の `git rev-parse HEAD`）。
+
 ## 8. review 8264061416: R4 core acceptance（single Core enqueue path / port policy fixes）
 
 - 位置づけ: R4本体受入は本節で完了。R5は runtime/adapter/VXLAN 実接続。R4 PASSの範囲は「Veb port policy + Core の単一 enqueue/accounting/管理/aging/静的add-del-detach/expire」で、adapter実接続、VXLAN/VNI実接続、OCI、fuzz、perf、musl releaseは NOT RUN。
@@ -173,7 +181,7 @@ RED: 旧 `l2_core`（`a454d53`）に「新規contract: 期限切れ未sweepの�
   3. `is_8021_reserved`: 最後octet <=0x0fかつ 0x00/0x0b/0x0c/0x0d/0x0f のみreserved。0x10-0xffはreservedでなく通常flood/forward。
   4. `Core::send_egress`: invalid/explicit no-egressとqueue-full copyを1回だけaccounting。queue-fullはper-copyで他port配送を妨げない。dead `enqueue_frames`の重複accounting/O(n²)/事前Arcを削除。
   5. `Veb::add_static/remove_static/remove_dynamic/flush_dynamic/expire`を追加し、Core/FDB経由でtest。static pinとsource allow-listの独立、LOCKED pre-learning、DISCOVER=falseのunknown flood vs known配送、static+多MAC dynamic port共存、queue partialの他port配送/bytes/同一segment、exact timeout known→sweep unknown、stale detach/ingress（learning off）、invalid source queue0をfixture化。
-- Fixtures: `r42_veb_static_plus_dynamic_multi_mac_port`, `..._locked_prelearning_static_learning_off`, `..._source_allow_vs_static_pin`, `..._unknown_flood_flag_known_still_delivers`, `..._queue_partial_other_port_delivers`, `..._static_and_expire_through_veb`, `..._reserved_last_octet_range`, `..._tagged_frame_refused_fail_closed`, `..._pvid_range_and_stale_handle`, integration `r4_core_ingress_regressions`（3 tests）。
+- Fixtures: `r42_veb_static_plus_dynamic_multi_mac_port`, `..._locked_prelearning_static_learning_off`, `..._source_allow_vs_static_pin`, `..._unknown_flood_flag_known_still_delivers`, `..._queue_partial_other_port_delivers`, `..._static_and_expire_through_veb`, `..._reserved_last_octet_range`, `..._tagged_frame_refused_fail_closed`, `..._pvid_range_and_stale_handle`, integration `r4_core_ingress_regressions`（4 tests: invalid source / stale handle / reserved range / multi-segment same-MAC isolation）。
 - RED/GREEN: 旧2dc10d0で `tests/r4_core_ingress_regressions.rs`（別CARGO_TARGET_DIR）: invalid source FAIL（forwarded 1 vs expected 0）、reserved :10 FAIL（0 vs 1）、stale handleは旧でもCore enqueue generationで拒否（old FAILではない）。新tree 3/3 PASS。旧FAILの2件が修正対象、staleは既にCore enqueueで拒否されていたがVeb ingressでも明示検証。
 - 検証（実測、target `builds/target-r4-new`）:
   - `cargo test -p sstp-usernet --lib`: 418 passed/0 failed/2 ignored
