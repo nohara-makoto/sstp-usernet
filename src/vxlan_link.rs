@@ -860,3 +860,217 @@ impl<'a> LinkBoundary<'a> {
         self.bridge.port_queued_frames(self.spec.vni, port)
     }
 }
+
+#[cfg(test)]
+mod core_boundary_tests {
+    use super::*;
+
+    fn eth_frame(dst: [u8; 6], src: [u8; 6], ethertype: u16, payload: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(14 + payload.len());
+        frame.extend_from_slice(&dst);
+        frame.extend_from_slice(&src);
+        frame.extend_from_slice(&ethertype.to_be_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    fn vxlan_outer(vni: u32, inner: &[u8]) -> Vec<u8> {
+        // RFC 7348: flags(1)=0x08, reserved(3), VNI(3), reserved(1).
+        let mut outer = vec![
+            0x08,
+            0,
+            0,
+            (vni >> 16) as u8,
+            (vni >> 8) as u8,
+            vni as u8,
+            0,
+            0,
+        ];
+        outer.extend_from_slice(inner);
+        outer
+    }
+
+    fn mac(n: u8) -> [u8; 6] {
+        [0x02, 0, 0, 0, 0, n]
+    }
+
+    // C(1): a fixed VXLAN port needs no pre-registered MAC; unknown sources
+    // learn, reverse known unicast is unicast, unknown unicast floods via the
+    // real Core queue, and VNI 1/65537 with identical MACs stay isolated.
+    #[test]
+    fn core_bridge_vni_separation_unknown_learning_reverse_flood() {
+        let specs = [
+            VniLinkSpec {
+                vni: 1,
+                segment: 1,
+                link_ports: vec![1, 2],
+            },
+            VniLinkSpec {
+                vni: 65537,
+                segment: 2,
+                link_ports: vec![3, 4],
+            },
+        ];
+        let mut bridge = VniLinkBridge::new(&specs).expect("bridge");
+        // Attach without static MACs: explicit attach, learning-only.
+        bridge.attach_port(1, 1).expect("attach 1/1");
+        bridge.attach_port(1, 2).expect("attach 1/2");
+        bridge.attach_port(65537, 3).expect("attach 65537/3");
+        bridge.attach_port(65537, 4).expect("attach 65537/4");
+
+        let (x, y) = (mac(9), mac(10));
+
+        // X->Y is unknown on both sides: it floods to the other port and
+        // learns X as the source; Y is not learned as a destination.
+        let x_to_y = eth_frame(y, x, 0x0800, &[1, 2, 3]);
+        let in1 = bridge.receive_inner(1, 1, &x_to_y).expect("x->y vni1");
+        assert_eq!(in1.egress_ports, vec![2]);
+        assert_eq!(in1.inner.as_deref(), Some(&x_to_y[..]));
+        assert_eq!(
+            bridge.recv_inner(1, 2).expect("drain vni1 p2"),
+            Some(x_to_y.clone())
+        );
+        assert_eq!(bridge.port_queued_frames(1, 2).expect("q1p2"), 0);
+
+        // Y->X from port 2: X is learned on port 1, so this is known
+        // unicast to port 1 only (not a flood back to port 2).
+        let y_to_x = eth_frame(x, y, 0x0800, &[4, 5]);
+        let in2 = bridge.receive_inner(1, 2, &y_to_x).expect("y->x vni1");
+        assert_eq!(in2.egress_ports, vec![1]);
+        assert_eq!(
+            bridge.recv_inner(1, 1).expect("drain vni1 p1"),
+            Some(y_to_x.clone())
+        );
+
+        // VNI 65537 with identical MACs: X/Y are not learned there, so the
+        // same X->Y floods to port 4 and does not leak into VNI 1.
+        let x_to_y2 = eth_frame(y, x, 0x0800, &[6, 7]);
+        let in3 = bridge
+            .receive_inner(65537, 3, &x_to_y2)
+            .expect("x->y vni65537");
+        assert_eq!(in3.egress_ports, vec![4]);
+        assert_eq!(
+            bridge.recv_inner(65537, 4).expect("drain vni65537 p4"),
+            Some(x_to_y2.clone())
+        );
+        assert_eq!(bridge.port_queued_frames(1, 2).expect("q1p2 idle"), 0);
+        assert_eq!(bridge.port_queued_frames(1, 1).expect("q1p1 idle"), 0);
+    }
+
+    // C(3): untagged IPv6 (0x86dd) and non-IP (0x88b8) are byte-exact
+    // through the real Core queue with block_nonip off, and dropped with it
+    // on, while IP-like traffic still works.
+    #[test]
+    fn core_bridge_block_nonip_ipv6_and_nonip_on_off() {
+        let specs = [VniLinkSpec {
+            vni: 1,
+            segment: 1,
+            link_ports: vec![1, 2],
+        }];
+        let mut bridge = VniLinkBridge::new(&specs).expect("bridge");
+        bridge.attach_port(1, 1).expect("attach 1");
+        bridge.attach_port(1, 2).expect("attach 2");
+
+        let (a, b) = (mac(1), mac(2));
+        let ipv6 = |last: u8| {
+            eth_frame(
+                b,
+                a,
+                0x86dd,
+                &[0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, last],
+            )
+        };
+        let nonip = eth_frame(b, a, 0x88b8, &[1, 2, 3, 4]);
+
+        // block_nonip off: both are forwarded byte-exact.
+        let off6 = bridge.receive_inner(1, 1, &ipv6(1)).expect("ipv6 off");
+        assert_eq!(off6.egress_ports, vec![2]);
+        assert_eq!(bridge.recv_inner(1, 2).expect("ipv6 out"), Some(ipv6(1)));
+        let offn = bridge.receive_inner(1, 1, &nonip).expect("nonip off");
+        assert_eq!(offn.egress_ports, vec![2]);
+        assert_eq!(
+            bridge.recv_inner(1, 2).expect("nonip out"),
+            Some(nonip.clone())
+        );
+
+        // block_nonip on: non-IP is dropped (no egress/no fabricated frame),
+        // IP-like IPv6 still forwards.
+        bridge.set_block_nonip(1, 1, true).expect("block nonip on");
+        let onn = bridge
+            .receive_inner(1, 1, &nonip)
+            .expect("nonip on receive");
+        assert_eq!(onn.egress_ports, Vec::<u32>::new());
+        assert_eq!(onn.inner, None);
+        assert_eq!(bridge.recv_inner(1, 2).expect("idle p2 after drop"), None);
+        let on6 = bridge.receive_inner(1, 1, &ipv6(2)).expect("ipv6 on");
+        assert_eq!(on6.egress_ports, vec![2]);
+        assert_eq!(bridge.recv_inner(1, 2).expect("ipv6 on out"), Some(ipv6(2)));
+    }
+
+    // C(2)/B: role and VNI mismatches fail closed; the legacy builder's
+    // VNI range is not changed.
+    #[test]
+    fn core_bridge_role_and_vni_mismatch_fail_closed() {
+        let specs = [
+            VniLinkSpec {
+                vni: 1,
+                segment: 1,
+                link_ports: vec![1, 2],
+            },
+            VniLinkSpec {
+                vni: 65537,
+                segment: 2,
+                link_ports: vec![3, 4],
+            },
+        ];
+        let mut bridge = VniLinkBridge::new(&specs).expect("bridge");
+        bridge.attach_port(1, 1).expect("attach 1/1");
+        bridge.attach_port(1, 2).expect("attach 1/2");
+        bridge.attach_port(65537, 3).expect("attach 65537/3");
+        bridge.attach_port(65537, 4).expect("attach 65537/4");
+
+        let inner = eth_frame(mac(2), mac(1), 0x0800, &[9]);
+        let outer1 = vxlan_outer(1, &inner);
+
+        // Ethernet port must not receive a VXLAN outer; VXLAN port must not
+        // receive a plain Ethernet frame.
+        let mut b1 = LinkBoundary::new(
+            &mut bridge,
+            1,
+            &[(1, PortRole::Ethernet), (2, PortRole::Vxlans)],
+        )
+        .expect("boundary 1");
+        assert!(matches!(
+            b1.receive_ethernet(2, &inner),
+            Err(BridgeError::RoleMismatch)
+        ));
+        assert!(matches!(
+            b1.receive_vxlans(1, &outer1),
+            Err(BridgeError::RoleMismatch)
+        ));
+        // A VXLAN port receiving a plain Ethernet frame fails decapsulation
+        // closed (not a silent pass-through).
+        assert!(b1.receive_vxlans(2, &inner).is_err());
+        drop(b1);
+
+        // VNI mismatch: a VNI 1 outer on the VNI 65537 link is rejected by
+        // the decap check instead of being aliased.
+        let mut b2 = LinkBoundary::new(
+            &mut bridge,
+            65537,
+            &[(3, PortRole::Ethernet), (4, PortRole::Vxlans)],
+        )
+        .expect("boundary 2");
+        assert!(matches!(
+            b2.receive_vxlans(4, &outer1),
+            Err(BridgeError::Decap)
+        ));
+        drop(b2);
+
+        // The bridge itself rejects a wrong-VNI outer before any queue.
+        assert!(matches!(
+            bridge.receive(65537, 4, &outer1),
+            Err(BridgeError::Decap)
+        ));
+    }
+}
