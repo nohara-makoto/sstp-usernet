@@ -33,6 +33,12 @@ pub struct L2LifecycleSpec {
     /// not delivered (existing behavior). These are static initial
     /// registrations, distinct from dynamic FDB learning.
     terminals: BTreeMap<(u32, u32), Vec<crate::l2::Mac>>,
+    /// Explicitly attached ports without a static terminal (a VXLAN peer
+    /// that must learn dynamically and stay authorized). A port with no
+    /// terminal entry is not attached at all in the old structure; this set
+    /// is the explicit attachment contract for such ports. It must name a
+    /// link port and never enables an undeclared port.
+    attachments: BTreeSet<(u32, u32)>,
 }
 
 impl L2LifecycleSpec {
@@ -61,6 +67,21 @@ impl L2LifecycleSpec {
         links: Vec<VniLinkSpec>,
         roles: BTreeMap<u32, BTreeMap<u32, PortRole>>,
         terminals: BTreeMap<(u32, u32), Vec<crate::l2::Mac>>,
+    ) -> Result<Self, L2LifecycleError> {
+        Self::new_with_terminals_and_attachments(links, roles, terminals, BTreeSet::new())
+    }
+
+    /// Build and validate the explicit link/port-role table, initial terminal
+    /// MACs per port, and explicitly attached ports without a static terminal.
+    ///
+    /// [`L2LifecycleSpec::new_with_terminals`] is the no-extra-attachments
+    /// form. Attachments must name a declared link port; they are attached
+    /// before any terminal registration and do not create static FDB pins.
+    pub fn new_with_terminals_and_attachments(
+        links: Vec<VniLinkSpec>,
+        roles: BTreeMap<u32, BTreeMap<u32, PortRole>>,
+        terminals: BTreeMap<(u32, u32), Vec<crate::l2::Mac>>,
+        attachments: BTreeSet<(u32, u32)>,
     ) -> Result<Self, L2LifecycleError> {
         if links.is_empty() {
             return Err(L2LifecycleError::Empty);
@@ -95,6 +116,18 @@ impl L2LifecycleSpec {
                 return Err(L2LifecycleError::UnknownTerminalPort);
             }
         }
+        // Every explicit attachment must name a declared link port; an
+        // undeclared port must never be attached implicitly.
+        for (vni, port) in &attachments {
+            let known = links
+                .iter()
+                .find(|spec| spec.vni == *vni)
+                .map(|spec| spec.link_ports.contains(port))
+                .unwrap_or(false);
+            if !known {
+                return Err(L2LifecycleError::UnknownAttachmentPort);
+            }
+        }
         // Validate the bridge table (duplicate VNI/segment/port, caps) before
         // the owner is constructed; the temporary bridge is dropped.
         let bridge = VniLinkBridge::new(&links).map_err(L2LifecycleError::Bridge)?;
@@ -103,7 +136,15 @@ impl L2LifecycleSpec {
             links,
             roles,
             terminals,
+            attachments,
         })
+    }
+
+    /// The explicitly attached ports without a static terminal, in sorted
+    /// order. The owner attaches these before terminal registration; a port
+    /// with terminals is attached by its registration instead.
+    pub fn attachments(&self) -> &BTreeSet<(u32, u32)> {
+        &self.attachments
     }
 
     /// The explicit initial terminal MACs per (VNI, port), in config order.
@@ -132,6 +173,9 @@ pub enum L2LifecycleError {
     /// A terminal MAC entry references a VNI/port that is not in the link
     /// table; rejected when the spec is built so no partial owner exists.
     UnknownTerminalPort,
+    /// An explicit attachment references a VNI/port that is not in the link
+    /// table; rejected when the spec is built so no partial owner exists.
+    UnknownAttachmentPort,
     /// The VNI is not in the explicit link table.
     UnknownVni,
     /// The bridge rejected the link table (duplicate VNI/segment/port, too
@@ -151,6 +195,9 @@ impl fmt::Display for L2LifecycleError {
             }
             L2LifecycleError::UnknownTerminalPort => {
                 f.write_str("L2 lifecycle terminal references an unknown VNI/port")
+            }
+            L2LifecycleError::UnknownAttachmentPort => {
+                f.write_str("L2 lifecycle attachment references an unknown VNI/port")
             }
             L2LifecycleError::Bridge(e) => write!(f, "L2 link table rejected: {e:?}"),
             L2LifecycleError::UnknownVni => {
@@ -339,10 +386,13 @@ impl L2Lifecycle {
         Ok(())
     }
 
-    /// Advance the link's segment virtual time; returns expired FDB entries.
-    pub fn advance(&mut self, vni: u32, delta_secs: u64) -> Result<usize, L2LifecycleError> {
+    /// Advance the whole lifecycle's shared virtual time once and expire FDB
+    /// entries across every link; returns the total expired entries. Drivers
+    /// call this once per elapsed interval, never once per VNI (per-VNI calls
+    /// would age entries out early).
+    pub fn advance(&mut self, delta_secs: u64) -> Result<usize, L2LifecycleError> {
         self.bridge
-            .advance(vni, delta_secs)
+            .advance(delta_secs)
             .map_err(L2LifecycleError::Bridge)
     }
 
@@ -405,7 +455,18 @@ impl L2Owner {
             return Ok(Self { lifecycle: None });
         };
         let terminals = spec.terminals().clone();
+        let attachments: Vec<(u32, u32)> = spec
+            .attachments()
+            .iter()
+            .copied()
+            // A port with terminals is attached by its registration; only
+            // static-free ports need the explicit attachment here.
+            .filter(|(vni, port)| !terminals.contains_key(&(*vni, *port)))
+            .collect();
         let mut lifecycle = L2Lifecycle::new(spec)?;
+        for (vni, port) in attachments {
+            lifecycle.attach_port(vni, port)?;
+        }
         for ((vni, port), macs) in &terminals {
             for (index, mac) in macs.iter().enumerate() {
                 let result = if index == 0 {
@@ -779,6 +840,7 @@ underlay_mtu = 1500
             links: vec![link_dup1, link_dup2],
             roles,
             terminals: BTreeMap::new(),
+            attachments: BTreeSet::new(),
         };
         assert!(L2Owner::new(Some(invalid)).is_err());
         assert!(!L2Owner::new(None).expect("disabled").is_enabled());

@@ -267,6 +267,11 @@ pub enum PortForwardOutcome {
     /// Delivered to `to` through a live FDB entry that agrees with static
     /// ownership (unit 12).
     DeliveredLearned { to: u32 },
+    /// Unicast destination accepted on several ports: a flooded unknown
+    /// unicast (or a multiple-copy acceptance), not a single learned
+    /// destination. `recipients` is the number of copies the core actually
+    /// accepted; the caller must not re-derive or invent a single `to`.
+    DeliveredFlooded { recipients: usize },
     /// Explicit broadcast (`with_port_delivery_and_broadcast`) copied the
     /// frame once to every other port of the segment, all-or-nothing
     /// against the finite per-port queue bounds.
@@ -4537,7 +4542,7 @@ mod tests {
         // so advancing the shared clock 60s expires nothing (management
         // entries do not age). The clock is still single and shared: the
         // advance must not affect link isolation.
-        assert_eq!(bridge.advance(100, 60).expect("advance"), 0);
+        assert_eq!(bridge.advance(60).expect("advance"), 0);
 
         // 100 still delivers after the advance; 200 did not leak into it.
         let (after_inner, after_outer) = data(100, MAC_A, MAC_C, &PAYLOAD_3);

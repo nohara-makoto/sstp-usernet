@@ -72,7 +72,7 @@ use crate::l2::{Mac, PortForwardOutcome, PORT_CAP};
 use crate::l2_core::{
     Core, CoreError, IngressDecision, Policy, PortHandle, PortId, SegmentId, VirtualClock,
 };
-use crate::vxlan::{parse_eth_vxlan, try_build_packet, ETH_LEN};
+use crate::vxlan::parse_eth_vxlan;
 
 /// One explicit VNI -> segment -> multi-port link mapping.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,8 +186,14 @@ struct LinkState {
 /// hidden: every bound is written here and enforced by the core before any
 /// allocation. `max_frame_len` is the largest Ethernet II frame (header
 /// included) accepted, preserving the replaced model's 16 KiB frame bound;
-/// larger frames are rejected by the core before allocation. The dynamic
+/// larger frames are rejected by the core before any allocation. The dynamic
 /// FDB observation window is 60 s, matching the replaced model.
+///
+/// The per-port dynamic MAC limit is deliberately absent (`None`): a generic
+/// authorized VXLAN port learns the normal OpenBSD-derived global finite FDB
+/// (8192 entries) without a per-port cap. A per-port limit is a separate,
+/// explicit port-security policy (static source allow-list / explicit limit
+/// API) and must not be re-introduced as a uniform default on generic ports.
 fn bridge_policy() -> Policy {
     Policy {
         max_segments: 256,
@@ -197,7 +203,7 @@ fn bridge_policy() -> Policy {
         max_source_macs_per_port: 256,
         max_protected_domains_per_port: 8,
         max_fdb: 8192,
-        max_macs_per_port: Some(256),
+        max_macs_per_port: None,
         max_fdb_per_segment: None,
         dynamic_timeout: 60,
         max_frame_len: 16 * 1024,
@@ -297,6 +303,15 @@ impl VniLinkBridge {
         Ok(())
     }
 
+    /// Whether a link port is currently attached (management helper used by
+    /// transactional registration/rollback; not a per-frame path).
+    fn is_attached(&self, vni: u32, port: u32) -> bool {
+        self.links
+            .get(&vni)
+            .map(|state| state.ports.contains_key(&port))
+            .unwrap_or(false)
+    }
+
     /// The explicit mapping for a VNI, if present.
     pub fn link_spec(&self, vni: u32) -> Option<VniLinkSpec> {
         self.links.get(&vni).map(|state| state.spec.clone())
@@ -329,8 +344,8 @@ impl VniLinkBridge {
         Ok(link_port_queue_frames(&self.core, &spec))
     }
 
-    /// Frames currently queued on one link port's queue (0 when the port is
-    /// not attached or idle). Per-port counterpart of
+    /// Frames currently queued on one link port's queue (0 when attached or
+    /// idle). Per-port counterpart of
     /// [`VniLinkBridge::segment_queued_frames`]; a management observation.
     /// The port must be in the link's explicit table.
     pub fn port_queued_frames(&mut self, vni: u32, port: u32) -> Result<usize, BridgeError> {
@@ -347,13 +362,21 @@ impl VniLinkBridge {
             .unwrap_or(0) as usize)
     }
 
-    /// Advance the bridge's single virtual clock and expire FDB entries.
-    /// The clock is shared by every link (one clock/expire per the R5
-    /// boundary), so this advances all links and returns the total number
-    /// of expired entries across the bridge, not a per-link count. Used by
-    /// management/lifecycle callers; delivery never reads the clock.
-    pub fn advance(&mut self, vni: u32, delta_secs: u64) -> Result<usize, BridgeError> {
-        let _spec = self.lookup(vni)?;
+    /// Test-only snapshot of the core (FDB/static/dynamic counts and per-port
+    /// dynamic MAC counts) for policy and expiry assertions.
+    #[cfg(test)]
+    fn debug_snapshot(&self) -> crate::l2_core::Snapshot {
+        self.core.snapshot()
+    }
+
+    /// Advance the bridge's single virtual clock and expire FDB entries once.
+    /// The clock is shared by every link, so one call advances the whole
+    /// bridge (not a per-VNI slice) and returns the total number of expired
+    /// entries across the bridge. Drivers must call this once per elapsed
+    /// interval; calling it per VNI would add the interval once per link and
+    /// age entries out early. Used by management/lifecycle callers; delivery
+    /// never reads the clock.
+    pub fn advance(&mut self, delta_secs: u64) -> Result<usize, BridgeError> {
         self.clock.advance(delta_secs);
         Ok(self.core.expire())
     }
@@ -366,8 +389,21 @@ impl VniLinkBridge {
     /// must be in the link's explicit table; a MAC owned by another port
     /// or a group/zero MAC is rejected by the core.
     pub fn register_port(&mut self, vni: u32, port: u32, mac: Mac) -> Result<(), BridgeError> {
-        self.attach_port(vni, port)?;
-        self.add_static(vni, port, mac)
+        let was_attached = self.is_attached(vni, port);
+        if !was_attached {
+            self.attach_port(vni, port)?;
+        }
+        match self.add_static(vni, port, mac) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if !was_attached {
+                    // Roll back the attach we just created so a failed static
+                    // registration cannot leave a learning port behind.
+                    let _ = self.detach_port(vni, port);
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Add another explicit static terminal MAC behind an attached port.
@@ -650,21 +686,23 @@ fn link_port_queue_frames(core: &Core, spec: &VniLinkSpec) -> usize {
 /// basis; this only classifies the frame (group vs unicast) and whether any
 /// copy was accepted, without recomputing candidates or destinations.
 fn outcome_summary(decision: &IngressDecision, inner: &[u8]) -> PortForwardOutcome {
-    if decision.forward.hairpin_dropped {
-        return PortForwardOutcome::DroppedFoldback;
-    }
     if decision.forward.accepted_copies == 0 {
-        return if decision.forward.egress_ports > 0 {
+        if decision.forward.hairpin_dropped {
+            return PortForwardOutcome::DroppedFoldback;
+        }
+        if decision.forward.egress_ports > 0 {
             // Policy allowed copies but every one was refused by a finite
             // queue bound (or a per-port limit).
-            PortForwardOutcome::DroppedInboxFull
-        } else if decision.dropped == Some(crate::veb_policy::DropCounter::Hairpin) {
-            PortForwardOutcome::DroppedFoldback
-        } else {
-            PortForwardOutcome::DroppedUnknown
+            return PortForwardOutcome::DroppedInboxFull;
+        }
+        return match decision.dropped {
+            Some(crate::veb_policy::DropCounter::Hairpin) => PortForwardOutcome::DroppedFoldback,
+            _ => PortForwardOutcome::DroppedUnknown,
         };
     }
     if is_group_dst(inner) {
+        // Broadcast recipients are the policy-allowed candidates (queue-full
+        // included), matching the core's broadcast count.
         PortForwardOutcome::Broadcasted {
             recipients: decision.forward.egress_ports as usize,
         }
@@ -673,10 +711,12 @@ fn outcome_summary(decision: &IngressDecision, inner: &[u8]) -> PortForwardOutco
             to: decision.egress_ports[0],
         }
     } else {
-        // Unicast with multiple accepted copies is not produced by the core;
-        // report the first accepted port rather than inventing a destination.
-        PortForwardOutcome::DeliveredLearned {
-            to: decision.egress_ports[0],
+        // A unicast destination accepted on several ports is a flooded
+        // unknown unicast (or a multiple-copy acceptance), not a single
+        // learned destination. Report the actual accepted copies; do not
+        // invent a single `to` and do not assume one copy is impossible.
+        PortForwardOutcome::DeliveredFlooded {
+            recipients: decision.forward.accepted_copies as usize,
         }
     }
 }
@@ -690,14 +730,11 @@ fn is_group_dst(frame: &[u8]) -> bool {
 /// Re-encapsulate an inner Ethernet frame with the checked 24-bit VNI path.
 /// `None` when the frame is shorter than the Ethernet II header; the VNI is
 /// already validated by the link table, so this only guards the helper.
+/// Delegates to the single generic implementation in `vxlan.rs` (header +
+/// verbatim inner copy) so both encapsulation paths share one code path and
+/// cannot drift.
 fn encapsulate_inner(vni: u32, frame: &[u8]) -> Option<Vec<u8>> {
-    if frame.len() < ETH_LEN {
-        return None;
-    }
-    let dst: [u8; 6] = frame[0..6].try_into().ok()?;
-    let src: [u8; 6] = frame[6..12].try_into().ok()?;
-    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-    try_build_packet(vni, src, dst, ethertype, &frame[14..])
+    crate::vxlan::encapsulate_eth_vxlan(vni, frame)
 }
 
 /// Role of one link port at the Ethernet/VXLAN boundary.
@@ -875,17 +912,12 @@ mod core_boundary_tests {
     }
 
     fn vxlan_outer(vni: u32, inner: &[u8]) -> Vec<u8> {
-        // RFC 7348: flags(1)=0x08, reserved(3), VNI(3), reserved(1).
-        let mut outer = vec![
-            0x08,
-            0,
-            0,
-            (vni >> 16) as u8,
-            (vni >> 8) as u8,
-            vni as u8,
-            0,
-            0,
-        ];
+        // RFC 7348 header: flags(1)=0x08, reserved(3), VNI(3), reserved(1),
+        // then the inner Ethernet frame. Use the production header builder so
+        // the test cannot drift (an earlier local copy placed the VNI one
+        // byte early and only passed negative decap tests).
+        let mut outer = Vec::with_capacity(8 + inner.len());
+        outer.extend_from_slice(&crate::vxlan::vxlan_header(vni));
         outer.extend_from_slice(inner);
         outer
     }
@@ -1072,5 +1104,256 @@ mod core_boundary_tests {
             bridge.receive(65537, 4, &outer1),
             Err(BridgeError::Decap)
         ));
+    }
+
+    fn mac_u16(n: u16) -> [u8; 6] {
+        [0x02, 0, 0, (n >> 8) as u8, n as u8, 0]
+    }
+
+    // B3: register_port is transactional for a port it attaches itself: if
+    // the static registration fails, the attach is rolled back and the port
+    // is not left as an implicit learning port. A pre-existing attachment
+    // is not detached by a failed static add.
+    #[test]
+    fn core_bridge_register_port_failure_rolls_back_new_attach() {
+        let specs = [VniLinkSpec {
+            vni: 1,
+            segment: 1,
+            link_ports: vec![1, 2],
+        }];
+        let mut bridge = VniLinkBridge::new(&specs).expect("bridge");
+
+        // Fresh attach by register_port, then a static conflict (MAC owned
+        // by port 1) must fail and leave port 2 unattached.
+        bridge
+            .register_port(1, 1, mac(1))
+            .expect("static on port 1");
+        let err = bridge.register_port(1, 2, mac(1));
+        assert!(
+            matches!(err, Err(BridgeError::Core(_))),
+            "static conflict must fail: {err:?}"
+        );
+        assert!(
+            matches!(bridge.attach_port(1, 2), Ok(())),
+            "failed register_port must roll back the attach it created"
+        );
+        let snap = bridge.debug_snapshot();
+        assert_eq!(snap.static_entries, 1, "only port 1 has a static pin");
+        assert_eq!(
+            snap.dynamic_macs_per_port.get(&crate::l2_core::PortId(2)),
+            Some(&0),
+            "rolled-back port has no static/dynamic entry"
+        );
+        bridge.detach_port(1, 2).expect("detach test port");
+
+        // Pre-existing attachment: a failed static add must not detach it.
+        bridge.attach_port(1, 2).expect("attach 1/2");
+        let err = bridge.register_port(1, 2, mac(1));
+        assert!(matches!(err, Err(BridgeError::Core(_))), "conflict fails");
+        assert!(
+            matches!(
+                bridge.attach_port(1, 2),
+                Err(BridgeError::PortAlreadyAttached)
+            ),
+            "a pre-existing attach survives a failed static add"
+        );
+        bridge.detach_port(1, 2).expect("detach 1/2");
+    }
+
+    // B2: the generic trunk has no uniform per-port dynamic MAC cap (review
+    // 8284799896 B2). One VXLAN port can hold 512 learned MACs inside the
+    // global finite FDB (8192), and reverse known unicast still works after
+    // the bulk learning. No large load; the queue is drained per frame.
+    #[test]
+    fn core_bridge_generic_port_has_no_uniform_macs_per_port_cap() {
+        let specs = [VniLinkSpec {
+            vni: 1,
+            segment: 1,
+            link_ports: vec![1, 2],
+        }];
+        let mut bridge = VniLinkBridge::new(&specs).expect("bridge");
+        bridge.attach_port(1, 1).expect("attach eth");
+        bridge.attach_port(1, 2).expect("attach vxlans");
+        bridge
+            .register_port(1, 1, mac(0xEE))
+            .expect("static dst on eth");
+
+        const N: u32 = 512;
+        for i in 1..=N {
+            let src = mac_u16(i as u16);
+            let inner = eth_frame(mac(0xEE), src, 0x0800, &[i as u8]);
+            let outer = vxlan_outer(1, &inner);
+            let in2 = bridge.receive(1, 2, &outer).expect("ingress vxlan");
+            assert_eq!(in2.egress_ports, vec![1], "frame {i} egress eth");
+            assert_eq!(
+                bridge.recv_inner(1, 1).expect("drain eth"),
+                Some(inner),
+                "frame {i} byte-exact"
+            );
+        }
+        let snap = bridge.debug_snapshot();
+        assert_eq!(
+            snap.dynamic_macs_per_port.get(&crate::l2_core::PortId(2)),
+            Some(&N),
+            "VXLAN port holds all {N} learned MACs (no 256 per-port cap)"
+        );
+        assert_eq!(snap.static_entries, 1, "one static dst");
+        assert_eq!(
+            snap.fdb_entries,
+            N + 1,
+            "global finite FDB holds 512+static"
+        );
+
+        // Reverse known unicast after the bulk learning: eth -> vxlan, one
+        // copy, byte-exact (no flood, no re-learning move).
+        let back = eth_frame(mac_u16(400), mac_u16(100), 0x0800, &[0x5A]);
+        let in1 = bridge.receive_inner(1, 1, &back).expect("reverse ingress");
+        assert_eq!(
+            in1.egress_ports,
+            vec![2],
+            "reverse known unicast is a single egress"
+        );
+        assert_eq!(
+            bridge.recv_inner(1, 2).expect("drain vxlan"),
+            Some(back),
+            "reverse frame byte-exact"
+        );
+    }
+
+    // C/B4: a unicast destination flooded to several ports must be reported
+    // as DeliveredFlooded with the actual accepted copy count, not as a
+    // single DeliveredLearned{to} (review 8284799896 B4).
+    #[test]
+    fn core_bridge_reports_flooded_unicast_accurately() {
+        let specs = [VniLinkSpec {
+            vni: 1,
+            segment: 1,
+            link_ports: vec![1, 2, 3],
+        }];
+        let mut bridge = VniLinkBridge::new(&specs).expect("bridge");
+        for port in 1..=3 {
+            bridge.attach_port(1, port).expect("attach");
+        }
+        let frame = eth_frame(mac(99), mac(1), 0x0800, &[7]);
+        let in1 = bridge.receive_inner(1, 1, &frame).expect("ingress");
+        assert_eq!(in1.egress_ports, vec![2, 3]);
+        assert!(
+            matches!(
+                in1.outcome,
+                PortForwardOutcome::DeliveredFlooded { recipients: 2 }
+            ),
+            "flooded unicast must report 2 recipients, got {:?}",
+            in1.outcome
+        );
+        assert_eq!(
+            bridge.recv_inner(1, 2).expect("drain 2"),
+            Some(frame.clone())
+        );
+        assert_eq!(bridge.recv_inner(1, 3).expect("drain 3"), Some(frame));
+        assert!(bridge.recv_inner(1, 2).expect("idle 2").is_none());
+        assert!(bridge.recv_inner(1, 3).expect("idle 3").is_none());
+    }
+
+    // B1: one bridge-wide advance advances the shared clock once and expires
+    // exactly the dynamic entries; a static pin survives 61 s.
+    #[test]
+    fn core_bridge_advance_once_keeps_static_and_expires_dynamic() {
+        let specs = [VniLinkSpec {
+            vni: 1,
+            segment: 1,
+            link_ports: vec![1, 2],
+        }];
+        let mut bridge = VniLinkBridge::new(&specs).expect("bridge");
+        bridge.attach_port(1, 1).expect("attach 1");
+        bridge.attach_port(1, 2).expect("attach 2");
+        bridge.register_port(1, 1, mac(1)).expect("static pin on 1");
+
+        // Learn mac(2) dynamically on port 2 via a frame to the static pin.
+        let learn = eth_frame(mac(1), mac(2), 0x0800, &[9]);
+        let in2 = bridge.receive_inner(1, 2, &learn).expect("learn ingress");
+        assert_eq!(in2.egress_ports, vec![1]);
+        assert_eq!(
+            bridge
+                .debug_snapshot()
+                .dynamic_macs_per_port
+                .get(&crate::l2_core::PortId(2)),
+            Some(&1),
+            "mac(2) learned on port 2"
+        );
+
+        // A single 61 s advance: one dynamic entry expires, static remains.
+        let expired = bridge.advance(61).expect("advance once");
+        assert_eq!(expired, 1, "exactly one dynamic entry expired");
+        let snap = bridge.debug_snapshot();
+        assert_eq!(snap.static_entries, 1, "static pin survived");
+        assert_eq!(snap.dynamic_entries, 0, "dynamic entry expired");
+        assert_eq!(snap.fdb_entries, 1, "only the static pin remains");
+    }
+
+    // C: partial queue fullness drops one port only while another port
+    // accepts, with the real accepted/dropped basis (review
+    // 8284799896 C). Port 2's per-port queue is filled to its finite bound;
+    // a later frame to it is policy-allowed but queue-full, while a frame to
+    // port 1's static pin is delivered on the other port.
+    #[test]
+    fn core_bridge_partial_queue_full_drops_one_port_only() {
+        let specs = [VniLinkSpec {
+            vni: 1,
+            segment: 1,
+            link_ports: vec![1, 2, 3],
+        }];
+        let mut bridge = VniLinkBridge::new(&specs).expect("bridge");
+        for port in 1..=3 {
+            bridge.attach_port(1, port).expect("attach");
+        }
+        bridge
+            .register_port(1, 1, mac(0xE1))
+            .expect("static E1 on 1");
+        bridge
+            .register_port(1, 2, mac(0xE2))
+            .expect("static E2 on 2");
+
+        // Fill port 2's per-port queue (256) without draining it.
+        for i in 0..256u32 {
+            let inner = eth_frame(mac(0xE2), mac_u16(0x1000 + i as u16), 0x0800, &[i as u8]);
+            let in1 = bridge.receive_inner(1, 1, &inner).expect("fill ingress");
+            assert_eq!(in1.egress_ports, vec![2], "fill {i} -> port 2");
+        }
+        assert_eq!(
+            bridge.port_queued_frames(1, 2).expect("q2"),
+            256,
+            "port 2 queue full"
+        );
+
+        // A frame to the full port 2 is refused: the boundary reports no
+        // accepted copies, and the outcome must say queue-full explicitly
+        // (not unknown/policy), while a frame to port 1's static pin is
+        // delivered on the other port.
+        let drop = eth_frame(mac(0xE2), mac(0xE3), 0x0800, &[0xAA]);
+        let in3 = bridge.receive_inner(1, 3, &drop).expect("drop ingress");
+        assert!(
+            in3.egress_ports.is_empty(),
+            "no copy accepted on the full port, got {:?}",
+            in3.egress_ports
+        );
+        assert!(
+            matches!(in3.outcome, PortForwardOutcome::DroppedInboxFull),
+            "queue-full must be explicit, got {:?}",
+            in3.outcome
+        );
+        assert_eq!(
+            bridge.port_queued_frames(1, 2).expect("q2b"),
+            256,
+            "no extra copy queued on the full port"
+        );
+
+        let ok = eth_frame(mac(0xE1), mac(0xE3), 0x0800, &[0xBB]);
+        let in3b = bridge.receive_inner(1, 3, &ok).expect("ok ingress");
+        assert_eq!(in3b.egress_ports, vec![1]);
+        assert!(matches!(
+            in3b.outcome,
+            PortForwardOutcome::DeliveredLearned { to: 1 }
+        ));
+        assert_eq!(bridge.recv_inner(1, 1).expect("drain 1"), Some(ok));
     }
 }

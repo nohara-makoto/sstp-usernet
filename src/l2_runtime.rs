@@ -978,12 +978,15 @@ fn forward(
     }
 }
 
-/// Advance every declared link's FDB by the integer seconds elapsed since the
+/// Advance the shared FDB clock by the integer seconds elapsed since the
 /// last call, keeping the sub-second remainder. The clock is monotonic and
 /// read once per iteration; a delayed/stopped driver catches up on the next
 /// event, and a zero-second delta is a no-op. Expired-entry counts are
-/// reported through the stats for tests/observability; a bridge error skips
-/// that VNI instead of falling back to another delivery path.
+/// reported through the stats for tests/observability. The whole lifecycle
+/// advances exactly once per call: the clock is shared across links, so a
+/// per-VNI loop would add the interval once per link and expire entries
+/// early (review 8284799896 B1). A bridge error fails that sweep closed
+/// (no fallback delivery path) and leaves the next tick to retry.
 fn advance_fdb_time(
     owner: &mut L2Owner,
     clock: &MonotonicClock,
@@ -1002,11 +1005,9 @@ fn advance_fdb_time(
     }
     let mut expired = 0usize;
     if let Some(lifecycle) = owner.lifecycle_mut() {
-        let vnis: Vec<u32> = lifecycle.link_specs().iter().map(|spec| spec.vni).collect();
-        for vni in vnis {
-            if let Ok(n) = lifecycle.advance(vni, whole) {
-                expired += n;
-            }
+        // Exactly one shared-clock advance/expire for all links.
+        if let Ok(n) = lifecycle.advance(whole) {
+            expired = n;
         }
     }
     if expired > 0 {
@@ -2088,6 +2089,12 @@ role = "vxlans"
             .expect("b2c");
         assert_eq!(recv_eth(&mut rt, 100, 2).await, Some(b2c));
 
+        // A static barrier source on port 2: the clock-pump broadcasts below
+        // must not refresh A/C (which are the entries under test). With the
+        // corrected single shared-clock advance, 60.5 s is the first window,
+        // so the pump must use a third, static MAC rather than C itself.
+        rt.add_terminal(100, 2, MAC_D).await.expect("D static");
+
         let before = rt.stats().fdb_expired();
         // Carry/no-double-add: advance in sub-second steps whose sum
         // (1.9 + 0.2 + 58.4 = 60.5s) crosses the 60s FDB window. A dropped
@@ -2104,7 +2111,7 @@ role = "vxlans"
                 let mut guard = now.lock().expect("clock lock");
                 *guard += step;
             }
-            let barrier = eth_frame(BROADCAST, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+            let barrier = eth_frame(BROADCAST, MAC_D, ETHERTYPE_IPV4, &PAYLOAD_2);
             rt.eth(100, 2)
                 .expect("h2")
                 .try_send(barrier.clone())
@@ -2131,33 +2138,48 @@ role = "vxlans"
             "both dynamic A/C entries should have expired before the probe"
         );
         let after_first = rt.stats().fdb_expired();
-        // Second window: advance another 60s (without re-learning C or A)
-        // and let the driver sweep, then wait for both entries to expire.
+        // Second window: re-learn A and C (the first window already expired
+        // them, and expired entries are not counted again), advance another
+        // 60 s, and sweep with a static-D barrier so neither A nor C is
+        // refreshed; both fresh entries must expire.
+        let rl_a = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 1)
+            .expect("h1")
+            .try_send(rl_a.clone())
+            .expect("rl_a");
+        assert_eq!(recv_eth(&mut rt, 100, 2).await, Some(rl_a));
+        let rl_c = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 2)
+            .expect("h2")
+            .try_send(rl_c.clone())
+            .expect("rl_c");
+        assert_eq!(recv_eth(&mut rt, 100, 1).await, Some(rl_c));
         {
             let mut guard = now.lock().expect("clock lock");
             *guard += Duration::from_millis(1900)
                 + Duration::from_millis(200)
                 + Duration::from_millis(58400);
         }
-        // Pump with an A-originated barrier (refreshes A, not C) so the
-        // driver processes the advanced clock and sweeps C's entry.
-        let a_barrier = eth_frame(BROADCAST, MAC_A, ETHERTYPE_IPV4, &PAYLOAD_2);
-        rt.eth(100, 1)
-            .expect("h1")
-            .try_send(a_barrier)
-            .expect("a barrier");
-        let _ = recv_eth(&mut rt, 100, 2).await;
+        // Pump with a static-D barrier (does not refresh A or C) so the
+        // driver processes the advanced clock and sweeps both entries.
+        let d_barrier = eth_frame(BROADCAST, MAC_D, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 2)
+            .expect("h2")
+            .try_send(d_barrier.clone())
+            .expect("d barrier");
+        assert_eq!(recv_eth(&mut rt, 100, 1).await, Some(d_barrier));
         tokio::time::sleep(Duration::from_millis(1000)).await;
         let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
         while rt.stats().fdb_expired() < after_first && tokio::time::Instant::now() < deadline2 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(
-            rt.stats().fdb_expired() > after_first,
-            "the second window must sweep and expire refreshed entries"
+            rt.stats().fdb_expired() > after_first + 1,
+            "the second window must expire both re-learned entries (got {:?})",
+            rt.stats().fdb_expired() - after_first
         );
-        // Probe an expired destination (A->C) only after the sweep: it must
-        // not be delivered to port 2, though it relearns A as the source.
+        // Probe an expired destination (C->A) only after the sweep: it must
+        // not be delivered back to port 1, though it relearns C as the source.
         let probe = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
         rt.eth(100, 1)
             .expect("h1")
@@ -2195,7 +2217,7 @@ role = "vxlans"
             saw_barrier,
             "barrier not received after draining stale frames"
         );
-        // The probe (A->C) may still reach port 2 as an unknown-unicast
+        // The probe (C->A) may still reach port 2 as an unknown-unicast
         // flood now that C's entry expired; the new core floods unknown
         // unicast, so the frame-level check cannot assert a drop. Expiry
         // itself is asserted by the FDB expiry counter above; the probe
@@ -2848,6 +2870,370 @@ external_access = true
         assert_eq!(h4.recv().await, Some(d2e));
         h3.release().await.expect("release port3");
         h4.release().await.expect("release port4");
+
+        let close = rt.close().await;
+        assert!(close.joined, "driver joined normally");
+        let release = close.release.expect("reported release");
+        assert_eq!(release.links_removed, 2);
+        assert_eq!(release.segments_remaining, 0);
+    }
+
+    // B1 (review 8284799896): the runtime advances the shared FDB clock once
+    // per interval, not once per VNI. With two VNIs holding dynamic entries
+    // on both, 59 s must not expire them and 61 s must expire exactly the two
+    // dynamic entries (the static pins are not counted). The old per-VNI loop
+    // would age 59 s as 118 s and expire early. Injected clock: no real
+    // waiting, no external I/O.
+    #[tokio::test]
+    async fn l2_runtime_shared_clock_single_advance_two_vni() {
+        let (clock, now) = manual_clock();
+        let mut rt = runtime_from_config_with_clock(clock);
+        rt.attach_port(100, 1).await.expect("attach 100/1");
+        rt.register_port(100, 2, MAC_B).await.expect("static B");
+        rt.attach_port(200, 4).await.expect("attach 200/4");
+        rt.register_port(200, 3, MAC_D).await.expect("static D");
+
+        // Learn A on 100/1 (broadcast to static B) and C on 200/4 (an outer
+        // from C to static D on 200/3). Barriers originate from the static
+        // ports so they sweep the clock without refreshing A/C.
+        let bc = eth_frame(BROADCAST, MAC_A, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 1)
+            .expect("h1")
+            .try_send(bc.clone())
+            .expect("bc");
+        assert_eq!(recv_eth(&mut rt, 100, 2).await, Some(bc));
+
+        let c_outer = crate::vxlan::build_packet(200, MAC_C, MAC_D, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.vxlans(200, 4)
+            .expect("h4")
+            .try_send(c_outer)
+            .expect("c outer");
+        let c_inner = recv_eth(&mut rt, 200, 3).await.expect("c inner");
+        assert_eq!(
+            c_inner,
+            eth_frame(MAC_D, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2),
+            "C learned on 200/4, delivered to static D on 200/3"
+        );
+
+        // 59 s: no dynamic entry may expire on either VNI.
+        for step in 1..=59u64 {
+            {
+                let mut guard = now.lock().expect("clock lock");
+                *guard += Duration::from_secs(1);
+            }
+            // Barrier from the static ports: sweeps the shared clock on both
+            // VNIs without refreshing the dynamic A/C entries.
+            let b1 = eth_frame(BROADCAST, MAC_B, ETHERTYPE_IPV4, &[0x11]);
+            rt.eth(100, 2)
+                .expect("h1b")
+                .try_send(b1.clone())
+                .expect("barrier1");
+            assert_eq!(recv_eth(&mut rt, 100, 1).await, Some(b1));
+            let b2 = eth_frame(BROADCAST, MAC_D, ETHERTYPE_IPV4, &[0x22]);
+            rt.eth(200, 3)
+                .expect("h3b")
+                .try_send(b2.clone())
+                .expect("barrier2");
+            let outer_b2 = recv_vxlans(&mut rt, 200, 4).await.expect("barrier2 outer");
+            let parsed_b2 = crate::vxlan::parse_eth_vxlan(&outer_b2, 200).expect("parse barrier2");
+            assert_eq!(parsed_b2.frame, b2, "barrier2 inner byte-exact");
+            assert_eq!(
+                rt.stats().fdb_expired(),
+                0,
+                "expired at {step}s: shared clock advanced more than once per interval"
+            );
+        }
+
+        // 61 s: exactly the two dynamic entries (A on 100/1, C on 200/4)
+        // expire; B/D static pins are not expired.
+        {
+            let mut guard = now.lock().expect("clock lock");
+            *guard += Duration::from_secs(2);
+        }
+        {
+            let b1 = eth_frame(BROADCAST, MAC_B, ETHERTYPE_IPV4, &[0x33]);
+            rt.eth(100, 2)
+                .expect("h1b")
+                .try_send(b1.clone())
+                .expect("barrier1");
+            assert_eq!(recv_eth(&mut rt, 100, 1).await, Some(b1));
+            let b2 = eth_frame(BROADCAST, MAC_D, ETHERTYPE_IPV4, &[0x44]);
+            rt.eth(200, 3)
+                .expect("h3b")
+                .try_send(b2.clone())
+                .expect("barrier2");
+            let outer_b2 = recv_vxlans(&mut rt, 200, 4).await.expect("barrier2 outer");
+            let parsed_b2 = crate::vxlan::parse_eth_vxlan(&outer_b2, 200).expect("parse barrier2");
+            assert_eq!(parsed_b2.frame, b2, "barrier2 inner byte-exact");
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while rt.stats().fdb_expired() < 2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            rt.stats().fdb_expired(),
+            2,
+            "only the two dynamic entries expire at 61 s (static pins excluded)"
+        );
+
+        // The static B pin is still live after the window: a frame sourced
+        // from port 1 (A's expired destination state does not matter; the
+        // source is relearned) to static B on port 2 is known unicast and
+        // must still deliver exactly once.
+        let after = eth_frame(MAC_C, MAC_B, ETHERTYPE_IPV4, &PAYLOAD);
+        rt.eth(100, 1)
+            .expect("h1")
+            .try_send(after.clone())
+            .expect("after");
+        assert_eq!(
+            recv_eth(&mut rt, 100, 2).await,
+            Some(after),
+            "static B still delivers known unicast after expiry"
+        );
+
+        let close = rt.close().await;
+        assert!(close.joined, "driver joined normally");
+        let release = close.release.expect("reported release");
+        assert_eq!(release.links_removed, 2);
+        assert_eq!(release.segments_remaining, 0);
+    }
+
+    // B3b (review 8284799896): an explicit `attach = true` port without
+    // static MACs is attached at owner build and learns/forwards dynamically;
+    // the old behavior (port with no macs not attached) is preserved when the
+    // field is absent.
+    #[tokio::test]
+    async fn l2_runtime_explicit_attach_port_without_macs_learns() {
+        let toml = r#"[server]
+        listen = "127.0.0.1:8443"
+        max_clients = 4
+
+        [tls]
+        cert_file = "fullchain.pem"
+        key_file = "privkey.pem"
+        server_name = "localhost"
+
+        [auth]
+        users_file = "users.toml"
+
+        [network]
+        subnet = "10.100.0.0/24"
+        server_ip = "10.100.0.1"
+        pool_start = "10.100.0.100"
+        pool_end = "10.100.0.199"
+        external_access = true
+
+        [l2_lifecycle]
+        [[l2_lifecycle.links]]
+        vni = 100
+        segment = 100
+          [[l2_lifecycle.links.ports]]
+          port = 1
+          role = "ethernet"
+          macs = ["02:00:00:00:00:01"]
+          [[l2_lifecycle.links.ports]]
+          port = 2
+          role = "ethernet"
+          attach = true
+        "#;
+        let mut rt = runtime_from_config_toml(toml);
+        // Port 2 is attached (learning-only) even with no static MAC.
+        let frame = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        rt.eth(100, 2)
+            .expect("h2")
+            .try_send(frame.clone())
+            .expect("send");
+        assert_eq!(
+            recv_eth(&mut rt, 100, 1).await,
+            Some(frame),
+            "attached port 2 forwards known unicast to static port 1"
+        );
+
+        // The same config without `attach` must leave port 2 unattached: the
+        // old behavior is preserved (no delivery).
+        let old = r#"[server]
+        listen = "127.0.0.1:8443"
+        max_clients = 4
+
+        [tls]
+        cert_file = "fullchain.pem"
+        key_file = "privkey.pem"
+        server_name = "localhost"
+
+        [auth]
+        users_file = "users.toml"
+
+        [network]
+        subnet = "10.100.0.0/24"
+        server_ip = "10.100.0.1"
+        pool_start = "10.100.0.100"
+        pool_end = "10.100.0.199"
+        external_access = true
+
+        [l2_lifecycle]
+        [[l2_lifecycle.links]]
+        vni = 100
+        segment = 100
+          [[l2_lifecycle.links.ports]]
+          port = 1
+          role = "ethernet"
+          macs = ["02:00:00:00:00:01"]
+          [[l2_lifecycle.links.ports]]
+          port = 2
+          role = "ethernet"
+        "#;
+        let mut rt_old = runtime_from_config_toml(old);
+        let stale = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        rt_old
+            .eth(100, 2)
+            .expect("h2")
+            .try_send(stale)
+            .expect("send");
+        if let Ok(delivered) =
+            tokio::time::timeout(Duration::from_millis(500), recv_eth(&mut rt_old, 100, 1)).await
+        {
+            panic!("old config must not attach port 2, delivered: {delivered:?}")
+        }
+        let _ = rt_old.close().await;
+    }
+
+    // C: a short runtime/lifecycle fixture with three ports in one segment
+    // (Ethernet, VXLAN, Ethernet) and a second isolated VNI: actual runtime
+    // channel send/recv, ETHER<->VXLAN encapsulated outer bytes, known
+    // unicast single-egress with the VXLAN port idle, and VNI isolation
+    // (review 8284799896 C). No socket/listener/VTEP/external I/O.
+    #[tokio::test]
+    async fn l2_runtime_three_port_ether_vxlan_outer_bytes() {
+        let toml = r#"[server]
+listen = "127.0.0.1:8443"
+max_clients = 4
+
+[tls]
+cert_file = "fullchain.pem"
+key_file = "privkey.pem"
+server_name = "localhost"
+
+[auth]
+users_file = "users.toml"
+
+[network]
+subnet = "10.100.0.0/24"
+server_ip = "10.100.0.1"
+pool_start = "10.100.0.100"
+pool_end = "10.100.0.199"
+external_access = true
+
+[l2_lifecycle]
+        [[l2_lifecycle.links]]
+        vni = 100
+        segment = 100
+          [[l2_lifecycle.links.ports]]
+          port = 1
+          role = "ethernet"
+          macs = ["02:00:00:00:00:01"]
+          [[l2_lifecycle.links.ports]]
+          port = 2
+          role = "ethernet"
+          attach = true
+          [[l2_lifecycle.links.ports]]
+          port = 3
+          role = "vxlans"
+          attach = true
+        [[l2_lifecycle.links]]
+        vni = 200
+        segment = 200
+          [[l2_lifecycle.links.ports]]
+          port = 4
+          role = "ethernet"
+          macs = ["02:00:00:00:00:04"]
+          [[l2_lifecycle.links.ports]]
+          port = 5
+          role = "ethernet"
+          attach = true
+        "#;
+        let mut rt = runtime_from_config_toml(toml);
+
+        // Learn C on the attached learning-only port 2 with a C->A unicast,
+        // then verify known unicast uses one egress and leaves the VXLAN
+        // port idle.
+        let learn_c = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 2)
+            .expect("h2")
+            .try_send(learn_c.clone())
+            .expect("learn_c");
+        assert_eq!(
+            recv_eth(&mut rt, 100, 1).await,
+            Some(learn_c),
+            "learn C reaches static port 1"
+        );
+        assert!(rt.try_recv(100, 3).is_none(), "learn C leaves vxlan idle");
+
+        // Known unicast 100/1 -> 100/2: one egress on port 2, VXLAN port 3
+        // idle (no flood, no extra copy).
+        let f12 = eth_frame(MAC_C, MAC_A, ETHERTYPE_IPV4, &PAYLOAD);
+        rt.eth(100, 1)
+            .expect("h1")
+            .try_send(f12.clone())
+            .expect("f12");
+        assert_eq!(recv_eth(&mut rt, 100, 2).await, Some(f12));
+        assert!(
+            rt.try_recv(100, 3).is_none(),
+            "vxlan port idle for known unicast"
+        );
+
+        // Reverse known unicast C->A (static pin on port 1) mirrors it and
+        // also leaves the VXLAN port idle.
+        let f21 = eth_frame(MAC_A, MAC_C, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 2)
+            .expect("h2")
+            .try_send(f21.clone())
+            .expect("f21");
+        assert_eq!(recv_eth(&mut rt, 100, 1).await, Some(f21));
+        assert!(
+            rt.try_recv(100, 3).is_none(),
+            "vxlan port idle for reverse unicast"
+        );
+
+        // VXLAN -> Ethernet: outer on port 3 (VNI 100, src B -> dst A)
+        // decapsulates and delivers the inner Ethernet frame to port 1.
+        let inner = eth_frame(MAC_A, MAC_B, ETHERTYPE_IPV4, &PAYLOAD_2);
+        let outer = crate::vxlan::build_packet(100, MAC_B, MAC_A, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.vxlans(100, 3)
+            .expect("h3")
+            .try_send(outer)
+            .expect("outer");
+        assert_eq!(
+            recv_eth(&mut rt, 100, 1).await,
+            Some(inner),
+            "vxlan->ether inner byte-exact"
+        );
+
+        // Ethernet -> VXLAN broadcast: one outer copy on port 3 (VNI 100)
+        // and one plain copy on port 2, byte-exact.
+        let bc = eth_frame(BROADCAST, MAC_A, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(100, 1)
+            .expect("h1")
+            .try_send(bc.clone())
+            .expect("bc");
+        let outer_bc = recv_vxlans(&mut rt, 100, 3).await.expect("bc outer");
+        let parsed_bc = crate::vxlan::parse_eth_vxlan(&outer_bc, 100).expect("parse bc outer");
+        assert_eq!(parsed_bc.frame, bc, "ether->vxlan inner byte-exact");
+        assert_eq!(
+            recv_eth(&mut rt, 100, 2).await,
+            Some(bc),
+            "broadcast also egresses the ethernet port"
+        );
+
+        // VNI isolation: a broadcast on VNI 200 must not appear on VNI 100.
+        let bc20 = eth_frame(BROADCAST, MAC_D, ETHERTYPE_IPV4, &PAYLOAD_2);
+        rt.eth(200, 4)
+            .expect("h4")
+            .try_send(bc20.clone())
+            .expect("bc20");
+        assert_eq!(recv_eth(&mut rt, 200, 5).await, Some(bc20));
+        assert!(rt.try_recv(100, 1).is_none(), "no VNI 200 leak into 100/1");
+        assert!(rt.try_recv(100, 2).is_none(), "no VNI 200 leak into 100/2");
+        assert!(rt.try_recv(100, 3).is_none(), "no VNI 200 leak into 100/3");
 
         let close = rt.close().await;
         assert!(close.joined, "driver joined normally");

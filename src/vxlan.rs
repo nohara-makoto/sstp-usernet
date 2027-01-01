@@ -199,6 +199,11 @@ pub fn parse_eth_vxlan(frame: &[u8], expected_vni: u32) -> Result<ParsedEthVxlan
 /// `None` when the inner frame is shorter than the Ethernet II header or
 /// when `vni` does not fit the 24-bit VNI field (a truncated header would
 /// alias a different VNI; this helper never does that).
+///
+/// This is the single generic encapsulation implementation: checked 24-bit
+/// VNI, the fixed 8-byte RFC 7348 header, then `extend_from_slice(frame)`.
+/// The L2 adapter and every raw encapsulation path call it so the header
+/// cannot drift between paths.
 pub fn encapsulate_eth_vxlan(vni: u32, frame: &[u8]) -> Option<Vec<u8>> {
     if frame.len() < ETH_LEN {
         return None;
@@ -206,10 +211,13 @@ pub fn encapsulate_eth_vxlan(vni: u32, frame: &[u8]) -> Option<Vec<u8>> {
     if vni > 0x00FF_FFFF {
         return None;
     }
-    let dst: [u8; 6] = frame[0..6].try_into().ok()?;
-    let src: [u8; 6] = frame[6..12].try_into().ok()?;
-    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-    try_build_packet(vni, src, dst, ethertype, &frame[14..])
+    let mut out = Vec::with_capacity(VXLAN_LEN + frame.len());
+    out.push(VXLAN_I_FLAG);
+    out.extend_from_slice(&[0, 0, 0]);
+    out.extend_from_slice(&[(vni >> 16) as u8, (vni >> 8) as u8, vni as u8]);
+    out.push(0);
+    out.extend_from_slice(frame);
+    Some(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

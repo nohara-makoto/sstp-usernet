@@ -3,7 +3,7 @@
 //! Unknown keys, out-of-range values, duplicates, and unreadable files are hard
 //! errors. Relative paths are resolved against the config file's directory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
@@ -449,9 +449,10 @@ pub struct L2LinkCfg {
 /// `macs` are the administrator-explicit initial terminal MACs (multiple
 /// allowed, in order). The first is registered with `register_port` and the
 /// rest with `add_terminal` when the runtime owner is built; absent/empty
-/// means the port is not registered and not delivered (existing behavior).
-/// These static registrations are distinct from dynamic FDB learning; MACs
-/// are never inferred or auto-registered from ingress.
+/// means the port is not registered and not delivered (existing behavior)
+/// unless `attach` is set. These static registrations are distinct from
+/// dynamic FDB learning; MACs are never inferred or auto-registered from
+/// ingress.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct L2PortCfg {
@@ -459,6 +460,11 @@ pub struct L2PortCfg {
     pub role: L2PortRole,
     #[serde(default)]
     pub macs: Vec<String>,
+    /// Explicitly attach this port without a static terminal, so a VXLAN
+    /// peer can learn dynamically and stay authorized. False (default)
+    /// preserves the old behavior: a port with no `macs` is not attached.
+    #[serde(default)]
+    pub attach: bool,
 }
 
 /// Fixed port role of an internal L2 link.
@@ -493,6 +499,9 @@ fn resolve_l2_lifecycle(
     let mut links: Vec<crate::vxlan_link::VniLinkSpec> = Vec::with_capacity(cfg.links.len());
     let mut roles: BTreeMap<u32, BTreeMap<u32, crate::vxlan_link::PortRole>> = BTreeMap::new();
     let mut terminals: BTreeMap<(u32, u32), Vec<[u8; 6]>> = BTreeMap::new();
+    // Explicit attachments without static terminals (learning-only authorized
+    // ports), distinct from the terminal entries above.
+    let mut attachments: BTreeSet<(u32, u32)> = BTreeSet::new();
     for link in &cfg.links {
         if link.vni == 0 || link.vni > 0x00FF_FFFF {
             return Err(format!(
@@ -537,6 +546,9 @@ fn resolve_l2_lifecycle(
                 }
                 terminals.insert((link.vni, port.port), parsed);
             }
+            if port.attach {
+                attachments.insert((link.vni, port.port));
+            }
         }
         links.push(crate::vxlan_link::VniLinkSpec {
             vni: link.vni,
@@ -548,8 +560,13 @@ fn resolve_l2_lifecycle(
     // The bridge validates duplicate VNIs/segments/ports, the two-or-more
     // port rule, PORT_CAP and the exact role coverage; surface its error as
     // a config error without building an owner.
-    let spec = crate::l2_lifecycle::L2LifecycleSpec::new_with_terminals(links, roles, terminals)
-        .map_err(|e| format!("l2_lifecycle: {e}"))?;
+    let spec = crate::l2_lifecycle::L2LifecycleSpec::new_with_terminals_and_attachments(
+        links,
+        roles,
+        terminals,
+        attachments,
+    )
+    .map_err(|e| format!("l2_lifecycle: {e}"))?;
     Ok(Some(spec))
 }
 
