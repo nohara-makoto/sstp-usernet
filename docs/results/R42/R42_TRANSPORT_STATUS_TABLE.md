@@ -106,3 +106,46 @@ Purpose: concise current-status table for the R42 normal data-exchange contrast 
 - task_collection（no-connection経路のjoin site）: 両fixtureとも 1/1 PASS（0.00s）。
 - 標準回帰: default `--lib` 32/0、`--features engineio-client --lib` 36/0、`--test gateway_relay` 7/0 (33.27s)。clippy（対象test targets）exit 0・新規指摘なし。rustfmt（変更2ファイル）clean。
 - 既知失敗（client-initiated 両transport）のwhole-target反復は review指示どおり未実施。
+
+## R5 B/C: shared clock, finite global FDB, transactional register, accurate flood summary, 3-port runtime fixture (review 8284799896)
+
+- **B1** single shared virtual clock per tick (all VNI links, one expiry/stats
+  sweep). Injected clock: 59 s OK / 61 s exactly 2 expired (old per-link 2x
+  clock expired at ~30 s). `l2_runtime_fdb_expiry_relearn_with_injected_clock`
+  corrected: second window re-learns A/C and pumps with a static-D barrier,
+  still asserting both entries expire twice (not weakened).
+- **B2** global `max_fdb = 8192`, no per-port dynamic cap; 512-MAC flood
+  learns/forwards, overflow counted; `core_bridge_fdb_cap` /
+  `core_bridge_flooded_unicast_accurately` cover the boundary.
+- **B3** transactional attach/register: failed static add/detach/register
+  rolls back the new attach/terminal; pre-existing attach survives a failed
+  static add; attach contract covered by runtime attach tests
+  (`l2_runtime_attach_static_pin_after_build` fixed for the corrected clock
+  and explicit attach).
+- **B4** `PortForwardOutcome` from accepted copies (`DeliveredLearned` /
+  `DeliveredFlooded` / `Broadcasted` / `DroppedInboxFull` / `DroppedUnknown`
+  / `DroppedFoldback`); VXLAN header+inner via one `vxlan.rs`
+  implementation (test helper fixed to use it).
+- **C** `core_bridge_partial_queue_full_drops_one_port_only` (256 fill on
+  port 2, next to port 2 = `DroppedInboxFull` with no accepted copy, control
+  to port 1 delivered) and
+  `l2_runtime_three_port_ether_vxlan_outer_bytes` (ETHER/VXLAN/ETHER +
+  isolated VNI 200; learn C, known unicast single egress with VXLAN idle,
+  reverse, vxlan<->ether byte-exact, broadcast both copies, VNI isolation,
+  close release links=2/segments=0).
+- 実測: default `--lib` **434 passed / 0 failed / 2 ignored**（+2 new C
+  tests、既存 clock/attach 2件を修正）、`--test gateway_relay` **9/0**、
+  clippy `--lib --tests -D warnings` exit 0、rustfmt（変更6ファイル）clean、
+  `git diff --check` clean。RED: 修正前の clock 61s 早期失効と fdb-expiry
+  2nd window の count 増加なしは修正後にPASS。
+- OpenBSD `if_etherbridge.c`/`if_veb.c` の有限FDB/キュー/静的優先/
+  フラッド/トランザクショナルattach/registerの意味論を踏襲（ISC許諾保持、
+  upstream無改変、差分はRust所有権・24bit VNI/SegmentId・ポート別上限・
+  カーネル非依存のみ）。新規依存・unsafe・TUN/ソケット/VTEP/外部I/Oなし。
+- 継続NOT RUN: 実socket/VTEP/外部peer統合、長期suite、musl release再確認、
+  新パスfuzz、512MAC/partial queueの本番規模、production-rate clock
+  （injectedのみ）、Kubernetes/OCI。runtime helperはconfig MACを自動登録
+  しない（harness契約、製品挙動変更なし）。partial queueはbridge-levelで、
+  runtime 3-port fixtureはencapsulation/isolationまで（runtimeのポート
+  キュー満杯は未測定）。
+- 証跡: `docs/results/R42/REVIEW_8284799896_B_C_EVIDENCE.md`
