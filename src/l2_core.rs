@@ -308,12 +308,28 @@ pub struct IngressReport {
     pub forward: ForwardOutcome,
 }
 
+/// Neutral destination classification of a frame that reached the core's
+/// forwarding decision, computed once from the FDB lookup and the
+/// destination group bit. Adapters must use this instead of re-deriving
+/// known/unknown from the frame or performing a second FDB lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DstClass {
+    /// A live FDB entry owns the destination (including the ingress port,
+    /// i.e. hairpin).
+    KnownUnicast,
+    /// No live FDB entry; flood-enabled ports may copy the frame.
+    UnknownUnicast,
+    /// Group/multicast destination (group bit set), including broadcast.
+    Group,
+}
+
 /// Result of one ingress call: learning decision (`None` when the ingress
 /// port has learning disabled), per-copy forwarding result, the ingress
-/// drop counter when the frame was not delivered, and the explicit port ids
-/// that accepted a copy. The adapter must use these ids as the delivery
-/// basis (it must not re-derive candidates or destinations); the list is in
-/// ascending port-id order because the core scans its port table in order.
+/// drop counter when the frame was not delivered, the explicit port ids
+/// that accepted a copy, and the neutral destination class. The adapter
+/// must use these ids as the delivery basis (it must not re-derive
+/// candidates or destinations); the list is in ascending port-id order
+/// because the core scans its port table in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngressDecision {
     pub learning: Option<IngressOutcome>,
@@ -322,6 +338,11 @@ pub struct IngressDecision {
     /// Ports that accepted exactly one copy of this frame. Empty when the
     /// frame was not delivered (no egress, hairpin, or every copy dropped).
     pub egress_ports: Vec<u32>,
+    /// Destination classification, or `None` when the frame was rejected
+    /// before the destination was classified (port down, malformed,
+    /// policy denial, or invalid source). Adapters must not invent a class
+    /// for `None`.
+    pub dst_class: Option<DstClass>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1192,9 +1213,20 @@ impl Core {
                     },
                     dropped: Some(DropCounter::Hairpin),
                     egress_ports: Vec::new(),
+                    dst_class: Some(DstClass::KnownUnicast),
                 });
             }
         }
+
+        // The classification is computed once here, from the same lookup and
+        // group bit used for forwarding; the adapter must not re-derive it.
+        let dst_class = if parsed.dst.is_group() {
+            DstClass::Group
+        } else if known.is_some() {
+            DstClass::KnownUnicast
+        } else {
+            DstClass::UnknownUnicast
+        };
 
         let ingress_cfg = {
             let state = self
@@ -1333,6 +1365,7 @@ impl Core {
             forward,
             dropped,
             egress_ports,
+            dst_class: Some(dst_class),
         })
     }
 
@@ -1383,6 +1416,7 @@ impl Core {
             },
             dropped: Some(counter),
             egress_ports: Vec::new(),
+            dst_class: None,
         }
     }
 

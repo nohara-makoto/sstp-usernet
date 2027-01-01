@@ -70,7 +70,7 @@ use std::sync::Arc;
 
 use crate::l2::{Mac, PortForwardOutcome, PORT_CAP};
 use crate::l2_core::{
-    Core, CoreError, IngressDecision, Policy, PortHandle, PortId, SegmentId, VirtualClock,
+    Core, CoreError, DstClass, IngressDecision, Policy, PortHandle, PortId, SegmentId, VirtualClock,
 };
 use crate::vxlan::parse_eth_vxlan;
 
@@ -156,6 +156,16 @@ pub struct LinkIn {
     /// nothing was queued). Reported by the core in ascending port-id
     /// order; the adapter does not recompute this list.
     pub egress_ports: Vec<u32>,
+    /// Core's one-shot destination classification for this frame, or `None`
+    /// when it was rejected before classification.
+    pub dst_class: Option<DstClass>,
+    /// Copies the core refused because a finite port queue was full.
+    /// This is a Core-side count, distinct from runtime pending/channel
+    /// drops and from bridge configuration errors.
+    pub core_dropped_copies: u32,
+    /// True when the core accepted no copy at all (policy denial, no
+    /// egress, or every copy refused by a finite queue). Core-side only.
+    pub core_not_forwarded: bool,
 }
 
 /// Explicit VNI/segment/link-port table over the in-memory L2 core.
@@ -592,6 +602,9 @@ impl VniLinkBridge {
                 Some(inner.to_vec())
             },
             egress_ports: decision.egress_ports,
+            dst_class: decision.dst_class,
+            core_dropped_copies: decision.forward.dropped_copies,
+            core_not_forwarded: decision.forward.accepted_copies == 0,
         })
     }
 
@@ -683,11 +696,18 @@ fn link_port_queue_frames(core: &Core, spec: &VniLinkSpec) -> usize {
 
 /// Summary mapping from the core's per-copy decision to the boundary's
 /// [`PortForwardOutcome`]. The decision's `egress_ports` is the delivery
-/// basis; this only classifies the frame (group vs unicast) and whether any
-/// copy was accepted, without recomputing candidates or destinations.
-fn outcome_summary(decision: &IngressDecision, inner: &[u8]) -> PortForwardOutcome {
-    if decision.forward.accepted_copies == 0 {
-        if decision.forward.hairpin_dropped {
+/// basis; this only classifies the frame using the core's one-shot
+/// `dst_class` and reports the actual accepted copy count, without
+/// recomputing candidates or destinations.
+fn outcome_summary(decision: &IngressDecision, _inner: &[u8]) -> PortForwardOutcome {
+    let accepted = decision.forward.accepted_copies;
+    if accepted == 0 {
+        if decision.forward.hairpin_dropped
+            || matches!(
+                decision.dropped,
+                Some(crate::veb_policy::DropCounter::Hairpin)
+            )
+        {
             return PortForwardOutcome::DroppedFoldback;
         }
         if decision.forward.egress_ports > 0 {
@@ -700,31 +720,28 @@ fn outcome_summary(decision: &IngressDecision, inner: &[u8]) -> PortForwardOutco
             _ => PortForwardOutcome::DroppedUnknown,
         };
     }
-    if is_group_dst(inner) {
-        // Broadcast recipients are the policy-allowed candidates (queue-full
-        // included), matching the core's broadcast count.
-        PortForwardOutcome::Broadcasted {
-            recipients: decision.forward.egress_ports as usize,
+    // The core already classified the destination and counted the actual
+    // accepted copies; neither the frame nor a second FDB lookup decides
+    // this. A one-copy unknown unicast is a flood, not a learned unicast.
+    match decision.dst_class.unwrap_or(DstClass::UnknownUnicast) {
+        DstClass::Group => PortForwardOutcome::Broadcasted {
+            recipients: accepted as usize,
+        },
+        DstClass::KnownUnicast => {
+            if decision.egress_ports.len() == 1 {
+                PortForwardOutcome::DeliveredLearned {
+                    to: decision.egress_ports[0],
+                }
+            } else {
+                PortForwardOutcome::DeliveredFlooded {
+                    recipients: accepted as usize,
+                }
+            }
         }
-    } else if decision.egress_ports.len() == 1 {
-        PortForwardOutcome::DeliveredLearned {
-            to: decision.egress_ports[0],
-        }
-    } else {
-        // A unicast destination accepted on several ports is a flooded
-        // unknown unicast (or a multiple-copy acceptance), not a single
-        // learned destination. Report the actual accepted copies; do not
-        // invent a single `to` and do not assume one copy is impossible.
-        PortForwardOutcome::DeliveredFlooded {
-            recipients: decision.forward.accepted_copies as usize,
-        }
+        DstClass::UnknownUnicast => PortForwardOutcome::DeliveredFlooded {
+            recipients: accepted as usize,
+        },
     }
-}
-
-/// Group/multicast destination bit of an Ethernet frame (frame >= 14 bytes
-/// is guaranteed by the core ingress path).
-fn is_group_dst(frame: &[u8]) -> bool {
-    frame.first().is_some_and(|first| first & 0x01 != 0)
 }
 
 /// Re-encapsulate an inner Ethernet frame with the checked 24-bit VNI path.
@@ -1169,11 +1186,15 @@ mod core_boundary_tests {
         let specs = [VniLinkSpec {
             vni: 1,
             segment: 1,
-            link_ports: vec![1, 2],
+            link_ports: vec![1, 2, 3],
         }];
         let mut bridge = VniLinkBridge::new(&specs).expect("bridge");
         bridge.attach_port(1, 1).expect("attach eth");
         bridge.attach_port(1, 2).expect("attach vxlans");
+        // Third idle port: the reverse unicast must be a single known
+        // egress, not a flood, and the static source must not trigger a
+        // FDB move (review 8289251789 B).
+        bridge.attach_port(1, 3).expect("attach idle eth");
         bridge
             .register_port(1, 1, mac(0xEE))
             .expect("static dst on eth");
@@ -1204,9 +1225,11 @@ mod core_boundary_tests {
             "global finite FDB holds 512+static"
         );
 
-        // Reverse known unicast after the bulk learning: eth -> vxlan, one
-        // copy, byte-exact (no flood, no re-learning move).
-        let back = eth_frame(mac_u16(400), mac_u16(100), 0x0800, &[0x5A]);
+        // Reverse known unicast after the bulk learning: static Ethernet
+        // source on port 1 -> a MAC learned on port 2. Port 3 is idle, so
+        // the exact egress [2] proves a known single unicast with no move
+        // of the destination and no flood.
+        let back = eth_frame(mac_u16(100), mac(0xEE), 0x0800, &[0x5A]);
         let in1 = bridge.receive_inner(1, 1, &back).expect("reverse ingress");
         assert_eq!(
             in1.egress_ports,
@@ -1214,10 +1237,14 @@ mod core_boundary_tests {
             "reverse known unicast is a single egress"
         );
         assert_eq!(
-            bridge.recv_inner(1, 2).expect("drain vxlan"),
-            Some(back),
-            "reverse frame byte-exact"
+            bridge
+                .debug_snapshot()
+                .dynamic_macs_per_port
+                .get(&crate::l2_core::PortId(1)),
+            Some(&0),
+            "static source must not move/create a dynamic entry on port 1"
         );
+        assert_eq!(bridge.recv_inner(1, 2).expect("drain vxlan"), Some(back));
     }
 
     // C/B4: a unicast destination flooded to several ports must be reported
@@ -1281,9 +1308,17 @@ mod core_boundary_tests {
             "mac(2) learned on port 2"
         );
 
-        // A single 61 s advance: one dynamic entry expires, static remains.
-        let expired = bridge.advance(61).expect("advance once");
-        assert_eq!(expired, 1, "exactly one dynamic entry expired");
+        // 59 s is before the boundary; the next second reaches 60 s and
+        // expires the entry. Static remains.
+        let at59 = bridge.advance(59).expect("advance 59");
+        assert_eq!(at59, 0, "59 s is still before the boundary");
+        assert_eq!(
+            bridge.debug_snapshot().dynamic_entries,
+            1,
+            "dynamic entry still live at 59 s"
+        );
+        let expired = bridge.advance(1).expect("advance 1");
+        assert_eq!(expired, 1, "entry expires at the 60 s boundary");
         let snap = bridge.debug_snapshot();
         assert_eq!(snap.static_entries, 1, "static pin survived");
         assert_eq!(snap.dynamic_entries, 0, "dynamic entry expired");
@@ -1355,5 +1390,105 @@ mod core_boundary_tests {
             PortForwardOutcome::DeliveredLearned { to: 1 }
         ));
         assert_eq!(bridge.recv_inner(1, 1).expect("drain 1"), Some(ok));
+    }
+
+    // B: one flood frame split across a full and an empty port in the same
+    // ingress, with the actual accepted/dropped copies and the core's one-shot
+    // classification. The earlier fixture used separate known frames, so it
+    // did not prove a same-flood partial accept/drop.
+    #[test]
+    fn core_bridge_same_flood_partial_accept_drop_and_classification() {
+        let specs = [VniLinkSpec {
+            vni: 1,
+            segment: 1,
+            link_ports: vec![1, 2, 3],
+        }];
+        let mut bridge = VniLinkBridge::new(&specs).expect("bridge");
+        for port in 1..=3 {
+            bridge.attach_port(1, port).expect("attach");
+        }
+        bridge
+            .register_port(1, 1, mac(0xE1))
+            .expect("static E1 on 1");
+        bridge
+            .register_port(1, 2, mac(0xE2))
+            .expect("static E2 on 2");
+        bridge
+            .register_port(1, 3, mac(0xE3))
+            .expect("static E3 on 3");
+
+        // Fill port 2's per-port queue (256) with known unicast frames;
+        // port 3 stays empty.
+        for i in 0..256u32 {
+            let inner = eth_frame(mac(0xE2), mac(0xE1), 0x0800, &[i as u8]);
+            let in1 = bridge.receive_inner(1, 1, &inner).expect("fill ingress");
+            assert_eq!(in1.egress_ports, vec![2], "fill {i} -> port 2");
+            assert_eq!(in1.core_dropped_copies, 0, "fill {i} no drop");
+        }
+        assert_eq!(bridge.port_queued_frames(1, 2).expect("q2"), 256);
+
+        // One unknown unicast flood: port 2 full (drop), port 3 empty
+        // (accept). Same frame, same ingress.
+        let flood = eth_frame(mac(0xEA), mac(0xFA), 0x0800, &[0x11]);
+        let in2 = bridge.receive_inner(1, 1, &flood).expect("flood ingress");
+        assert_eq!(in2.egress_ports, vec![3], "only the empty port accepts");
+        assert_eq!(in2.core_dropped_copies, 1, "one queue-full copy refused");
+        assert!(!in2.core_not_forwarded, "one copy was accepted");
+        assert_eq!(in2.dst_class, Some(DstClass::UnknownUnicast));
+        assert!(
+            matches!(
+                in2.outcome,
+                PortForwardOutcome::DeliveredFlooded { recipients: 1 }
+            ),
+            "one-copy unknown unicast must not be DeliveredLearned, got {:?}",
+            in2.outcome
+        );
+
+        // One broadcast on the same setup: group, actual accepted count 1
+        // (not the policy-allowed 2), still one queue-full drop.
+        let bc = eth_frame([0xff; 6], mac(0xFA), 0x0800, &[0x22]);
+        let in3 = bridge.receive_inner(1, 1, &bc).expect("bc ingress");
+        assert_eq!(in3.egress_ports, vec![3]);
+        assert_eq!(in3.core_dropped_copies, 1);
+        assert_eq!(in3.dst_class, Some(DstClass::Group));
+        assert!(
+            matches!(
+                in3.outcome,
+                PortForwardOutcome::Broadcasted { recipients: 1 }
+            ),
+            "broadcast recipients must be actual accepted copies, got {:?}",
+            in3.outcome
+        );
+
+        // Dequeue exact: port 3 received the flood then the broadcast, in
+        // order; port 2's queue is untouched.
+        assert_eq!(bridge.recv_inner(1, 3).expect("drain flood"), Some(flood));
+        assert_eq!(bridge.recv_inner(1, 3).expect("drain bc"), Some(bc));
+        assert_eq!(bridge.port_queued_frames(1, 2).expect("q2b"), 256);
+        assert_eq!(bridge.port_queued_frames(1, 3).expect("q3b"), 0);
+
+        // Fill port 3 as well, then one flood to both full ports: no copy
+        // accepted, two queue-full copies counted, explicit drop.
+        for i in 0..256u32 {
+            let inner = eth_frame(mac(0xE3), mac(0xE1), 0x0800, &[i as u8]);
+            let in1 = bridge.receive_inner(1, 1, &inner).expect("fill3 ingress");
+            assert_eq!(in1.egress_ports, vec![3], "fill3 {i} -> port 3");
+        }
+        assert_eq!(bridge.port_queued_frames(1, 3).expect("q3"), 256);
+        let all_full = eth_frame(mac(0xEA), mac(0xFA), 0x0800, &[0x33]);
+        let in4 = bridge
+            .receive_inner(1, 1, &all_full)
+            .expect("all full ingress");
+        assert!(in4.egress_ports.is_empty(), "both ports full");
+        assert_eq!(in4.core_dropped_copies, 2, "two queue-full copies");
+        assert!(in4.core_not_forwarded, "no copy accepted");
+        assert_eq!(in4.dst_class, Some(DstClass::UnknownUnicast));
+        assert!(
+            matches!(in4.outcome, PortForwardOutcome::DroppedInboxFull),
+            "got {:?}",
+            in4.outcome
+        );
+        assert_eq!(bridge.port_queued_frames(1, 2).expect("q2c"), 256);
+        assert_eq!(bridge.port_queued_frames(1, 3).expect("q3c"), 256);
     }
 }

@@ -4899,13 +4899,13 @@ mod tests {
         let in_gone = bridge
             .receive(100, 1, &gone_to_d)
             .expect("A->D after detach");
-        // The detached port 3's entry is gone, but D is also present behind
-        // port 2, so A->D still delivers there and port 3 is not an egress.
-        // The replaced model's static-ownership drop is not carried over
-        // (review 8279388547 C).
+        // The detached port 3 held D's only FDB entry, so A->D is now an
+        // unknown unicast; the remaining port 2 is flood-enabled and accepts
+        // exactly one copy. The replaced model's static-ownership drop is
+        // not carried over (review 8279388547 C).
         assert_eq!(
             in_gone.outcome,
-            PortForwardOutcome::DeliveredLearned { to: 2 }
+            PortForwardOutcome::DeliveredFlooded { recipients: 1 }
         );
         assert_eq!(in_gone.egress_ports, vec![2]);
         assert_eq!(
@@ -4963,10 +4963,11 @@ mod tests {
             re_data_outer
         );
 
-        // Detach port2 (C) with no pending frames; C is also reachable behind
-        // port3, so A->C still delivers there and port2 is not an egress.
-        // The detach contract (queue/terminal/FDB release for port2) is
-        // checked below; re-attach and C re-learning restore delivery.
+        // Detach port2 (C) with no pending frames; C's only FDB entry was on
+        // port2, so A->C is now an unknown unicast and port3 is flood-enabled
+        // with exactly one accepted copy. The detach contract (queue/terminal/
+        // FDB release for port2) is checked below; re-attach and C re-learning
+        // restore delivery.
         assert_eq!(bridge.port_queued_frames(100, 2).expect("p2"), 0);
         bridge.detach_port(100, 2).expect("detach port2");
         let gone_to_c = data(100, MAC_C, MAC_A, &PAYLOAD_2).1;
@@ -4975,7 +4976,7 @@ mod tests {
             .expect("A->C after detach");
         assert_eq!(
             in_gone_c.outcome,
-            PortForwardOutcome::DeliveredLearned { to: 3 }
+            PortForwardOutcome::DeliveredFlooded { recipients: 1 }
         );
         assert_eq!(in_gone_c.egress_ports, vec![3]);
         assert!(matches!(
@@ -5482,12 +5483,13 @@ mod tests {
         let in_gone = b100b
             .receive_ethernet(1, &gone_to_d)
             .expect("A->D after detach");
-        // The detached port 3's entry is gone, but D is also present behind
-        // port 2, so A->D still delivers there and port 3 is not an egress
-        // (review 8279388547 C).
+        // The detached port 3 held D's only FDB entry, so A->D is now an
+        // unknown unicast; the remaining port 2 is flood-enabled and accepts
+        // exactly one copy. The replaced model's static-ownership drop is
+        // not carried over (review 8279388547 C).
         assert_eq!(
             in_gone.outcome,
-            PortForwardOutcome::DeliveredLearned { to: 2 }
+            PortForwardOutcome::DeliveredFlooded { recipients: 1 }
         );
         assert_eq!(in_gone.egress_ports, vec![2]);
         assert_eq!(in_gone.inner.as_deref(), Some(&gone_to_d[..]));
@@ -5570,16 +5572,17 @@ mod tests {
         assert_eq!(b100b.port_queued_frames(2).expect("p2 gone"), 0);
         assert_eq!(b100b.segment_queued_frames().expect("seg2"), 0);
         let gone_to_c = data_pair(100, MAC_C, MAC_A, &PAYLOAD).0;
-        // C is also reachable behind port3, so A->C still delivers there
-        // and port2 is not an egress; the detach contract (queue/terminal/
-        // FDB release for port2) was checked above, and re-attach restores
-        // delivery after C re-learns.
+        // C's only FDB entry was on the detached port 2, so A->C is now an
+        // unknown unicast; port 3 is flood-enabled and accepts exactly one
+        // copy. The detach contract (queue/terminal/FDB release for port2)
+        // was checked above, and re-attach restores delivery after C
+        // re-learns.
         assert_eq!(
             b100b
                 .receive_ethernet(1, &gone_to_c)
                 .expect("A->C after detach")
                 .outcome,
-            PortForwardOutcome::DeliveredLearned { to: 3 }
+            PortForwardOutcome::DeliveredFlooded { recipients: 1 }
         );
         b100b.register_port(2, MAC_C).expect("re-attach C");
         let (c_req_inner, c_req_outer) = arp_pair(100, MAC_C, ip_c, ip_a);

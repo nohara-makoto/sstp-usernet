@@ -145,7 +145,16 @@ impl std::error::Error for L2RuntimeError {}
 pub struct RuntimeStats {
     frames_in: AtomicU64,
     frames_out: AtomicU64,
+    /// Runtime adapter drops: bounded egress channel/pending overflow and a
+    /// closed/reclaimed channel. This is distinct from Core queue/policy
+    /// drops and from bridge configuration/invariant errors.
     egress_dropped: AtomicU64,
+    /// Bridge-side drops: missing role, oversized frame, or a bridge error.
+    bridge_dropped: AtomicU64,
+    /// Copies the Core refused because a finite port queue was full.
+    core_dropped_copies: AtomicU64,
+    /// Frames the Core accepted no copy of (policy/no-egress/all queue-full).
+    core_dropped_frames: AtomicU64,
     detaches: AtomicU64,
     fdb_expired: AtomicU64,
 }
@@ -159,6 +168,19 @@ impl RuntimeStats {
     }
     pub fn egress_dropped(&self) -> u64 {
         self.egress_dropped.load(Ordering::Relaxed)
+    }
+    /// Bridge-side drops (role/oversize/bridge error), separate from runtime
+    /// channel/pending drops and Core drops.
+    pub fn bridge_dropped(&self) -> u64 {
+        self.bridge_dropped.load(Ordering::Relaxed)
+    }
+    /// Core-side queue-full copy refusals.
+    pub fn core_dropped_copies(&self) -> u64 {
+        self.core_dropped_copies.load(Ordering::Relaxed)
+    }
+    /// Frames the Core accepted no copy of.
+    pub fn core_dropped_frames(&self) -> u64 {
+        self.core_dropped_frames.load(Ordering::Relaxed)
     }
     pub fn detaches(&self) -> u64 {
         self.detaches.load(Ordering::Relaxed)
@@ -916,12 +938,12 @@ fn forward(
     let role = match lifecycle.role(vni, port) {
         Some(role) => role,
         None => {
-            stats.egress_dropped.fetch_add(1, Ordering::Relaxed);
+            stats.bridge_dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
     };
     if frame.len() > frame_cap(role) {
-        stats.egress_dropped.fetch_add(1, Ordering::Relaxed);
+        stats.bridge_dropped.fetch_add(1, Ordering::Relaxed);
         return;
     }
     let link_in = match role {
@@ -931,11 +953,18 @@ fn forward(
     let link_in = match link_in {
         Ok(link_in) => link_in,
         Err(_) => {
-            stats.egress_dropped.fetch_add(1, Ordering::Relaxed);
+            stats.bridge_dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
     };
     stats.frames_in.fetch_add(1, Ordering::Relaxed);
+    // Core-side counts are reported separately from runtime adapter drops.
+    stats
+        .core_dropped_copies
+        .fetch_add(link_in.core_dropped_copies as u64, Ordering::Relaxed);
+    if link_in.core_not_forwarded {
+        stats.core_dropped_frames.fetch_add(1, Ordering::Relaxed);
+    }
 
     let egress_ports = link_in.egress_ports;
     for egress_port in egress_ports {
