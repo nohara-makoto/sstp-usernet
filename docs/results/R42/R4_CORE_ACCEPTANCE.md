@@ -91,5 +91,5 @@ the R4 change and was confirmed by `cargo check --lib` exit 0.
 
 ## Commit
 
-Recorded after push: `git rev-parse HEAD` and
-`git rev-parse origin/fix/r41-abnormal-close-reconnect` equality.
+`b5bc0504386538220a24ccffb447b4650f860373` on `fix/r41-abnormal-close-reconnect`;
+`git rev-parse HEAD` equals `origin/fix/r41-abnormal-close-reconnect` after push.

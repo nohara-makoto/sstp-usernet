@@ -185,4 +185,4 @@ RED: 旧 `l2_core`（`a454d53`）に「新規contract: 期限切れ未sweepの�
   - `cargo check -p sstp-usernet --no-default-features --lib`: exit 0（`--lib` test buildのtcp_bridge feature-gated helperは既存E0405でcompile不可のためcheckで確認）
   - `rustfmt --edition 2021 --check src/l2_core.rs src/veb_policy.rs tests/r4_core_ingress_regressions.rs`: exit 0
   - musl release/fuzz/OCI/real adapter/VXLAN/perf: NOT RUN
-- 証跡: `docs/results/R42/R4_CORE_ACCEPTANCE.md`。commit: push後に `git rev-parse HEAD` を本節/報告に記録。
+- 証跡: `docs/results/R42/R4_CORE_ACCEPTANCE.md`。commit: `b5bc0504386538220a24ccffb447b4650f860373`（push後 `HEAD` == `origin/fix/r41-abnormal-close-reconnect`）。
