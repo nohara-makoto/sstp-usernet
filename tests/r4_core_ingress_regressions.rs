@@ -291,3 +291,67 @@ fn core_reserved_last_octet_range() {
     let r = core.ingress(h1, &frame(h1mac, zero_f.0)).unwrap();
     assert_eq!(r.dropped, Some(DropCounter::ReservedDst));
 }
+
+// R5 B (review 8275636718): the ingress policy checks must be independent.
+// A LOCKED port whose source is pinned/learned on the ingress port still has
+// to be evaluated by the remaining ingress policies; the old else-if chain
+// returned Locked (or skipped them) and masked these.
+#[test]
+fn core_locked_pinned_still_evaluates_ingress_rules() {
+    let mut core = core();
+    let h1 = port(&mut core, 1, PortConfig::default());
+    let h3 = port(&mut core, 3, PortConfig::default());
+    core.add_static(h1, mac(1)).unwrap();
+    core.set_locked(h1, true).unwrap();
+    core.set_source_allow(h1, Some([mac(1)].into_iter().collect()))
+        .unwrap();
+    core.set_rule_in(h1, Rule::block_src(mac(1))).unwrap();
+
+    let r = core.ingress(h1, &frame(mac(1).0, mac(3).0)).unwrap();
+    assert_eq!(r.dropped, Some(DropCounter::RuleIn));
+    assert_eq!(r.forward.accepted_copies, 0);
+    assert!(core.dequeue(h3).unwrap().is_none());
+
+    let c = core.counters(PortId(1)).unwrap();
+    assert_eq!(c.locked, 0, "LOCKED must not be the reported reason");
+    assert_eq!(c.rule_in, 1);
+    assert_eq!(c.source_denied, 0);
+}
+
+#[test]
+fn core_locked_pinned_still_evaluates_source_allow() {
+    let mut core = core();
+    let h1 = port(&mut core, 1, PortConfig::default());
+    let h3 = port(&mut core, 3, PortConfig::default());
+    core.add_static(h1, mac(1)).unwrap();
+    core.set_locked(h1, true).unwrap();
+    core.set_source_allow(h1, Some([mac(2)].into_iter().collect()))
+        .unwrap();
+
+    let r = core.ingress(h1, &frame(mac(1).0, mac(3).0)).unwrap();
+    assert_eq!(r.dropped, Some(DropCounter::SourceDenied));
+    assert_eq!(r.forward.accepted_copies, 0);
+    assert!(core.dequeue(h3).unwrap().is_none());
+
+    let c = core.counters(PortId(1)).unwrap();
+    assert_eq!(c.locked, 0, "LOCKED must not be the reported reason");
+    assert_eq!(c.source_denied, 1);
+    assert_eq!(c.rule_in, 0);
+}
+
+#[test]
+fn core_locked_pinned_allowed_unicast_forwards() {
+    let mut core = core();
+    let h1 = port(&mut core, 1, PortConfig::default());
+    let h3 = port(&mut core, 3, PortConfig::default());
+    core.add_static(h1, mac(1)).unwrap();
+    core.set_locked(h1, true).unwrap();
+    core.set_source_allow(h1, Some([mac(1)].into_iter().collect()))
+        .unwrap();
+
+    let r = core.ingress(h1, &frame(mac(1).0, mac(3).0)).unwrap();
+    assert_eq!(r.dropped, None);
+    assert_eq!(r.forward.accepted_copies, 1);
+    assert!(core.dequeue(h3).unwrap().is_some());
+    assert_eq!(core.counters(PortId(1)).unwrap().locked, 0);
+}

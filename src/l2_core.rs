@@ -846,6 +846,24 @@ impl Core {
         self.lookup(segment, mac).map(|entry| entry.port)
     }
 
+    /// Read-only observation: is this port id currently owned by the Core
+    /// (not detached)? Used by the boundary to distinguish a detached port
+    /// from an idle queue without a second port table.
+    pub fn is_registered(&self, port: PortId) -> bool {
+        self.ports.contains_key(&port)
+    }
+
+    /// Read-only observation: the static terminal MACs currently owned by
+    /// `port`, read from the single FDB (no second terminal table). An
+    /// empty result means the port exists but has no static terminal.
+    pub fn static_macs(&self, port: PortId) -> Vec<Mac> {
+        self.fdb
+            .entries()
+            .filter(|(_, entry)| entry.kind == EntryType::Static && entry.port == port)
+            .map(|((_segment, mac), _entry)| mac)
+            .collect()
+    }
+
     pub fn remove_segment(&mut self, segment: SegmentId) -> Result<(), CoreError> {
         if !self.segments.contains_key(&segment) {
             return Err(CoreError::SegmentNotFound);
@@ -1058,27 +1076,44 @@ impl Core {
             }
             let cfg = &state.config;
             let mut counter: Option<DropCounter> = None;
+            // Independent checks in the documented order: reserved destination,
+            // the LOCKED verdict for this ingress port, non-IP blocking, ingress
+            // rules, and the explicit source allow-list. A LOCKED frame that is
+            // legitimately pinned/learned on this port must still be evaluated by
+            // the remaining policies; an else-if chain would skip them (review
+            // 8275636718, B).
             if is_8021_reserved(parsed.dst) && !cfg.allow_reserved_dst {
                 counter = Some(DropCounter::ReservedDst);
-            } else if cfg.locked {
-                match self.lookup_active(segment, parsed.src, now) {
-                    Some(entry) if entry.port == handle.port() => {}
-                    _ => counter = Some(DropCounter::Locked),
+            }
+            if counter.is_none() && cfg.locked {
+                let pinned = matches!(
+                    self.lookup_active(segment, parsed.src, now),
+                    Some(entry) if entry.port == handle.port()
+                );
+                if !pinned {
+                    counter = Some(DropCounter::Locked);
                 }
-            } else if cfg.block_nonip && !is_ip_like(parsed.ethertype) {
+            }
+            if counter.is_none() && cfg.block_nonip && !is_ip_like(parsed.ethertype) {
                 counter = Some(DropCounter::BlockNonipIn);
-            } else if rule_block(
-                &cfg.rules_in,
-                &parsed,
-                frame,
-                parsed.src,
-                parsed.dst,
-                parsed.vid,
-            ) {
+            }
+            if counter.is_none()
+                && rule_block(
+                    &cfg.rules_in,
+                    &parsed,
+                    frame,
+                    parsed.src,
+                    parsed.dst,
+                    parsed.vid,
+                )
+            {
                 counter = Some(DropCounter::RuleIn);
-            } else if let Some(allowed) = &cfg.source_allow {
-                if !allowed.contains(&parsed.src) {
-                    counter = Some(DropCounter::SourceDenied);
+            }
+            if counter.is_none() {
+                if let Some(allowed) = &cfg.source_allow {
+                    if !allowed.contains(&parsed.src) {
+                        counter = Some(DropCounter::SourceDenied);
+                    }
                 }
             }
             counter

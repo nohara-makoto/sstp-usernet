@@ -75,21 +75,15 @@ pub struct ParsedPacket {
 /// Parse and validate a VXLAN packet for `expected_vni`. Rejects: short
 /// frames, missing I-flag, VNI mismatch, and non-IPv4/non-ARP EtherTypes.
 pub fn parse_packet(frame: &[u8], expected_vni: u32) -> Result<ParsedPacket, String> {
-    if frame.len() < VXLAN_LEN + ETH_LEN {
+    let (_vni, offset) = parse_vxlan_header(frame, expected_vni)?;
+    if frame.len() < offset + ETH_LEN {
         return Err("vxlan frame too short".into());
-    }
-    if frame[0] & VXLAN_I_FLAG == 0 {
-        return Err("vxlan I-flag not set".into());
-    }
-    let vni = ((frame[4] as u32) << 16) | ((frame[5] as u32) << 8) | frame[6] as u32;
-    if vni != expected_vni {
-        return Err("vxlan vni mismatch".into());
     }
     let mut dst_mac = [0u8; 6];
     let mut src_mac = [0u8; 6];
-    dst_mac.copy_from_slice(&frame[VXLAN_LEN..VXLAN_LEN + 6]);
-    src_mac.copy_from_slice(&frame[VXLAN_LEN + 6..VXLAN_LEN + 12]);
-    let ethertype = u16::from_be_bytes([frame[VXLAN_LEN + 12], frame[VXLAN_LEN + 13]]);
+    dst_mac.copy_from_slice(&frame[offset..offset + 6]);
+    src_mac.copy_from_slice(&frame[offset + 6..offset + 12]);
+    let ethertype = u16::from_be_bytes([frame[offset + 12], frame[offset + 13]]);
     if ethertype != ETHERTYPE_IPV4 && ethertype != ETHERTYPE_ARP {
         return Err("unsupported inner ethertype".into());
     }
@@ -97,15 +91,40 @@ pub fn parse_packet(frame: &[u8], expected_vni: u32) -> Result<ParsedPacket, Str
         src_mac,
         dst_mac,
         ethertype,
-        payload: frame[VXLAN_LEN + ETH_LEN..].to_vec(),
+        payload: frame[offset + ETH_LEN..].to_vec(),
     })
 }
 
 /// Borrowed-payload parse: identical validation, no allocation.
 /// The payload slice borrows from `frame` (recv buffer reuse path).
 pub fn parse_packet_ref(frame: &[u8], expected_vni: u32) -> Result<ParsedPacketRef<'_>, String> {
-    if frame.len() < VXLAN_LEN + ETH_LEN {
+    let (_vni, offset) = parse_vxlan_header(frame, expected_vni)?;
+    if frame.len() < offset + ETH_LEN {
         return Err("vxlan frame too short".into());
+    }
+    let mut dst_mac = [0u8; 6];
+    let mut src_mac = [0u8; 6];
+    dst_mac.copy_from_slice(&frame[offset..offset + 6]);
+    src_mac.copy_from_slice(&frame[offset + 6..offset + 12]);
+    let ethertype = u16::from_be_bytes([frame[offset + 12], frame[offset + 13]]);
+    if ethertype != ETHERTYPE_IPV4 && ethertype != ETHERTYPE_ARP {
+        return Err("unsupported inner ethertype".into());
+    }
+    Ok(ParsedPacketRef {
+        src_mac,
+        dst_mac,
+        ethertype,
+        payload: &frame[offset + ETH_LEN..],
+    })
+}
+
+/// Shared VXLAN header helper: validates the fixed 8-byte header (I flag,
+/// reserved bits ignored, 24-bit VNI) for `expected_vni` and returns the
+/// VNI plus the offset of the inner Ethernet II frame. RFC 7348 §5: the
+/// reserved bits are ignored on receipt; the VNI is the low 24 bits.
+pub(crate) fn parse_vxlan_header(frame: &[u8], expected_vni: u32) -> Result<(u32, usize), String> {
+    if frame.len() < VXLAN_LEN {
+        return Err("vxlan header too short".into());
     }
     if frame[0] & VXLAN_I_FLAG == 0 {
         return Err("vxlan I-flag not set".into());
@@ -114,20 +133,57 @@ pub fn parse_packet_ref(frame: &[u8], expected_vni: u32) -> Result<ParsedPacketR
     if vni != expected_vni {
         return Err("vxlan vni mismatch".into());
     }
-    let mut dst_mac = [0u8; 6];
-    let mut src_mac = [0u8; 6];
-    dst_mac.copy_from_slice(&frame[VXLAN_LEN..VXLAN_LEN + 6]);
-    src_mac.copy_from_slice(&frame[VXLAN_LEN + 6..VXLAN_LEN + 12]);
-    let ethertype = u16::from_be_bytes([frame[VXLAN_LEN + 12], frame[VXLAN_LEN + 13]]);
-    if ethertype != ETHERTYPE_IPV4 && ethertype != ETHERTYPE_ARP {
-        return Err("unsupported inner ethertype".into());
+    Ok((vni, VXLAN_LEN))
+}
+
+/// Build the fixed 8-byte VXLAN header for `vni`: I flag, reserved zero
+/// bits, 24-bit VNI, flags octet zero. Used by both the L3 and generic
+/// Ethernet encapsulations so the header cannot drift between paths.
+pub fn vxlan_header(vni: u32) -> [u8; VXLAN_LEN] {
+    let mut h = [0u8; VXLAN_LEN];
+    h[0] = VXLAN_I_FLAG;
+    h[4] = (vni >> 16) as u8;
+    h[5] = (vni >> 8) as u8;
+    h[6] = vni as u8;
+    h
+}
+
+/// A borrowed generic Ethernet-in-VXLAN view: the original inner Ethernet
+/// II bytes (header + payload, any EtherType) with no reassembly, so the
+/// L2 boundary does not depend on the IPv4/ARP-only L3 parser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedEthVxlan<'a> {
+    pub vni: u32,
+    /// Inner Ethernet II frame, length >= ETH_LEN.
+    pub frame: &'a [u8],
+}
+
+/// Parse a VXLAN-encapsulated arbitrary Ethernet frame for `expected_vni`.
+/// Rejects only what the VXLAN header requires: a short frame, a missing
+/// I-flag, a VNI mismatch, or an inner frame shorter than the Ethernet II
+/// header. The EtherType and payload are opaque.
+pub fn parse_eth_vxlan(frame: &[u8], expected_vni: u32) -> Result<ParsedEthVxlan<'_>, String> {
+    let (vni, offset) = parse_vxlan_header(frame, expected_vni)?;
+    if frame.len() < offset + ETH_LEN {
+        return Err("inner eth frame too short".into());
     }
-    Ok(ParsedPacketRef {
-        src_mac,
-        dst_mac,
-        ethertype,
-        payload: &frame[VXLAN_LEN + ETH_LEN..],
+    Ok(ParsedEthVxlan {
+        vni,
+        frame: &frame[offset..],
     })
+}
+
+/// Encapsulate an arbitrary Ethernet II frame (>= ETH_LEN) with `vni`,
+/// copying the inner bytes verbatim (no MAC/ethertype/payload split).
+/// `None` when the inner frame is shorter than the Ethernet II header.
+pub fn encapsulate_eth_vxlan(vni: u32, frame: &[u8]) -> Option<Vec<u8>> {
+    if frame.len() < ETH_LEN {
+        return None;
+    }
+    let mut out = Vec::with_capacity(VXLAN_LEN + frame.len());
+    out.extend_from_slice(&vxlan_header(vni));
+    out.extend_from_slice(frame);
+    Some(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
