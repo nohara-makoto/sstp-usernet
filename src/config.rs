@@ -426,38 +426,72 @@ pub struct ResolvedVxlan {
     pub ingress_allow: Vec<ResolvedIngressRule>,
 }
 
-/// `[l2_vxlan]` — real UDP/VXLAN underlay for exactly one explicit
-/// `[l2_lifecycle]` VXLAN-role port (review 8289251789 C).
+/// `[l2_vxlan]` — real UDP/VXLAN underlay for explicit `[l2_lifecycle]`
+/// VXLAN-role ports (review 8289251789 C, extended by 8298218292 C).
 ///
 /// This is the only place a UDP socket is created for the in-memory L2 core:
-/// an ordinary UDP datagram socket bound to `bind` and addressed to `peer`
-/// with an explicit destination port (4789 by convention; the source port is
-/// the bound local port and is not assumed fixed). `underlay_mtu` is the IPv4
-/// MTU of the underlay (default 1500); the adapter enforces
-/// inner Ethernet <= underlay_mtu - 36 (1464-octet Ethernet frame at 1500)
-/// and inner IPv4 <= underlay_mtu - 50 (1450-octet inner IP at 1500), and
-/// caps `underlay_mtu` at 16420 so the inner Ethernet stays within the Core
-/// 16384-octet frame cap. `peer` must be a unicast IPv4 address with a
-/// non-zero port; `bind` must be IPv4 (wildcard or a specific unicast
-/// address, not multicast/broadcast) with a non-zero port. The peer IP is a
-/// routing/scope check, not cryptographic authentication; the underlay must
-/// be trusted/managed. No dynamic VTEP discovery, no L3/VNI sharing with
-/// `[network.vxlan]`, and no TUN/NIC/raw socket. Absent or
-/// `enabled = false` = disabled (no socket).
+/// each enabled entry gets one ordinary UDP socket bound to its own `bind`
+/// and addressed to its own `peer` with an explicit destination port (4789
+/// by convention; the source port is the bound local port and is not assumed
+/// fixed). `underlay_mtu` is the IPv4 MTU of the underlay (default 1500);
+/// the adapter enforces inner Ethernet <= underlay_mtu - 36 (1464-octet
+/// Ethernet frame at 1500) and inner IPv4 <= underlay_mtu - 50 (1450-octet
+/// inner IP at 1500), and caps `underlay_mtu` at 16420 so the inner Ethernet
+/// stays within the Core 16384-octet frame cap. `peer` must be a unicast IPv4
+/// address with a non-zero port; `bind` must be IPv4 (wildcard or a specific
+/// unicast address, not multicast/broadcast) with a non-zero port. The peer
+/// IP is a routing/scope check, not cryptographic authentication; the underlay
+/// must be trusted/managed. No dynamic VTEP discovery, no L3/VNI sharing with
+/// the L3 uplink, and no TUN/NIC/raw socket. Absent or `enabled = false` is
+/// disabled (no socket).
+///
+/// Two input forms are accepted and mutually exclusive: the legacy single
+/// `bind/peer/vni/port` (one entry, table-wide `underlay_mtu`) and the bounded
+/// `[[l2_vxlan.ports]]` list (review 8298218292 C), whose optional per-entry
+/// `underlay_mtu` overrides the table default. Every entry needs its own
+/// `[l2_lifecycle]` VNI/port with role `vxlans`; duplicate binds, overlapping
+/// binds on one UDP port (including against the L3 uplink) and more than
+/// [`L2_VXLAN_MAX_PORTS`] entries are config errors. One connector owns one
+/// port; shared-socket multi-peer/VNI demux is a separate design task.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct L2VxlanCfg {
     #[serde(default)]
     pub enabled: bool,
-    pub bind: String,
-    pub peer: String,
-    pub vni: u32,
-    pub port: u32,
+    /// Multi-port form (review 8298218292 C); empty = the legacy single form.
+    #[serde(default)]
+    pub ports: Vec<L2VxlanPortCfg>,
+    #[serde(default)]
+    pub bind: Option<String>,
+    #[serde(default)]
+    pub peer: Option<String>,
+    #[serde(default)]
+    pub vni: Option<u32>,
+    #[serde(default)]
+    pub port: Option<u32>,
     #[serde(default = "default_underlay_mtu")]
     pub underlay_mtu: usize,
 }
 
-/// Validated real UDP/VXLAN underlay (present only when enabled).
+/// One explicit UDP/VXLAN underlay port (review 8298218292 C).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct L2VxlanPortCfg {
+    pub bind: String,
+    pub peer: String,
+    pub vni: u32,
+    pub port: u32,
+    /// Optional per-port MTU; absent uses `[l2_vxlan] underlay_mtu`.
+    #[serde(default)]
+    pub underlay_mtu: Option<usize>,
+}
+
+/// Maximum number of explicit L2 VXLAN underlay ports. Bounded so a config
+/// cannot spawn unbounded sockets/tasks.
+pub const L2_VXLAN_MAX_PORTS: usize = 16;
+
+/// Validated real UDP/VXLAN underlays (present only when enabled; one per
+/// explicit port).
 #[derive(Debug, Clone)]
 pub struct ResolvedL2Vxlan {
     pub bind: SocketAddr,
@@ -620,20 +654,26 @@ fn resolve_l2_lifecycle(
     Ok(Some(spec))
 }
 
-/// Validate and resolve the optional real UDP/VXLAN underlay for one explicit
-/// `[l2_lifecycle]` port (review 8289251789 C).
-///
-/// Requires `[l2_lifecycle]`, an existing 24-bit VNI, and a port whose fixed
-/// role is Vxlans. The peer must be a unicast IPv4 address; the underlay must
-/// be IPv4. An enabled `[l2_vxlan]` never creates an L2 lifecycle and never
-/// borrows `[network.vxlan]`; a binding/VNI collision with the L3 uplink is a
-/// config error rather than an ambiguous shared socket. Absent or disabled is
-/// `None` (no socket).
+/// True when two fixed UDP sockets cannot coexist on this host: same port and
+/// overlapping addresses (either wildcard), or identical address/port.
 fn udp_bind_overlaps(a: SocketAddr, b: SocketAddr) -> bool {
     a.port() == b.port() && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
 }
 
-fn resolve_l2_vxlan(raw: &Config) -> Result<Option<ResolvedL2Vxlan>, String> {
+/// Validate and resolve every optional real UDP/VXLAN underlay port (review
+/// 8298218292 C; single-port form from 8289251789 C).
+///
+/// Requires `[l2_lifecycle]`, an existing 24-bit VNI, and ports whose fixed
+/// role is Vxlans. The legacy single `bind/peer/vni/port` form is accepted as
+/// one entry; the bounded `[[l2_vxlan.ports]]` form is authoritative when
+/// present and must not be mixed with the single fields. Every peer must be a
+/// unicast IPv4 address with a non-zero port; bind must be IPv4 (wildcard or a
+/// specific unicast address, not multicast/broadcast) with a non-zero port.
+/// Duplicate binds, overlapping binds on one UDP port, and an overlap with the
+/// L3 uplink are config errors rather than ambiguous shared sockets. An
+/// enabled `[l2_vxlan]` never creates an L2 lifecycle and never borrows
+/// `[network.vxlan]`; absent or disabled is `None` (no socket).
+fn resolve_l2_vxlan(raw: &Config) -> Result<Option<Vec<ResolvedL2Vxlan>>, String> {
     let Some(cfg) = &raw.l2_vxlan else {
         return Ok(None);
     };
@@ -644,87 +684,145 @@ fn resolve_l2_vxlan(raw: &Config) -> Result<Option<ResolvedL2Vxlan>, String> {
         .l2_lifecycle
         .as_ref()
         .ok_or("l2_vxlan enabled requires an explicit [l2_lifecycle] table")?;
-    let link = lifecycle
-        .links
-        .iter()
-        .find(|link| link.vni == cfg.vni)
-        .ok_or_else(|| {
-            format!(
-                "l2_vxlan vni {} is not present in [l2_lifecycle] links",
-                cfg.vni
-            )
-        })?;
-    let port = link
-        .ports
-        .iter()
-        .find(|port| port.port == cfg.port)
-        .ok_or_else(|| {
-            format!(
-                "l2_vxlan port {} is not present in [l2_lifecycle] vni {}",
-                cfg.port, cfg.vni
-            )
-        })?;
-    if port.role != L2PortRole::Vxlans {
-        return Err(format!(
-            "l2_vxlan port {} in vni {} has role {:?}, expected 'vxlans'",
-            cfg.port, cfg.vni, port.role
-        ));
-    }
-    if cfg.vni == 0 || cfg.vni > 0x00FF_FFFF {
-        return Err(format!(
-            "l2_vxlan vni {} must be 1..=16777215 (RFC 7348 24-bit VNI)",
-            cfg.vni
-        ));
-    }
-    let bind: SocketAddr = cfg
-        .bind
-        .parse()
-        .map_err(|_| format!("l2_vxlan.bind invalid socket address '{}'", cfg.bind))?;
-    let peer: SocketAddr = cfg
-        .peer
-        .parse()
-        .map_err(|_| format!("l2_vxlan.peer invalid socket address '{}'", cfg.peer))?;
-    if !bind.ip().is_ipv4() {
-        return Err("l2_vxlan.bind must be an IPv4 address".into());
-    }
-    if let IpAddr::V4(b4) = bind.ip() {
-        if b4.is_multicast() || b4.is_broadcast() {
-            return Err("l2_vxlan.bind must be a unicast or unspecified IPv4 address".into());
+
+    let entries: Vec<L2VxlanPortCfg> = if cfg.ports.is_empty() {
+        match (&cfg.bind, &cfg.peer, cfg.vni, cfg.port) {
+            (Some(bind), Some(peer), Some(vni), Some(port)) => vec![L2VxlanPortCfg {
+                bind: bind.clone(),
+                peer: peer.clone(),
+                vni,
+                port,
+                underlay_mtu: None,
+            }],
+            _ => {
+                return Err(
+                    "l2_vxlan requires either explicit [l2_vxlan.ports] or bind/peer/vni/port"
+                        .into(),
+                )
+            }
         }
-    }
-    if peer.port() == 0 {
-        return Err("l2_vxlan.peer port must be non-zero".into());
-    }
-    if bind.port() == 0 {
-        return Err("l2_vxlan.bind port must be non-zero (explicit fixed port)".into());
-    }
-    if !(576..=16420).contains(&cfg.underlay_mtu) {
+    } else if cfg.bind.is_some() || cfg.peer.is_some() || cfg.vni.is_some() || cfg.port.is_some() {
         return Err(
-            "l2_vxlan.underlay_mtu must be 576..=16420 (inner Ethernet <= Core 16384 frame cap)"
+            "l2_vxlan: specify either [l2_vxlan.ports] or single bind/peer/vni/port, not both"
                 .into(),
         );
+    } else {
+        cfg.ports.clone()
+    };
+
+    if entries.is_empty() {
+        return Err("l2_vxlan enabled has no ports".into());
     }
-    if let Some(v) = &raw.network.vxlan {
-        if v.enabled {
-            let l3_bind: SocketAddr = v
-                .bind
-                .parse()
-                .map_err(|_| format!("network.vxlan.bind invalid socket address '{}'", v.bind))?;
-            if udp_bind_overlaps(bind, l3_bind) {
+    if entries.len() > L2_VXLAN_MAX_PORTS {
+        return Err(format!(
+            "l2_vxlan supports at most {L2_VXLAN_MAX_PORTS} ports (got {})",
+            entries.len()
+        ));
+    }
+
+    let l3_bind = match raw.network.vxlan.as_ref().filter(|v| v.enabled) {
+        Some(v) => Some(
+            v.bind
+                .parse::<SocketAddr>()
+                .map_err(|_| format!("network.vxlan.bind invalid socket address '{}'", v.bind))?,
+        ),
+        None => None,
+    };
+
+    let mut out: Vec<ResolvedL2Vxlan> = Vec::with_capacity(entries.len());
+    let mut binds: BTreeSet<SocketAddr> = BTreeSet::new();
+    for entry in &entries {
+        let link = lifecycle
+            .links
+            .iter()
+            .find(|link| link.vni == entry.vni)
+            .ok_or_else(|| {
+                format!(
+                    "l2_vxlan vni {} is not present in [l2_lifecycle] links",
+                    entry.vni
+                )
+            })?;
+        let port = link
+            .ports
+            .iter()
+            .find(|port| port.port == entry.port)
+            .ok_or_else(|| {
+                format!(
+                    "l2_vxlan port {} is not present in [l2_lifecycle] vni {}",
+                    entry.port, entry.vni
+                )
+            })?;
+        if port.role != L2PortRole::Vxlans {
+            return Err(format!(
+                "l2_vxlan port {} in vni {} has role {:?}, expected 'vxlans'",
+                entry.port, entry.vni, port.role
+            ));
+        }
+        if entry.vni == 0 || entry.vni > 0x00FF_FFFF {
+            return Err(format!(
+                "l2_vxlan vni {} must be 1..=16777215 (RFC 7348 24-bit VNI)",
+                entry.vni
+            ));
+        }
+        let bind: SocketAddr = entry
+            .bind
+            .parse()
+            .map_err(|_| format!("l2_vxlan.bind invalid socket address '{}'", entry.bind))?;
+        let peer: SocketAddr = entry
+            .peer
+            .parse()
+            .map_err(|_| format!("l2_vxlan.peer invalid socket address '{}'", entry.peer))?;
+        if !bind.ip().is_ipv4() {
+            return Err("l2_vxlan.bind must be an IPv4 address".into());
+        }
+        if let IpAddr::V4(b4) = bind.ip() {
+            if b4.is_multicast() || b4.is_broadcast() {
+                return Err("l2_vxlan.bind must be a unicast or unspecified IPv4 address".into());
+            }
+        }
+        // Restore the legacy fixed-peer rule (review 8298218292 B): only a
+        // unicast IPv4 peer is accepted. Unspecified/multicast/broadcast IPv4
+        // and IPv6 are rejected before any socket is created.
+        let peer_ok = matches!(peer.ip(), IpAddr::V4(p4) if !p4.is_unspecified() && !p4.is_multicast() && !p4.is_broadcast());
+        if !peer_ok {
+            return Err("l2_vxlan.peer must be a unicast IPv4 address".into());
+        }
+        if peer.port() == 0 {
+            return Err("l2_vxlan.peer port must be non-zero".into());
+        }
+        if bind.port() == 0 {
+            return Err("l2_vxlan.bind port must be non-zero (explicit fixed port)".into());
+        }
+        let underlay_mtu = entry.underlay_mtu.unwrap_or(cfg.underlay_mtu);
+        if !(576..=16420).contains(&underlay_mtu) {
+            return Err(format!(
+                "l2_vxlan.underlay_mtu must be 576..=16420 (inner Ethernet <= Core 16384 frame cap), got {underlay_mtu}"
+            ));
+        }
+        // One UDP socket per port: a repeated bind address is a conflict, not
+        // a shared-socket demux (out of scope).
+        if !binds.insert(bind) {
+            return Err(format!(
+                "l2_vxlan bind {bind} is used by more than one port (one socket per port; shared-socket demux is not implemented)"
+            ));
+        }
+        if let Some(l3) = l3_bind {
+            if udp_bind_overlaps(bind, l3) {
                 return Err(
                     "l2_vxlan bind conflicts with [network.vxlan] bind (same UDP port and overlapping address; use a separate underlay address/port)"
                         .into(),
                 );
             }
         }
+        out.push(ResolvedL2Vxlan {
+            bind,
+            peer,
+            vni: entry.vni,
+            port: entry.port,
+            underlay_mtu,
+        });
     }
-    Ok(Some(ResolvedL2Vxlan {
-        bind,
-        peer,
-        vni: cfg.vni,
-        port: cfg.port,
-        underlay_mtu: cfg.underlay_mtu,
-    }))
+    Ok(Some(out))
 }
 
 fn default_mru() -> usize {
@@ -1068,11 +1166,12 @@ pub struct ResolvedConfig {
     pub saslauthd: Option<ResolvedSaslauthd>,
     /// Present only when network.vxlan is enabled (Phase 10).
     pub vxlan: Option<ResolvedVxlan>,
-    /// Real UDP/VXLAN underlay for one explicit `[l2_lifecycle]` port, when
-    /// `[l2_vxlan] enabled = true`; None when absent/disabled. This is the
-    /// only L2 UDP socket entry and it is validated against the explicit
-    /// lifecycle VNI/port/role.
-    pub l2_vxlan: Option<ResolvedL2Vxlan>,
+    /// Real UDP/VXLAN underlay for explicit `[l2_lifecycle]` ports, when
+    /// `[l2_vxlan] enabled = true`; None when absent/disabled. One entry per
+    /// explicit port (review 8298218292 C); the legacy single form resolves to
+    /// a one-element vec. Each entry has its own socket/task and lease, and
+    /// the entries are validated against the explicit lifecycle VNI/port/role.
+    pub l2_vxlan: Option<Vec<ResolvedL2Vxlan>>,
     /// Resolved [local_entry] when enabled; None when absent/disabled.
     /// Static configuration only: no listener/socket is opened by `serve`
     /// until a separate issuance/authorization contract is wired.
@@ -2173,12 +2272,181 @@ underlay_mtu = 1500
     fn l2_vxlan_enabled_resolves_against_explicit_lifecycle() {
         let cfg = format!("{GOOD}{L2_LIFECYCLE}{L2_VXLAN}");
         let r = ResolvedConfig::load(&write_tmp("l2vxok", &cfg)).unwrap();
-        let l2 = r.l2_vxlan.as_ref().expect("l2 vxlan resolved");
+        let l2 = r
+            .l2_vxlan
+            .as_ref()
+            .expect("l2 vxlan resolved")
+            .first()
+            .expect("l2 vxlan has one entry");
         assert_eq!(l2.vni, 100);
         assert_eq!(l2.port, 1);
         assert_eq!(l2.underlay_mtu, 1500);
         assert_eq!(l2.peer.to_string(), "127.0.0.1:4789");
         assert!(r.l2_lifecycle_spec().is_some());
+    }
+
+    #[test]
+    fn l2_vxlan_multi_port_resolves_and_keeps_single_form() {
+        let lifecycle = r#"
+[l2_lifecycle]
+[[l2_lifecycle.links]]
+vni = 100
+segment = 100
+[[l2_lifecycle.links.ports]]
+port = 1
+role = "vxlans"
+attach = true
+[[l2_lifecycle.links.ports]]
+port = 2
+role = "vxlans"
+attach = true
+"#;
+        let multi = r#"
+[l2_vxlan]
+enabled = true
+underlay_mtu = 1500
+[[l2_vxlan.ports]]
+bind = "127.0.0.1:14789"
+peer = "127.0.0.1:14790"
+vni = 100
+port = 1
+[[l2_vxlan.ports]]
+bind = "127.0.0.1:14790"
+peer = "127.0.0.1:14789"
+vni = 100
+port = 2
+underlay_mtu = 1400
+"#;
+        let r = ResolvedConfig::load(&write_tmp(
+            "l2vxmulti",
+            &format!("{GOOD}{lifecycle}{multi}"),
+        ))
+        .expect("multi-port config resolves");
+        let ports = r.l2_vxlan.as_ref().expect("l2 vxlan resolved");
+        assert_eq!(ports.len(), 2);
+        assert_eq!(ports[0].bind.to_string(), "127.0.0.1:14789");
+        assert_eq!(ports[0].peer.to_string(), "127.0.0.1:14790");
+        assert_eq!(ports[0].vni, 100);
+        assert_eq!(ports[0].port, 1);
+        assert_eq!(ports[0].underlay_mtu, 1500);
+        assert_eq!(ports[1].bind.to_string(), "127.0.0.1:14790");
+        assert_eq!(ports[1].peer.to_string(), "127.0.0.1:14789");
+        assert_eq!(ports[1].port, 2);
+        assert_eq!(ports[1].underlay_mtu, 1400);
+    }
+
+    #[test]
+    fn l2_vxlan_multi_port_rejects_duplicate_overlap_and_mixed_forms() {
+        let lifecycle = r#"
+[l2_lifecycle]
+[[l2_lifecycle.links]]
+vni = 100
+segment = 100
+[[l2_lifecycle.links.ports]]
+port = 1
+role = "vxlans"
+attach = true
+[[l2_lifecycle.links.ports]]
+port = 2
+role = "vxlans"
+attach = true
+"#;
+        // Same bind address on two ports: one socket per port, no demux.
+        let dup_bind = r#"
+[l2_vxlan]
+enabled = true
+[[l2_vxlan.ports]]
+bind = "127.0.0.1:14789"
+peer = "127.0.0.1:14790"
+vni = 100
+port = 1
+[[l2_vxlan.ports]]
+bind = "127.0.0.1:14789"
+peer = "127.0.0.1:14791"
+vni = 100
+port = 2
+"#;
+        assert!(ResolvedConfig::load(&write_tmp(
+            "l2vxdupbind",
+            &format!("{GOOD}{lifecycle}{dup_bind}")
+        ))
+        .is_err());
+
+        // Wildcard/specific overlap on one UDP port is rejected even with
+        // different peers and VNIs.
+        let overlap = r#"
+[l2_vxlan]
+enabled = true
+[[l2_vxlan.ports]]
+bind = "0.0.0.0:14789"
+peer = "127.0.0.1:14791"
+vni = 100
+port = 1
+[[l2_vxlan.ports]]
+bind = "127.0.0.1:14789"
+peer = "127.0.0.1:14792"
+vni = 200
+port = 2
+"#;
+        assert!(ResolvedConfig::load(&write_tmp(
+            "l2vxoverlap",
+            &format!("{GOOD}{lifecycle}{overlap}")
+        ))
+        .is_err());
+
+        // Mixed list and single fields is ambiguous: reject.
+        let mixed = r#"
+[l2_vxlan]
+enabled = true
+bind = "127.0.0.1:14789"
+peer = "127.0.0.1:14790"
+vni = 100
+port = 1
+[[l2_vxlan.ports]]
+bind = "127.0.0.1:14790"
+peer = "127.0.0.1:14789"
+vni = 100
+port = 2
+"#;
+        assert!(ResolvedConfig::load(&write_tmp(
+            "l2vxmixed",
+            &format!("{GOOD}{lifecycle}{mixed}")
+        ))
+        .is_err());
+
+        // An IPv6 peer in the list form is rejected (valid bracketed syntax,
+        // not a parse accident).
+        let ipv6_peer = r#"
+[l2_vxlan]
+enabled = true
+[[l2_vxlan.ports]]
+bind = "127.0.0.1:14789"
+peer = "[::1]:14790"
+vni = 100
+port = 1
+"#;
+        assert!(ResolvedConfig::load(&write_tmp(
+            "l2vxipv6list",
+            &format!("{GOOD}{lifecycle}{ipv6_peer}")
+        ))
+        .is_err());
+
+        // Per-port MTU out of range is rejected before any socket exists.
+        let bad_mtu = r#"
+[l2_vxlan]
+enabled = true
+[[l2_vxlan.ports]]
+bind = "127.0.0.1:14789"
+peer = "127.0.0.1:14790"
+vni = 100
+port = 1
+underlay_mtu = 575
+"#;
+        assert!(ResolvedConfig::load(&write_tmp(
+            "l2vxbadmtu",
+            &format!("{GOOD}{lifecycle}{bad_mtu}")
+        ))
+        .is_err());
     }
 
     #[test]
@@ -2213,7 +2481,7 @@ underlay_mtu = 1500
             .l2_vxlan
             .is_none());
 
-        let ipv6_peer = L2_VXLAN.replace("127.0.0.1:4789", "fe80::1:4789");
+        let ipv6_peer = L2_VXLAN.replace("127.0.0.1:4789", "[::1]:4789");
         assert!(ResolvedConfig::load(&write_tmp(
             "l2vxip6",
             &format!("{GOOD}{L2_LIFECYCLE}{ipv6_peer}")
@@ -2224,6 +2492,20 @@ underlay_mtu = 1500
         assert!(ResolvedConfig::load(&write_tmp(
             "l2vxmcast",
             &format!("{GOOD}{L2_LIFECYCLE}{multicast_peer}")
+        ))
+        .is_err());
+
+        let broadcast_peer = L2_VXLAN.replace("127.0.0.1:4789", "255.255.255.255:4789");
+        assert!(ResolvedConfig::load(&write_tmp(
+            "l2vxbcast",
+            &format!("{GOOD}{L2_LIFECYCLE}{broadcast_peer}")
+        ))
+        .is_err());
+
+        let unspecified_peer = L2_VXLAN.replace("127.0.0.1:4789", "0.0.0.0:4789");
+        assert!(ResolvedConfig::load(&write_tmp(
+            "l2vxunspec",
+            &format!("{GOOD}{L2_LIFECYCLE}{unspecified_peer}")
         ))
         .is_err());
 

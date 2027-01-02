@@ -300,16 +300,16 @@ pub struct ServerHandle {
     /// supplied. `None` = default/no config: no owner, task or socket.
     /// Released on shutdown (awaited, release reported) / drop (best effort).
     l2: Option<crate::l2_runtime::L2Runtime>,
-    /// Real UDP/VXLAN underlay connector for one explicit `[l2_vxlan]` port,
-    /// when enabled. Stops before the L2 runtime close so the port lease is
-    /// released by the connector (detach + queue reclamation) and the runtime
-    /// close does not race it.
-    l2_vxlan_task: Option<
+    /// Real UDP/VXLAN underlay connectors, one per explicit `[l2_vxlan.ports]`
+    /// entry (review 8298218292 C). Each stops before the L2 runtime close so
+    /// its port lease is released (detach + queue reclamation) and the runtime
+    /// close cannot race it.
+    l2_vxlan_tasks: Vec<
         tokio::task::JoinHandle<
             Result<Arc<crate::l2_vxlan::L2VxlanStats>, crate::l2_vxlan::L2VxlanError>,
         >,
     >,
-    l2_vxlan_stop: Option<watch::Sender<bool>>,
+    l2_vxlan_stops: Vec<watch::Sender<bool>>,
     store: Arc<TlsStore>,
 }
 
@@ -323,10 +323,11 @@ impl Drop for ServerHandle {
         // is dropped without an explicit shutdown. The normal path is
         // shutdown(), which stops it and awaits the release before closing
         // the runtime.
-        if let Some(stop) = self.l2_vxlan_stop.take() {
+        for stop in &self.l2_vxlan_stops {
             let _ = stop.send(true);
         }
-        if let Some(h) = self.l2_vxlan_task.take() {
+        self.l2_vxlan_stops.clear();
+        for h in self.l2_vxlan_tasks.drain(..) {
             h.abort();
         }
         if let Some(mut l2) = self.l2.take() {
@@ -356,17 +357,18 @@ impl ServerHandle {
     /// stop accepting and close all sessions, then await the supervisor within
     /// [`SUPERVISOR_HARD`] (aborting it if it overruns).
     pub async fn shutdown(mut self) {
-        // Stop the real L2 underlay first: the connector drains/releases its
-        // port lease and joins, so the runtime close below cannot race a
-        // detach or leave a queued L2 frame. A bounded join; a miss is
-        // aborted and reported, never left detached.
-        if let Some(stop) = self.l2_vxlan_stop.take() {
+        // Stop every real L2 underlay first: each connector drains/releases
+        // its port lease and joins, so the runtime close below cannot race a
+        // detach or leave a queued L2 frame. Bounded joins; a miss is aborted
+        // and reported, never left detached.
+        for stop in &self.l2_vxlan_stops {
             let _ = stop.send(true);
         }
-        if let Some(h) = self.l2_vxlan_task.take() {
+        for (idx, h) in self.l2_vxlan_tasks.drain(..).enumerate() {
             let mut h = AbortOnDrop(h);
             match tokio::time::timeout(L2_VXLAN_SHUTDOWN, &mut h.0).await {
                 Ok(Ok(Ok(stats))) => tracing::info!(
+                    port = idx,
                     rx_frames = stats.rx_frames(),
                     tx_frames = stats.tx_frames(),
                     source_mismatch = stats.source_mismatch(),
@@ -375,10 +377,13 @@ impl ServerHandle {
                     drained_egress = stats.drained_egress(),
                     "server: L2 VXLAN underlay released on shutdown"
                 ),
-                Ok(Ok(Err(e))) => tracing::warn!("server: L2 VXLAN underlay failed: {e}"),
-                Ok(Err(_)) => {
-                    tracing::warn!("server: L2 VXLAN underlay did not confirm reaping after stop")
+                Ok(Ok(Err(e))) => {
+                    tracing::warn!(port = idx, "server: L2 VXLAN underlay failed: {e}")
                 }
+                Ok(Err(_)) => tracing::warn!(
+                    port = idx,
+                    "server: L2 VXLAN underlay did not confirm reaping after stop"
+                ),
                 Err(_) => {
                     h.0.abort();
                     if tokio::time::timeout(SUPERVISOR_ABORT_JOIN_GRACE, &mut h.0)
@@ -386,6 +391,7 @@ impl ServerHandle {
                         .is_err()
                     {
                         tracing::error!(
+                            port = idx,
                             "server: L2 VXLAN underlay did not confirm reaping after abort"
                         );
                     }
@@ -787,46 +793,74 @@ pub async fn run_on_managed(
     } else {
         None
     };
-    // Real UDP/VXLAN underlay for one explicit [l2_vxlan] port (review C):
-    // take the port lease and spawn the UDP connector before the supervisor.
-    // A missing lease or bind failure fails closed (no supervisor/socket).
-    let l2_vxlan_cfg = cfg.l2_vxlan.clone();
-    let (l2_vxlan_task, l2_vxlan_stop) = match l2_vxlan_cfg.as_ref() {
-        Some(l2cfg) => {
-            let Some(l2) = l2.as_mut() else {
-                store.shutdown();
-                return Err("l2_vxlan enabled requires an explicit [l2_lifecycle] runtime".into());
-            };
+    // Real UDP/VXLAN underlay ports (review C): each explicit
+    // `[l2_vxlan.ports]` entry gets one socket/task and one exclusive port
+    // lease. All leases/sockets are prepared before any task starts, so a
+    // startup failure cannot leave a partially connected server. The runtime
+    // close below stops every connector before releasing the L2 owner.
+    let l2_vxlan_cfgs = cfg.l2_vxlan.clone();
+    let mut l2_vxlan_tasks: Vec<
+        tokio::task::JoinHandle<
+            Result<Arc<crate::l2_vxlan::L2VxlanStats>, crate::l2_vxlan::L2VxlanError>,
+        >,
+    > = Vec::new();
+    let mut l2_vxlan_stops: Vec<watch::Sender<bool>> = Vec::new();
+    if let Some(cfgs) = l2_vxlan_cfgs.as_ref() {
+        let Some(l2) = l2.as_mut() else {
+            store.shutdown();
+            return Err("l2_vxlan enabled requires an explicit [l2_lifecycle] runtime".into());
+        };
+        let mut prepared: Vec<(
+            crate::config::ResolvedL2Vxlan,
+            tokio::net::UdpSocket,
+            crate::l2_runtime::VxlansIngress,
+            crate::l2_runtime::VxlansEgress,
+        )> = Vec::with_capacity(cfgs.len());
+        let mut failure: Option<String> = None;
+        for l2cfg in cfgs {
             let Some(handle) = l2.take_port(l2cfg.vni, l2cfg.port) else {
-                store.shutdown();
-                return Err(format!(
+                failure = Some(format!(
                     "l2_vxlan vni {} port {} is not registered",
                     l2cfg.vni, l2cfg.port
                 ));
+                break;
             };
             let Some((ingress, egress)) = handle.split_vxlans() else {
-                store.shutdown();
-                return Err(format!(
+                failure = Some(format!(
                     "l2_vxlan vni {} port {} is not a VXLAN port",
                     l2cfg.vni, l2cfg.port
                 ));
+                break;
             };
-            let sock = match crate::l2_vxlan::bind_l2_vxlan(l2cfg).await {
-                Ok(sock) => sock,
+            match crate::l2_vxlan::bind_l2_vxlan(l2cfg).await {
+                Ok(sock) => prepared.push((l2cfg.clone(), sock, ingress, egress)),
                 Err(e) => {
-                    store.shutdown();
-                    return Err(format!("l2_vxlan bind: {e}"));
+                    failure = Some(format!("l2_vxlan bind: {e}"));
+                    break;
                 }
-            };
+            }
+        }
+        if let Some(e) = failure {
+            // Dropping the halves/sockets detaches best effort and closes
+            // the bound sockets; the runtime is shut down below so no
+            // lease or socket survives the error.
+            drop(prepared);
+            store.shutdown();
+            return Err(e);
+        }
+        for (l2cfg, sock, ingress, egress) in prepared {
             let (stop_tx, _stop_rx) = watch::channel(false);
             let task_stop = stop_tx.clone();
-            let l2cfg_owned = l2cfg.clone();
+            let l2cfg_owned = l2cfg;
+            let (log_vni, log_port) = (l2cfg_owned.vni, l2cfg_owned.port);
             let task = tokio::spawn(async move {
                 let result =
                     crate::l2_vxlan::run_l2_vxlan(sock, ingress, egress, l2cfg_owned, task_stop)
                         .await;
                 match &result {
                     Ok(stats) => tracing::info!(
+                        vni = log_vni,
+                        port = log_port,
                         rx_frames = stats.rx_frames(),
                         tx_frames = stats.tx_frames(),
                         source_mismatch = stats.source_mismatch(),
@@ -834,14 +868,16 @@ pub async fn run_on_managed(
                         ingress_full = stats.ingress_full(),
                         "server: L2 VXLAN underlay stopped"
                     ),
-                    Err(e) => tracing::warn!("server: L2 VXLAN underlay stopped with error: {e}"),
+                    Err(e) => {
+                        tracing::warn!("server: L2 VXLAN underlay stopped with error: {e}")
+                    }
                 }
                 result
             });
-            (Some(task), Some(stop_tx))
+            l2_vxlan_tasks.push(task);
+            l2_vxlan_stops.push(stop_tx);
         }
-        None => (None, None),
-    };
+    }
     // Server-wide Argon2id parallelism budget and optional saslauthd client
     // (AGENTS.md §15.1.2/§15.2). Permits are held until the KDF/IPC work
     // actually finishes, even if the calling session goes away.
@@ -958,8 +994,8 @@ pub async fn run_on_managed(
         vxlan_task,
         wstp_task,
         l2,
-        l2_vxlan_task,
-        l2_vxlan_stop,
+        l2_vxlan_tasks,
+        l2_vxlan_stops,
         store,
     })
 }
