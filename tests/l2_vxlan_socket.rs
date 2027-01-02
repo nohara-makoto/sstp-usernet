@@ -18,6 +18,7 @@ use sstp_usernet::l2_lifecycle::owner_for_run;
 use sstp_usernet::l2_runtime::L2Runtime;
 use sstp_usernet::l2_vxlan::{bind_l2_vxlan, run_l2_vxlan};
 use sstp_usernet::vxlan_link::PortRole;
+use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
@@ -241,4 +242,45 @@ async fn l2_vxlan_udp_real_bidirectional_three_port() {
     let rel2 = close2.release.expect("rt2 release");
     assert_eq!(rel2.links_removed, 1);
     assert_eq!(rel2.segments_remaining, 0);
+}
+
+#[tokio::test]
+async fn l2_vxlan_immediate_stop_releases_runtime_and_rebinds() {
+    // A stop already set before the connector starts must still release the
+    // runtime port and drain egress; it must not wait for a changed() that
+    // never arrives. The same UDP address must then be re-bindable.
+    let mut rt = build_runtime(&lifecycle_toml("02:00:00:00:00:02", "02:00:00:00:00:03"));
+    let ep = reserve_ephemeral();
+    let peer = reserve_ephemeral();
+    let cfg = ResolvedL2Vxlan {
+        bind: ep,
+        peer,
+        vni: 100,
+        port: 1,
+        underlay_mtu: 1500,
+    };
+
+    let h = rt.take_port(100, 1).expect("vxlan lease");
+    let (ing, eg) = h.split_vxlans().expect("vxlan split");
+    let sock = bind_l2_vxlan(&cfg).await.expect("bind");
+    let (stop_tx, _stop_rx) = watch::channel(true);
+    let task = tokio::spawn(async move { run_l2_vxlan(sock, ing, eg, cfg, stop_tx).await });
+
+    let stats = timeout(Duration::from_secs(2), task)
+        .await
+        .expect("immediate stop timeout")
+        .expect("immediate stop result")
+        .expect("connector ok");
+    assert_eq!(stats.rx_frames(), 0, "no frame should be read");
+    assert_eq!(stats.tx_frames(), 0, "no frame should be sent");
+    assert!(!stats.release_closed(), "normal immediate-stop release");
+
+    let close = rt.close().await;
+    assert!(close.joined, "rt driver joined after immediate stop");
+    assert!(close.release.is_some(), "rt release after immediate stop");
+
+    // The old socket is closed with the connector task; re-bind the same
+    // address/port with a fresh ordinary UDP socket.
+    let rebind = UdpSocket::bind(ep).await.expect("re-bind same UDP address");
+    drop(rebind);
 }

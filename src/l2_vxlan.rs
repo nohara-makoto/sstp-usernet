@@ -12,6 +12,20 @@
 //! discovery, no L3 uplink, and no new privileges. The underlay is IPv4
 //! only. The config is enabled only through `[l2_vxlan]` and is validated
 //! against `[l2_lifecycle]`'s explicit VNI/port/role.
+//!
+//! Semantic correspondence with the shared codec / OpenBSD `if_vxlan.c`:
+//! the outer header layout, mandatory I flag, 24-bit VNI and length rules are
+//! the same as `vxlan::encapsulate_eth_vxlan` / `vxlan::parse_eth_vxlan`
+//! (the single generic implementation used by the adapter and every raw
+//! path). This connector consumes the outer frames produced by that shared
+//! adapter codec and validates the UDP/VXLAN boundary before the Core; it
+//! does not encapsulate/decapsulate a second time or build a tunnel-MAC FDB.
+//! The peer VTEP is fixed (no discovery), the ingress source IP is pinned to
+//! the configured peer, and the source port is not fixed because the sender's
+//! ephemeral port is not knowable. RFC 7348/OpenBSD ignore reserved bits on
+//! receive; this receiver deliberately requires zero reserved bits (kept
+//! strict, no validation relaxation in this pass) while the sender's shared
+//! codec always writes zero.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -55,13 +69,16 @@ impl std::error::Error for L2VxlanError {}
 #[derive(Debug, Default)]
 pub struct L2VxlanStats {
     rx_frames: AtomicU64,
+    rx_received: AtomicU64,
+    core_enqueued: AtomicU64,
+    core_full: AtomicU64,
+    core_dropped: AtomicU64,
     tx_frames: AtomicU64,
     source_mismatch: AtomicU64,
     vni_mismatch: AtomicU64,
     malformed: AtomicU64,
     oversize: AtomicU64,
     ingress_full: AtomicU64,
-    ingress_closed: AtomicU64,
     tx_errors: AtomicU64,
     truncated: AtomicU64,
     rx_errors: AtomicU64,
@@ -72,6 +89,18 @@ pub struct L2VxlanStats {
 impl L2VxlanStats {
     pub fn rx_frames(&self) -> u64 {
         self.rx_frames.load(Ordering::Relaxed)
+    }
+    pub fn rx_received(&self) -> u64 {
+        self.rx_received.load(Ordering::Relaxed)
+    }
+    pub fn core_enqueued(&self) -> u64 {
+        self.core_enqueued.load(Ordering::Relaxed)
+    }
+    pub fn core_full(&self) -> u64 {
+        self.core_full.load(Ordering::Relaxed)
+    }
+    pub fn core_dropped(&self) -> u64 {
+        self.core_dropped.load(Ordering::Relaxed)
     }
     pub fn tx_frames(&self) -> u64 {
         self.tx_frames.load(Ordering::Relaxed)
@@ -90,9 +119,6 @@ impl L2VxlanStats {
     }
     pub fn ingress_full(&self) -> u64 {
         self.ingress_full.load(Ordering::Relaxed)
-    }
-    pub fn ingress_closed(&self) -> u64 {
-        self.ingress_closed.load(Ordering::Relaxed)
     }
     pub fn tx_errors(&self) -> u64 {
         self.tx_errors.load(Ordering::Relaxed)
@@ -119,6 +145,15 @@ impl L2VxlanStats {
 /// connector so an explicit bind failure aborts startup (fail closed).
 pub async fn bind_l2_vxlan(cfg: &ResolvedL2Vxlan) -> Result<UdpSocket, L2VxlanError> {
     UdpSocket::bind(cfg.bind).await.map_err(L2VxlanError::Bind)
+}
+
+/// Read the 24-bit VNI from an RFC 7348 outer header without treating a
+/// mismatched VNI as a generic malformed frame.
+fn outer_vni(frame: &[u8]) -> Option<u32> {
+    if frame.len() < 8 {
+        return None;
+    }
+    Some(u32::from_be_bytes([0, frame[4], frame[5], frame[6]]) & 0x00FF_FFFF)
 }
 
 /// Validate an RFC 7348 outer VXLAN frame: fixed I flag, zero reserved bytes,
@@ -171,10 +206,19 @@ async fn rx_loop(
                         continue;
                     }
                     let frame = buf[..len].to_vec();
+                    let Some(vni) = outer_vni(&frame) else {
+                        stats.note(&stats.malformed, 1);
+                        continue;
+                    };
+                    if vni != cfg.vni {
+                        stats.note(&stats.vni_mismatch, 1);
+                        continue;
+                    }
                     if !valid_outer(&frame, cfg.vni, max_inner_eth) {
                         stats.note(&stats.malformed, 1);
                         continue;
                     }
+                    stats.note(&stats.rx_received, 1);
                     match tx.try_send(frame) {
                         Ok(()) => stats.note(&stats.rx_frames, 1),
                         Err(mpsc::error::TrySendError::Full(_)) => {
@@ -212,18 +256,19 @@ async fn run_main(
             _ = stop.changed() => break,
             maybe = rx_rx.recv() => match maybe {
                 Some(frame) => match ingress.try_send(frame) {
-                    Ok(()) => {}
+                    Ok(()) => stats.note(&stats.core_enqueued, 1),
                     Err(PortSendError::Full(f)) => {
-                        stats.note(&stats.ingress_full, 1);
+                        stats.note(&stats.core_full, 1);
+                        stats.note(&stats.core_dropped, 1);
                         drop(f);
                     }
                     Err(PortSendError::Closed(f)) => {
-                        stats.note(&stats.ingress_closed, 1);
+                        stats.note(&stats.core_dropped, 1);
                         drop(f);
                         break;
                     }
                     Err(PortSendError::Oversized { .. }) => {
-                        stats.note(&stats.oversize, 1);
+                        stats.note(&stats.core_dropped, 1);
                     }
                 },
                 None => break, // UDP reader ended.
@@ -234,7 +279,13 @@ async fn run_main(
                         stats.note(&stats.malformed, 1);
                         continue;
                     }
-                    match sock.send_to(&outer, cfg.peer).await {
+                    let send = sock.send_to(&outer, cfg.peer);
+                    tokio::pin!(send);
+                    let result = tokio::select! {
+                        _ = stop.changed() => break,
+                        res = &mut send => res,
+                    };
+                    match result {
                         Ok(n) if n == outer.len() => {
                             stats.note(&stats.tx_frames, 1)
                         }
@@ -259,6 +310,20 @@ async fn run_main(
     }
 }
 
+/// Abort the UDP reader if the parent future is dropped, timed out or
+/// aborted before the normal stop/join path. On normal completion the
+/// caller takes the handle and awaits it, so the guard does not abort a
+/// task that already finished.
+struct RxGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for RxGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Run one real L2 VXLAN underlay over an already-bound UDP socket. The socket
 /// is bound by `bind_l2_vxlan` before this call so a startup bind failure is
 /// returned to `serve` (fail closed). On normal stop/release the port is
@@ -267,13 +332,33 @@ async fn run_main(
 pub async fn run_l2_vxlan(
     sock: UdpSocket,
     ingress: VxlansIngress,
-    egress: VxlansEgress,
+    mut egress: VxlansEgress,
     cfg: ResolvedL2Vxlan,
     stop: watch::Sender<bool>,
 ) -> Result<Arc<L2VxlanStats>, L2VxlanError> {
     let sock = Arc::new(sock);
     let stats = Arc::new(L2VxlanStats::default());
     let mut stop_rx = stop.subscribe();
+
+    // A stop already set before the reader was spawned (immediate server
+    // shutdown/rebind) must still release the port and drain egress instead
+    // of waiting for a future `changed()` that never comes.
+    if *stop_rx.borrow() {
+        let _ = stop.send(true);
+        stats.note(&stats.drained_egress, egress.drain() as u64);
+        match ingress.release().await {
+            Ok(_) => {}
+            Err(L2RuntimeError::Closed) => {
+                stats.release_closed.store(true, Ordering::Relaxed);
+            }
+            Err(e) => {
+                tracing::warn!("l2_vxlan: port release failed: {e}");
+                stats.release_closed.store(true, Ordering::Relaxed);
+            }
+        }
+        return Ok(stats);
+    }
+
     let rx_stop_rx = stop.subscribe();
     let (tx, mut rx_rx) = mpsc::channel::<Vec<u8>>(INGRESS_CHANNEL_CAP);
     let rx_stop = stop.clone();
@@ -292,6 +377,7 @@ pub async fn run_l2_vxlan(
         )
         .await
     });
+    let mut rx_guard = RxGuard(Some(rx_task));
 
     run_main(
         ingress,
@@ -305,9 +391,10 @@ pub async fn run_l2_vxlan(
     .await;
 
     // Ask the reader to exit even if the main loop left for another reason,
-    // then boundedly reap it. The runtime port is already released.
+    // then reap it. The runtime port is already released by run_main.
     let _ = stop.send(true);
-    if let Err(e) = rx_task.await {
+    let handle = rx_guard.0.take().expect("rx task armed");
+    if let Err(e) = handle.await {
         return Err(L2VxlanError::Join(e));
     }
     Ok(stats)
@@ -355,5 +442,23 @@ mod tests {
         let mut f = outer(100, 14 + 60, 0x08, 0);
         f[7] = 1;
         assert!(!valid_outer(&f, 100, 1464));
+    }
+
+    #[test]
+    fn shared_vxlan_codec_output_is_valid_outer() {
+        // The connector consumes the outer frames from the shared adapter
+        // codec; prove that codec output satisfies this receiver's boundary
+        // checks and round-trips through the shared parser.
+        let mut inner = Vec::new();
+        inner.extend_from_slice(&[0x02, 0, 0, 0, 0, 1, 0x02, 0, 0, 0, 0, 2, 0x08, 0x00]);
+        inner.extend_from_slice(&[
+            0x45, 0x00, 0x00, 0x1c, 0, 0, 0, 0, 64, 6, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2,
+        ]);
+        assert_eq!(inner.len(), 14 + 20);
+        let outer_frame =
+            crate::vxlan::encapsulate_eth_vxlan(100, &inner).expect("shared encapsulate");
+        assert!(valid_outer(&outer_frame, 100, 1464));
+        let parsed = crate::vxlan::parse_eth_vxlan(&outer_frame, 100).expect("shared parse");
+        assert_eq!(parsed.frame, &inner[..]);
     }
 }
