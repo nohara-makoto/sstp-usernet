@@ -430,6 +430,139 @@ impl VxlansPortHandle {
     }
 }
 
+/// Ingress half of an exclusive VXLAN port lease, for a concurrent UDP
+/// driver. Owns the enqueue path and the release guard; the paired
+/// [`VxlansEgress`] owns the receiver. Drain or drop the egress half before
+/// calling [`VxlansIngress::release`] so queued frames are reclaimed and
+/// counted rather than discarded silently.
+pub struct VxlansIngress {
+    vni: u32,
+    port: u32,
+    ingress_tx: mpsc::Sender<Vec<u8>>,
+    cmd: mpsc::Sender<Cmd>,
+    guard: ReleaseGuard,
+}
+
+impl VxlansIngress {
+    pub fn vni(&self) -> u32 {
+        self.vni
+    }
+    pub fn port(&self) -> u32 {
+        self.port
+    }
+    pub fn role(&self) -> PortRole {
+        PortRole::Vxlans
+    }
+    /// Enqueue one RFC 7348 outer frame, enforcing the VXLAN port's normal
+    /// size contract (see [`VxlansPortHandle::try_send`]).
+    pub fn try_send(&self, frame: Vec<u8>) -> Result<(), PortSendError> {
+        let cap = frame_cap(PortRole::Vxlans);
+        if frame.len() > cap {
+            return Err(PortSendError::Oversized {
+                len: frame.len(),
+                cap,
+            });
+        }
+        self.ingress_tx
+            .try_send(frame)
+            .map_err(PortSendError::from_try_send)
+    }
+    /// Normal release: consumes the ingress half, detaches the port through
+    /// the driver, and reclaims the ingress queue. The egress half must be
+    /// dropped (preferably drained) first; otherwise the driver still has a
+    /// receiver and the reported reclaimed count is zero. Returns
+    /// [`L2RuntimeError::Closed`] if the runtime already detached the port.
+    pub async fn release(self) -> Result<L2PortRelease, L2RuntimeError> {
+        self.guard
+            .released
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let (ack, rx) = oneshot::channel();
+        self.cmd
+            .send(Cmd::Detach {
+                vni: self.vni,
+                port: self.port,
+                ack,
+            })
+            .await
+            .map_err(|_| L2RuntimeError::Closed)?;
+        match rx.await {
+            Ok(Ok(())) => Ok(L2PortRelease {
+                egress_frames_reclaimed: 0,
+            }),
+            Ok(Err(e)) => Err(L2RuntimeError::Bridge(e)),
+            Err(_) => Err(L2RuntimeError::Closed),
+        }
+    }
+}
+
+/// Egress half of an exclusive VXLAN port lease, for a concurrent UDP
+/// driver. Owns the receiver; dropping it (after draining, if queued frames
+/// should be counted) lets the runtime reclaim the channel on detach.
+pub struct VxlansEgress {
+    vni: u32,
+    port: u32,
+    egress_rx: mpsc::Receiver<Vec<u8>>,
+}
+
+impl VxlansEgress {
+    pub fn vni(&self) -> u32 {
+        self.vni
+    }
+    pub fn port(&self) -> u32 {
+        self.port
+    }
+    pub fn role(&self) -> PortRole {
+        PortRole::Vxlans
+    }
+    /// Take one egress frame if already available.
+    pub fn try_recv(&mut self) -> Option<Vec<u8>> {
+        self.egress_rx.try_recv().ok()
+    }
+    /// Take one egress frame, awaiting when none is available.
+    pub async fn recv(&mut self) -> Option<Vec<u8>> {
+        self.egress_rx.recv().await
+    }
+    /// Drain and return the number of queued frames (discarded). Use before
+    /// dropping the half when the caller needs an accurate reclamation count.
+    pub fn drain(&mut self) -> usize {
+        let mut n = 0;
+        while self.egress_rx.try_recv().is_ok() {
+            n += 1;
+        }
+        n
+    }
+}
+
+impl VxlansPortHandle {
+    /// Split the exclusive lease into concurrent ingress/egress halves for a
+    /// UDP driver. The halves are disjoint: the ingress half owns enqueue and
+    /// the release guard, the egress half owns the receiver.
+    pub fn split(self) -> (VxlansIngress, VxlansEgress) {
+        let Self {
+            vni,
+            port,
+            ingress_tx,
+            egress_rx,
+            cmd,
+            guard,
+        } = self;
+        (
+            VxlansIngress {
+                vni,
+                port,
+                ingress_tx,
+                cmd,
+                guard,
+            },
+            VxlansEgress {
+                vni,
+                port,
+                egress_rx,
+            },
+        )
+    }
+}
+
 /// Exclusive in-process handle for one configured L2 port.
 ///
 /// A handle is a lease: it is the only accessor for that port until it is
@@ -500,6 +633,17 @@ impl L2PortHandle {
         match self {
             L2PortHandle::Eth(h) => h.release().await,
             L2PortHandle::Vxlans(h) => h.release().await,
+        }
+    }
+
+    /// Split a VXLAN handle into concurrent ingress/egress halves for a UDP
+    /// driver. Returns `None` for an Ethernet handle. The halves must be
+    /// released/dropped in the documented order (egress drained/dropped, then
+    /// ingress release) to reclaim and count the port's queues.
+    pub fn split_vxlans(self) -> Option<(VxlansIngress, VxlansEgress)> {
+        match self {
+            L2PortHandle::Vxlans(h) => Some(h.split()),
+            L2PortHandle::Eth(_) => None,
         }
     }
 }

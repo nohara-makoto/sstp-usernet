@@ -35,6 +35,13 @@ pub struct Config {
     /// is the L3 uplink and never fills this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l2_lifecycle: Option<L2LifecycleCfg>,
+    /// Real UDP/VXLAN underlay for one explicit `[l2_lifecycle]` port
+    /// (review 8289251789 C). Absent or `enabled = false` = disabled and no
+    /// socket. When enabled it requires the L2 lifecycle and names one
+    /// existing VXLAN-role port; it never implies an L2 lifecycle and is not
+    /// converted from `[network.vxlan]` (the separate L3 uplink).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l2_vxlan: Option<L2VxlanCfg>,
     /// Experimental/internal SOCKS5 CONNECT entry (AGENTS.md §15.3 LOC-01).
     /// Absent or `enabled = false` = no listener/socket/runtime change
     /// (default). Static validation only; `serve` does not wire this entry
@@ -419,6 +426,44 @@ pub struct ResolvedVxlan {
     pub ingress_allow: Vec<ResolvedIngressRule>,
 }
 
+/// `[l2_vxlan]` — real UDP/VXLAN underlay for exactly one explicit
+/// `[l2_lifecycle]` VXLAN-role port (review 8289251789 C).
+///
+/// This is the only place a UDP socket is created for the in-memory L2 core:
+/// an ordinary UDP datagram socket bound to `bind`, peer-connected to
+/// `peer`, carrying RFC 7348 VXLAN encapsulation with the fixed 24-bit `vni`
+/// and the fixed underlay UDP port 4789. `underlay_mtu` is the IPv4 MTU of
+/// the underlay (default 1500); the adapter enforces
+/// inner Ethernet <= underlay_mtu - 50 and IPv4 total length <= underlay_mtu
+/// - 64 so a normal 1500 underlay carries a 1464-octet Ethernet frame
+///   (1450-octet inner IP) without truncation or fragmentation.
+///
+/// The peer is fixed and the received source IP must equal `peer.ip()`; no
+/// dynamic VTEP discovery, no L3/VNI sharing with `[network.vxlan]`, and no
+/// TUN/NIC/raw socket. Absent or `enabled = false` = disabled (no socket).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct L2VxlanCfg {
+    #[serde(default)]
+    pub enabled: bool,
+    pub bind: String,
+    pub peer: String,
+    pub vni: u32,
+    pub port: u32,
+    #[serde(default = "default_underlay_mtu")]
+    pub underlay_mtu: usize,
+}
+
+/// Validated real UDP/VXLAN underlay (present only when enabled).
+#[derive(Debug, Clone)]
+pub struct ResolvedL2Vxlan {
+    pub bind: SocketAddr,
+    pub peer: SocketAddr,
+    pub vni: u32,
+    pub port: u32,
+    pub underlay_mtu: usize,
+}
+
 /// `[l2_lifecycle]` — experimental/internal, memory-only L2 lifecycle table
 /// (AGENTS.md §15.3; docs/V0_2_0_U4_INTERNAL_L2.md).
 ///
@@ -427,6 +472,8 @@ pub struct ResolvedVxlan {
 /// table is resolved into the existing `L2LifecycleSpec` and handed to
 /// `serve::run_on_managed` through `ResolvedConfig`. Absent = disabled.
 /// `[network.vxlan]` is the separate L3 uplink and is not converted into this.
+/// A real UDP underlay for one port, if enabled, is the separate `[l2_vxlan]`
+/// table and is validated against this table's explicit VNI/port/role.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct L2LifecycleCfg {
@@ -568,6 +615,100 @@ fn resolve_l2_lifecycle(
     )
     .map_err(|e| format!("l2_lifecycle: {e}"))?;
     Ok(Some(spec))
+}
+
+/// Validate and resolve the optional real UDP/VXLAN underlay for one explicit
+/// `[l2_lifecycle]` port (review 8289251789 C).
+///
+/// Requires `[l2_lifecycle]`, an existing 24-bit VNI, and a port whose fixed
+/// role is Vxlans. The peer must be a unicast IPv4 address; the underlay must
+/// be IPv4. An enabled `[l2_vxlan]` never creates an L2 lifecycle and never
+/// borrows `[network.vxlan]`; a binding/VNI collision with the L3 uplink is a
+/// config error rather than an ambiguous shared socket. Absent or disabled is
+/// `None` (no socket).
+fn resolve_l2_vxlan(raw: &Config) -> Result<Option<ResolvedL2Vxlan>, String> {
+    let Some(cfg) = &raw.l2_vxlan else {
+        return Ok(None);
+    };
+    if !cfg.enabled {
+        return Ok(None);
+    }
+    let lifecycle = raw
+        .l2_lifecycle
+        .as_ref()
+        .ok_or("l2_vxlan enabled requires an explicit [l2_lifecycle] table")?;
+    let link = lifecycle
+        .links
+        .iter()
+        .find(|link| link.vni == cfg.vni)
+        .ok_or_else(|| {
+            format!(
+                "l2_vxlan vni {} is not present in [l2_lifecycle] links",
+                cfg.vni
+            )
+        })?;
+    let port = link
+        .ports
+        .iter()
+        .find(|port| port.port == cfg.port)
+        .ok_or_else(|| {
+            format!(
+                "l2_vxlan port {} is not present in [l2_lifecycle] vni {}",
+                cfg.port, cfg.vni
+            )
+        })?;
+    if port.role != L2PortRole::Vxlans {
+        return Err(format!(
+            "l2_vxlan port {} in vni {} has role {:?}, expected 'vxlans'",
+            cfg.port, cfg.vni, port.role
+        ));
+    }
+    if cfg.vni == 0 || cfg.vni > 0x00FF_FFFF {
+        return Err(format!(
+            "l2_vxlan vni {} must be 1..=16777215 (RFC 7348 24-bit VNI)",
+            cfg.vni
+        ));
+    }
+    let bind: SocketAddr = cfg
+        .bind
+        .parse()
+        .map_err(|_| format!("l2_vxlan.bind invalid socket address '{}'", cfg.bind))?;
+    let peer: SocketAddr = cfg
+        .peer
+        .parse()
+        .map_err(|_| format!("l2_vxlan.peer invalid socket address '{}'", cfg.peer))?;
+    match peer.ip() {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() {
+                return Err("l2_vxlan.peer must be a unicast IPv4 address".into());
+            }
+        }
+        IpAddr::V6(_) => return Err("l2_vxlan underlay must be IPv4 (no IPv6/VXLAN)".into()),
+    }
+    if cfg.underlay_mtu < 576 {
+        return Err("l2_vxlan.underlay_mtu must be >= 576".into());
+    }
+    if let Some(v) = &raw.network.vxlan {
+        if v.enabled {
+            let l3_bind: SocketAddr = v
+                .bind
+                .parse()
+                .map_err(|_| format!("network.vxlan.bind invalid socket address '{}'", v.bind))?;
+            if bind == l3_bind && cfg.vni == v.vni {
+                return Err(
+                    "l2_vxlan conflicts with [network.vxlan] (same bind/VNI; use a separate underlay)"
+                        .into(),
+                );
+            }
+        }
+    }
+    Ok(Some(ResolvedL2Vxlan {
+        bind,
+        peer,
+        vni: cfg.vni,
+        port: cfg.port,
+        underlay_mtu: cfg.underlay_mtu,
+    }))
 }
 
 fn default_mru() -> usize {
@@ -911,6 +1052,11 @@ pub struct ResolvedConfig {
     pub saslauthd: Option<ResolvedSaslauthd>,
     /// Present only when network.vxlan is enabled (Phase 10).
     pub vxlan: Option<ResolvedVxlan>,
+    /// Real UDP/VXLAN underlay for one explicit `[l2_lifecycle]` port, when
+    /// `[l2_vxlan] enabled = true`; None when absent/disabled. This is the
+    /// only L2 UDP socket entry and it is validated against the explicit
+    /// lifecycle VNI/port/role.
+    pub l2_vxlan: Option<ResolvedL2Vxlan>,
     /// Resolved [local_entry] when enabled; None when absent/disabled.
     /// Static configuration only: no listener/socket is opened by `serve`
     /// until a separate issuance/authorization contract is wired.
@@ -1191,6 +1337,7 @@ impl ResolvedConfig {
         // Experimental/internal memory-only L2 lifecycle (§15.3): explicit
         // table only; absent stays disabled. Never derived from the L3 uplink.
         let l2_lifecycle_spec = resolve_l2_lifecycle(&raw)?;
+        let l2_vxlan = resolve_l2_vxlan(&raw)?;
         let local_entry = resolve_local_entry(&raw, subnet, subnet_prefix, server_ip)?;
 
         if raw.network.mru < 576 || raw.network.mru > 4095 {
@@ -1302,6 +1449,7 @@ impl ResolvedConfig {
             max_parallel_hashes,
             saslauthd,
             vxlan,
+            l2_vxlan,
             local_entry,
             server_enabled,
             wstp,
@@ -1975,5 +2123,127 @@ max_tcp_per_client = 128
         assert!(ResolvedConfig::load(&write_tmp("net", &net)).is_err());
         let bcast = GOOD.replace("server_ip = \"10.100.0.1\"", "server_ip = \"10.100.0.255\"");
         assert!(ResolvedConfig::load(&write_tmp("bcast", &bcast)).is_err());
+    }
+
+    const L2_LIFECYCLE: &str = r#"
+[l2_lifecycle]
+[[l2_lifecycle.links]]
+vni = 100
+segment = 100
+[[l2_lifecycle.links.ports]]
+port = 1
+role = "vxlans"
+[[l2_lifecycle.links.ports]]
+port = 2
+role = "ethernet"
+macs = ["02:00:00:00:00:02"]
+[[l2_lifecycle.links.ports]]
+port = 3
+role = "ethernet"
+macs = ["02:00:00:00:00:03"]
+"#;
+
+    const L2_VXLAN: &str = r#"
+[l2_vxlan]
+enabled = true
+bind = "127.0.0.1:0"
+peer = "127.0.0.1:4789"
+vni = 100
+port = 1
+underlay_mtu = 1500
+"#;
+
+    #[test]
+    fn l2_vxlan_enabled_resolves_against_explicit_lifecycle() {
+        let cfg = format!("{GOOD}{L2_LIFECYCLE}{L2_VXLAN}");
+        let r = ResolvedConfig::load(&write_tmp("l2vxok", &cfg)).unwrap();
+        let l2 = r.l2_vxlan.as_ref().expect("l2 vxlan resolved");
+        assert_eq!(l2.vni, 100);
+        assert_eq!(l2.port, 1);
+        assert_eq!(l2.underlay_mtu, 1500);
+        assert_eq!(l2.peer.to_string(), "127.0.0.1:4789");
+        assert!(r.l2_lifecycle_spec().is_some());
+    }
+
+    #[test]
+    fn l2_vxlan_requires_lifecycle_and_vxlans_role() {
+        // Enabled without [l2_lifecycle] is a hard error, never an implicit
+        // lifecycle and never a conversion from the L3 uplink.
+        let no_life = format!("{GOOD}{L2_VXLAN}");
+        assert!(ResolvedConfig::load(&write_tmp("l2vxnolife", &no_life)).is_err());
+
+        // The named port must be Vxlan-role, not Ethernet.
+        let eth_port_1 = L2_LIFECYCLE.replace(
+            "port = 1\nrole = \"vxlans\"",
+            "port = 1\nrole = \"ethernet\"",
+        );
+        let wrong_role = format!("{GOOD}{eth_port_1}{L2_VXLAN}");
+        assert!(ResolvedConfig::load(&write_tmp("l2vxwrongrole", &wrong_role)).is_err());
+
+        // A VNI absent from [l2_lifecycle] is rejected.
+        let bad_vni = L2_VXLAN.replace("vni = 100", "vni = 200");
+        let bad_vni_cfg = format!("{GOOD}{L2_LIFECYCLE}{bad_vni}");
+        assert!(ResolvedConfig::load(&write_tmp("l2vxbadvni", &bad_vni_cfg)).is_err());
+    }
+
+    #[test]
+    fn l2_vxlan_disabled_and_invalid_rejected() {
+        let off = format!(
+            "{GOOD}{L2_LIFECYCLE}{}",
+            L2_VXLAN.replace("enabled = true", "enabled = false")
+        );
+        assert!(ResolvedConfig::load(&write_tmp("l2vxoff", &off))
+            .unwrap()
+            .l2_vxlan
+            .is_none());
+
+        let ipv6_peer = L2_VXLAN.replace("127.0.0.1:4789", "fe80::1:4789");
+        assert!(ResolvedConfig::load(&write_tmp(
+            "l2vxip6",
+            &format!("{GOOD}{L2_LIFECYCLE}{ipv6_peer}")
+        ))
+        .is_err());
+
+        let multicast_peer = L2_VXLAN.replace("127.0.0.1:4789", "224.0.0.1:4789");
+        assert!(ResolvedConfig::load(&write_tmp(
+            "l2vxmcast",
+            &format!("{GOOD}{L2_LIFECYCLE}{multicast_peer}")
+        ))
+        .is_err());
+
+        let low_mtu = L2_VXLAN.replace("underlay_mtu = 1500", "underlay_mtu = 500");
+        assert!(ResolvedConfig::load(&write_tmp(
+            "l2vxmtu",
+            &format!("{GOOD}{L2_LIFECYCLE}{low_mtu}")
+        ))
+        .is_err());
+
+        let bad_bind = L2_VXLAN.replace("bind = \"127.0.0.1:0\"", "bind = \"nope\"");
+        assert!(ResolvedConfig::load(&write_tmp(
+            "l2vxbind",
+            &format!("{GOOD}{L2_LIFECYCLE}{bad_bind}")
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn l2_vxlan_conflicts_with_l3_bind_vni() {
+        let l3 = r#"
+[network.vxlan]
+enabled = true
+bind = "0.0.0.0:4789"
+peer = "192.0.2.20:4789"
+vni = 100
+link_cidr = "172.31.255.0/30"
+local_ip = "172.31.255.1"
+local_mac = "02:00:00:00:00:01"
+gateway_ip = "172.31.255.2"
+gateway_mac = "02:00:00:00:00:02"
+routes = ["10.20.0.0/16"]
+underlay_mtu = 1500
+"#;
+        let l2 = L2_VXLAN.replace("bind = \"127.0.0.1:0\"", "bind = \"0.0.0.0:4789\"");
+        let cfg = format!("{GOOD}{L2_LIFECYCLE}{l2}{l3}");
+        assert!(ResolvedConfig::load(&write_tmp("l2vxl3", &cfg)).is_err());
     }
 }
