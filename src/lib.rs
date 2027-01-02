@@ -126,4 +126,5 @@ pub mod l2;
 /// Router/session/IPAM boundary and live port handle are the next step.
 pub mod l2_adapter;
 pub mod l2_core;
+pub mod l2_vpn;
 pub mod veb_policy;

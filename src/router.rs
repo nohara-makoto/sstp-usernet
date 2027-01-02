@@ -64,6 +64,9 @@ struct IcmpErrWindow {
 }
 
 /// The virtual router.
+/// Shared slot for the real L2 egress (review 8305215872 B–D).
+type L2EgressSlot = Arc<std::sync::Mutex<Option<Arc<crate::l2_vpn::L2Egress>>>>;
+
 pub struct Router {
     inner: Mutex<Inner>,
     server_ip: Ipv4Addr,
@@ -88,6 +91,8 @@ pub struct Router {
     /// VXLAN control link CIDR: VPN clients must never reach it (not even
     /// via NAT); destinations inside it are dropped at classification.
     vxlan_link: Option<(Ipv4Addr, u8)>,
+    /// Real L2 port→Router wiring (review 8305215872 B–D); None when disabled.
+    l2_egress: L2EgressSlot,
 }
 
 /// Outcome of routing one inbound PPP frame (AGENTS.md §6.2, R07a).
@@ -243,11 +248,37 @@ impl Router {
             vxlan_routes,
             vxlan_inner_mtu,
             vxlan_link,
+            // Real L2 port→Router wiring (review 8305215872 B–D); None when
+            // disabled. The mutex is only touched at startup/handoff, never
+            // across an await.
+            l2_egress: Self::empty_l2_egress_slot(),
         })
+    }
+
+    /// Empty egress slot (type position avoids the generic-in-expression
+    /// ambiguity that a deeply nested `Arc<Mutex<Option<Arc<...>>>>` literal
+    /// triggers in this expression position).
+    fn empty_l2_egress_slot() -> Arc<std::sync::Mutex<Option<Arc<crate::l2_vpn::L2Egress>>>> {
+        Arc::new(std::sync::Mutex::new(None))
     }
 
     pub fn server_ip(&self) -> Ipv4Addr {
         self.server_ip
+    }
+
+    /// Install the real L2 egress handle (startup only). When set, the router's
+    /// Vxlan route for a covered destination is handed to the L2 actor instead
+    /// of the VXLAN uplink; a full/closed L2 queue is `Failed` and the caller
+    /// must not fall back.
+    pub fn set_l2_egress(&self, egress: Arc<crate::l2_vpn::L2Egress>) {
+        *self.l2_egress.lock().unwrap_or_else(|e| e.into_inner()) = Some(egress);
+    }
+
+    /// Hand a validated Vxlan-route packet to the L2 port when covered.
+    /// `None` = no L2 egress configured (use the VXLAN uplink).
+    pub fn handoff_l2(&self, dst: Ipv4Addr, ipv4: &[u8]) -> Option<crate::l2_vpn::Handoff> {
+        let guard = self.l2_egress.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|egress| egress.handoff(dst, ipv4))
     }
 
     /// The virtual subnet as a smoltcp CIDR, for components that need the

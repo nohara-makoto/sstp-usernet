@@ -231,6 +231,9 @@ fn build_config(opts: &InitOptions, mode: AuthMode) -> Config {
             deny_cidrs: Vec::new(),
         },
         limits: crate::config::Limits::default(),
+        // Real L2 wiring stays disabled in `init`; the generated config keeps
+        // the exact shape of pre-R1 configs (key absent).
+        l2_vpn: None,
         wstp: None,
         // Experimental/internal `[l2_lifecycle]` stays disabled in `init`
         // output; the generated config is unchanged apart from the absent key.

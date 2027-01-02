@@ -42,6 +42,14 @@ pub struct Config {
     /// converted from `[network.vxlan]` (the separate L3 uplink).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l2_vxlan: Option<L2VxlanCfg>,
+    /// Real wiring of one explicit Ethernet L2 port into the existing Router
+    /// (review 8305215872 B–D). Absent or `enabled = false` = disabled
+    /// (default). Requires `[l2_lifecycle]` and validates the port/prefix
+    /// plan; no TUN/VTEP/new privileges are implied beyond the port's existing
+    /// underlay. Skipped from TOML output while disabled, so generated and
+    /// existing configs keep their exact shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l2_vpn: Option<L2VpnCfg>,
     /// Experimental/internal SOCKS5 CONNECT entry (AGENTS.md §15.3 LOC-01).
     /// Absent or `enabled = false` = no listener/socket/runtime change
     /// (default). Static validation only; `serve` does not wire this entry
@@ -484,6 +492,251 @@ pub struct L2VxlanPortCfg {
     /// Optional per-port MTU; absent uses `[l2_vxlan] underlay_mtu`.
     #[serde(default)]
     pub underlay_mtu: Option<usize>,
+}
+
+/// `[l2_vpn]` — real wiring of one explicit Ethernet L2 port into the existing
+/// L3 Router (review 8305215872 B–D). Absent or `enabled = false` = disabled
+/// and no port/task/route/socket.
+///
+/// The named port must be an existing `ethernet` port of `[l2_lifecycle]`; the
+/// routed prefix must be disjoint from the link segment and the VPN subnet and
+/// must not be /0. This does not imply a VTEP/TUN/raw socket: the port's
+/// existing configured underlay carries frames, and the Router/NAT/ACL remain
+/// the single policy point. A present-but-invalid table is a config error
+/// (fail closed, no fallback).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct L2VpnCfg {
+    #[serde(default)]
+    pub enabled: bool,
+    pub vni: u32,
+    pub port: u32,
+    pub link_mac: String,
+    pub router_ip: String,
+    pub router_mac: String,
+    /// Router address in the VPN subnet; it never sources egress.
+    pub router_vpn_ip: String,
+    /// Link segment (on-link) network address and prefix.
+    pub subnet: String,
+    pub prefix: u8,
+    /// Routed prefix reachable behind `gateway_ip`.
+    pub remote_prefix: String,
+    /// On-link next hop for `remote_prefix`; its MAC is learned by ARP.
+    pub gateway_ip: String,
+    #[serde(default = "default_l2_vpn_neighbors")]
+    pub max_neighbors: usize,
+    #[serde(default = "default_l2_vpn_neighbor_ttl")]
+    pub neighbor_ttl_sec: u64,
+    #[serde(default = "default_l2_vpn_pending_arp")]
+    pub max_pending_arp: usize,
+    #[serde(default = "default_l2_vpn_arp_ttl")]
+    pub arp_ttl_sec: u64,
+}
+
+fn default_l2_vpn_neighbors() -> usize {
+    16
+}
+
+fn default_l2_vpn_neighbor_ttl() -> u64 {
+    300
+}
+
+fn default_l2_vpn_pending_arp() -> usize {
+    8
+}
+
+fn default_l2_vpn_arp_ttl() -> u64 {
+    30
+}
+
+/// Resolved `[l2_vpn]` table: the adapter config (link segment, VPN subnet,
+/// routed prefix, gateway, ARP bounds) plus the explicit port identity.
+#[derive(Debug, Clone)]
+pub struct ResolvedL2Vpn {
+    pub adapter: crate::l2_adapter::AdapterConfig,
+    pub remote_prefix: (Ipv4Addr, u8),
+    pub vni: u32,
+    pub port: u32,
+}
+
+fn parse_mac_strict(s: &str, what: &str) -> Result<[u8; 6], String> {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 6 {
+        return Err(format!(
+            "{what}: expected 6 hex octets separated by ':', got '{s}'"
+        ));
+    }
+    let mut mac = [0u8; 6];
+    for (i, p) in parts.iter().enumerate() {
+        mac[i] = u8::from_str_radix(p, 16)
+            .map_err(|_| format!("{what}: invalid octet '{p}' in '{s}'"))?;
+    }
+    if mac == [0u8; 6] {
+        return Err(format!("{what}: MAC '{s}' is all-zero"));
+    }
+    if mac[0] & 0x01 != 0 {
+        return Err(format!("{what}: MAC '{s}' is multicast"));
+    }
+    Ok(mac)
+}
+
+fn cidr_mask(prefix: u8) -> Option<u32> {
+    if prefix > 32 {
+        return None;
+    }
+    Some(if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    })
+}
+
+fn cidr_contains(net: Ipv4Addr, prefix: u8, other: Ipv4Addr, other_prefix: u8) -> Option<bool> {
+    let a = cidr_mask(prefix)?;
+    let b = cidr_mask(other_prefix)?;
+    Some((u32::from(net) & a) == (u32::from(other) & b))
+}
+
+fn cidrs_overlap(a_net: Ipv4Addr, a_prefix: u8, b_net: Ipv4Addr, b_prefix: u8) -> bool {
+    cidr_contains(a_net, a_prefix, b_net, b_prefix).unwrap_or(false)
+}
+
+fn resolve_l2_vpn(
+    raw: &Config,
+    vpn_net: Ipv4Addr,
+    vpn_prefix: u8,
+) -> Result<Option<ResolvedL2Vpn>, String> {
+    let Some(cfg) = &raw.l2_vpn else {
+        return Ok(None);
+    };
+    if !cfg.enabled {
+        return Ok(None);
+    }
+    let links = raw
+        .l2_lifecycle
+        .as_ref()
+        .ok_or("l2_vpn requires an explicit [l2_lifecycle] table")?;
+    let link = links
+        .links
+        .iter()
+        .find(|l| l.vni == cfg.vni)
+        .ok_or_else(|| {
+            format!(
+                "l2_vpn: vni {} is not present in [l2_lifecycle] links",
+                cfg.vni
+            )
+        })?;
+    if !link
+        .ports
+        .iter()
+        .any(|p| p.port == cfg.port && p.role == L2PortRole::Ethernet)
+    {
+        return Err(format!(
+            "l2_vpn: vni {} port {} is not an ethernet port of the L2 lifecycle",
+            cfg.vni, cfg.port
+        ));
+    }
+    let link_net: Ipv4Addr = cfg
+        .subnet
+        .parse()
+        .map_err(|_| format!("l2_vpn.subnet '{}' is not an IPv4 address", cfg.subnet))?;
+    if cfg.prefix > 32 {
+        return Err("l2_vpn.prefix must be 0..=32".into());
+    }
+    // remote_prefix is a network address + prefix: parse it once as CIDR so
+    // the routed prefix is explicit and non-overlapping.
+    let (remote_net, remote_prefix) = parse_l2_cidr(&cfg.remote_prefix, "l2_vpn.remote_prefix")?;
+    let gateway_ip: Ipv4Addr = cfg.gateway_ip.parse().map_err(|_| {
+        format!(
+            "l2_vpn.gateway_ip '{}' is not an IPv4 address",
+            cfg.gateway_ip
+        )
+    })?;
+    let router_ip: Ipv4Addr = cfg.router_ip.parse().map_err(|_| {
+        format!(
+            "l2_vpn.router_ip '{}' is not an IPv4 address",
+            cfg.router_ip
+        )
+    })?;
+    let router_vpn_ip: Ipv4Addr = cfg.router_vpn_ip.parse().map_err(|_| {
+        format!(
+            "l2_vpn.router_vpn_ip '{}' is not an IPv4 address",
+            cfg.router_vpn_ip
+        )
+    })?;
+    let link_mac = parse_mac_strict(&cfg.link_mac, "l2_vpn.link_mac")?;
+    let router_mac = parse_mac_strict(&cfg.router_mac, "l2_vpn.router_mac")?;
+    if link_mac == router_mac {
+        return Err("l2_vpn: link_mac and router_mac must differ".into());
+    }
+    if router_ip == gateway_ip {
+        return Err("l2_vpn: gateway_ip must differ from router_ip".into());
+    }
+    let gateway_mask = cidr_mask(cfg.prefix).ok_or("l2_vpn.prefix out of range")?;
+    if (u32::from(gateway_ip) & gateway_mask) != (u32::from(link_net) & gateway_mask) {
+        return Err("l2_vpn.gateway_ip must be inside l2_vpn.subnet/prefix".into());
+    }
+    if cidrs_overlap(link_net, cfg.prefix, remote_net, remote_prefix)
+        || cidrs_overlap(vpn_net, vpn_prefix, remote_net, remote_prefix)
+    {
+        return Err(
+            "l2_vpn.remote_prefix must be disjoint from the link segment and the VPN subnet".into(),
+        );
+    }
+    if remote_prefix == 0 {
+        return Err("l2_vpn.remote_prefix must not be 0.0.0.0/0".into());
+    }
+    if cidr_contains(vpn_net, vpn_prefix, router_vpn_ip, 32).unwrap_or(false) {
+        // ok: inside the VPN subnet
+    } else {
+        return Err("l2_vpn.router_vpn_ip must be inside the VPN subnet".into());
+    }
+    if cfg.max_neighbors == 0 || cfg.max_pending_arp == 0 {
+        return Err("l2_vpn max_neighbors/max_pending_arp must be >= 1".into());
+    }
+    if cfg.neighbor_ttl_sec == 0 || cfg.arp_ttl_sec == 0 {
+        return Err("l2_vpn neighbor/arp TTLs must be > 0".into());
+    }
+    Ok(Some(ResolvedL2Vpn {
+        adapter: crate::l2_adapter::AdapterConfig {
+            link_mac,
+            router_ip,
+            router_vpn_ip,
+            router_mac,
+            subnet: link_net,
+            prefix: cfg.prefix,
+            vpn_subnet: vpn_net,
+            vpn_prefix,
+            remote_prefix: Some((remote_net, remote_prefix)),
+            gateway_ip,
+            max_neighbors: cfg.max_neighbors,
+            neighbor_ttl: cfg.neighbor_ttl_sec,
+            max_pending_arp: cfg.max_pending_arp,
+            arp_ttl: cfg.arp_ttl_sec,
+        },
+        remote_prefix: (remote_net, remote_prefix),
+        vni: cfg.vni,
+        port: cfg.port,
+    }))
+}
+
+/// Parse "a.b.c.d/len" into (network, prefix); the host bits of the network
+/// are rejected so the configured routed prefix is explicit.
+fn parse_l2_cidr(s: &str, what: &str) -> Result<(Ipv4Addr, u8), String> {
+    let (addr, prefix) = s
+        .split_once('/')
+        .ok_or_else(|| format!("{what} must be CIDR notation (e.g. 10.20.0.0/16), got '{s}'"))?;
+    let ip: Ipv4Addr = addr
+        .parse()
+        .map_err(|_| format!("{what}: invalid IPv4 address '{addr}'"))?;
+    let prefix: u8 = prefix
+        .parse()
+        .map_err(|_| format!("{what}: invalid prefix '{prefix}'"))?;
+    let mask = cidr_mask(prefix).ok_or_else(|| format!("{what}: prefix out of range"))?;
+    if u32::from(ip) & mask != u32::from(ip) {
+        return Err(format!("{what}: host bits set in '{s}'"));
+    }
+    Ok((ip, prefix))
 }
 
 /// Maximum number of explicit L2 VXLAN underlay ports. Bounded so a config
@@ -1196,6 +1449,8 @@ pub struct ResolvedConfig {
     /// a one-element vec. Each entry has its own socket/task and lease, and
     /// the entries are validated against the explicit lifecycle VNI/port/role.
     pub l2_vxlan: Option<Vec<ResolvedL2Vxlan>>,
+    /// Resolved `[l2_vpn]` wiring when enabled; None when absent/disabled.
+    pub l2_vpn: Option<ResolvedL2Vpn>,
     /// Resolved [local_entry] when enabled; None when absent/disabled.
     /// Static configuration only: no listener/socket is opened by `serve`
     /// until a separate issuance/authorization contract is wired.
@@ -1477,6 +1732,7 @@ impl ResolvedConfig {
         // table only; absent stays disabled. Never derived from the L3 uplink.
         let l2_lifecycle_spec = resolve_l2_lifecycle(&raw)?;
         let l2_vxlan = resolve_l2_vxlan(&raw)?;
+        let l2_vpn = resolve_l2_vpn(&raw, subnet, subnet_prefix)?;
         let local_entry = resolve_local_entry(&raw, subnet, subnet_prefix, server_ip)?;
 
         if raw.network.mru < 576 || raw.network.mru > 4095 {
@@ -1589,6 +1845,7 @@ impl ResolvedConfig {
             saslauthd,
             vxlan,
             l2_vxlan,
+            l2_vpn,
             local_entry,
             server_enabled,
             wstp,

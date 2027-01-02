@@ -303,6 +303,11 @@ pub struct ServerHandle {
     /// supplied. `None` = default/no config: no owner, task or socket.
     /// Released on shutdown (awaited, release reported) / drop (best effort).
     l2: Option<crate::l2_runtime::L2Runtime>,
+    /// Real L2 Ethernet port→Router wiring (review 8305215872 B–D): the one
+    /// bounded driver for an explicit `[l2_vpn]` route. `None` = disabled.
+    /// Released before the L2 runtime close (shutdown) / dropped (drop: abort
+    /// + port lease release) so no driver or detached port survives.
+    l2_actor: Option<crate::l2_vpn::L2PortActor>,
     /// Real UDP/VXLAN underlay connectors, one per explicit `[l2_vxlan.ports]`
     /// entry (review 8298218292 C). Each stops before the L2 runtime close so
     /// its port lease is released (detach + queue reclamation) and the runtime
@@ -336,6 +341,10 @@ impl Drop for ServerHandle {
         if let Some(mut l2) = self.l2.take() {
             l2.abort();
         }
+        // Real L2 Ethernet wiring (review 8305215872 B–D): dropping the actor
+        // aborts its driver and releases the port lease (best effort; the
+        // normal path awaits the ordered shutdown in shutdown()).
+        drop(self.l2_actor.take());
         // Best effort: never leave tasks detached if the handle is dropped
         // without an explicit shutdown.
         self.store.shutdown();
@@ -402,6 +411,15 @@ impl ServerHandle {
                         );
                     }
                 }
+            }
+        }
+        // Release the real L2 Ethernet port wiring (review
+        // 8305215872 B–D) before the L2 runtime close: the driver exits and
+        // the port lease is released, then the runtime cannot race it.
+        if let Some(a) = self.l2_actor.take() {
+            match tokio::time::timeout(L2_VXLAN_SHUTDOWN, a.shutdown()).await {
+                Ok(()) => tracing::info!("server: L2 Ethernet port released on shutdown"),
+                Err(_) => tracing::warn!("server: L2 Ethernet port shutdown timed out; aborting"),
             }
         }
         // Release the explicit L2 runtime before the supervisor/sessions
@@ -987,6 +1005,30 @@ pub async fn run_on_managed(
             .map(|v| crate::vxlan::inner_mtu(v.underlay_mtu)),
         cfg.vxlan.as_ref().map(|v| v.link_cidr),
     );
+    // Real L2 port→Router wiring (review 8305215872 B–D): one explicit
+    // Ethernet port gets one bounded actor; covered Vxlan destinations are
+    // handed to it instead of the VXLAN uplink. Disabled = no task/route.
+    // Startup failure fails closed (no partial port/task).
+    let mut l2_actor: Option<crate::l2_vpn::L2PortActor> = None;
+    if let Some(l2vpn) = cfg.l2_vpn.as_ref() {
+        let Some(l2) = l2.as_mut() else {
+            return Err("l2_vpn enabled requires an explicit [l2_lifecycle] runtime".into());
+        };
+        let handle = l2.take_port(l2vpn.vni, l2vpn.port).ok_or_else(|| {
+            format!(
+                "l2_vpn: vni {} port {} is not taken (not configured?)",
+                l2vpn.vni, l2vpn.port
+            )
+        })?;
+        let eth = match handle {
+            crate::l2_runtime::L2PortHandle::Eth(h) => h,
+            _ => return Err("l2_vpn: port is not an ethernet port".into()),
+        };
+        let (egress, actor) =
+            crate::l2_vpn::L2PortActor::spawn(eth, l2vpn.adapter.clone(), router.clone());
+        router.set_l2_egress(egress);
+        l2_actor = Some(actor);
+    }
     // L3 VxlanUplink task handle, declared before the first fallible step so
     // the startup cleanup path can always abort and reap it (review
     // 8303019492 B).
@@ -1118,6 +1160,7 @@ pub async fn run_on_managed(
         vxlan_task,
         wstp_task,
         l2,
+        l2_actor: l2_actor.take(),
         l2_vxlan_tasks,
         l2_vxlan_stops,
         store,
@@ -1422,6 +1465,7 @@ enum RouteExit {
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_route_exit(
     route: crate::router::Route,
+    router: &crate::router::Router,
     sid: u64,
     ip: std::net::Ipv4Addr,
     gate: &crate::session::SessionGate,
@@ -1444,11 +1488,22 @@ async fn dispatch_route_exit(
         }
         crate::router::Route::Vxlan { dst, ipv4 } => {
             // VXLAN-routed: ACL + readiness gate, never a NAT fallback
-            // (AGENTS.md §15.3).
+            // (AGENTS.md §15.3). With the real L2 port wired, a covered
+            // destination is handed to the L2 actor; a full/closed L2 queue
+            // is dropped (no VXLAN/NAT fallback). Uncovered destinations use
+            // the VXLAN uplink as before.
             if gate.network_ready() && acl.is_external_allowed(dst) {
-                if let Some(up) = &vxlan {
-                    if let Err(e) = up.send_from_vpn(sid, &ipv4).await {
-                        tracing::debug!("vxlan send: {e}");
+                match router.handoff_l2(dst, &ipv4) {
+                    Some(crate::l2_vpn::Handoff::HandedOff) => {}
+                    Some(crate::l2_vpn::Handoff::Failed) => {
+                        tracing::debug!("l2 vpn egress full/closed; drop without fallback");
+                    }
+                    Some(crate::l2_vpn::Handoff::NotCovered) | None => {
+                        if let Some(up) = &vxlan {
+                            if let Err(e) = up.send_from_vpn(sid, &ipv4).await {
+                                tracing::debug!("vxlan send: {e}");
+                            }
+                        }
                     }
                 }
             }
@@ -1790,6 +1845,7 @@ async fn run_session(
                                 // continue) is the shared dispatch_route_exit.
                                 match dispatch_route_exit(
                                     router.route_ipv4(sid, payload),
+                                    &router,
                                     sid,
                                     ip,
                                     &gate,

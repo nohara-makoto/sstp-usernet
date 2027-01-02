@@ -40,11 +40,22 @@ pub struct AdapterConfig {
     pub link_mac: Mac,
     /// Router (gateway) address on this segment; ARP replies must target it.
     pub router_ip: Ipv4Addr,
+    /// Router's own address in the VPN subnet; it never sources egress.
+    pub router_vpn_ip: Ipv4Addr,
     /// Router MAC on this segment.
     pub router_mac: Mac,
     /// Segment network address and prefix. Only this subnet is in-segment.
     pub subnet: Ipv4Addr,
     pub prefix: u8,
+    /// VPN (router) subnet that may be the destination of reverse traffic.
+    /// Keeps the link segment and the VPN pool distinct.
+    pub vpn_subnet: Ipv4Addr,
+    pub vpn_prefix: u8,
+    /// Routed prefix reachable through this segment (beyond `gateway_ip`).
+    /// `None` disables the routed (off-link) path.
+    pub remote_prefix: Option<(Ipv4Addr, u8)>,
+    /// On-link next hop for `remote_prefix`; its MAC is learned by ARP.
+    pub gateway_ip: Ipv4Addr,
     /// Finite neighbour table bound.
     pub max_neighbors: usize,
     /// Neighbour entry lifetime in virtual seconds.
@@ -194,7 +205,12 @@ impl AdapterState {
         if ip == self.cfg.router_ip {
             return Err(ArpError::IsRouter);
         }
-        if !self.cfg.in_subnet(ip) {
+        let resolvable = self.cfg.in_subnet(ip)
+            || match self.cfg.remote_prefix {
+                Some((net, prefix)) => in_subnet(ip, net, prefix),
+                None => false,
+            };
+        if !resolvable {
             return Err(ArpError::OffSegment);
         }
         if self.requested.contains_key(&ip) {
@@ -268,28 +284,70 @@ pub fn encode_ipv4(
         return Err(EncodeError::FrameTooLarge);
     }
     let ip = Ipv4Packet::new_checked(packet).map_err(|_| EncodeError::BadHeader)?;
+    if ip.version() != 4 || ip.header_len() < 20 {
+        return Err(EncodeError::BadHeader);
+    }
+    let total = ip.total_len() as usize;
+    // The router already decremented TTL for the Vxlan route; the adapter
+    // must not alter the packet, only frame it. Exact total length and
+    // non-forwardable fragments are rejected here (single boundary).
+    if total != packet.len() || total < 20 {
+        return Err(EncodeError::BadHeader);
+    }
+    if ip.more_frags() || ip.frag_offset() != 0 {
+        return Err(EncodeError::BadHeader);
+    }
     if !ip.verify_checksum() {
         return Err(EncodeError::BadChecksum);
-    }
-    if ip.header_len() < 20 {
-        return Err(EncodeError::BadHeader);
     }
     if packet[8] == 0 {
         return Err(EncodeError::TtlZero);
     }
     let src = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
     let dst = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
-    if src == state.cfg.router_ip {
+    if src == state.cfg.router_ip || src == state.cfg.router_vpn_ip {
         return Err(EncodeError::SourceIsRouter);
     }
-    if !state.cfg.in_subnet(src) {
-        return Err(EncodeError::SourceOffSegment);
+    // Routed mode: the source is a remote-prefix peer (never the router's
+    // own link or VPN address); the destination is another remote-prefix
+    // host behind the on-link gateway. Link-only mode keeps the historical
+    // same-segment contract plus the authorized-source list for fixtures.
+    let routed = state.cfg.remote_prefix.is_some();
+    if routed {
+        if src == state.cfg.router_vpn_ip || src == state.cfg.router_ip {
+            return Err(EncodeError::SourceIsRouter);
+        }
+        match state.cfg.remote_prefix {
+            Some((net, prefix)) if in_subnet(src, net, prefix) => {}
+            _ => return Err(EncodeError::SourceOffSegment),
+        }
+    } else {
+        if !state.cfg.in_subnet(src) {
+            return Err(EncodeError::SourceOffSegment);
+        }
+        if !allowed_sources.contains(&src) {
+            return Err(EncodeError::SourceUnauthorized);
+        }
     }
-    if !allowed_sources.contains(&src) {
-        return Err(EncodeError::SourceUnauthorized);
-    }
+    // Destination: the router itself (on-link, fixed router MAC) or, in routed
+    // mode, a host in the remote prefix behind the on-link gateway. Other
+    // link destinations are not routed by this adapter (fail closed).
     let dst_mac = if dst == state.cfg.router_ip {
         state.cfg.router_mac
+    } else if routed {
+        match state.cfg.remote_prefix {
+            Some((net, prefix)) if in_subnet(dst, net, prefix) => {
+                let gw = state.cfg.gateway_ip;
+                if gw == state.cfg.router_ip || !state.cfg.in_subnet(gw) {
+                    return Err(EncodeError::DestinationOffSegment);
+                }
+                // The next hop is the gateway; the frame's destination MAC is
+                // the gateway's, learned by ARP. A missing entry makes the
+                // caller issue an ARP request and hold the packet.
+                state.lookup(gw, now).ok_or(EncodeError::NeighborUnknown)?
+            }
+            _ => return Err(EncodeError::DestinationOffSegment),
+        }
     } else if state.cfg.in_subnet(dst) {
         state.lookup(dst, now).ok_or(EncodeError::NeighborUnknown)?
     } else {
@@ -304,19 +362,38 @@ pub fn encode_ipv4(
     Ok(out)
 }
 
+/// Build an ARP request payload (Ethernet/IPv4, op=1) for `target_ip`.
+///
+/// The caller wraps it in a broadcast Ethernet frame with `link_mac` as the
+/// sender. Only the gateway/next hop is requested by the actor (remote hosts
+/// are reached through it), so this stays one on-link resolution.
+pub fn build_arp_request(sender_mac: Mac, sender_ip: Ipv4Addr, target_ip: Ipv4Addr) -> Vec<u8> {
+    let mut v = Vec::with_capacity(28);
+    v.extend_from_slice(&1u16.to_be_bytes()); // Ethernet
+    v.extend_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+    v.extend_from_slice(&[6, 4]);
+    v.extend_from_slice(&1u16.to_be_bytes()); // request
+    v.extend_from_slice(&sender_mac);
+    v.extend_from_slice(&sender_ip.octets());
+    v.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // target MAC unresolved
+    v.extend_from_slice(&target_ip.octets());
+    v
+}
+
 /// Decode one Ethernet frame on this segment.
 ///
-/// IPv4 frames addressed to the adapter are checked (checksum, total length,
-/// TTL, source authorization/binding, in-segment destination) and returned
-/// trimmed to the IPv4 total length. ARP frames are policy-checked and may
-/// learn a binding from a reply to a pending request; requests never learn.
+/// IPv4 frames addressed to the adapter are checked (checksum, exact total
+/// length, version/IHL, fragments, TTL, remote-only source, in-segment VPN
+/// destination) and returned trimmed to the IPv4 total length. ARP frames are
+/// policy-checked and may learn a binding from a reply to a pending request;
+/// requests never learn.
 pub fn decode_ethernet(
     state: &mut AdapterState,
     frame: &[u8],
     allowed_sources: &[Ipv4Addr],
     now: u64,
 ) -> Result<Decoded, DecodeError> {
-    if frame.len() < ETH_HEADER_LEN {
+    if frame.len() > MAX_ETHERNET_FRAME || frame.len() < ETH_HEADER_LEN {
         return Err(DecodeError::TooShort);
     }
     let dst_mac =
@@ -334,16 +411,32 @@ pub fn decode_ethernet(
             let arp = parse_arp(payload).map_err(|_| DecodeError::BadArp)?;
             let sender_ip = Ipv4Addr::from(arp.sender_ip);
             let target_ip = Ipv4Addr::from(arp.target_ip);
+            // Routed (remote-prefix) sources and link-subnet peers are valid
+            // ARP participants; the router's own address never sources ARP.
+            // Link-only mode keeps the authorized-source list for ARP peers.
+            let routed = state.cfg.remote_prefix.is_some();
             let sender_allowed = sender_ip != state.cfg.router_ip
-                && state.cfg.in_subnet(sender_ip)
-                && allowed_sources.contains(&sender_ip);
+                && if routed {
+                    state.cfg.in_subnet(sender_ip)
+                        || match state.cfg.remote_prefix {
+                            Some((net, prefix)) => in_subnet(sender_ip, net, prefix),
+                            None => false,
+                        }
+                } else {
+                    state.cfg.in_subnet(sender_ip) && allowed_sources.contains(&sender_ip)
+                };
             match arp.opcode {
-                1 => Ok(Decoded::Arp(ArpInfo {
-                    is_reply: false,
-                    accepted: sender_allowed,
-                    learned: None,
-                    full: false,
-                })),
+                1 => {
+                    // A request itself never creates a binding (a spoofer can
+                    // send any sender tuple). The actor resolves the gateway with
+                    // its own request and learns only from the matching reply.
+                    Ok(Decoded::Arp(ArpInfo {
+                        is_reply: false,
+                        accepted: sender_allowed,
+                        learned: None,
+                        full: false,
+                    }))
+                }
                 2 => {
                     // A reply is learned only when it is unicast to us, answers
                     // a pending request for the sender, and targets the
@@ -413,15 +506,18 @@ pub fn decode_ethernet(
                 return Err(DecodeError::NotOurDestination);
             }
             let ip = Ipv4Packet::new_checked(payload).map_err(|_| DecodeError::BadIpv4)?;
-            if !ip.verify_checksum() {
-                return Err(DecodeError::BadChecksum);
-            }
-            if ip.header_len() < 20 {
+            if ip.version() != 4 || ip.header_len() < 20 {
                 return Err(DecodeError::BadIpv4);
             }
             let total = ip.total_len() as usize;
-            if total < 20 || total > payload.len() {
+            if !(20..=MAX_IPV4_FRAME).contains(&total) || total > payload.len() {
                 return Err(DecodeError::BadIpv4);
+            }
+            if ip.more_frags() || ip.frag_offset() != 0 {
+                return Err(DecodeError::BadIpv4);
+            }
+            if !ip.verify_checksum() {
+                return Err(DecodeError::BadChecksum);
             }
             // Ethernet minimum-frame padding is tolerated only when the bytes
             // after the IPv4 total length are zero; anything else is malformed.
@@ -436,13 +532,33 @@ pub fn decode_ethernet(
             if src == state.cfg.router_ip {
                 return Err(DecodeError::SourceIsRouter);
             }
-            if !state.cfg.in_subnet(src) {
-                return Err(DecodeError::SourceOffSegment);
+            // Routed mode: only remote-prefix sources may deliver to VPN/router
+            // destinations (the VPN subnet itself is never accepted from the
+            // underlay: anti-spoof). Link-only mode keeps the historical
+            // same-segment source contract for the existing fixtures.
+            let routed = state.cfg.remote_prefix.is_some();
+            let source_ok = if routed {
+                match state.cfg.remote_prefix {
+                    Some((net, prefix)) => in_subnet(src, net, prefix),
+                    None => false,
+                }
+            } else {
+                state.cfg.in_subnet(src) && allowed_sources.contains(&src)
+            };
+            if !source_ok {
+                return Err(if routed || !state.cfg.in_subnet(src) {
+                    DecodeError::SourceOffSegment
+                } else {
+                    DecodeError::SourceUnauthorized
+                });
             }
-            if !allowed_sources.contains(&src) {
-                return Err(DecodeError::SourceUnauthorized);
-            }
-            if dst != state.cfg.router_ip && !state.cfg.in_subnet(dst) {
+            let dst_ok = if state.cfg.remote_prefix.is_some() {
+                dst == state.cfg.router_ip
+                    || in_subnet(dst, state.cfg.vpn_subnet, state.cfg.vpn_prefix)
+            } else {
+                dst == state.cfg.router_ip || state.cfg.in_subnet(dst)
+            };
+            if !dst_ok {
                 return Err(DecodeError::DestinationOffSegment);
             }
             if let Some(mac) = state.lookup(src, now) {
@@ -465,14 +581,27 @@ mod tests {
         AdapterConfig {
             link_mac: [0x02, 0, 0, 0, 0, 0x01],
             router_ip: "10.0.0.1".parse().unwrap(),
+            router_vpn_ip: "10.100.0.1".parse().unwrap(),
             router_mac: [0x02, 0, 0, 0, 0, 0x02],
             subnet: "10.0.0.0".parse().unwrap(),
             prefix: 24,
+            vpn_subnet: "10.100.0.0".parse().unwrap(),
+            vpn_prefix: 24,
+            remote_prefix: None,
+            gateway_ip: "10.0.0.1".parse().unwrap(),
             max_neighbors: 4,
             neighbor_ttl: 1000,
             max_pending_arp: 4,
             arp_ttl: 100,
         }
+    }
+
+    /// Same segment plus one routed remote prefix behind an on-link gateway.
+    fn cfg_remote() -> AdapterConfig {
+        let mut c = cfg();
+        c.remote_prefix = Some(("10.20.0.0".parse().unwrap(), 16));
+        c.gateway_ip = "10.0.0.2".parse().unwrap();
+        c
     }
 
     fn ip(s: &str) -> Ipv4Addr {
@@ -997,5 +1126,104 @@ mod tests {
             state.note_arp_request(ip("10.0.0.50"), 30),
             Err(ArpError::Full)
         );
+    }
+
+    #[test]
+    fn routed_mode_uses_gateway_and_rejects_same_segment_sources() {
+        let mut state = AdapterState::new(cfg_remote());
+        let link_mac = state.config().link_mac;
+        // Resolve the on-link gateway with a request/reply pair (the only
+        // ARP the actor issues for next-hop resolution).
+        state.note_arp_request(ip("10.0.0.2"), 10).unwrap();
+        let gw_reply = arp_reply_for(
+            mac("02:00:00:00:00:02"),
+            ip("10.0.0.2"),
+            link_mac,
+            state.config().router_ip,
+        );
+        let frame = eth_ethertype(link_mac, mac("02:00:00:00:00:02"), ETHERTYPE_ARP, &gw_reply);
+        match decode_ethernet(&mut state, &frame, &[], 10).unwrap() {
+            Decoded::Arp(info) => assert_eq!(
+                info.learned,
+                Some((ip("10.0.0.2"), mac("02:00:00:00:00:02")))
+            ),
+            other => panic!("expected ARP, got {other:?}"),
+        }
+        // Resolve two remote hosts through pending requests/replies.
+        for (offset, mac_octet) in [(0x02u8, 0x0au8), (0x03, 0x0bu8)] {
+            let host = Ipv4Addr::new(10, 20, 0, offset);
+            state.note_arp_request(host, 11 + offset as u64).unwrap();
+            let reply = arp_reply_for(
+                [0x02, 0, 0, 0, 0, mac_octet],
+                host,
+                link_mac,
+                state.config().router_ip,
+            );
+            let frame = eth_ethertype(
+                link_mac,
+                [0x02, 0, 0, 0, 0, mac_octet],
+                ETHERTYPE_ARP,
+                &reply,
+            );
+            match decode_ethernet(&mut state, &frame, &[], 12 + offset as u64).unwrap() {
+                Decoded::Arp(info) => assert!(info.learned.is_some()),
+                other => panic!("expected ARP, got {other:?}"),
+            }
+        }
+
+        // Forward to a remote host: the Ethernet destination is the gateway
+        // MAC, and the IPv4 packet is untouched (TTL already decremented).
+        let packet = ipv4("10.20.0.2", "10.20.0.3", b"hello");
+        let frame = encode_ipv4(&mut state, &packet, &[ip("10.20.0.2")], 20).unwrap();
+        assert_eq!(&frame[..6], mac("02:00:00:00:00:02"));
+        assert_eq!(&frame[6..12], link_mac);
+        assert_eq!(&frame[14..], packet.as_slice());
+
+        // Ingress from the remote prefix to a VPN address is accepted.
+        let ingress = eth(
+            link_mac,
+            mac("02:00:00:00:00:0a"),
+            &ipv4("10.20.0.2", "10.100.0.10", b"back"),
+        );
+        match decode_ethernet(&mut state, &ingress, &[], 21).unwrap() {
+            Decoded::Ipv4(p) => assert_eq!(p, ipv4("10.20.0.2", "10.100.0.10", b"back")),
+            other => panic!("expected IPv4, got {other:?}"),
+        }
+
+        // Routed mode rejects same-subnet/VPN-subnet sources and off-route
+        // destinations, and never accepts a link-subnet source as remote.
+        let vpn_src = eth(
+            link_mac,
+            mac("02:00:00:00:00:0a"),
+            &ipv4("10.100.0.10", "10.20.0.3", b"x"),
+        );
+        assert!(matches!(
+            decode_ethernet(&mut state, &vpn_src, &[], 22),
+            Err(DecodeError::SourceOffSegment)
+        ));
+        let link_src = eth(
+            link_mac,
+            mac("02:00:00:00:00:02"),
+            &ipv4("10.0.0.2", "10.100.0.10", b"x"),
+        );
+        assert!(matches!(
+            decode_ethernet(&mut state, &link_src, &[], 23),
+            Err(DecodeError::SourceOffSegment)
+        ));
+        let off_route = encode_ipv4(
+            &mut state,
+            &ipv4("10.20.0.2", "10.9.9.9", b"x"),
+            &[ip("10.20.0.2")],
+            24,
+        );
+        assert_eq!(off_route, Err(EncodeError::DestinationOffSegment));
+        // A router source is never accepted on egress either.
+        let router_src = encode_ipv4(
+            &mut state,
+            &ipv4("10.100.0.1", "10.20.0.3", b"x"),
+            &[ip("10.100.0.1")],
+            25,
+        );
+        assert_eq!(router_src, Err(EncodeError::SourceIsRouter));
     }
 }
