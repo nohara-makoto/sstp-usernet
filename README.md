@@ -134,15 +134,43 @@ restarting the server.
 
 ## Known limitations (v0.1)
 
-- IPv4 only; no IPv6, no L2, no multicast/broadcast relay. Client IPv6
+- IPv4 only; no IPv6, no multicast/broadcast relay. Client IPv6
   traffic is not carried by the tunnel and may leave via the client's
-  normal non-VPN path (direct connection).
+  normal non-VPN path (direct connection). The integration branch adds an
+  explicit L2 VXLAN underlay for `[l2_lifecycle]` ports (see below), but
+  still has no PPP/SOCKS5/WSTP-to-L2 adapter and no IPv6/multicast.
 - External ICMP is Echo only; no traceroute, no general ICMP NAT. External
   ping depends on the environment (unprivileged Ping Socket permission);
   where it is unavailable, only external ping is disabled and TCP/UDP and
   internal ping keep working.
 - OCI container execution is not yet verified (`docs/OCI_TEST_PROCEDURE.md`).
 - Status details: `docs/PHASE6.md` and `docs/TEST_MATRIX.md`.
+
+## L2 VXLAN underlay (integration branch, explicit opt-in)
+
+An explicit `[l2_lifecycle]` (ports with roles `vxlans`/`ethernet`) plus
+`[l2_vxlan]` connects real UDP underlay ports to the single L2 Core
+(`l2_core`) and its port drivers. The single `bind/peer/vni/port` form is
+still accepted; `[[l2_vxlan.ports]]` allows up to 16 ports, one UDP socket
+and one connector task per port.
+
+- One socket per port: multiple peers/VNIs sharing one local
+  `IP:4789` (shared-socket demux) is **not** implemented and is rejected at
+  config time. A future design item is a pre-registered, finite shared
+  demultiplexer (fixed peer IP + 24-bit VNI, entropy source port, no
+  ambiguity for one tuple); it is design-only here, not a runtime feature.
+- Overlapping wildcard/specific binds, repeated `(vni, port)` entries and
+  conflicts with `[network.vxlan]` are config errors before any socket is
+  created. The older `[network.vxlan]` L3 uplink is a separate path
+  (Router + `VxlanUplink`, no L2 Core/Ethernet) and does not share sockets
+  with `[l2_vxlan]`.
+- VPN sessions, the local SOCKS5 entry (LOC) and the optional WSTP sidecar
+  are not attached to L2 ports yet; there is no PPP/SOCKS5/WSTP-to-L2
+  adapter in this build. The Core carries Ethernet frames between L2 ports
+  (static ethernet terminals and VXLAN connectors) only.
+- Real VTEP/NIC/non-loopback, throughput/latency/RSS/FD/perf, fuzzing,
+  Kubernetes/physical VTEP and Windows SSTP interop are not claimed by the
+  unit fixtures; see `docs/results/R42/` and the release tracker.
 
 ## WSTP sidecar (integration branch, experimental)
 
