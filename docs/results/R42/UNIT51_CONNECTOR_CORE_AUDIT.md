@@ -117,9 +117,12 @@ Proposed scope / dependencies:
 - Done this round: B (config overlap/duplicate port + startup cleanup with
   regression test), C audit, D README/tracker limits and future-design note,
   SIGTERM/SIGKILL observation.
-- Next (not started): the §4 adapter unit, then a real bidirectional
-  loopback IP↔Ethernet test, then re-run the full relevant suites and the
-  release tracker update. Do not start shared-socket demux, GNS3/UML
-  experiments, or any additional backend without a new review.
+- Adapter first unit done (core + fixtures only, not wired): `src/l2_adapter.rs`
+  with finite ARP/neighbour state (pending-reply-only learning, MAC binding
+  conflict drop, TTL/expiry, clean detach generation) and 8 unit fixtures
+  (commit `da6f1f8`). This is not a real PPP/L3 Router → port path; the real
+  bidirectional loopback/IP→Ethernet→Core→Ethernet→IP path remains next.
+  Do not start shared-socket demux, GNS3/UML experiments, or any additional
+  backend without a new review.
 - Tracker: `docs/V0_2_0_RELEASE_TRACKER.md` U4-R6 updated with B/C results
   and the remaining unit; evidence file: this document.
