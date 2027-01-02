@@ -121,5 +121,9 @@ pub mod l2_vxlan;
 /// In-memory Ethernet L2 port model (v0.2.0 U4 first unit,
 /// docs/V0_2_0_USERNET_INTEGRATION.md §2).
 pub mod l2;
+/// IPv4 ↔ Ethernet adapter core and fixtures for one explicit L2 segment
+/// (review 8303019492 C, first unit). Not wired into `serve()` yet: the real
+/// Router/session/IPAM boundary and live port handle are the next step.
+pub mod l2_adapter;
 pub mod l2_core;
 pub mod veb_policy;
