@@ -191,6 +191,12 @@ async fn rx_loop(
 ) {
     let max_udp = cfg.underlay_mtu.saturating_sub(20);
     let max_inner_eth = cfg.underlay_mtu.saturating_sub(UNDERLAY_OVERHEAD);
+    // A stop that arrived before this reader subscribed (immediate startup
+    // failure/cleanup) must not wait for a future `changed()` that never
+    // comes; check the current value first so the port is released promptly.
+    if *stop_rx.borrow() {
+        return;
+    }
     let mut buf = vec![0u8; cfg.underlay_mtu.saturating_add(64)];
     loop {
         tokio::select! {

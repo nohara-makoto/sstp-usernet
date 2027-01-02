@@ -84,6 +84,9 @@ const SUPERVISOR_ABORT_JOIN_GRACE: Duration = Duration::from_secs(2);
 /// loops, drain/release the port, and join the connector task. A miss is
 /// aborted and reported, never left detached.
 const L2_VXLAN_SHUTDOWN: Duration = Duration::from_secs(5);
+/// Bounded grace after aborting an L2 VXLAN connector that missed its stop
+/// signal, so a startup failure cannot leave a socket/lease detached.
+const L2_VXLAN_ABORT_GRACE: Duration = Duration::from_secs(2);
 
 /// Test-only counters (compiled only with `--features fault-injection`) so a
 /// test can observe that the supervisor actually entered the post-deadline abort
@@ -731,8 +734,63 @@ pub async fn run_on(
     Ok(())
 }
 
-/// Like [`run_on`], but returns a [`ServerHandle`] immediately so a test can
-/// shut the server down and await full teardown.
+/// Stop every L2 VXLAN connector started so far and await its task (bounded),
+/// draining both bookkeeping vectors so the call is idempotent. A task that
+/// misses its stop signal is aborted and reaped so no socket/lease survives.
+async fn stop_l2_vxlan_tasks(
+    tasks: &mut Vec<
+        tokio::task::JoinHandle<
+            Result<Arc<crate::l2_vxlan::L2VxlanStats>, crate::l2_vxlan::L2VxlanError>,
+        >,
+    >,
+    stops: &mut Vec<tokio::sync::watch::Sender<bool>>,
+) {
+    for stop in stops.drain(..) {
+        let _ = stop.send(true);
+    }
+    for h in tasks.drain(..) {
+        let mut h = h;
+        match tokio::time::timeout(L2_VXLAN_SHUTDOWN, &mut h).await {
+            Ok(Ok(_)) => {}  // task finished (Ok or Err; socket dropped)
+            Ok(Err(_)) => {} // join error (panic/cancel); socket dropped
+            Err(_) => {
+                // Do not leave a bound socket/lease behind: abort and reap
+                // within a short grace (startup failure, server not serving).
+                h.abort();
+                let _ = tokio::time::timeout(L2_VXLAN_ABORT_GRACE, &mut h).await;
+            }
+        }
+    }
+}
+
+/// Bounded teardown after a startup failure once L2 connectors may be
+/// running: close the runtime (so connector port releases complete), stop and
+/// join every connector with a bounded grace, and stop the TLS reload monitor.
+/// Returns the original startup error. Never leaves a bound socket, port lease
+/// or detached task behind (review 8299732821 B).
+async fn fail_after_l2_start(
+    err: String,
+    l2: &mut Option<crate::l2_runtime::L2Runtime>,
+    tasks: &mut Vec<
+        tokio::task::JoinHandle<
+            Result<Arc<crate::l2_vxlan::L2VxlanStats>, crate::l2_vxlan::L2VxlanError>,
+        >,
+    >,
+    stops: &mut Vec<tokio::sync::watch::Sender<bool>>,
+    store: &TlsStore,
+) -> String {
+    if let Some(l2) = l2.as_mut() {
+        match tokio::time::timeout(L2_VXLAN_SHUTDOWN, l2.close()).await {
+            Ok(close) if close.joined && close.release.is_some() => {}
+            Ok(_) => tracing::warn!("startup cleanup: L2 runtime closed without a full release"),
+            Err(_) => tracing::warn!("startup cleanup: L2 runtime close timed out"),
+        }
+    }
+    stop_l2_vxlan_tasks(tasks, stops).await;
+    store.shutdown();
+    err
+}
+
 pub const SUPER_CRAZY_BANNER: &str = r#" .~~~~.
  i====i_   [WARNING: HOLD MY OWN BEER MODE]
  |cccc|_)  Bypassing mandatory Argon2id — way beyond CHAP RC4 —
@@ -742,6 +800,8 @@ pub const SUPER_CRAZY_BANNER: &str = r#" .~~~~.
 
 pub const SUPER_CRAZY_FLAG: &str = "--i-am-a-crazy-fool-holding-my-own-beer-without-security";
 
+/// Like [`run_on`], but returns a [`ServerHandle`] immediately so a test can
+/// shut the server down and await full teardown.
 pub async fn run_on_managed(
     listener: TcpListener,
     store: Arc<TlsStore>,
@@ -907,8 +967,21 @@ pub async fn run_on_managed(
     );
     // Resolve external ICMP Echo availability BEFORE starting the TLS reload
     // monitor, so an `enabled`-mode startup failure leaves no monitor task or
-    // probe socket behind (AGENTS.md §6.4, R08d-1).
-    let icmp_on = resolve_icmp_echo(&cfg)?;
+    // probe socket behind (AGENTS.md §6.4, R08d-1). A failure here must also
+    // stop the L2 underlay connectors already prepared (review 8299732821 B).
+    let icmp_on = match resolve_icmp_echo(&cfg) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(fail_after_l2_start(
+                e,
+                &mut l2,
+                &mut l2_vxlan_tasks,
+                &mut l2_vxlan_stops,
+                &store,
+            )
+            .await);
+        }
+    };
     cfg.icmp_echo_enabled = icmp_on;
     let reloader = spawn_reloader(
         store.clone(),
@@ -926,15 +999,27 @@ pub async fn run_on_managed(
             let vx_acl = match crate::acl::Acl::new(&cfg) {
                 Ok(a) => Arc::new(a),
                 Err(e) => {
-                    store.shutdown();
-                    return Err(e);
+                    return Err(fail_after_l2_start(
+                        e,
+                        &mut l2,
+                        &mut l2_vxlan_tasks,
+                        &mut l2_vxlan_stops,
+                        &store,
+                    )
+                    .await);
                 }
             };
             match crate::vxlan::VxlanUplink::spawn(vcfg.clone(), vx_acl, router.clone()) {
                 Ok((up, task)) => (Some(up), Some(task)),
                 Err(e) => {
-                    store.shutdown();
-                    return Err(e);
+                    return Err(fail_after_l2_start(
+                        e,
+                        &mut l2,
+                        &mut l2_vxlan_tasks,
+                        &mut l2_vxlan_stops,
+                        &store,
+                    )
+                    .await);
                 }
             }
         }
@@ -960,8 +1045,14 @@ pub async fn run_on_managed(
             }
             Ok(None) => None,
             Err(e) => {
-                store.shutdown();
-                return Err(e);
+                return Err(fail_after_l2_start(
+                    e,
+                    &mut l2,
+                    &mut l2_vxlan_tasks,
+                    &mut l2_vxlan_stops,
+                    &store,
+                )
+                .await);
             }
         }
     };
