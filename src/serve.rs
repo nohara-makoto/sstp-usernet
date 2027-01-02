@@ -367,11 +367,14 @@ impl ServerHandle {
         for stop in &self.l2_vxlan_stops {
             let _ = stop.send(true);
         }
+        // `idx` is the connector index in this server, not the logical port
+        // configured for that connector; log it as `index` so the two cannot
+        // be confused in shutdown/cleanup output.
         for (idx, h) in self.l2_vxlan_tasks.drain(..).enumerate() {
             let mut h = AbortOnDrop(h);
             match tokio::time::timeout(L2_VXLAN_SHUTDOWN, &mut h.0).await {
                 Ok(Ok(Ok(stats))) => tracing::info!(
-                    port = idx,
+                    index = idx,
                     rx_frames = stats.rx_frames(),
                     tx_frames = stats.tx_frames(),
                     source_mismatch = stats.source_mismatch(),
@@ -381,10 +384,10 @@ impl ServerHandle {
                     "server: L2 VXLAN underlay released on shutdown"
                 ),
                 Ok(Ok(Err(e))) => {
-                    tracing::warn!(port = idx, "server: L2 VXLAN underlay failed: {e}")
+                    tracing::warn!(index = idx, "server: L2 VXLAN underlay failed: {e}")
                 }
                 Ok(Err(_)) => tracing::warn!(
-                    port = idx,
+                    index = idx,
                     "server: L2 VXLAN underlay did not confirm reaping after stop"
                 ),
                 Err(_) => {
@@ -394,7 +397,7 @@ impl ServerHandle {
                         .is_err()
                     {
                         tracing::error!(
-                            port = idx,
+                            index = idx,
                             "server: L2 VXLAN underlay did not confirm reaping after abort"
                         );
                     }
@@ -765,9 +768,11 @@ async fn stop_l2_vxlan_tasks(
 
 /// Bounded teardown after a startup failure once L2 connectors may be
 /// running: close the runtime (so connector port releases complete), stop and
-/// join every connector with a bounded grace, and stop the TLS reload monitor.
-/// Returns the original startup error. Never leaves a bound socket, port lease
-/// or detached task behind (review 8299732821 B).
+/// join every L2 VXLAN connector with a bounded grace, abort and reap the L3
+/// VxlanUplink task if it exists (so its underlay socket does not survive),
+/// and stop the TLS reload monitor. Returns the original startup error. Never
+/// leaves a bound socket, port lease or detached task behind (reviews
+/// 8299732821 B, 8303019492 B).
 async fn fail_after_l2_start(
     err: String,
     l2: &mut Option<crate::l2_runtime::L2Runtime>,
@@ -777,6 +782,7 @@ async fn fail_after_l2_start(
         >,
     >,
     stops: &mut Vec<tokio::sync::watch::Sender<bool>>,
+    vxlan_task: &mut Option<JoinHandle<()>>,
     store: &TlsStore,
 ) -> String {
     if let Some(l2) = l2.as_mut() {
@@ -787,6 +793,19 @@ async fn fail_after_l2_start(
         }
     }
     stop_l2_vxlan_tasks(tasks, stops).await;
+    // Abort and reap the L3 VxlanUplink task so its underlay socket does not
+    // survive a later startup failure (review 8303019492 B). The L3 uplink's
+    // own behaviour is unchanged; this only tears it down on the startup
+    // error path.
+    if let Some(h) = vxlan_task.take() {
+        h.abort();
+        if tokio::time::timeout(SUPERVISOR_ABORT_JOIN_GRACE, h)
+            .await
+            .is_err()
+        {
+            tracing::warn!("startup cleanup: L3 VXLAN uplink did not confirm reaping after abort");
+        }
+    }
     store.shutdown();
     err
 }
@@ -837,6 +856,10 @@ pub async fn run_on_managed(
     );
     let users = Arc::new(UsersFile::load(&cfg.users_file)?);
     users.validate(&cfg)?;
+    // Validate the full IP plan before any L2 runtime, connector task or UDP
+    // socket is created, so an IPAM error fails closed with no bound port or
+    // detached task (review 8303019492 B).
+    let alloc = Arc::new(crate::session::IpAllocator::new(&cfg, &users)?);
     // Explicit L2 lifecycle (unit 16/24): default None/disabled, no tasks or
     // sockets spawned. An explicit internal spec builds exactly one runtime
     // adapter (single owner + per-port handles + one driver task); an invalid
@@ -946,7 +969,6 @@ pub async fn run_on_managed(
         .saslauthd
         .clone()
         .map(|s| Arc::new(crate::saslauthd::SaslauthdClient::new(s)));
-    let alloc = Arc::new(crate::session::IpAllocator::new(&cfg, &users)?);
     let reg = crate::session::SessionRegistry::new(Arc::clone(&alloc));
     let router = crate::router::Router::new_with_gateway(
         cfg.server_ip,
@@ -965,6 +987,10 @@ pub async fn run_on_managed(
             .map(|v| crate::vxlan::inner_mtu(v.underlay_mtu)),
         cfg.vxlan.as_ref().map(|v| v.link_cidr),
     );
+    // L3 VxlanUplink task handle, declared before the first fallible step so
+    // the startup cleanup path can always abort and reap it (review
+    // 8303019492 B).
+    let mut vxlan_task: Option<JoinHandle<()>> = None;
     // Resolve external ICMP Echo availability BEFORE starting the TLS reload
     // monitor, so an `enabled`-mode startup failure leaves no monitor task or
     // probe socket behind (AGENTS.md §6.4, R08d-1). A failure here must also
@@ -977,6 +1003,7 @@ pub async fn run_on_managed(
                 &mut l2,
                 &mut l2_vxlan_tasks,
                 &mut l2_vxlan_stops,
+                &mut vxlan_task,
                 &store,
             )
             .await);
@@ -994,7 +1021,7 @@ pub async fn run_on_managed(
     // reloader are up, so an enabled-mode ICMP failure leaves no VXLAN
     // task/socket behind. On failure the reloader is stopped via the
     // store shutdown flag before returning.
-    let (vxlan, vxlan_task) = match &cfg.vxlan {
+    let vxlan = match &cfg.vxlan {
         Some(vcfg) => {
             let vx_acl = match crate::acl::Acl::new(&cfg) {
                 Ok(a) => Arc::new(a),
@@ -1004,26 +1031,31 @@ pub async fn run_on_managed(
                         &mut l2,
                         &mut l2_vxlan_tasks,
                         &mut l2_vxlan_stops,
+                        &mut vxlan_task,
                         &store,
                     )
                     .await);
                 }
             };
             match crate::vxlan::VxlanUplink::spawn(vcfg.clone(), vx_acl, router.clone()) {
-                Ok((up, task)) => (Some(up), Some(task)),
+                Ok((up, task)) => {
+                    vxlan_task = Some(task);
+                    Some(up)
+                }
                 Err(e) => {
                     return Err(fail_after_l2_start(
                         e,
                         &mut l2,
                         &mut l2_vxlan_tasks,
                         &mut l2_vxlan_stops,
+                        &mut vxlan_task,
                         &store,
                     )
                     .await);
                 }
             }
         }
-        None => (None, None),
+        None => None,
     };
     // Optional WSTP Maintenance Sidecar: independent task; its failure
     // is logged and does not stop SSTP (isolation), but startup
@@ -1050,6 +1082,7 @@ pub async fn run_on_managed(
                     &mut l2,
                     &mut l2_vxlan_tasks,
                     &mut l2_vxlan_stops,
+                    &mut vxlan_task,
                     &store,
                 )
                 .await);
